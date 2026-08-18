@@ -219,46 +219,6 @@ def test_backend_app_test_package_is_not_shipped_under_app():
     )
 
 
-_AUTH_TOKEN_MAP = (
-    '[{"token":"tenant-a-token","tenant_id":100,"actor_id":1001},'
-    '{"token":"tenant-b-token","tenant_id":200,"actor_id":2001}]'
-)
-
-
-@pytest.fixture
-def auth_enabled_client(session_factory, monkeypatch):
-    monkeypatch.setenv("APP_DEBUG", "false")
-    monkeypatch.setenv("API_AUTH_ENABLED", "true")
-    monkeypatch.setenv("API_AUTH_TOKEN_MAP_JSON", _AUTH_TOKEN_MAP)
-    from app.core.config import get_settings
-
-    get_settings.cache_clear()
-    from app.core.database import get_db
-    from app.geo_monitoring.services import collection as collection_service
-    from app.main import create_app
-
-    app = create_app()
-    collection_service.configure_runtime(
-        collection_service.build_default_runtime(session_factory=session_factory)
-    )
-
-    def override_get_db():
-        session = session_factory()
-        try:
-            yield session
-        finally:
-            session.close()
-
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        with TestClient(app, raise_server_exceptions=False) as test_client:
-            yield test_client
-    finally:
-        app.dependency_overrides.clear()
-        collection_service.reset_runtime()
-        get_settings.cache_clear()
-
-
 def test_api_auth_disabled_allows_anonymous_project_access(client, project_id):
     response = client.get(f"/api/geo-monitoring/projects/{project_id}")
     assert response.status_code == 200
@@ -282,14 +242,19 @@ def test_api_auth_enabled_accepts_valid_bearer(auth_enabled_client):
     assert response.json()["code"] == 0
 
 
-def test_api_auth_tenant_isolation_hides_other_tenant_project(auth_enabled_client):
-    create_a = auth_enabled_client.post(
-        "/api/geo-monitoring/projects",
-        headers={"Authorization": "Bearer tenant-a-token"},
-        json={"project_name": "租户A项目", "industry": "文旅"},
-    )
-    assert create_a.json()["code"] == 0
-    project_id = create_a.json()["data"]["id"]
+def test_api_auth_tenant_isolation_hides_other_tenant_project(
+    auth_enabled_client, session_factory
+):
+    # 直接构造租户 A 的项目；普通 POST /projects 已封闭
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="租户A项目", status="active", tenant_id=100
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
 
     forbidden = auth_enabled_client.get(
         f"/api/geo-monitoring/projects/{project_id}",
@@ -305,6 +270,75 @@ def test_api_auth_tenant_isolation_hides_other_tenant_project(auth_enabled_clien
     assert allowed.json()["code"] == 0
 
 
+def test_citation_tracking_hides_other_tenant_project(
+    auth_enabled_client, session_factory
+):
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="租户A作品追踪",
+            status="active",
+            tenant_id=100,
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    forbidden = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+        headers={"Authorization": "Bearer tenant-b-token"},
+    )
+    assert forbidden.status_code == 200
+    assert forbidden.json()["code"] == 40400
+
+
+def test_citation_tracking_delete_hides_other_tenant_work(
+    auth_enabled_client, session_factory
+):
+    from app.geo_monitoring.models import MonitorProject
+
+    headers_a = {"Authorization": "Bearer tenant-a-token"}
+    headers_b = {"Authorization": "Bearer tenant-b-token"}
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="租户A删除隔离",
+            status="active",
+            tenant_id=100,
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    created_work = auth_enabled_client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        headers=headers_a,
+        json={
+            "items": [
+                {
+                    "title": "租户A作品",
+                    "url": "https://example.com/tenant-a/delete-protected",
+                }
+            ]
+        },
+    ).json()
+    assert created_work["code"] == 0
+    work_id = created_work["data"]["items"][0]["id"]
+
+    forbidden = auth_enabled_client.delete(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_id}",
+        headers=headers_b,
+    )
+    assert forbidden.status_code == 200
+    assert forbidden.json()["code"] == 40400
+
+    visible = auth_enabled_client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_id}",
+        headers=headers_a,
+    ).json()
+    assert visible["code"] == 0
+
+
 def test_api_auth_setup_project_stamps_tenant_and_is_readable(auth_enabled_client):
     response = auth_enabled_client.post(
         "/api/geo-monitoring/projects:setup",
@@ -313,6 +347,9 @@ def test_api_auth_setup_project_stamps_tenant_and_is_readable(auth_enabled_clien
             "project": {"project_name": "Setup租户A", "industry": "文旅"},
             "monitor_setup": {
                 "brand": {"brand_name": "SetupBrand", "brand_words": ["Setup"]},
+                "monitor_frequency": [
+                    {"name": "每周监测", "cron_expr": "0 9 * * mon"},
+                ],
             },
             "run_after_create": False,
         },
@@ -335,13 +372,19 @@ def test_api_auth_setup_project_stamps_tenant_and_is_readable(auth_enabled_clien
     assert forbidden.json()["code"] == 40400
 
 
-def test_api_auth_tenant_isolation_hides_sub_resources_by_id(auth_enabled_client):
-    create_a = auth_enabled_client.post(
-        "/api/geo-monitoring/projects",
-        headers={"Authorization": "Bearer tenant-a-token"},
-        json={"project_name": "子资源租户A", "industry": "文旅"},
-    )
-    project_id = create_a.json()["data"]["id"]
+def test_api_auth_tenant_isolation_hides_sub_resources_by_id(
+    auth_enabled_client, session_factory
+):
+    # 直接构造租户 A 的项目；普通 POST /projects 已封闭
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="子资源租户A", status="active", tenant_id=100
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
     prompt_set = auth_enabled_client.post(
         f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
         headers={"Authorization": "Bearer tenant-a-token"},
@@ -565,13 +608,14 @@ def test_provider_brand_rankings_isolated_by_tenant(
 def test_delete_project_respects_tenant_isolation(auth_enabled_client, session_factory):
     from app.geo_monitoring.models import MonitorProject, MonitorRun, PromptSet
 
-    create_a = auth_enabled_client.post(
-        "/api/geo-monitoring/projects",
-        headers={"Authorization": "Bearer tenant-a-token"},
-        json={"project_name": "租户A待删", "industry": "文旅"},
-    )
-    assert create_a.json()["code"] == 0
-    project_id = create_a.json()["data"]["id"]
+    # 直接构造租户 A 的项目；普通 POST /projects 已封闭
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="租户A待删", status="active", tenant_id=100
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
 
     with session_factory() as db:
         prompt_set = PromptSet(

@@ -256,6 +256,29 @@ class Settings(BaseSettings):
     COLLECTION_MAX_CONCURRENCY: int = 10
     COLLECTION_RAW_RESPONSE_ENABLED: bool = True
 
+    # 作品引用追踪（完成历史回填验收后显式开启）
+    WORK_CITATION_TRACKING_ENABLED: bool = False
+    WORK_TRACKING_IMPORT_MAX_BYTES: int = Field(default=5 * 1024 * 1024, gt=0)
+    WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES: int = Field(
+        default=20 * 1024 * 1024, gt=0
+    )
+    WORK_TRACKING_IMPORT_MAX_ROWS: int = Field(default=1000, ge=1, le=1000)
+    WORK_TRACKING_EXPORT_MAX_WORKS: int = Field(default=10000, ge=1)
+    WORK_TRACKING_EXPORT_MAX_EVENTS: int = Field(default=50000, ge=1)
+    WORK_TRACKING_LINK_CHECK_ENABLED: bool = False
+    WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
+    WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
+    WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT: bool = False
+    WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=120)
+    WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS: int = Field(default=5, ge=0, le=10)
+    WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES: int = Field(
+        default=1024 * 1024, gt=0
+    )
+    WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY: int = Field(default=4, ge=1, le=64)
+    WORK_TRACKING_LINK_CHECK_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
+    WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
+
     # 平台适配器
     DOUBAO_ENABLED: bool = False
     DOUBAO_BASE_URL: str = "https://ark.cn-beijing.volces.com/api/v3"
@@ -313,11 +336,30 @@ class Settings(BaseSettings):
     AGENT_LLM_MODEL: str = ""
     AGENT_LLM_PROVIDER: str = "openai_compatible"
     AGENT_LLM_TIMEOUT_SECONDS: int = 90
-    AGENT_LLM_MAX_ATTEMPTS: int = 2
+    AGENT_LLM_MAX_ATTEMPTS: int = 3
+    AGENT_LLM_RETRY_BASE_SECONDS: float = Field(default=0.5, gt=0)
+    AGENT_LLM_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, gt=0)
+    AGENT_LLM_RETRY_JITTER_SECONDS: float = Field(default=0.25, ge=0)
+    # 域名分类器 JSON Mode 开关（默认关闭）：仅当该开关与请求级 enable_json_mode
+    # 同时开启时，才对 source_domain_classifier 发送
+    # response_format={"type": "json_object"}；其它 Agent 调用不受影响。
+    AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED: bool = False
 
-    # 分析阶段 LLM 失败调用日志（geo_llm_call_log）
+    # 全域 LLM 失败审计日志（geo_llm_call_log）
     LLM_FAILURE_LOG_ENABLED: bool = True
     LLM_FAILURE_LOG_MAX_CHARS: int = 20000
+    # 失败日志物理保留天数；0 表示禁用自动清理
+    LLM_FAILURE_LOG_RETENTION_DAYS: int = Field(default=90, ge=0)
+
+    # HTTP API 调用入参日志：只输出固定字段集；内建敏感字段强制脱敏。
+    # MAX_BODY_CHARS 为脱敏、序列化后的正文最大记录字符数，必须大于 0。
+    # MAX_CAPTURE_BYTES 为请求体捕获字节上限：Content-Length 超过该值的
+    # 请求不读取正文，日志降级为 body_type="omitted"，不影响下游路由。
+    # SENSITIVE_FIELDS 为可追加的、逗号分隔的字段名，与内建字段并集生效。
+    HTTP_REQUEST_LOG_ENABLED: bool = True
+    HTTP_REQUEST_LOG_MAX_BODY_CHARS: int = 20000
+    HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES: int = 1048576
+    HTTP_REQUEST_LOG_SENSITIVE_FIELDS: str = ""
 
     # 分析可靠性：running 卡死的 stale 判定与自动重试上限
     ANALYSIS_STALE_SECONDS: int = 900
@@ -325,6 +367,12 @@ class Settings(BaseSettings):
     # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
     # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
     ANALYSIS_LLM_MAX_CONCURRENCY: int = 4
+    # 品牌情感短语本地校验的最低 LLM 置信度。
+    MIN_SENTIMENT_PHRASE_CONFIDENCE: Decimal = Field(
+        default=Decimal("0.40"),
+        ge=Decimal("0"),
+        le=Decimal("1"),
+    )
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：
@@ -383,9 +431,16 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_BASE_URL: str = ""
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
-    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=120, gt=0)
+    GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
+    # 单批次内优化理由 LLM 并发度（受控并行；与 Dramatiq worker 并发正交）
+    GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY: int = Field(default=4, gt=0)
+    # 单项目优化分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
+    GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=1800, gt=0
+    )
     GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS: int = Field(default=300, gt=0)
-    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=300, gt=0)
+    GEO_GENERATE_AI_SUMMARY_STALE_SECONDS: int = Field(default=600, gt=0)
 
     # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
     GEO_GENERATE_KB_BASE_URL: str = ""
@@ -393,6 +448,24 @@ class Settings(BaseSettings):
     GEO_GENERATE_KB_API_KEY: str = ""
     GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
+
+    # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
+    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
+    GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
+    GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
+    GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
+    GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
+    GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
+    GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=3, gt=0)
+    GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
+    GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
+    GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
+    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=100, gt=0)
+    GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
+    # 骨架分析定时批次的项目级触发间隔（天）
+    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
+    # 单 run 骨架分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
+    GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -520,7 +593,12 @@ class Settings(BaseSettings):
         if not isinstance(parsed, list):
             raise ValueError("YUANBAO_CREDENTIALS_JSON must be a JSON array")
 
-    @field_validator("NACOS_SERVER_ADDRESSES", "NACOS_NAMESPACE", mode="before")
+    @field_validator(
+        "NACOS_SERVER_ADDRESSES",
+        "NACOS_NAMESPACE",
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+        mode="before",
+    )
     @classmethod
     def normalize_optional_text(cls, value: str | None) -> str | None:
         if value is None or not isinstance(value, str):
@@ -560,11 +638,27 @@ class Settings(BaseSettings):
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
         "LLM_FAILURE_LOG_MAX_CHARS",
+        "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
+        "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
+        "GEO_GENERATE_SKELETON_TOP_SOURCES",
+        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
+        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
+        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
+        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -692,6 +786,13 @@ class Settings(BaseSettings):
                 )
             # 非生产允许免密直连（username/password 缺省）；生产必填见下方 prod 块
 
+        if self.WORK_TRACKING_LINK_CHECK_PROXY_URL:
+            _validate_url_scheme(
+                self.WORK_TRACKING_LINK_CHECK_PROXY_URL,
+                "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+                ("http", "https"),
+            )
+
         if _is_production_env(self.APP_ENV):
             if self.DRAMATIQ_BROKER.strip().lower() != "redis":
                 raise ValueError("DRAMATIQ_BROKER must be redis when APP_ENV=prod")
@@ -724,6 +825,39 @@ class Settings(BaseSettings):
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:
                     _require_explicit_env_var(env_name)
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_URL
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_URL is required when "
+                    "APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_CITATION_TRACKING_ENABLED
+            ):
+                raise ValueError(
+                    "WORK_CITATION_TRACKING_ENABLED=true is required when "
+                    "APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=true is required "
+                    "when APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true "
+                    "is required when APP_ENV=prod and "
+                    "WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
                 username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
@@ -873,6 +1007,12 @@ class Settings(BaseSettings):
                 "model": self.AGENT_LLM_MODEL or None,
                 "timeout_seconds": self.AGENT_LLM_TIMEOUT_SECONDS,
                 "max_attempts": self.AGENT_LLM_MAX_ATTEMPTS,
+                "retry_base_seconds": self.AGENT_LLM_RETRY_BASE_SECONDS,
+                "retry_max_delay_seconds": self.AGENT_LLM_RETRY_MAX_DELAY_SECONDS,
+                "retry_jitter_seconds": self.AGENT_LLM_RETRY_JITTER_SECONDS,
+                "domain_classifier_json_mode_enabled": (
+                    self.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED
+                ),
                 "has_api_key": bool(self.AGENT_LLM_API_KEY.strip()),
             },
             "scheduler": {

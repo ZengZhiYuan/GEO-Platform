@@ -29,8 +29,8 @@ def test_schedule_crud_and_list(client, schedule_setup):
     assert created["data"]["enabled"] is True
     assert created["data"]["misfire_policy"] == "fire_once"
     assert created["data"]["next_run_at"] is not None
-    # 项目创建后自动生成 2 个默认调度（周一/周四零点），加上本测试创建的 1 个，共 3 条
-    assert listed["data"]["total"] == 3
+    # 项目不再自动生成默认调度；列表只包含本测试创建的 1 条
+    assert listed["data"]["total"] == 1
     assert any(item["id"] == schedule_id for item in listed["data"]["items"])
     assert detail["data"]["name"] == "morning"
     assert updated["data"]["name"] == "morning-updated"

@@ -1,7 +1,7 @@
 # 原型功能 API 映射调用手册
 
-> 更新日期：2026-08-07
-> 本文定位：说明原型 6 个页面中每个入口、按钮、筛选和弹窗应该调用哪些后端接口，以及推荐调用顺序。
+> 更新日期：2026-08-10
+> 本文定位：说明原型 7 个页面中每个入口、按钮、筛选和弹窗应该调用哪些后端接口，以及推荐调用顺序。
 > 互补文档：接口字段、入参、出参、错误码以 `docs/API接口文档.md` 为准；采集生命周期以 `docs/采集任务生命周期说明.md` 为准；自动化联调入口见 `backend/scripts/run_api_full_test.py` 与 `backend/scripts/run_e2e_pipeline_test.py`。
 
 ## 1. 当前结论
@@ -15,6 +15,7 @@
 - AI 对话记录：主表为回答粒度、答案详情/批量详情、同问题多平台回答、高频评价标签、CSV/XLSX 导出均已覆盖（`answer_id` 为 12 位 Observation ID）。
 - 信源引用分析：页面级聚合、`prompt_ids` 过滤、信源类型字典、站点矩阵、类型分布趋势、CSV 导出均已覆盖。
 - 品牌情绪分析：品牌导向情感六类结果分布（overview）、趋势（按天全平台）、词云分页、评价词下钻与筛选项均已覆盖（后端读接口）。
+- 作品引用追踪：监测域 9 个接口覆盖概览、作品库存、批量添加、XLS/XLSX 导入/模板、XLSX 导出、详情、引用证据和软删除；旧生成域入口已移除。
 
 需要前端注意的现实差异：
 
@@ -74,6 +75,7 @@
 | AI 对话记录 | `GET /projects/{project_id}/conversation-questions` | `/analysis-filter-options`、`/answers`、`/answers/{id}`、`/conversation-questions/{prompt_id}/answers`、`/evaluation-tags`、`/export` |
 | 信源引用分析 | `GET /projects/{project_id}/source-analysis` | `/analysis-filter-options`、`/source-types`、`/source-analysis/export`、`/source-analysis/type-trends`、`/runs/{run_id}/source-urls`、`/trends?metric_code=citation_rate` |
 | 品牌情绪分析 | `GET /brand-sentiment/trend` | `/brand-sentiment/phrases`、`/brand-sentiment/phrases/{phrase}/answers`、`/brand-sentiment/filters`、`/answers` |
+| 作品引用追踪 | `GET /projects/{project_id}/citation-tracking/summary` + `GET .../works` | `/works/batch`、`/works/import`、`/works/import-template`、`/works/export`、`/works/{work_id}`、`/works/{work_id}/citations`、删除作品 |
 
 ## 4. 原型页 1：项目管理
 
@@ -700,4 +702,33 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 ## 13. 一句话版本
 
-这份文档现在不再是缺口清单，而是原型 6 页的接口调用手册：页面主数据走聚合接口，按钮动作走项目、配置、运行、导出和报告接口，字段契约继续查 `docs/API接口文档.md`。
+这份文档现在不再是缺口清单，而是原型 7 页的接口调用手册：页面主数据走聚合接口，按钮动作走项目、配置、运行、导出和报告接口，字段契约继续查 `docs/API接口文档.md`。
+
+## 14. 原型页 7：作品引用追踪
+
+页面路由建议保持 `/monitoring/projects/:projectId/citation-tracking`，所有请求使用
+`/api/geo-monitoring/projects/{project_id}/citation-tracking`；不得调用已删除的生成域前缀。
+
+### 14.1 首屏与筛选
+
+首屏并行请求 `GET /summary` 与 `GET /works?page=1&page_size=10`。时间、平台筛选同时传给两者；
+搜索、来源、链接状态和排序只传给作品列表。时间边界必须成对且带时区，不传时由后端使用项目本地最近 7 个自然日。
+
+### 14.2 页面动作
+
+| 原型动作 | 接口与处理 |
+| --- | --- |
+| 手工批量添加 | `POST /works/batch`；任一行错误则整批不写入，按 `data.errors[0]` 定位 |
+| 导入作品 | `POST /works/import` multipart 文件；只接受真实 `.xls`/`.xlsx` |
+| 下载模板 | `GET /works/import-template?format=xlsx`，按 Blob 保存 |
+| 导出当前范围 | `GET /works/export`，复用当前时间/平台/关键词/来源/状态筛选并按 Blob 保存 |
+| 查看作品 | `GET /works/{work_id}`，随后按需分页加载 `GET /works/{work_id}/citations` |
+| 删除作品 | 用户确认后 `DELETE /works/{work_id}`，成功后刷新 summary 与 works |
+
+### 14.3 状态与异常
+
+- `WORK_CITATION_TRACKING_ENABLED=false` 时整页接口返回 `40400`，前端应隐藏入口或显示“功能尚未启用”，不要伪造零值。
+- `40944` 表示 URL 重复，`40945` 表示导出范围过大，`42215` 表示批次/文件校验失败。
+- `checking` / `unknown` 显示为检查中/待确认，`normal` / `invalid` 显示为正常/失效；列表接口目前只接受 `normal|invalid` 状态筛选。
+- 文件响应不是统一 JSON，错误响应仍按统一业务 envelope 解析。
+- 本仓库本次只交付后端和接口契约；React 页面实现按[作品引用追踪前端对接接口文档](./geo-monitor/作品引用追踪前端对接接口文档.md)另行联调验收。

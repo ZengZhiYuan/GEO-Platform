@@ -2,7 +2,7 @@
 
 ## 项目定位与规则边界
 
-GEO-Platform 是后端优先的 AI 应用监测平台：按 `Prompt × Platform` 采集回答与引用，完成品牌识别、确定性指标、Agent 洞察，并导出 Markdown / HTML / PDF 报告。平台同时覆盖 GEO 生成与分析能力（品牌知识库、生成文章工作台、作品引用追踪）。当前工作重点是生产安全、真实采集与 Agent 闭环、运行生命周期、报告可靠性和发布验收。
+GEO-Platform 是后端优先的 AI 应用监测平台：按 `Prompt × Platform` 采集回答与引用，完成品牌识别、确定性指标、Agent 洞察，并导出 Markdown / HTML / PDF 报告；作品引用追踪也归属监测域。平台同时覆盖 GEO 生成与分析能力（品牌知识库、生成文章工作台）。当前工作重点是生产安全、真实采集与 Agent 闭环、运行生命周期、报告可靠性和发布验收。
 
 - **事实来源：** 当前代码与自动化测试优先；监测接口契约看 `docs/API接口文档.md`，采集链路看 `docs/采集任务生命周期说明.md`，运行与部署看 README，页面覆盖看 `docs/原型功能_API映射整合精简版.md`；GEO 生成与分析相关规格、计划与功能变更看 `docs/geo-generate/`。
 - **增量记录：** 监测侧已合入变化查 `docs/change-notes/` 与 `_integration-log.md`；GEO 生成与分析的功能与行为变更以 `docs/geo-generate/FEATURE_CHANGES.md` 为唯一面向用户记录；spec / plan 只服务于对应仍有效主题，不能覆盖当前实现事实。
@@ -17,7 +17,8 @@ GEO-Platform 是后端优先的 AI 应用监测平台：按 `Prompt × Platform`
 | 生产安全、鉴权/租户、配置 fail-fast、镜像、部署、ready、smoke | 当前代码与测试、README、API 文档和采集生命周期；`docs/superpowers/plans/2026-06-30-production-readiness-remediation.md` 仅作为已完成基线记录与历史审计入口 |
 | `collection_source=molizhishu`、ProviderBatch、task/subTask、callback、轮询、regionCode、screenshot、停止监测 | 当前代码与测试、API 文档、采集生命周期和最新 change-note；现有链路优先复用，历史 Aidso 只做数据与迁移兼容 |
 | 普通接口、分析、调度、报告、页面聚合 | 从当前代码与同模块测试定位，按影响局部读取 API 文档、原型映射、生命周期或操作手册 |
-| 品牌知识库、生成文章工作台、作品引用追踪等 GEO 生成与分析 | `docs/geo-generate/品牌知识库/`、`docs/geo-generate/生成文章工作台/` 等分组目录下对应功能主题的 `SPEC.md` / `PLAN.md`，以及 `docs/geo-generate/FEATURE_CHANGES.md`；再按影响局部读取代码与测试 |
+| 作品引用追踪 | 当前代码与 `backend/tests/geo_monitoring/` 专项测试、`docs/geo-monitor/作品引用追踪前端对接接口文档.md`、监测侧 change-note、迁移设计及监测总文档 |
+| 品牌知识库、生成文章工作台等 GEO 生成与分析 | `docs/geo-generate/品牌知识库/`、`docs/geo-generate/生成文章工作台/` 等分组目录下对应功能主题的 `SPEC.md` / `PLAN.md`，以及 `docs/geo-generate/FEATURE_CHANGES.md`；再按影响局部读取代码与测试 |
 | 代码审核 | 先读 `docs/代码审核要求.md`，再检查工作树与目标差异；默认只报告，不修改 |
 
 新增或改造接口前必须局部读取 API 文档；写测试前先读同模块测试与 fixture。大型计划只读摘要、当前任务和验收段落，不一次性通读。
@@ -30,7 +31,7 @@ GEO-Platform 是后端优先的 AI 应用监测平台：按 `Prompt × Platform`
 - 数据库迁移在 `backend/alembic/`，测试在 `backend/tests/`，联调与运维脚本在 `backend/scripts/`。
 - `frontend/` 是 React 管理端；后端任务不顺带修改前端，除非用户要求或契约变更必须联动。
 - `docs/change-notes/` 用于监测侧功能分支提交接口与原型映射增量；两份总文档由集成阶段统一维护。
-- `docs/geo-generate/` 存放 GEO 生成与分析相关文档（品牌知识库、生成文章工作台、作品引用追踪等）；管理规则见下文「GEO 生成与分析文档」。
+- `docs/geo-generate/` 存放 GEO 生成与分析相关文档（品牌知识库、生成文章工作台等）；管理规则见下文「GEO 生成与分析文档」。作品引用追踪当前文档归入监测侧，不得在生成域恢复平行入口。
 
 ## 通用工作流
 
@@ -105,11 +106,11 @@ $env:PYTHONUTF8 = "1"
 - 监测侧接口、字段、错误码或页面覆盖变化必须新增 `docs/change-notes/<task-or-topic>.md`，说明契约变化、原型影响、测试，以及生命周期、README、配置和部署影响。
 - 生命周期、操作手册、README、`.env.example`、Docker 与部署说明按实际影响在功能分支直接更新。
 - `test` 或指定集成分支依据已合入代码与 change-note 同步两份总文档，并只在 `docs/change-notes/_integration-log.md` 记录同步结果。
-- GEO 生成与分析（品牌知识库、生成文章工作台、作品引用追踪等）的规格、计划与功能变更文档统一放在 `docs/geo-generate/`，不写入 `docs/change-notes/`；规则见下文「GEO 生成与分析文档」。
+- GEO 生成与分析（品牌知识库、生成文章工作台等）的规格、计划与功能变更文档统一放在 `docs/geo-generate/`，不写入 `docs/change-notes/`；规则见下文「GEO 生成与分析文档」。作品引用追踪按监测侧文档与 change-note 规则维护。
 
 ### GEO 生成与分析文档
 
-品牌知识库、生成文章工作台、作品引用追踪等 GEO 生成与分析相关文档统一维护在 `docs/geo-generate/`：
+品牌知识库、生成文章工作台等 GEO 生成与分析相关文档统一维护在 `docs/geo-generate/`：
 
 - **分组目录：** 按产品能力分组存放，当前为 `品牌知识库/`、`生成文章工作台/`；跨能力共用文档（如 `FEATURE_CHANGES.md`、`API接口文档.md`、`apifox/`、生成域 OSS 主题）保留在 `docs/geo-generate/` 根下。
 - **目录命名：** 功能主题目录必须使用 `YYYY-MM-DD-中文功能名` 格式，日期取该功能首次形成规格或实施计划的日期；标准文件统一命名为 `SPEC.md` 和 `PLAN.md`。主题目录放在对应分组目录下（例如 `docs/geo-generate/品牌知识库/YYYY-MM-DD-中文功能名/`）。

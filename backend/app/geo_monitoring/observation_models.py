@@ -377,6 +377,29 @@ class ObservationCitation(SegmentIdBaseModel):
             "normalized_domain",
             "observation_id",
         ),
+        Index(
+            "ix_geo_observation_citation_match_hash_observation",
+            "url_match_version",
+            "url_match_hash",
+            "observation_id",
+            postgresql_where=text(
+                "is_citation = true AND url_match_hash IS NOT NULL"
+            ),
+            sqlite_where=text("is_citation = 1 AND url_match_hash IS NOT NULL"),
+        ),
+        Index(
+            "ix_geo_observation_citation_legacy_url_observation",
+            text("substr(normalized_url, 1, 256)"),
+            "observation_id",
+            postgresql_where=text(
+                "is_citation = true AND url_match_version IS NULL "
+                "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "is_citation = 1 AND url_match_version IS NULL "
+                "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
+            ),
+        ),
     )
 
     observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -386,6 +409,8 @@ class ObservationCitation(SegmentIdBaseModel):
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     normalized_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     normalized_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    url_match_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    url_match_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     classifier_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     quoted_text: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -237,6 +237,15 @@ def is_canonical_endpoint_params(endpoint: str, params: dict[str, Any]) -> bool:
     expected = _CANONICAL_ENDPOINT_PARAMS.get(endpoint)
     if expected is None:
         return False
+    if endpoint == "dashboard_overview":
+        # 数据大盘在默认参数之外允许规范化筛选参数（prompt_ids / platform_codes）：
+        # 值由 build_dashboard_overview 构造时去重排序（taxonomy_cache_params /
+        # sorted(platform_codes)），标准时间窗下参与缓存键，使相同 Prompt 集
+        # （参数顺序不同）复用同一规范化键、不同 Prompt 集不互相命中。
+        return (
+            all(params.get(key) == value for key, value in expected.items())
+            and set(params) - set(expected) <= {"prompt_ids", "platform_codes"}
+        )
     return params == expected
 
 

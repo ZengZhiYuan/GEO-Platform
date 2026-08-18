@@ -1,12 +1,7 @@
-"""报告存储卷权限初始化测试。
+"""OSS 报告存储下的容器入口测试。
 
-锁定容器启动期对 ``REPORT_STORAGE_DIR`` 的权限修复，避免 Docker named volume / bind mount
-在运行时覆盖镜像构建期 ``chown``，导致 appuser 写报告临时文件时 ``PermissionError``。
-
-- entrypoint 脚本：root 启动时 chown/chmod 报告目录并降权运行 app；非 root 启动时做写探测，
-  不可写则清晰报错退出；任何分支都不得删除已有报告文件。
-- Dockerfile：安装降权工具、COPY 并授权 entrypoint、设置 ENTRYPOINT，保留既有 HOME/XDG/中文字体
-  修复，且不再以 ``USER appuser`` 作为镜像默认用户（改由 entrypoint 降权，以便修复挂载卷属主）。
+报告生成直接上传 OSS，不再写入本地 ``REPORT_STORAGE_DIR``。镜像与入口脚本不得创建、探测或
+变更报告挂载目录权限；入口脚本仅负责将应用进程降权到 ``appuser``。
 """
 
 from __future__ import annotations
@@ -37,63 +32,23 @@ def test_entrypoint_script_exists_and_is_posix_sh():
     assert "set -eu" in text, "entrypoint 必须在错误时立即退出"
 
 
-def test_entrypoint_initializes_report_storage_dir():
+def test_entrypoint_does_not_touch_report_storage_dir():
     text = _read(ENTRYPOINT)
-    assert "REPORT_STORAGE_DIR" in text
-    assert "mkdir -p" in text
+    for forbidden in (
+        "REPORT_STORAGE_DIR",
+        "mkdir -p",
+        "write_probe",
+        "chown",
+        "chmod",
+    ):
+        assert forbidden not in text
 
 
-def test_entrypoint_runs_write_probe():
+def test_entrypoint_drops_privilege_without_volume_initialization():
     text = _read(ENTRYPOINT)
-    # 写权限探测：写一个临时文件再删除，不破坏已有报告
-    assert any(marker in text for marker in ("write-test", "write-probe", "permission-test"))
-
-
-def test_entrypoint_fixes_ownership_when_root_and_drops_privilege():
-    text = _read(ENTRYPOINT)
-    # root 分支判定
-    assert "id -u" in text
-    assert '"0"' in text or "0 ]" in text
-    # 修复挂载卷属主与权限
-    assert "chown" in text
-    assert "chmod" in text
-    # 至少声明一种降权工具
+    assert "getent passwd" in text
     assert any(tool in text for tool in ("gosu", "su-exec", "runuser"))
-    # 最终降权后 exec 原 CMD
     assert 'exec "$@"' in text
-
-
-def test_entrypoint_non_root_branch_fails_clearly_when_not_writable():
-    text = _read(ENTRYPOINT)
-    # 非 root 分支：不可写时清晰报错并退出，提示修复宿主机挂载目录权限
-    assert "not writable" in text
-    assert "exit 1" in text
-
-
-def test_entrypoint_does_not_delete_existing_reports():
-    text = _read(ENTRYPOINT)
-    # 不得对报告目录或其内容做破坏性删除
-    assert "rm -rf" not in text
-    assert "rmdir" not in text
-    # 删除只能针对写探测自己创建的临时文件（变量名带 tmp/test/probe）
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("rm "):
-            lower = stripped.lower()
-            assert any(token in lower for token in ("tmp", "test", "probe")), (
-                f"entrypoint 的 rm 只能删除写探测临时文件，疑似删除已有报告: {stripped}"
-            )
-
-
-def test_entrypoint_only_chowns_report_storage_dir():
-    text = _read(ENTRYPOINT)
-    # chown/chmod 只作用于 REPORT_STORAGE_DIR，不得波及仓库其他目录
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("chown ") or stripped.startswith("chmod "):
-            assert "$REPORT_STORAGE_DIR" in stripped or '"$REPORT_STORAGE_DIR"' in stripped, (
-                f"entrypoint 的 chown/chmod 只能作用于 REPORT_STORAGE_DIR: {stripped}"
-            )
 
 
 # --- Dockerfile ---
@@ -112,9 +67,15 @@ def test_dockerfile_copies_and_enables_entrypoint():
     assert "ENTRYPOINT" in text
 
 
+def test_dockerfile_does_not_grant_report_storage_permissions():
+    text = _read(DOCKERFILE)
+    assert "mkdir -p /app/backend/data/reports" not in text
+    assert "chown -R appuser:appuser /app/backend/data" not in text
+
+
 def test_dockerfile_keeps_root_as_default_image_user():
     text = _read(DOCKERFILE)
-    # 容器以 root 启动，由 entrypoint 修复挂载卷权限后降权；不得存在 USER 指令（注释提及不算）
+    # 容器以 root 启动，由 entrypoint 降权；不得存在 USER 指令（注释提及不算）
     user_instructions = [
         line.strip() for line in text.splitlines() if line.strip().startswith("USER ")
     ]

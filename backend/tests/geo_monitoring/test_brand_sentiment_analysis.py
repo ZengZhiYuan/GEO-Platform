@@ -717,6 +717,60 @@ def test_extract_observation_sentiments_only_neutral_succeeds(session_factory):
         shutdown_id_generator()
 
 
+def test_extract_observation_sentiments_accepts_configured_confidence_boundary(
+    session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+
+    init_segment_ids(session_factory)
+    monkeypatch.setenv("MIN_SENTIMENT_PHRASE_CONFIDENCE", "0.40")
+    get_settings.cache_clear()
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM(
+                sentiment_by_brand={
+                    "杭州宋城": BrandSentimentPhrasesLLMOutput(
+                        items=[
+                            BrandSentimentPhraseLLMItem(
+                                sentiment="positive",
+                                raw_phrase="体验很好",
+                                normalized_phrase="体验很好",
+                                evidence_text="杭州宋城体验很好",
+                                confidence=0.40,
+                            )
+                        ]
+                    ),
+                    "竞品乐园": BrandSentimentPhrasesLLMOutput(items=[]),
+                }
+            )
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert summary == {
+                "extracted_count": 2,
+                "failed_count": 0,
+                "skipped_count": 0,
+            }
+
+        with session_factory() as db:
+            phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id
+                        == seeded["target_brand_row_id"]
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(phrases) == 1
+            assert phrases[0].confidence == Decimal("0.40")
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
 def test_extract_observation_sentiments_low_confidence_or_nondirected_fails_null(
     session_factory,
 ):

@@ -20,6 +20,8 @@ success/failed。删除成功另将素材置 deleted（见删除联动 SPEC）�
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -28,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.core.timezone import now_store
 from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
@@ -39,7 +42,7 @@ from app.geo_generate.services.knowledge_md import (
     parse_knowledge_markdown,
     render_knowledge_markdown,
 )
-from app.geo_generate.services.llm import GenerateLlmError
+from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
 from app.geo_generate.services.prompts import (
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,
@@ -55,6 +58,8 @@ from app.geo_monitoring.services.tenant_access import (
     stamp_tenant_fields,
     stamp_updated_by,
 )
+
+logger = logging.getLogger(__name__)
 
 _TERMINAL_TASK_STATUSES = frozenset({"success", "failed"})
 _NON_TERMINAL_TASK_STATUSES = frozenset({"pending", "rebuilding", "vectorizing"})
@@ -110,6 +115,19 @@ def get_knowledge_markdown(db: Session, *, project_id: int) -> str:
     items = ensure_template_items(db, project_id, brand.id)
     content_by_key = _current_content_by_key(db, items)
     return render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content_by_key)
+
+
+# 文章生成只读：仅渲染已有 items/revisions，不补建模板项、不写库。
+def get_current_knowledge_markdown_readonly(
+    db: Session, *, project_id: int, brand_id: int
+) -> str:
+    items = kb_item_repo.list_items(
+        db, project_id=project_id, brand_id=brand_id
+    )
+    return render_knowledge_markdown(
+        KNOWLEDGE_TEMPLATE,
+        _current_content_by_key(db, items),
+    )
 
 
 # 人工编辑原子写入：kb_manual 任务 + 不可变 manual 版本 + 切换指针。
@@ -484,6 +502,7 @@ def _execute_claimed_kb_rebuild(
     claimed_updated_at: datetime,
     material_rows: list[Any],
     llm: Any,
+    failure_context: LLMCallContext,
 ) -> BrandKbTask:
     """已认领任务：有素材则 LLM 全量覆盖；无素材则清空知识。"""
     task_id = task.id
@@ -496,7 +515,9 @@ def _execute_claimed_kb_rebuild(
             return task
         try:
             _clear_all_knowledge_items(db, project_id=project_id, brand_id=brand_id)
-            return _mark_task_terminal(db, task, status="success")
+            terminal = _mark_task_terminal(db, task, status="success")
+            logger.info("[品牌知识] 终态 succeeded task_id=%s", task_id)
+            return terminal
         except Exception as exc:  # noqa: BLE001
             db.rollback()
             message = str(exc) or type(exc).__name__
@@ -505,9 +526,15 @@ def _execute_claimed_kb_rebuild(
             )
             if not owns:
                 return task
-            return _mark_task_terminal(
+            terminal = _mark_task_terminal(
                 db, task, status="failed", error_message=message
             )
+            logger.error(
+                "[品牌知识] 终态 failed task_id=%s exc_type=%s",
+                task_id,
+                type(exc).__name__,
+            )
+            return terminal
 
     # 事务外：组装输入后结束读事务，再 LLM + 完整性预检（不得持有开放事务）
     try:
@@ -525,10 +552,22 @@ def _execute_claimed_kb_rebuild(
         llm_md = llm.generate_text(
             system_prompt=AI_SUMMARIZE_SYSTEM_PROMPT,
             user_prompt=user_prompt,
+            failure_context=failure_context,
         )
         if not (llm_md or "").strip():
             raise GenerateLlmError("LLM 输出为空")
-        _parse_complete_ai_knowledge_md(llm_md)
+        try:
+            _parse_complete_ai_knowledge_md(llm_md)
+        except GenerateLlmError as exc:
+            # LLM 调用成功但输出校验失败（缺失模板标题）：同 call_id 补记
+            llm.report_business_failure(
+                error_category="validation",
+                code="missing_template_title",
+                message=str(exc),
+                raw_response=llm_md,
+            )
+            raise
+        logger.info("[品牌知识] LLM 归纳完成 task_id=%s", task_id)
     except Exception as exc:  # noqa: BLE001 — LLM/解析失败统一落 failed，不改知识
         message = str(exc) or type(exc).__name__
         task, owns = _require_kb_rebuild_claim(
@@ -536,9 +575,15 @@ def _execute_claimed_kb_rebuild(
         )
         if not owns:
             return task
-        return _mark_task_terminal(
+        terminal = _mark_task_terminal(
             db, task, status="failed", error_message=message
         )
+        logger.error(
+            "[品牌知识] 终态 failed task_id=%s exc_type=%s",
+            task_id,
+            type(exc).__name__,
+        )
+        return terminal
 
     task, owns = _require_kb_rebuild_claim(
         db, task_id=task_id, claimed_updated_at=claimed_updated_at
@@ -553,7 +598,9 @@ def _execute_claimed_kb_rebuild(
             brand_id=brand_id,
             llm_md=llm_md,
         )
-        return _mark_task_terminal(db, task, status="success")
+        terminal = _mark_task_terminal(db, task, status="success")
+        logger.info("[品牌知识] 终态 succeeded task_id=%s", task_id)
+        return terminal
     except Exception as exc:  # noqa: BLE001 — 落库失败亦置 failed，避免卡在 rebuilding
         db.rollback()
         message = str(exc) or type(exc).__name__
@@ -562,9 +609,15 @@ def _execute_claimed_kb_rebuild(
         )
         if not owns:
             return task
-        return _mark_task_terminal(
+        terminal = _mark_task_terminal(
             db, task, status="failed", error_message=message
         )
+        logger.error(
+            "[品牌知识] 终态 failed task_id=%s exc_type=%s",
+            task_id,
+            type(exc).__name__,
+        )
+        return terminal
 
 
 def _claim_material_deleted_task(
@@ -664,7 +717,7 @@ def execute_material_deleted_rebuild(
     trigger_id: int,
     source_material_ids: list[int],
     input_hash: str,
-    llm: Any,
+    llm_factory: Callable[[LLMCallContext], GenerateLlm],
 ) -> BrandKbTask:
     """同步删除联动 kb_rebuild：认领 → 重构/清空 → 任务终态。"""
     task, should_execute = _claim_material_deleted_task(
@@ -676,7 +729,15 @@ def execute_material_deleted_rebuild(
         input_hash=input_hash,
     )
     if not should_execute:
+        logger.info("[品牌知识] 认领跳过 task_id=%s", task.id)
         return task
+
+    logger.info(
+        "[品牌知识] 开始执行 kb_rebuild task_id=%s project_id=%s",
+        task.id,
+        project_id,
+    )
+    logger.info("[品牌知识] 认领成功 task_id=%s", task.id)
 
     claimed_updated_at = task.updated_at
     rows = material_repo.list_by_ids_for_brand(
@@ -687,6 +748,14 @@ def execute_material_deleted_rebuild(
     )
     # 仅使用仍为 ready 的素材；软删/非 ready 不参与（输入快照以认领时 ids 为准）
     rows = [row for row in rows if row.status == "ready"]
+    context = LLMCallContext.new(
+        source=LLMFailureSource.GEO_GENERATE_MATERIAL_DELETE_REBUILD,
+        operation="execute_material_deleted_rebuild",
+        biz_type="brand_kb_task",
+        biz_id=str(task.id),
+        project_id=project_id,
+        tenant_id=task.tenant_id,
+    )
     return _execute_claimed_kb_rebuild(
         db,
         project_id=project_id,
@@ -694,7 +763,8 @@ def execute_material_deleted_rebuild(
         task=task,
         claimed_updated_at=claimed_updated_at,
         material_rows=rows,
-        llm=llm,
+        llm=llm_factory(context),
+        failure_context=context,
     )
 
 
@@ -743,7 +813,7 @@ def execute_ai_summary(
     *,
     project_id: int,
     material_ids: list[int],
-    llm: Any,
+    llm_factory: Callable[[LLMCallContext], GenerateLlm],
 ) -> BrandKbTask:
     """同步 AI 归纳：认领 → 事务外 LLM → 全量覆盖写版本 → 任务终态 → used/ready 重算。"""
     brand, rows, source_material_ids, input_hash = _validate_ai_summary_materials(
@@ -756,7 +826,21 @@ def execute_ai_summary(
         source_material_ids=source_material_ids,
         input_hash=input_hash,
     )
+    logger.info(
+        "[品牌知识] 开始执行 AI归纳 task_id=%s project_id=%s",
+        task.id,
+        project_id,
+    )
     if should_execute:
+        logger.info("[品牌知识] 认领成功 task_id=%s", task.id)
+        context = LLMCallContext.new(
+            source=LLMFailureSource.GEO_GENERATE_KNOWLEDGE_SUMMARY,
+            operation="execute_ai_summary",
+            biz_type="brand_kb_task",
+            biz_id=str(task.id),
+            project_id=project_id,
+            tenant_id=task.tenant_id,
+        )
         task = _execute_claimed_kb_rebuild(
             db,
             project_id=project_id,
@@ -764,8 +848,11 @@ def execute_ai_summary(
             task=task,
             claimed_updated_at=task.updated_at,
             material_rows=rows,
-            llm=llm,
+            llm=llm_factory(context),
+            failure_context=context,
         )
+    else:
+        logger.info("[品牌知识] 认领跳过 task_id=%s", task.id)
     # 终态 success（正常执行成功或去重命中既有 success）后按本次勾选集幂等重算
     if task.status == "success":
         _apply_used_material_states(

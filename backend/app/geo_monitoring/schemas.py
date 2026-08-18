@@ -930,6 +930,17 @@ class RunDetailRead(MonitorRunOut):
     progress_rate: Decimal = Decimal("0")
 
 
+class CollectionBackfillTriggerOut(BaseModel):
+    """失败采集补录触发响应（异步投递，不等待补录完成）。"""
+
+    run_id: int
+    job_id: str | None = None
+    status: Literal["queued", "running", "noop_completed", "no_eligible_attempts"]
+    eligible_attempt_count: int = Field(ge=0)
+    queued: bool
+    deduplicated: bool
+
+
 class RunProgressOut(BaseModel):
     """采集进度轻量出参：仅暴露状态与采集完成率，供前端轮询。"""
 
@@ -1027,6 +1038,8 @@ class AnswerDetailRead(AnswerRead):
     prompt_text: str
     prompt_type: str
     prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
     reasoning_text: str | None = None
     reasoning_summary: str | None = None
     reasoning_content: str | None = None
@@ -1280,6 +1293,18 @@ class MonitorSetupSave(BaseModel):
     search_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
     provider_screenshot: StrictInt | None = None
     activate_prompt_set: bool = False
+    # 项目监测频次的完整目标集合；字段缺失与 [] 在更新时均表示“不修改调度”
+    monitor_frequency: list[ScheduleCreate] = Field(default_factory=list)
+
+    @field_validator("monitor_frequency")
+    @classmethod
+    def ensure_monitor_frequency_names_unique(
+        cls, value: list[ScheduleCreate]
+    ) -> list[ScheduleCreate]:
+        names = [item.name for item in value]
+        if len(names) != len(set(names)):
+            raise ValueError("monitor_frequency 中的调度名称不能重复")
+        return value
 
     @field_validator("selected_platform_codes")
     @classmethod
@@ -1311,6 +1336,13 @@ class ProjectSetupCreate(BaseModel):
     project: ProjectCreate
     monitor_setup: MonitorSetupSave
     run_after_create: bool = False
+
+    @model_validator(mode="after")
+    def require_monitor_frequency(self) -> "ProjectSetupCreate":
+        # 缺失、null 与 [] 都在请求校验阶段返回统一 code=422，不进入项目落库逻辑
+        if not self.monitor_setup.monitor_frequency:
+            raise ValueError("创建项目必须至少配置一条监测频次")
+        return self
 
 
 class ProjectSetupOut(BaseModel):
@@ -1425,6 +1457,8 @@ class ConversationAnswerRead(BaseModel):
     prompt_text: str
     prompt_type: str
     prompt_type_label: str
+    core_keyword_id: int | None = None
+    core_keyword: str | None = None
     raw_text: str
     normalized_text: str | None = None
     collected_at: datetime

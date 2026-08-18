@@ -50,6 +50,23 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "COLLECTION_AIDSO_MAX_POLLS",
         "COLLECTION_MAX_CONCURRENCY",
         "COLLECTION_RAW_RESPONSE_ENABLED",
+        "WORK_CITATION_TRACKING_ENABLED",
+        "WORK_TRACKING_IMPORT_MAX_BYTES",
+        "WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES",
+        "WORK_TRACKING_IMPORT_MAX_ROWS",
+        "WORK_TRACKING_EXPORT_MAX_WORKS",
+        "WORK_TRACKING_EXPORT_MAX_EVENTS",
+        "WORK_TRACKING_LINK_CHECK_ENABLED",
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+        "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS",
+        "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS",
+        "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES",
+        "WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY",
+        "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
+        "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
+        "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -92,14 +109,26 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "MOLIZHISHU_REGIONS_CACHE_SECONDS",
         "AGENT_LLM_BASE_URL",
         "AGENT_LLM_API_KEY",
+        "LLM_FAILURE_LOG_ENABLED",
+        "LLM_FAILURE_LOG_MAX_CHARS",
+        "LLM_FAILURE_LOG_RETENTION_DAYS",
+        "HTTP_REQUEST_LOG_ENABLED",
+        "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
+        "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
+        "HTTP_REQUEST_LOG_SENSITIVE_FIELDS",
         "AGENT_LLM_MODEL",
         "AGENT_LLM_PROVIDER",
         "AGENT_LLM_TIMEOUT_SECONDS",
         "AGENT_LLM_MAX_ATTEMPTS",
+        "AGENT_LLM_RETRY_BASE_SECONDS",
+        "AGENT_LLM_RETRY_MAX_DELAY_SECONDS",
+        "AGENT_LLM_RETRY_JITTER_SECONDS",
+        "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
         "RANK_COMPETITIVENESS_DECAY_FACTOR",
+        "MIN_SENTIMENT_PHRASE_CONFIDENCE",
         "AI_GENERATION_LLM_ENABLED",
         "AI_GENERATION_TIMEOUT_SECONDS",
         "AI_GENERATION_MAX_ATTEMPTS",
@@ -140,13 +169,32 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
+        "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "GEO_GENERATE_KB_BASE_URL",
         "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
+        "GEO_GENERATE_SKELETON_TOP_SOURCES",
+        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
+        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
+        "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
+        "GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
+        "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
+        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_LLM_MODEL",
+        "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
+        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
+        "WORK_TRACKING_WORKER_PROCESSES",
+        "WORK_TRACKING_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
@@ -162,12 +210,16 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "GEO_PLAYWRIGHT_BASE_IMAGE",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
+        "WORK_TRACKING_WORKER_PROCESSES",
+        "WORK_TRACKING_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
         "REPORT_WORKER_THREADS",
         "ANALYTICS_CACHE_WORKER_PROCESSES",
         "ANALYTICS_CACHE_WORKER_THREADS",
+        "GEO_GENERATE_WORKER_PROCESSES",
+        "GEO_GENERATE_WORKER_THREADS",
     }
 )
 
@@ -219,6 +271,53 @@ def make_settings(**overrides) -> Settings:
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
+
+
+def test_work_tracking_default_scheduler_capacity_covers_default_export_scale(
+    tmp_path,
+) -> None:
+    """默认扫描容量至少应在一天内覆盖默认支持的 1 万作品规模。"""
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    daily_capacity = (
+        settings.WORK_TRACKING_LINK_CHECK_BATCH_SIZE
+        * 86_400
+        // settings.WORK_TRACKING_LINK_CHECK_SCAN_SECONDS
+    )
+
+    assert daily_capacity >= settings.WORK_TRACKING_EXPORT_MAX_WORKS
+
+
+def test_sentiment_phrase_confidence_threshold_default_and_override(tmp_path):
+    default_settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    override_settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MIN_SENTIMENT_PHRASE_CONFIDENCE="0.45",
+    )
+
+    assert default_settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.40")
+    assert override_settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal("0.45")
+
+
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_sentiment_phrase_confidence_accepts_interval_boundaries(value, tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        MIN_SENTIMENT_PHRASE_CONFIDENCE=value,
+    )
+
+    assert settings.MIN_SENTIMENT_PHRASE_CONFIDENCE == Decimal(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["-0.01", "1.01", "-0.1", "1.5", "not-a-number", ""],
+)
+def test_sentiment_phrase_confidence_rejects_out_of_range_or_invalid(value, tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            MIN_SENTIMENT_PHRASE_CONFIDENCE=value,
+        )
 
 
 def _valid_oss_rsa_public_key() -> str:
@@ -339,6 +438,70 @@ def test_prod_accepts_valid_minimal_configuration(tmp_path, monkeypatch):
     assert settings.API_AUTH_ENABLED is True
 
 
+def test_prod_link_checker_requires_controlled_proxy(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_URL"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        )
+
+
+def test_prod_link_checker_accepts_controlled_proxy(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        **_prod_required_overrides(),
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL="https://egress-proxy.example.test",
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+    )
+    assert settings.WORK_TRACKING_LINK_CHECK_ENABLED is True
+
+
+def test_prod_link_checker_rejects_proxy_without_ssrf_guarantee(
+    tmp_path, monkeypatch
+):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
+        )
+
+
+def test_prod_link_checker_rejects_proxy_without_hard_timeout_guarantee(
+    tmp_path, monkeypatch
+):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError,
+        match="WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
+            WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        )
+
+
+def test_work_tracking_import_rows_cannot_exceed_parser_safety_limit():
+    with pytest.raises(ValidationError, match="WORK_TRACKING_IMPORT_MAX_ROWS"):
+        make_settings(WORK_TRACKING_IMPORT_MAX_ROWS=1001)
+
+
 def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch):
     _apply_prod_baseline_env(monkeypatch)
     monkeypatch.setenv("API_AUTH_BEARER_TOKENS", "prod-bearer-token")
@@ -425,14 +588,55 @@ def test_runtime_summary_geo_generate_oss_reuses_report_credentials():
     assert summary["report"]["oss"]["has_credentials"] is True
 
 
+def test_llm_failure_log_retention_days_defaults_and_allows_zero():
+    assert make_settings().LLM_FAILURE_LOG_RETENTION_DAYS == 90
+    assert make_settings(LLM_FAILURE_LOG_RETENTION_DAYS=0).LLM_FAILURE_LOG_RETENTION_DAYS == 0
+
+
+def test_http_request_log_settings_defaults_and_custom_sensitive_fields():
+    settings = make_settings(
+        HTTP_REQUEST_LOG_SENSITIVE_FIELDS="mobile, session_id"
+    )
+    assert settings.HTTP_REQUEST_LOG_ENABLED is True
+    assert settings.HTTP_REQUEST_LOG_MAX_BODY_CHARS == 20000
+    assert settings.HTTP_REQUEST_LOG_SENSITIVE_FIELDS == "mobile, session_id"
+
+
+def test_http_request_log_max_body_chars_rejects_non_positive():
+    with pytest.raises(
+        ValidationError, match="HTTP_REQUEST_LOG_MAX_BODY_CHARS"
+    ):
+        make_settings(HTTP_REQUEST_LOG_MAX_BODY_CHARS=0)
+
+
+def test_http_request_log_max_capture_bytes_default_and_validation():
+    assert make_settings().HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES == 1048576
+    with pytest.raises(
+        ValidationError, match="HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES"
+    ):
+        make_settings(HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES=0)
+
+
+def test_llm_failure_log_retention_days_rejects_negative(tmp_path):
+    with pytest.raises(ValidationError, match="LLM_FAILURE_LOG_RETENTION_DAYS"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), LLM_FAILURE_LOG_RETENTION_DAYS=-1
+        )
+
+
 def test_geo_generate_llm_settings_defaults():
     settings = make_settings()
     assert settings.GEO_GENERATE_LLM_BASE_URL == ""
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
-    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 120
+    assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
-    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 300
+    assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
+
+
+def test_optimization_reason_llm_enabled_by_default():
+    settings = make_settings()
+    assert settings.GEO_GENERATE_OPTIMIZATION_REASON_ENABLED is True
 
 
 @pytest.mark.parametrize(
@@ -1008,6 +1212,64 @@ def test_agent_llm_provider_rejects_unknown_value():
         make_settings(AGENT_LLM_PROVIDER="unknown")
 
 
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("AGENT_LLM_RETRY_BASE_SECONDS", 0),
+        ("AGENT_LLM_RETRY_MAX_DELAY_SECONDS", -0.1),
+        ("AGENT_LLM_RETRY_JITTER_SECONDS", -0.1),
+    ],
+)
+def test_agent_llm_retry_delay_settings_validate_bounds(tmp_path, field_name, value):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+def test_agent_llm_retry_settings_defaults_and_runtime_summary(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_API_KEY="sk-agent-summary-secret",
+        AGENT_LLM_RETRY_JITTER_SECONDS=0,
+    )
+
+    assert settings.AGENT_LLM_MAX_ATTEMPTS == 3
+    assert settings.AGENT_LLM_RETRY_BASE_SECONDS == pytest.approx(0.5)
+    assert settings.AGENT_LLM_RETRY_MAX_DELAY_SECONDS == pytest.approx(2.0)
+    assert settings.AGENT_LLM_RETRY_JITTER_SECONDS == pytest.approx(0)
+    summary = settings.runtime_summary()["agent_llm"]
+    assert summary["max_attempts"] == 3
+    assert summary["retry_base_seconds"] == pytest.approx(0.5)
+    assert summary["retry_max_delay_seconds"] == pytest.approx(2.0)
+    assert summary["retry_jitter_seconds"] == pytest.approx(0)
+    assert "sk-agent-summary-secret" not in str(summary)
+
+
+def test_domain_classifier_json_mode_switch_defaults_off_and_summary(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_API_KEY="sk-agent-summary-secret",
+    )
+    assert settings.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED is False
+    assert (
+        settings.runtime_summary()["agent_llm"][
+            "domain_classifier_json_mode_enabled"
+        ]
+        is False
+    )
+
+    enabled = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=True,
+    )
+    assert enabled.AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED is True
+    assert (
+        enabled.runtime_summary()["agent_llm"][
+            "domain_classifier_json_mode_enabled"
+        ]
+        is True
+    )
+
+
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
 
@@ -1044,6 +1306,7 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "ark-" not in text
     assert "sk-" not in text
     assert "AGENT_LLM_PROVIDER=openai_compatible" in text
+    assert "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=false" in text
     assert "APP_TIMEZONE=Asia/Shanghai" in text
     assert "MOLIZHISHU_ENABLED=false" in text
     assert "MOLIZHISHU_BASE_URL=" in text

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, Field, field_validator
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 SCHEMA_VERSION = "1.0"
@@ -117,6 +119,14 @@ class DomainSourceTypeLLMItem(BaseModel):
 
 class DomainSourceTypeLLMOutput(BaseModel):
     items: list[DomainSourceTypeLLMItem] = Field(default_factory=list, max_length=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _wrap_root_list(cls, value: Any) -> Any:
+        # 兼容历史上合法的裸数组响应：仅包装为 items 后继续现有条目校验
+        if isinstance(value, list):
+            return {"items": value}
+        return value
 
 
 class BrandSentimentLabel(StrEnum):

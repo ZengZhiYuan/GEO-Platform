@@ -284,11 +284,13 @@ def test_monitor_setup_contains_brand_excludes_disabled_alias(
         db.commit()
 
     # 创建独立项目，避免与其它测试共享草稿提示词集导致 prompt_code 冲突
-    project = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "禁用别名项目", "industry": "文旅"},
-    ).json()["data"]
-    disabled_project_id = project["id"]
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="禁用别名项目", status="active")
+        db.add(project)
+        db.commit()
+        disabled_project_id = project.id
 
     # 目标品牌标准名"西安千古情"，启用别名"千古情"，不启用"小宋城"
     payload = {
@@ -758,6 +760,22 @@ def _full_setup_payload(**overrides):
         "search_enabled_by_platform": {"molizhishu_deepseek_web": True},
         "provider_screenshot": 1,
         "activate_prompt_set": True,
+        "monitor_frequency": [
+            {
+                "name": "每日上午监测",
+                "cron_expr": "0 9 * * *",
+                "timezone": "Asia/Shanghai",
+                "enabled": True,
+                "misfire_policy": "fire_once",
+            },
+            {
+                "name": "每日下午监测",
+                "cron_expr": "0 18 * * *",
+                "timezone": "Asia/Shanghai",
+                "enabled": True,
+                "misfire_policy": "fire_once",
+            },
+        ],
     }
     payload.update(overrides)
     return payload
@@ -827,6 +845,236 @@ def _save_setup(client, project_id, payload):
         f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
         json=payload,
     ).json()
+
+
+def _frequency(name, cron_expr):
+    return {
+        "name": name,
+        "cron_expr": cron_expr,
+        "timezone": "Asia/Shanghai",
+        "enabled": True,
+        "misfire_policy": "fire_once",
+    }
+
+
+def _load_schedule_rows(session_factory, project_id, *, only_active=True):
+    """读取调度行的 id、next_run_at、updated_at 与静态字段，按 name/id 排序。
+
+    幂等断言必须覆盖 ID 与 next_run_at/updated_at，才能证明"零调度写入"。
+    """
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import MonitorSchedule
+
+    with session_factory() as db:
+        query = select(MonitorSchedule).where(
+            MonitorSchedule.project_id == project_id,
+        )
+        if only_active:
+            query = query.where(MonitorSchedule.is_deleted.is_(False))
+        rows = db.execute(query).scalars().all()
+    return sorted(
+        (
+            row.id,
+            row.name,
+            row.cron_expr,
+            row.timezone,
+            row.enabled,
+            row.misfire_policy,
+            row.next_run_at,
+            row.updated_at,
+        )
+        for row in rows
+    )
+
+
+def _load_active_schedule_rows(session_factory, project_id):
+    return _load_schedule_rows(session_factory, project_id, only_active=True)
+
+
+def _load_all_schedule_rows(session_factory, project_id):
+    """有效 + 软删除调度行全量（回滚断言需要）。"""
+    return _load_schedule_rows(session_factory, project_id, only_active=False)
+
+
+# ---------- 多频次调度配置：GET 回填与 PUT 事务式协调 ----------
+
+
+def test_save_monitor_setup_monitor_frequency_is_unordered_idempotent(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    before = _load_active_schedule_rows(session_factory, project_id)
+
+    payload = _full_setup_payload(
+        ai_questions=_echo_questions(first["data"]),
+        monitor_frequency=list(reversed(first["data"]["monitor_frequency"])),
+    )
+    second = _save_setup(client, project_id, payload)
+
+    assert second["code"] == 0
+    assert _load_active_schedule_rows(session_factory, project_id) == before
+    assert (
+        second["data"]["active_prompt_set_id"]
+        == first["data"]["active_prompt_set_id"]
+    )
+
+
+def test_get_monitor_setup_frequency_returns_static_fields_sorted_by_name(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    payload = _full_setup_payload(
+        monitor_frequency=[
+            _frequency("每周四监测", "0 9 * * thu"),
+            _frequency("每周一监测", "0 9 * * mon"),
+        ],
+    )
+    saved = _save_setup(client, project_id, payload)
+    assert saved["code"] == 0, saved
+    items = saved["data"]["monitor_frequency"]
+    assert [item["name"] for item in items] == ["每周一监测", "每周四监测"]
+    for item in items:
+        assert set(item) == {"name", "cron_expr", "timezone", "enabled", "misfire_policy"}
+
+    loaded = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+    assert loaded["monitor_frequency"] == items
+
+
+def test_save_monitor_setup_missing_or_empty_frequency_keeps_rows(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    before = _load_active_schedule_rows(session_factory, project_id)
+
+    payload = _full_setup_payload(ai_questions=_echo_questions(first["data"]))
+    payload.pop("monitor_frequency")
+    missing = _save_setup(client, project_id, payload)
+    assert missing["code"] == 0, missing
+    assert _load_active_schedule_rows(session_factory, project_id) == before
+
+    payload = _full_setup_payload(
+        ai_questions=_echo_questions(first["data"]),
+        monitor_frequency=[],
+    )
+    empty = _save_setup(client, project_id, payload)
+    assert empty["code"] == 0, empty
+    assert _load_active_schedule_rows(session_factory, project_id) == before
+
+
+def test_save_monitor_setup_changed_cron_soft_deletes_old_and_creates_new(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    before_ids = {row[0] for row in _load_active_schedule_rows(session_factory, project_id)}
+    assert len(before_ids) == 2
+
+    payload = _full_setup_payload(
+        ai_questions=_echo_questions(first["data"]),
+        monitor_frequency=[
+            _frequency("每日上午监测", "0 10 * * *"),
+            _frequency("每日下午监测", "0 18 * * *"),
+        ],
+    )
+    second = _save_setup(client, project_id, payload)
+    assert second["code"] == 0, second
+
+    after = _load_active_schedule_rows(session_factory, project_id)
+    assert len(after) == 2
+    assert {row[0] for row in after}.isdisjoint(before_ids)
+
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import MonitorSchedule
+
+    with session_factory() as db:
+        old_rows = db.execute(
+            select(MonitorSchedule).where(MonitorSchedule.is_deleted.is_(True))
+        ).scalars().all()
+    assert len(old_rows) == 2
+    assert all(row.enabled is False for row in old_rows)
+    assert all(row.deleted_at is not None for row in old_rows)
+
+
+def test_save_monitor_setup_invalid_timezone_rolls_back_everything(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+    version_no = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    ).version_no
+    prompt_ids = _load_prompt_row_ids(session_factory, prompt_set_id=active_id)
+    schedules_before = _load_all_schedule_rows(session_factory, project_id)
+
+    payload = _full_setup_payload(
+        ai_questions=_echo_questions(first["data"]),
+        monitor_frequency=[
+            {
+                **_frequency("每日上午监测", "0 9 * * *"),
+                "timezone": "Not/AZone",
+            },
+        ],
+    )
+    response = _save_setup(client, project_id, payload)
+    assert response["code"] == 40051
+
+    # 业务配置与调度均维持保存前状态
+    assert _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    ).version_no == version_no
+    assert _load_prompt_row_ids(session_factory, prompt_set_id=active_id) == prompt_ids
+    assert _load_all_schedule_rows(session_factory, project_id) == schedules_before
+
+
+def test_save_monitor_setup_invalid_cron_rolls_back_everything(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+    version_no = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    ).version_no
+    prompt_ids = _load_prompt_row_ids(session_factory, prompt_set_id=active_id)
+    schedules_before = _load_all_schedule_rows(session_factory, project_id)
+
+    payload = _full_setup_payload(
+        brand={"brand_name": "不应落库的品牌", "brand_words": ["不应落库"]},
+        ai_questions=_echo_questions(first["data"]),
+        monitor_frequency=[_frequency("每日上午监测", "not a cron")],
+    )
+    response = _save_setup(client, project_id, payload)
+    assert response["code"] == 40050
+
+    # 品牌、PromptSet、有效/已删除调度行均维持保存前状态
+    from sqlalchemy import select
+
+    with session_factory() as db:
+        from app.geo_monitoring.models import Brand, MonitorProject
+
+        brand = db.execute(
+            select(Brand).where(
+                Brand.project_id == project_id,
+                Brand.brand_type == "target",
+                Brand.is_deleted.is_(False),
+            )
+        ).scalar_one()
+        assert brand.brand_name == "宋城演艺"
+        assert db.get(MonitorProject, project_id).official_domain == "https://www.songcn.com"
+    assert _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    ).version_no == version_no
+    assert _load_prompt_row_ids(session_factory, prompt_set_id=active_id) == prompt_ids
+    assert _load_all_schedule_rows(session_factory, project_id) == schedules_before
 
 
 def test_save_monitor_setup_toggle_only_does_not_roll_version(

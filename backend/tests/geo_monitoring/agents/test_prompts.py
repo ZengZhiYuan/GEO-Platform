@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from app.geo_monitoring.agents.prompts import render_prompt
 
 
@@ -182,3 +184,31 @@ def test_generate_competitors_prompt_requires_comparable_real_brands():
     assert "不得包含目标品牌及其别名" in user_prompt
     assert "无法可靠判断时必须为 null" in user_prompt
     assert "不得超过 5 个" in user_prompt
+
+
+def test_classify_domain_source_types_prompt_enforces_items_root_object():
+    system_prompt, user_prompt, version = render_prompt(
+        "classify_domain_source_types",
+        {
+            "items_json": json.dumps(
+                [
+                    {"domain": "gsb.qybk.cn", "site_name": "示例", "title": "标题"},
+                    {
+                        "domain": "foyochinatrip.com",
+                        "site_name": "示例2",
+                        "title": "标题2",
+                    },
+                ],
+                ensure_ascii=False,
+            )
+        },
+    )
+
+    assert version == "1.2.0"
+    assert "根节点必须且只能包含 items" in user_prompt
+    assert "禁止直接输出数组" in user_prompt
+    assert "完整 hostname" in user_prompt
+    assert "恰好一次" in user_prompt
+    assert "不得输出 Markdown" in user_prompt
+    assert "gsb.qybk.cn" in user_prompt
+    assert "foyochinatrip.com" in user_prompt

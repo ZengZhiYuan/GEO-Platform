@@ -9,7 +9,7 @@ from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.geo_generate.api.deps import (
-    get_generate_llm,
+    get_generate_llm_factory,
     get_knowledge_base_client,
     get_oss_confirmer,
     get_oss_deleter,
@@ -116,7 +116,7 @@ def delete_material(
     material_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
     oss_deleter=Depends(get_oss_deleter),
-    llm=Depends(get_generate_llm),
+    llm_factory=Depends(get_generate_llm_factory),
     kb_client=Depends(get_knowledge_base_client),
 ) -> dict:
     data = material_service.accept_material_deletion(
@@ -124,7 +124,7 @@ def delete_material(
         project_id=project_id,
         material_id=material_id,
         oss_deleter=oss_deleter,
-        llm=llm,
+        llm_factory=llm_factory,
         kb_client=kb_client,
     )
     return success(MaterialDeletionAccepted.model_validate(data).model_dump(mode="json"))

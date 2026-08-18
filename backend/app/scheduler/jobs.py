@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Callable
+from uuid import uuid4
 
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 
 from app.core.timezone import from_store, now_store
-from app.geo_monitoring.models import MonitorSchedule
+from app.geo_monitoring.models import MonitorSchedule, TrackedWork
 from app.geo_monitoring.reports.period import (
     PERIODIC_REPORT_JOB_SPECS,
     PERIODIC_REPORT_TIMEZONE,
     compute_previous_period,
 )
 from app.geo_monitoring.services import schedules as schedule_service
+from app.worker.actors.optimization_analysis import run_optimization_analysis_batch
 from app.worker.actors.report import run_periodic_report_batch
+from app.worker.actors.skeleton_analysis import run_skeleton_analysis_batch
 
 if TYPE_CHECKING:
     from apscheduler.schedulers.base import BaseScheduler
@@ -27,8 +30,15 @@ logger = logging.getLogger(__name__)
 
 JOB_ID_PREFIX = "monitor_schedule:"
 PERIODIC_REPORT_JOB_PREFIX = "periodic_report:"
+OPTIMIZATION_ANALYSIS_JOB_ID = "optimization_analysis:weekly"
+OPTIMIZATION_ANALYSIS_TIMEZONE = "Asia/Shanghai"
+SKELETON_ANALYSIS_JOB_ID = "skeleton_analysis:daily_scan"
+SKELETON_ANALYSIS_TIMEZONE = "Asia/Shanghai"
 FACT_INTEGRITY_AUDIT_JOB_ID = "fact_integrity_audit"
 FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS = 15 * 60
+LLM_FAILURE_LOG_PURGE_JOB_ID = "llm_failure_log_purge"
+WORK_LINK_CHECK_JOB_ID = "work_link_check_scan"
+WORK_LINK_DISPATCH_LEASE_SECONDS = 5 * 60
 
 
 # 根据调度 ID 生成 APScheduler 任务唯一标识。
@@ -156,6 +166,53 @@ def register_periodic_report_jobs(scheduler: BaseScheduler) -> None:
         )
 
 
+# 优化分析周 Cron：只投递批次 Actor，不建批次、不读监测事实。
+def optimization_analysis_fire_callback() -> None:
+    run_optimization_analysis_batch.send()
+
+
+# 注册每周一 06:00 Asia/Shanghai 优化分析 Cron。
+def register_optimization_analysis_job(scheduler: BaseScheduler) -> None:
+    trigger = CronTrigger(
+        day_of_week="mon",
+        hour=6,
+        minute=0,
+        timezone=OPTIMIZATION_ANALYSIS_TIMEZONE,
+    )
+    scheduler.add_job(
+        optimization_analysis_fire_callback,
+        trigger=trigger,
+        id=OPTIMIZATION_ANALYSIS_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+# 骨架分析日扫 Cron：只投递批次 Actor；项目级 30 天幂等由批次服务判定。
+def skeleton_analysis_fire_callback() -> None:
+    run_skeleton_analysis_batch.send()
+
+
+# 注册每日 03:00 Asia/Shanghai 骨架分析扫描 Cron。
+def register_skeleton_analysis_job(scheduler: BaseScheduler) -> None:
+    trigger = CronTrigger(
+        hour=3,
+        minute=0,
+        timezone=SKELETON_ANALYSIS_TIMEZONE,
+    )
+    scheduler.add_job(
+        skeleton_analysis_fire_callback,
+        trigger=trigger,
+        id=SKELETON_ANALYSIS_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
 def fact_integrity_audit_callback(
     *,
     session_factory: sessionmaker,
@@ -192,6 +249,162 @@ def register_fact_integrity_audit_job(
         trigger="interval",
         seconds=FACT_INTEGRITY_AUDIT_INTERVAL_SECONDS,
         id=FACT_INTEGRITY_AUDIT_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def work_link_check_scan_callback(*, session_factory: sessionmaker) -> int:
+    """补偿投递首次检查与到期复查；扫描事务内不访问外部 URL。"""
+    from app.core.config import get_settings
+    from app.worker.actors.work_tracking import check_tracked_work_link
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return 0
+    now = now_store()
+    dispatch_until = now + timedelta(seconds=WORK_LINK_DISPATCH_LEASE_SECONDS)
+    reservations: list[tuple[int, str]] = []
+    with session_factory() as db:
+        candidate_ids = list(
+            db.execute(
+                select(TrackedWork.id)
+                .where(
+                    TrackedWork.is_deleted.is_(False),
+                    or_(
+                        TrackedWork.next_check_at.is_(None),
+                        TrackedWork.next_check_at <= now,
+                    ),
+                )
+                .order_by(
+                    TrackedWork.next_check_at.asc().nullsfirst(),
+                    TrackedWork.id,
+                )
+                .limit(runtime_settings.WORK_TRACKING_LINK_CHECK_BATCH_SIZE)
+            ).scalars()
+        )
+        for work_id in candidate_ids:
+            dispatch_token = uuid4().hex
+            reserved_id = db.execute(
+                update(TrackedWork)
+                .where(
+                    TrackedWork.id == work_id,
+                    TrackedWork.is_deleted.is_(False),
+                    or_(
+                        TrackedWork.next_check_at.is_(None),
+                        TrackedWork.next_check_at <= now,
+                    ),
+                )
+                .values(
+                    next_check_at=dispatch_until,
+                    link_check_dispatch_token=dispatch_token,
+                )
+                .returning(TrackedWork.id)
+            ).scalar_one_or_none()
+            if reserved_id is not None:
+                reservations.append((int(reserved_id), dispatch_token))
+        db.commit()
+
+    for index, (work_id, dispatch_token) in enumerate(reservations):
+        try:
+            check_tracked_work_link.send(work_id, dispatch_token)
+        except Exception:
+            with session_factory() as db:
+                for pending_id, pending_token in reservations[index:]:
+                    db.execute(
+                        update(TrackedWork)
+                        .where(
+                            TrackedWork.id == pending_id,
+                            TrackedWork.link_check_dispatch_token == pending_token,
+                        )
+                        .values(
+                            next_check_at=now,
+                            link_check_dispatch_token=None,
+                        )
+                    )
+                db.commit()
+            raise
+    return len(reservations)
+
+
+def register_work_link_check_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    from app.core.config import get_settings
+    from app.core.database import SessionLocal
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return
+    factory = session_factory or SessionLocal
+
+    def _fire() -> None:
+        work_link_check_scan_callback(session_factory=factory)
+
+    scheduler.add_job(
+        _fire,
+        trigger="interval",
+        seconds=runtime_settings.WORK_TRACKING_LINK_CHECK_SCAN_SECONDS,
+        id=WORK_LINK_CHECK_JOB_ID,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
+
+
+def llm_failure_log_purge_callback(
+    *,
+    session_factory: sessionmaker,
+) -> None:
+    """按保留期物理清理过期的 LLM 失败审计日志（保留期 0 表示禁用）。"""
+    from app.core.config import get_settings
+    from app.core.llm_failure_log import purge_expired_llm_failure_logs
+
+    retention_days = get_settings().LLM_FAILURE_LOG_RETENTION_DAYS
+    if retention_days <= 0:
+        return
+    try:
+        with session_factory() as db:
+            deleted = purge_expired_llm_failure_logs(
+                db, retention_days=retention_days
+            )
+    except Exception:
+        # 清理异常只记录 warning，不影响其它系统 Job
+        logger.warning("LLM failure log purge failed", exc_info=True)
+        return
+    if deleted:
+        logger.info("llm failure log purge deleted=%s rows", deleted)
+
+
+def register_llm_failure_log_purge_job(
+    scheduler: BaseScheduler,
+    session_factory: sessionmaker | None = None,
+) -> None:
+    """注册每日一次（03:15）的 LLM 失败日志保留清理 Job。"""
+    from app.core.config import settings
+    from app.core.database import SessionLocal
+
+    factory = session_factory or SessionLocal
+
+    def _fire() -> None:
+        llm_failure_log_purge_callback(session_factory=factory)
+
+    scheduler.add_job(
+        _fire,
+        trigger=CronTrigger(
+            hour=3, minute=15, timezone=settings.SCHEDULER_TIMEZONE
+        ),
+        id=LLM_FAILURE_LOG_PURGE_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,

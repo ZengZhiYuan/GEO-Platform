@@ -8,6 +8,8 @@ import logging
 import pytest
 
 from app.core.logging import (
+    HTTP_REQUEST_LOG_FIELDS,
+    HttpRequestJsonFormatter,
     StructuredJsonFormatter,
     configure_logging,
     log_external_api_error,
@@ -40,6 +42,33 @@ def test_redact_sensitive_text_masks_api_keys():
     sanitized = redact_sensitive_text(text)
     assert "sk-test-secret-key-abcdef" not in sanitized
     assert "[REDACTED]" in sanitized
+
+
+def test_http_request_formatter_emits_only_whitelisted_fields():
+    payload = {
+        "method": "POST",
+        "path": "/api/example",
+        "route": "/api/example",
+        "path_params": {},
+        "query_params": {},
+        "body_type": "json",
+        "body": {"name": "demo"},
+        "files": [],
+        "status_code": 200,
+        "duration_ms": 14,
+        "request_id": "must-not-appear",
+        "tenant_id": 1,
+    }
+    record = logging.makeLogRecord(
+        {"msg": "ignored", "http_request_payload": payload}
+    )
+
+    actual = json.loads(HttpRequestJsonFormatter().format(record))
+
+    assert set(actual) == set(HTTP_REQUEST_LOG_FIELDS)
+    assert actual["method"] == "POST"
+    assert "request_id" not in actual
+    assert "tenant_id" not in actual
 
 
 def test_structured_formatter_includes_required_fields(log_capture):

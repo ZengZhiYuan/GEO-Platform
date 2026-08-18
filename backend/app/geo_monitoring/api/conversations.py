@@ -75,7 +75,7 @@ def list_conversation_questions(
     run_id: int | None = Query(
         None,
         ge=1,
-        description="指定运行 ID；不传且无时间范围时返回项目全部历史回答",
+        description="指定运行 ID；不传且无时间范围时返回项目最新一条合格监测 Run 的对话记录",
     ),
     platform_codes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
@@ -89,21 +89,7 @@ def list_conversation_questions(
     db: Session = Depends(get_db),
 ) -> dict:
     prompt_ids = normalize_id_list(prompt_ids)
-    # 无 run_id、无时间：全历史（compatible cohort，不强制 latest_snapshot）
-    if run_id is None and start_at is None and end_at is None:
-        data = conversations_service._build_conversation_questions_from_scope(
-            db,
-            project_id,
-            None,
-            platform_codes=platform_codes,
-            keyword=keyword,
-            prompt_ids=prompt_ids,
-            page=page,
-            page_size=page_size,
-        )
-        return success(data)
-
-    project, scope, _data_scope = resolve_reader_scope(
+    project, scope, data_scope = resolve_reader_scope(
         db,
         project_id=project_id,
         run_id=run_id,
@@ -111,7 +97,6 @@ def list_conversation_questions(
         end_at=end_at,
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
-        latest_snapshot=False,
     )
     params: dict = {
         "page": page,
@@ -146,6 +131,9 @@ def list_conversation_questions(
         request_start_at=start_at,
         request_end_at=end_at,
     )
+    # 统一范围解析器的 data_scope 是权威口径：默认无参路径为 latest_run，
+    # 显式 Run / 期间路径与 builder 计算一致（single_run / compatible_cohort）。
+    data["data_scope"] = data_scope
     return success(data)
 
 

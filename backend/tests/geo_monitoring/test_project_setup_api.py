@@ -47,6 +47,22 @@ def _setup_payload(*, project_name: str = "一步创建项目", platform_codes: 
             ],
             "selected_platform_codes": platform_codes or ["qwen"],
             "activate_prompt_set": True,
+            "monitor_frequency": [
+                {
+                    "name": "每周一上午监测",
+                    "cron_expr": "0 9 * * mon",
+                    "timezone": "Asia/Shanghai",
+                    "enabled": True,
+                    "misfire_policy": "fire_once",
+                },
+                {
+                    "name": "每周四上午监测",
+                    "cron_expr": "0 9 * * thu",
+                    "timezone": "Asia/Shanghai",
+                    "enabled": True,
+                    "misfire_policy": "fire_once",
+                },
+            ],
         },
         "run_after_create": False,
     }
@@ -232,17 +248,37 @@ from sqlalchemy import select
 from app.geo_monitoring.models import MonitorSchedule
 
 
-def test_setup_project_creates_default_weekly_schedules(client, session_factory):
+def test_setup_project_creates_submitted_monitor_frequencies(client, session_factory):
     _seed_platforms(session_factory, enabled_codes=["qwen"])
-    payload = _setup_payload(project_name="一步创建默认调度项目")
+    payload = _setup_payload(project_name="一步创建自定义调度项目")
+    payload["monitor_setup"]["monitor_frequency"] = [
+        {"name": "周二上午", "cron_expr": "0 9 * * tue"},
+        {"name": "周五下午", "cron_expr": "30 15 * * fri", "enabled": False},
+    ]
 
-    response = client.post("/api/geo-monitoring/projects:setup", json=payload)
+    body = client.post("/api/geo-monitoring/projects:setup", json=payload).json()
 
-    assert response.status_code == 200
-    body = response.json()
     assert body["code"] == 0
+    # 响应与提交一致，缺省时区/misfire_policy 按默认值回填
+    assert body["data"]["monitor_setup"]["monitor_frequency"] == [
+        {
+            "name": "周二上午",
+            "cron_expr": "0 9 * * tue",
+            "timezone": "Asia/Shanghai",
+            "enabled": True,
+            "misfire_policy": "fire_once",
+        },
+        {
+            "name": "周五下午",
+            "cron_expr": "30 15 * * fri",
+            "timezone": "Asia/Shanghai",
+            "enabled": False,
+            "misfire_policy": "fire_once",
+        },
+    ]
     project_id = body["data"]["project"]["id"]
 
+    # 数据库恰有两条有效调度，均不叫默认名，next_run_at 非空
     with session_factory() as db:
         schedules = list(
             db.execute(
@@ -257,7 +293,54 @@ def test_setup_project_creates_default_weekly_schedules(client, session_factory)
             .all()
         )
 
-    assert [(item.name, item.cron_expr) for item in schedules] == [
-        ("默认周一零点监测", "0 0 * * mon"),
-        ("默认周四零点监测", "0 0 * * thu"),
+    assert [(item.name, item.cron_expr, item.enabled) for item in schedules] == [
+        ("周二上午", "0 9 * * tue", True),
+        ("周五下午", "30 15 * * fri", False),
     ]
+    assert all(item.next_run_at is not None for item in schedules)
+
+
+def test_setup_project_requires_monitor_frequency(client, session_factory):
+    _seed_platforms(session_factory, enabled_codes=["qwen"])
+
+    for missing in (None, []):
+        before = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+        payload = _setup_payload(project_name="无频次不应创建")
+        if missing is None:
+            payload["monitor_setup"].pop("monitor_frequency")
+        else:
+            payload["monitor_setup"]["monitor_frequency"] = []
+        body = client.post("/api/geo-monitoring/projects:setup", json=payload).json()
+
+        assert body["code"] == 422, body
+        after = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+        assert after == before
+
+
+def test_setup_project_rejects_null_monitor_frequency(client, session_factory):
+    _seed_platforms(session_factory, enabled_codes=["qwen"])
+    before = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+
+    payload = _setup_payload(project_name="null频次不应创建")
+    payload["monitor_setup"]["monitor_frequency"] = None
+    body = client.post("/api/geo-monitoring/projects:setup", json=payload).json()
+
+    assert body["code"] == 422
+    after = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+    assert after == before
+
+
+def test_setup_project_rejects_duplicate_frequency_names(client, session_factory):
+    _seed_platforms(session_factory, enabled_codes=["qwen"])
+    before = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+
+    payload = _setup_payload(project_name="重复频次名称不应创建")
+    payload["monitor_setup"]["monitor_frequency"] = [
+        {"name": "每周监测", "cron_expr": "0 9 * * mon"},
+        {"name": "  每周监测  ", "cron_expr": "0 9 * * thu"},
+    ]
+    body = client.post("/api/geo-monitoring/projects:setup", json=payload).json()
+
+    assert body["code"] == 422
+    after = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
+    assert after == before

@@ -58,7 +58,7 @@ pipeline {
         booleanParam(
             name: 'RUN_TESTS',
             defaultValue: false,
-            description: '是否在构建生产镜像前运行后端监测域回归测试。'
+            description: '是否在构建生产镜像前运行完整后端回归测试。'
         )
         string(
             name: 'PROD_HOST',
@@ -160,7 +160,7 @@ COPY backend/requirements.txt backend/requirements-dev.txt ./backend/
 RUN pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 COPY backend ./backend
 WORKDIR /app/backend
-CMD ["python", "-m", "pytest", "-q", "tests/geo_monitoring"]
+CMD ["python", "-m", "pytest", "-q", "tests"]
 """
                 writeFile file: 'Dockerfile.ci.dockerignore', text: """.git
 .agents
@@ -232,9 +232,11 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                 script {
                     def restartServices = [
                         'worker-collection',
+                        'worker-work-tracking',
                         'worker-analysis',
                         'worker-report',
                         'worker-analytics-cache',
+                        'worker-geo-generate',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
@@ -359,6 +361,25 @@ CHECK_RUNNING_GEO_TASKS
 }
 
 cd "$PROD_DEPLOY_PATH"
+if ! [[ "$SELECTED_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: 非法发布 Tag：$SELECTED_TAG"
+    exit 1
+fi
+git rev-parse --is-inside-work-tree >/dev/null
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "ERROR: 生产部署目录存在已跟踪文件的未提交改动，拒绝切换发布版本。"
+    git status --short
+    exit 1
+fi
+git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"
+git checkout --detach "refs/tags/${SELECTED_TAG}"
+TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"
+HEAD_COMMIT="$(git rev-parse HEAD)"
+if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then
+    echo "ERROR: 服务器代码未切换到所选 Tag。"
+    exit 1
+fi
+echo "服务器部署代码已对齐：tag=$SELECTED_TAG commit=$HEAD_COMMIT"
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 check_no_running_geo_tasks

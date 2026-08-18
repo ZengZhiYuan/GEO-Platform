@@ -153,11 +153,17 @@ def e2e_project(client, session_factory, monkeypatch):
     configure_mock_collection_runtime(session_factory, monkeypatch)
     seed_qwen_platform(session_factory)
 
-    project = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "E2E 监测项目", "industry": "文旅", "official_domain": "example.com"},
-    ).json()["data"]
-    project_id = project["id"]
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="E2E 监测项目",
+            status="active",
+            official_domain="example.com",
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
 
     client.post(
         f"/api/geo-monitoring/projects/{project_id}/brands",

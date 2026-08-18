@@ -7,7 +7,7 @@ import logging
 import re
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 from uuid import uuid4
 
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -25,6 +25,12 @@ STRUCTURED_FIELDS = (
     "from_status",
     "to_status",
     "error_category",
+)
+
+# HTTP API 调用入参日志的固定顶层字段；顺序即输出顺序。
+HTTP_REQUEST_LOG_FIELDS = (
+    "method", "path", "route", "path_params", "query_params",
+    "body_type", "body", "files", "status_code", "duration_ms",
 )
 
 _SECRET_PATTERNS = (
@@ -83,6 +89,37 @@ class StructuredJsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+class HttpRequestJsonFormatter(logging.Formatter):
+    # 仅输出 HTTP_REQUEST_LOG_FIELDS 白名单字段的 JSON 行；
+    # 不注入时间戳、level、logger、message 或任何其它 LogRecord/ContextVar 字段。
+    def format(self, record: logging.LogRecord) -> str:
+        payload = getattr(record, "http_request_payload", None)
+        if not isinstance(payload, Mapping):
+            payload = {}
+        projected = {key: payload.get(key) for key in HTTP_REQUEST_LOG_FIELDS}
+        return json.dumps(projected, ensure_ascii=False, default=str)
+
+
+# 配置专用请求日志器：独立 handler、不向 root 传播，保证字段集固定
+def configure_http_request_logger() -> logging.Logger:
+    logger = logging.getLogger("app.http_request")
+    logger.handlers.clear()
+    handler = logging.StreamHandler()
+    handler.setFormatter(HttpRequestJsonFormatter())
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return logger
+
+
+# 写出 HTTP 请求调用入参日志；只接受已脱敏的 payload，并再次投影到白名单
+def log_http_request(payload: Mapping[str, Any]) -> None:
+    projected = {key: payload.get(key) for key in HTTP_REQUEST_LOG_FIELDS}
+    logging.getLogger("app.http_request").info(
+        "http request", extra={"http_request_payload": projected}
+    )
+
+
 # 初始化根日志器为结构化 JSON 输出
 def configure_logging(*, level: int | str = logging.INFO) -> None:
     root = logging.getLogger()
@@ -92,6 +129,7 @@ def configure_logging(*, level: int | str = logging.INFO) -> None:
     root.addHandler(handler)
     root.setLevel(level)
     logging.captureWarnings(True)
+    configure_http_request_logger()
 
 
 # 记录实体状态迁移事件（如 run: pending -> collecting）

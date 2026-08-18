@@ -18,6 +18,11 @@ os.environ["NACOS_ENABLED"] = "false"
 # 隔离测试命名空间；不得依赖开发机隐式 ID_SEGMENT_NAMESPACE。
 os.environ["ID_SEGMENT_NAMESPACE"] = "12"
 
+_AUTH_TOKEN_MAP = (
+    '[{"token":"tenant-a-token","tenant_id":100,"actor_id":1001},'
+    '{"token":"tenant-b-token","tenant_id":200,"actor_id":2001}]'
+)
+
 # 官方平台默认启用测试凭证；模力指数默认关闭，需 molizhishu_client fixture 覆盖启用路径。
 for _env_key, _env_value in {
     "DOUBAO_ENABLED": "true",
@@ -43,6 +48,7 @@ for _env_key, _env_value in {
     "AGENT_LLM_API_KEY": "test-agent-key",
     "AGENT_LLM_MODEL": "test-agent-model",
     "API_AUTH_ENABLED": "false",
+    "WORK_CITATION_TRACKING_ENABLED": "true",
     "API_AUTH_TOKEN_MAP_JSON": "[]",
     "NACOS_PASSWORD": "",
     "NACOS_ACCESS_TOKEN": "",
@@ -121,15 +127,21 @@ def session_factory():
     )
     from app.worker.actors import analysis as analysis_actor
     from app.worker.actors import analytics_cache as analytics_cache_actor
+    from app.worker.actors import article_generation as article_generation_actor
+    from app.worker.actors import optimization_analysis as optimization_analysis_actor
     from app.worker.actors import report as report_actor
 
     analysis_actor.configure_session_factory(factory)
     analytics_cache_actor.configure_session_factory(factory)
+    optimization_analysis_actor.configure_session_factory(factory)
     report_actor.configure_session_factory(factory)
+    article_generation_actor.configure_session_factory(factory)
     try:
         yield factory
     finally:
+        article_generation_actor.reset_session_factory()
         report_actor.reset_session_factory()
+        optimization_analysis_actor.reset_session_factory()
         analytics_cache_actor.reset_session_factory()
         analysis_actor.reset_session_factory()
         Base.metadata.drop_all(engine)
@@ -194,6 +206,52 @@ def client(session_factory) -> Generator[TestClient, None, None]:
 
 
 @pytest.fixture
+def auth_enabled_client(session_factory, monkeypatch):
+    """启用 API 鉴权并提供隔离租户的公共测试客户端。"""
+    monkeypatch.setenv("APP_DEBUG", "false")
+    monkeypatch.setenv("API_AUTH_ENABLED", "true")
+    monkeypatch.setenv("API_AUTH_TOKEN_MAP_JSON", _AUTH_TOKEN_MAP)
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    from app.core.database import get_db
+    from app.geo_generate.api.deps import get_knowledge_base_client
+    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_monitoring.services import collection as collection_service
+    from app.main import create_app
+
+    app = create_app()
+    collection_service.configure_runtime(
+        collection_service.build_default_runtime(session_factory=session_factory)
+    )
+
+    def override_get_db():
+        session = session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_knowledge_base_client] = (
+        lambda: FakeKnowledgeBaseClient()
+    )
+    try:
+        with TestClient(app, raise_server_exceptions=False) as test_client:
+            from app.core.id_generator_runtime import initialize_id_generator
+
+            initialize_id_generator(session_factory)
+            yield test_client
+    finally:
+        from app.core.id_generator_runtime import shutdown_id_generator
+
+        app.dependency_overrides.clear()
+        collection_service.reset_runtime()
+        shutdown_id_generator()
+        get_settings.cache_clear()
+
+
+@pytest.fixture
 def molizhishu_client(client, session_factory, monkeypatch):
     """启用模力指数运行时配置，供默认 molizhishu Run 创建成功路径测试。"""
     from app.core.config import get_settings
@@ -217,13 +275,15 @@ def molizhishu_client(client, session_factory, monkeypatch):
 
 
 @pytest.fixture
-def project_id(client) -> int:
-    response = client.post(
-        "/api/geo-monitoring/projects",
-        json={"project_name": "测试监测项目", "industry": "文旅"},
-    )
-    assert response.json()["code"] == 0
-    return response.json()["data"]["id"]
+def project_id(session_factory) -> int:
+    # 直接构造测试项目，避免依赖已禁用的 POST /projects 建立测试前置数据
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="测试监测项目", status="active")
+        db.add(project)
+        db.commit()
+        return project.id
 
 
 @pytest.fixture

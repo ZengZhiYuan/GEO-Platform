@@ -63,7 +63,9 @@ def maybe_enqueue_run_analysis(
     - analysis_status=skipped：首次入队。
     - analysis_status=running 且超过 stale 阈值：重置为 pending 重新入队（受最大
       自动重试次数限制；超限则收尾为 failed，避免永久卡死）。
-    - analysis_status=running 且未 stale：不重复入队。
+    - analysis_status=running 且未 stale：不重复入队（force 亦不覆盖——正在运行的
+      分析已基于最新数据，二次入队只会产生重复消息，消费时可能整轮重跑并重复
+      消耗 LLM）。
     - analysis_status=pending/failed/completed/partial_success：默认不重复入队；
       force=True（如晚到结果回填后重算、或手工强制重跑）时重新入队。
     """
@@ -124,9 +126,12 @@ def maybe_enqueue_run_analysis(
                     )
                     return False
                 _bump_auto_retry(run)
-            elif not force:
-                return False  # 正常 running，不重复入队
-            # force 命中 running（罕见）：落入下面的统一入队
+            else:
+                # 非 stale 的 running 一律不重复入队（force 亦不覆盖）：正在运行的
+                # 分析必然启动于补录 completed 提交之后（补录活动期手工 40914 /
+                # actor 40911 门禁拦截），已包含补录数据；force 二次入队只会产生
+                # 重复消息，消费时可能整轮重跑并重复消耗 LLM（P1 并发窗口）
+                return False
         elif analysis_status == "skipped":
             pass  # 首次入队
         else:

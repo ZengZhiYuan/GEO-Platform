@@ -566,9 +566,9 @@ def _build_dashboard_overview_from_scope(
             run_id=anchor.id,
             run_ids=period_run_ids if len(period_run_ids) > 1 else None,
             platform_codes=platform_codes,
+            prompt_ids=prompt_ids,
             start_at=None,
             end_at=None,
-            brand_scope="top5",
         )
     except Exception:  # noqa: BLE001
         competitor_data = {"boards": {"mention_rate": []}, "kpis": {}}

@@ -21,6 +21,7 @@
   - [5.6 触发 Agent 分析](#56-触发-agent-分析)
   - [5.7 查看数据看板与趋势](#57-查看数据看板与趋势)
   - [5.8 生成并下载报告](#58-生成并下载报告)
+  - [5.9 作品引用追踪](#59-作品引用追踪)
 - [6. 可选：定时自动监测](#6-可选定时自动监测)
 - [7. 运行状态说明](#7-运行状态说明)
 - [8. 常见问题与排错](#8-常见问题与排错)
@@ -112,6 +113,11 @@ API_AUTH_BEARER_TOKENS=
 MOLIZHISHU_ENABLED=false
 MOLIZHISHU_API_TOKEN=
 MOLIZHISHU_PROVIDER_BATCH_ENABLED=true
+
+# 作品引用追踪：完成迁移、哈希回填和验收后再开启
+WORK_CITATION_TRACKING_ENABLED=false
+# 链接检查默认独立关闭；生产开启前必须配置并验证专用安全代理
+WORK_TRACKING_LINK_CHECK_ENABLED=false
 ```
 
 `APP_ENV=prod` 时，后端会对 `DRAMATIQ_BROKER=redis`、`AGENT_LLM_*`、`API_AUTH_*` 以及已启用的模力指数 token 做 fail-fast 校验；缺失配置会导致服务启动失败，而不是在采集或分析时才报错。
@@ -158,18 +164,21 @@ cd backend
 .venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-**终端 2 — Worker（本地简化：采集 + 分析 + 报告）：**
+**终端 2 — Worker（本地简化：采集 + 作品链接检查 + 分析 + 报告）：**
 
 ```powershell
 cd backend
-.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis app.worker.actors.report -Q collection -Q analysis -Q report --processes 2 --threads 1
+.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.work_tracking app.worker.actors.analysis app.worker.actors.report -Q collection -Q work_tracking -Q analysis -Q report --processes 2 --threads 1
 ```
 
-生产部署推荐拆分为三个独立 worker，避免 `collection` 积压时影响 `analysis` 或 `report`：
+生产部署推荐按队列拆分独立 worker，避免 `collection` 积压时影响作品链接检查、分析或报告：
 
 ```powershell
 # 采集 worker：外部平台调用、模力指数 ProviderBatch 提交与轮询
 .venv\Scripts\dramatiq.exe app.worker.actors.collection -Q collection --processes 4 --threads 2
+
+# 作品链接检查 worker：只消费受控 URL 检查任务
+.venv\Scripts\dramatiq.exe app.worker.actors.work_tracking -Q work_tracking --processes 1 --threads 4
 
 # 分析 worker：确定性指标与 Agent LLM 洞察
 .venv\Scripts\dramatiq.exe app.worker.actors.analysis -Q analysis --processes 1 --threads 1
@@ -194,11 +203,22 @@ docker compose build
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
 
 # 启动 API、拆分 Worker、Scheduler
-docker compose up -d api worker-collection worker-analysis worker-report scheduler
+docker compose up -d api worker-collection worker-work-tracking worker-analysis worker-report scheduler
 ```
 
 默认 API 端口：`8000`（可通过 `.env` 中 `BACKEND_PORT` 修改）。
-若当前 compose 文件仍保留 all-in-one `worker` 服务，可临时使用 `docker compose up -d api worker scheduler`；生产建议改为 `worker-collection`、`worker-analysis`、`worker-report` 三服务。
+若当前 compose 文件仍保留 all-in-one `worker` 服务，可临时使用 `docker compose up -d api worker scheduler`；生产建议使用包含 `worker-work-tracking` 的拆分服务。
+
+### 4.2.1 Jenkins 生产发布的版本一致性
+
+使用 `Jenkinsfile.prod` 发布时，镜像由本次选定的发布 Tag 构建；服务器部署目录也必须在执行 Compose 前检出**同一个 Tag**，不能仅同步最新 `test` 或 `main`。发布前应确认：
+
+- `git status --porcelain --untracked-files=no` 无输出；发现已跟踪文件改动时停止发布并人工处理，不覆盖 `.env`、报告目录或其他运维文件；
+- `git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"` 成功，且 `git checkout --detach "refs/tags/${TAG}"` 后 `HEAD` 等于 `${TAG}^{commit}`；
+- `docker compose config --quiet` 成功后，才允许停止 worker、执行迁移并启动服务；
+- 远端登录用户拥有 Gitee `origin` 的只读取 Tag 权限。服务器 SSH 登录凭证不等同于 Gitee 访问凭证。
+
+`Jenkinsfile.prod` 会自动完成上述 Tag 对齐；README「Jenkins 生产发布的 Tag 版本对齐」中的命令仅用于直接登录服务器排障或预检。不得以 `origin/test` 替代所选 Tag。
 
 ### 4.3 启动检查清单
 
@@ -207,6 +227,7 @@ docker compose up -d api worker-collection worker-analysis worker-report schedul
 - [ ] `/api/geo-monitoring/platforms?page=1&page_size=10` 能列出平台
 - [ ] 目标 AI 平台 `enabled=true` 且 `.env` 中对应 `*_ENABLED=true`、模型和密钥齐全；模力指数平台还需 `MOLIZHISHU_ENABLED=true` 与 token
 - [ ] Worker 进程在运行（否则创建运行后任务会一直排队）
+- [ ] 启用作品链接检查时，`worker-work-tracking` 与 Scheduler 均已启动，专用代理通过 SSRF 和硬墙钟超时验收
 
 ---
 
@@ -729,6 +750,78 @@ Invoke-WebRequest `
 
 ---
 
+### 5.9 作品引用追踪
+
+作品引用追踪读取监测域已经持久化且通过口径门禁的引用事实，不会创建新的 AI 采集任务。公开基路径为：
+
+```text
+/api/geo-monitoring/projects/{project_id}/citation-tracking
+```
+
+`/api/v1/geo-monitoring/...` 同样可用；原 `/api/geo-generate/.../citation-tracking` 已删除。
+
+#### 5.9.1 安全启用
+
+必须按 **Expand → 回填 → 验收 → Enable** 顺序启用：
+
+1. 保持 `WORK_CITATION_TRACKING_ENABLED=false`，部署 `geo_monitoring_0041`、`geo_monitoring_0042` 和当前应用代码。
+2. 在明确授权的目标环境完成引用 URL 哈希 dry-run、备份、回填、复查和查询容量验收；应用库、迁移测试库与远程测试只读库不得混用。
+3. 验证孤立别名、项目错配、缺失 submitted 别名均为 0，并确认 API、`worker-work-tracking`、Scheduler 已部署。
+4. 设置 `WORK_CITATION_TRACKING_ENABLED=true` 后重启服务，再执行本节只读接口验收。
+5. `WORK_TRACKING_LINK_CHECK_ENABLED` 可以继续保持 `false`。生产启用它之前，必须使用能够逐跳解析并拦截非公网地址、防 DNS rebinding、强制不可续期墙钟总时限的专用代理，并同时开启两个代理能力确认开关；Worker 本地只做 URL 语法、凭证、端口和内部域名校验，不承担可能阻塞线程的 DNS 解析。
+6. 默认每 300 秒扫描 100 条到期作品，理论容量 28,800 条/天，高于默认支持的 10,000 条作品规模；扩大规模或缩短复查周期时须同步评估批次、扫描周期和 Worker 容量。
+
+回滚时先关闭总开关和链接检查开关；不要默认 downgrade 或删除追踪表、哈希字段和已回填数据。
+
+#### 5.9.2 页面与作品验收
+
+先检查概览和作品列表。未传时间时使用项目时区最近 7 个完整日历日；`platform_codes` 可重复传递：
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/summary"
+
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=10"
+```
+
+批量添加最多 100 条，整批原子提交；任一 URL 非法或重复时整批不写入：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch" \
+  -H "Content-Type: application/json" \
+  -d '{"items":[{"title":"GEO 实践指南","url":"https://example.com/articles/geo-guide"}]}'
+```
+
+记录返回的 `work_id`，再检查详情与引用证据：
+
+```bash
+curl "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_id}"
+curl "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_id}/citations?page=1&page_size=20"
+```
+
+验收时确认概览、列表、详情、引用明细使用同一时间和平台筛选；引用次数来自 URL 规范化哈希精确匹配，不按标题或域名模糊推断。
+
+#### 5.9.3 导入、模板与导出
+
+```bash
+# 下载 XLSX 导入模板
+curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import-template?format=xlsx"
+
+# multipart/form-data 原子导入
+curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import" \
+  -F "file=@tracked-works.xlsx"
+
+# 导出作品汇总与引用明细
+curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export"
+```
+
+导入受文件大小、解压后大小和 1000 行上限约束；超限或内容错误返回 `42215`，重复作品返回 `40944`，两种情况都不会部分导入。导出受作品数和引用明细数上限保护，超过容量返回 `40945`。
+
+链接状态含义：`checking`/`unknown` 显示“待检查”，`normal` 表示最近检查正常，`invalid` 表示最近检查无效。链接状态只描述当前地址健康度，不删除或改写历史引用证据。
+
+---
+
 ## 6. 可选：定时自动监测
 
 配置 Cron 调度后，系统会按周期自动创建监测运行（仍需 Worker 与 Scheduler 运行）。
@@ -825,6 +918,18 @@ pending → collecting → analyzing → reporting → completed
 ```bash
 curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/{run_id}/cancel"
 ```
+
+### 8.6 作品引用追踪排错
+
+| 现象 / code | 处理 |
+| --- | --- |
+| HTTP 404，响应 `code=40400` | 检查功能开关和项目访问权限；确认使用 `/api/geo-monitoring` 路径，旧生成域路径已删除 |
+| 概览或引用次数为空 | 检查 `data_scope.has_observation_data` / `has_citation_data`、时间区间、平台筛选和合格 Run；不要用新增作品动作触发重新采集 |
+| 链接长期 `checking`/`unknown` | 检查链接检查开关、Scheduler、`worker-work-tracking` 队列和代理验收状态 |
+| 链接为 `invalid` | 查看最近 HTTP 状态和检查错误码；先确认目标 URL 可公开访问，不得通过放宽 SSRF 防护绕过 |
+| `42215` | 修正导入格式、行数、文件大小或重复行；整批未写入，可修正后重试 |
+| `40944` | 作品 URL 与当前项目已有有效作品重复；定位现有记录，不要重复创建 |
+| `40945` | 缩小筛选范围或拆分导出，不要提高上限绕过容量保护 |
 
 ---
 
@@ -945,6 +1050,8 @@ git push origin test
 | 文档 | 说明 |
 | --- | --- |
 | [API接口文档.md](./API接口文档.md) | 全部 REST 接口字段与错误码 |
+| [作品引用追踪前端对接接口文档.md](作品引用追踪前端对接接口文档.md) | 9 个接口、TypeScript 类型、文件下载与页面联调说明 |
+| [作品引用追踪监测域变更记录](../change-notes/work-citation-tracking-monitoring-domain.md) | 领域迁移、兼容性、部署影响与验证证据 |
 | [采集任务生命周期说明.md](./采集任务生命周期说明.md) | Run、QueryTask、ProviderBatch、回调与轮询生命周期；§9.6 Observation 统一事实模型与 Cutover |
 | [PostgreSQL远程建表操作文档_无需部署代码.md](./PostgreSQL远程建表操作文档_无需部署代码.md) | 无代码部署时的建表指南 |
 | `backend/scripts/run_api_full_test.py` | 本地 API 全量联调脚本 |
