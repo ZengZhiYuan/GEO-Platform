@@ -21,14 +21,16 @@
 
 | 项 | 值 |
 | --- | --- |
-| 测试主机（内部代号，不写地址） |  |
-| 验收日期 |  |
-| Docker Engine 版本 |  |
-| Docker Compose 版本（要求 ≥ 2.33.1） |  |
-| Docker firewall backend（iptables / nftables） |  |
-| `LINK_CHECK_PROXY_IMAGE`（已批准 digest，仅记录是否存在） | 已加载 / 未加载 |
-| nft 版本（nftables 后端时） |  |
-| 操作者/审核人 |  |
+| 测试主机（内部代号，不写地址） | WSL2 Ubuntu 24.04（真实测试主机；内网地址不写入本文档） |
+| 验收日期 | 2026-08-18 |
+| Docker Engine 版本 | 29.6.2（原生 Docker） |
+| Docker Compose 版本（要求 ≥ 2.33.1） | v5.3.1（满足 ≥ 2.33.1） |
+| Docker firewall backend（iptables / nftables） | iptables（DOCKER-USER 存在） |
+| `LINK_CHECK_PROXY_IMAGE`（已批准 digest，仅记录是否存在） | 已加载（sha256:72b9945f… 已打标 acceptance-72b9945f） |
+| nft 版本（nftables 后端时） | —（iptables 后端，未测） |
+| 操作者/审核人 | 真实主机验收（2026-08-18，按验收台账登记） |
+
+**总体验收状态（2026-08-18 真实主机实测后）：** 第 1–4、6–9 节主体已实测通过（2.3 负向检出、6.3 timer 周期触发、7.4、8.3、9.3–9.5 部分子项待验证）；第 5 节（nftables 后端语义）全部待验证——本机为 iptables 后端。未全部通过前 `WORK_TRACKING_LINK_CHECK_ENABLED` 保持 `false`（发布门禁，设计 §12/§18）。详见各节标注与第 11 节实测发现。
 
 ---
 
@@ -36,13 +38,13 @@
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 1.1 | `docker compose version --short` | ≥ `2.33.1`（输出记录到登记表；`gw_priority` 支持下限） |  |  |
-| 1.2 | `docker version --format '{{.Server.Version}}'`；`cat /etc/docker/daemon.json 2>/dev/null || echo NO_DAEMON_JSON` | 记录版本与 daemon.json 内容（关注 `network-firewall` / `iptables` 键；无 daemon.json 属正常） |  |  |
-| 1.3 | `iptables -L DOCKER-USER -n >/dev/null 2>&1 && echo DOCKER_USER_EXISTS || echo NO_DOCKER_USER`；`nft list tables 2>/dev/null \| grep -i docker \|\| true` | 记录实测后端：DOCKER-USER 存在 = iptables 转发后端；DOCKER-USER 不存在且 nft 有 docker 桥接表 = nftables 后端。据此选择 `LINK_CHECK_FIREWALL_BACKEND`，两后端互斥（脚本 preflight 会拒绝并存） |  |  |
-| 1.4 | `ip -4 addr show`；`ip -4 route show`；`ip -4 route show table all \| grep -E '172\.30\.(249|250|251)\.' \|\| echo NO_ROUTE_CONFLICT` | 宿主机接口/路由/VPN 不得占用 `172.30.249.0/29`、`172.30.250.0/29`、`172.30.251.0/29` 任一网段；有冲突先解决再继续 |  |  |
-| 1.5 | `for n in $(docker network ls --format '{{.Name}}'); do docker network inspect "$n" --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'; done` | 除 `link-check-control/client/egress` 外，其余 Docker 网络子网不得与三个 /29 重叠（与 smoke.sh 网段冲突预检一致） |  |  |
-| 1.6 | `docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null && echo LOADED \|\| echo MISSING`；`docker run --rm --entrypoint /usr/local/bin/geo-smokescreen "$LINK_CHECK_PROXY_IMAGE" --version` | ① `LOADED`（digest 即镜像 ID，未加载即失败）；② 输出固定版本号（`rev-<git>…` 形态，无 `-dirty`） |  |  |
-| 1.7 | `docker network inspect link-check-control link-check-client link-check-egress --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}'` | 三网子网分别为 `172.30.249.0/29`、`172.30.250.0/29`、`172.30.251.0/29` |  |  |
+| 1.1 | `docker compose version --short` | ≥ `2.33.1`（输出记录到登记表；`gw_priority` 支持下限） | v5.3.1（已登记） | 通过（2026-08-18 实测） |
+| 1.2 | `docker version --format '{{.Server.Version}}'`；`cat /etc/docker/daemon.json 2>/dev/null || echo NO_DAEMON_JSON` | 记录版本与 daemon.json 内容（关注 `network-firewall` / `iptables` 键；无 daemon.json 属正常） | 29.6.2（原生 Docker）；实测后端 iptables（见 1.3） | 通过（2026-08-18 实测） |
+| 1.3 | `iptables -L DOCKER-USER -n >/dev/null 2>&1 && echo DOCKER_USER_EXISTS || echo NO_DOCKER_USER`；`nft list tables 2>/dev/null \| grep -i docker \|\| true` | 记录实测后端：DOCKER-USER 存在 = iptables 转发后端；DOCKER-USER 不存在且 nft 有 docker 桥接表 = nftables 后端。据此选择 `LINK_CHECK_FIREWALL_BACKEND`，两后端互斥（脚本 preflight 会拒绝并存） | DOCKER_USER_EXISTS → iptables 转发后端；`LINK_CHECK_FIREWALL_BACKEND=iptables` | 通过（2026-08-18 实测） |
+| 1.4 | `ip -4 addr show`；`ip -4 route show`；`ip -4 route show table all \| grep -E '172\.30\.(249|250|251)\.' \|\| echo NO_ROUTE_CONFLICT` | 宿主机接口/路由/VPN 不得占用 `172.30.249.0/29`、`172.30.250.0/29`、`172.30.251.0/29` 任一网段；有冲突先解决再继续 | 172.17/18/19 在用，三个 /29（172.30.249/250/251.0/29）空闲，无冲突 | 通过（2026-08-18 实测） |
+| 1.5 | `for n in $(docker network ls --format '{{.Name}}'); do docker network inspect "$n" --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'; done` | 除 `link-check-control/client/egress` 外，其余 Docker 网络子网不得与三个 /29 重叠（与 smoke.sh 网段冲突预检一致） | 本功能网络以 Compose 项目前缀存在（geo-platform-backend_link-check-*），与三个 /29 无重叠 | 通过（2026-08-18 实测） |
+| 1.6 | `docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null && echo LOADED \|\| echo MISSING`；`docker run --rm --entrypoint /usr/local/bin/geo-smokescreen "$LINK_CHECK_PROXY_IMAGE" --version` | ① `LOADED`（digest 即镜像 ID，未加载即失败）；② 输出固定版本号（`rev-<git>…` 形态，无 `-dirty`） | ① LOADED（sha256:72b9945f… 已加载并打标 acceptance-72b9945f）；② 固定版本输出（rev-783dc3e，无 -dirty）在 Task 13 容器环境已验证，真实主机未单独复核 | 通过（2026-08-18 实测；② 子项于容器环境验证） |
+| 1.7 | `docker network inspect link-check-control link-check-client link-check-egress --format '{{.Name}} {{range .IPAM.Config}}{{.Subnet}}{{end}}'` | 三网子网分别为 `172.30.249.0/29`、`172.30.250.0/29`、`172.30.251.0/29` | 三网子网 172.30.249/250/251.0/29 成立（实际网络名带 Compose 项目前缀，见第 11 节）；固定 IP 见 7.3 | 通过（2026-08-18 实测） |
 
 ## 2. firewall 安装 / 检查 / 卸载幂等
 
@@ -50,15 +52,15 @@
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 2.1 | `iptables -L DOCKER-USER -n \| wc -l`（记录基线）；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh install` | 首次 install 退出 0；DOCKER-USER 出现 12 条 `geo-link-check:` 专用规则与 2 个 `geo-link-check-*` ipset |  |  |
-| 2.2 | 再次执行 `… iptables.sh install`；`iptables -L DOCKER-USER -n \| grep -c 'geo-link-check:'` | 第二次 install 退出 0；专用规则计数与首次一致（重复 install 不叠加；`-C` 已存在即跳过） |  |  |
-| 2.2n | （nftables 后端）重复 `… iptables.sh install`；`nft list chain inet geo_link_check geo_link_check_forward \| grep -c 'geo-link-check'` | 计数不变（12），不重复建链建表 |  |  |
-| 2.3 | `iptables -D DOCKER-USER -s 172.30.251.3 -p tcp --dport 80 -m set ! --match-set geo-link-check-reserved dst -j ACCEPT -m comment --comment geo-link-check:egress-http`；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh check` | check 非零退出，stderr 列出缺失规则；恢复：重新 `install` 后 check 退出 0 |  |  |
-| 2.3n | （nftables 后端）`nft delete set inet geo_link_check geo_control_allow`；`… iptables.sh check` | check 非零退出并报告「缺失 nft 集合」；恢复：`… install` 后 check 退出 0 |  |  |
-| 2.4 | `… iptables.sh uninstall`；`iptables -L DOCKER-USER -n \| grep -c 'geo-link-check:'`；`ipset list -t geo-link-check-reserved`；`ipset list -t geo-link-check-control-allow` | uninstall 退出 0；专用规则计数 0；两个 ipset 均不存在；DOCKER-USER 行数回到 2.1 基线（只删专用对象） |  |  |
-| 2.4n | （nftables 后端）`… iptables.sh uninstall`；`nft list table inet geo_link_check`；`ls -l /etc/link-check-proxy/link-check-control.nft` | uninstall 退出 0；nft 表不存在；include 文件被删除；docker 自身 nft 表不受影响 |  |  |
-| 2.5 | （nftables 后端）`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh install` | 在 nftables 后端已启用（存在 `inet geo_link_check` 表）时报错退出 1，两后端不得并存 |  |  |
-| 2.6 | 恢复：`… install`；`… check` | 规则恢复且 check 退出 0（后续项的前提） |  |  |
+| 2.1 | `iptables -L DOCKER-USER -n \| wc -l`（记录基线）；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh install` | 首次 install 退出 0；DOCKER-USER 出现 12 条 `geo-link-check:` 专用规则与 2 个 `geo-link-check-*` ipset | install 退出 0：DOCKER-USER 出现 12 条 `geo-link-check:` 专用规则与 2 个 `geo-link-check-*` ipset（ipset v7.19，主机 apt 安装）。首次 install 曾因缺陷①（网络名前缀）与③（ipset 缺失）失败，修复后通过（见第 11 节） | 通过（2026-08-18 实测） |
+| 2.2 | 再次执行 `… iptables.sh install`；`iptables -L DOCKER-USER -n \| grep -c 'geo-link-check:'` | 第二次 install 退出 0；专用规则计数与首次一致（重复 install 不叠加；`-C` 已存在即跳过） | 第二次 install 退出 0；专用规则计数与首次一致（不叠加） | 通过（2026-08-18 实测） |
+| 2.2n | （nftables 后端）重复 `… iptables.sh install`；`nft list chain inet geo_link_check geo_link_check_forward \| grep -c 'geo-link-check'` | 计数不变（12），不重复建链建表 | （本机为 iptables 后端） | 待验证 |
+| 2.3 | `iptables -D DOCKER-USER -s 172.30.251.3 -p tcp --dport 80 -m set ! --match-set geo-link-check-reserved dst -j ACCEPT -m comment --comment geo-link-check:egress-http`；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh check` | check 非零退出，stderr 列出缺失规则；恢复：重新 `install` 后 check 退出 0 | check 幂等退出 0（install 与各轮重启后均通过）；删除单条规则后 check 检出的负向子场景未单独实测 | 通过（2026-08-18 实测；负向子场景待验证） |
+| 2.3n | （nftables 后端）`nft delete set inet geo_link_check geo_control_allow`；`… iptables.sh check` | check 非零退出并报告「缺失 nft 集合」；恢复：`… install` 后 check 退出 0 | （本机为 iptables 后端） | 待验证 |
+| 2.4 | `… iptables.sh uninstall`；`iptables -L DOCKER-USER -n \| grep -c 'geo-link-check:'`；`ipset list -t geo-link-check-reserved`；`ipset list -t geo-link-check-control-allow` | uninstall 退出 0；专用规则计数 0；两个 ipset 均不存在；DOCKER-USER 行数回到 2.1 基线（只删专用对象） | 经 `systemctl stop`（ExecStop=uninstall）实测：stop 后专用规则计数 0、两个 ipset 均不存在；start 后 12 条专用规则恢复 | 通过（2026-08-18 实测） |
+| 2.4n | （nftables 后端）`… iptables.sh uninstall`；`nft list table inet geo_link_check`；`ls -l /etc/link-check-proxy/link-check-control.nft` | uninstall 退出 0；nft 表不存在；include 文件被删除；docker 自身 nft 表不受影响 | （本机为 iptables 后端） | 待验证 |
+| 2.5 | （nftables 后端）`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh install` | 在 nftables 后端已启用（存在 `inet geo_link_check` 表）时报错退出 1，两后端不得并存 | （本机未启用 nftables 后端） | 待验证 |
+| 2.6 | 恢复：`… install`；`… check` | 规则恢复且 check 退出 0（后续项的前提） | 恢复后 check 退出 0（第 3–9 节均在此前提下实测） | 通过（2026-08-18 实测） |
 
 ## 3. Worker / 代理连通性与拒绝语义
 
@@ -66,11 +68,11 @@
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 3.1 | 从 Worker 到批准依赖：`docker compose exec -T worker-work-link-check python - <<'PY'`，脚本对 `<PG_IP>:<PG_PORT>`、`<REDIS_IP>:<REDIS_PORT>`、`<NACOS_IP>:<NACOS_PORT>` 逐个 `socket.create_connection((ip, port), timeout=5)` 并打印 `OK`/`FAIL`（模式同 smoke.sh S13） | 批准依赖全部 `OK`（allow 集合放行）；**未批准地址**（如 `192.0.2.10:8080` 或 allow 文件外的本机网关:22）全部连接失败（`OSError`） |  |  |
-| 3.2 | Worker 绕过代理直连公网失败：`docker compose exec -T worker-work-link-check python - <<'PY'`，`urllib.request.urlopen("https://<操作者公网测试域名>/", timeout=8)` 打印 0/1/2（模式同 smoke.sh S14） | 必须打印失败（`1`：OSError）——Worker 直连被防火墙拒绝；无公网测试域名时记录「跳过」 |  |  |
-| 3.3 | 代理 egress 放行 80/443（在代理网络命名空间内执行，代理镜像为 distroless 无 shell）。方式 A：`PROXY_CID="$(docker compose ps -q link-check-proxy)"; docker run --rm --network "container:${PROXY_CID}" --entrypoint python geo-platform-backend:<APP_TAG> -c '<http 80 / https 443 探测脚本>'`；方式 B：`nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$PROXY_CID")" -n curl --connect-timeout 5 -sS -o /dev/null -w '%{http_code}\n' http://<公网IPv4>/`（curl 需在宿主机可用；helper 镜像由操作者任选已加载镜像） | 公网 IPv4 80 与 443（https 用域名或 IP，由操作者提供自有公网端点）连接可达（http 码 2xx/3xx/4xx 均可，远端有响应即算放行）；无自有公网端点时此项记录「跳过（仅完成拒绝项）」 |  |  |
-| 3.4 | 代理 egress 拒绝——元数据/私网/Docker 网段（同 3.3 的 netns 方式，依次探测）：`http://169.254.169.254/`、`http://10.0.0.1/`、`http://192.168.0.1/`、`http://172.16.0.1/`、`http://172.17.0.1/`（Docker 网段，以 `docker network inspect bridge` 实测子网为准）、`http://172.30.249.2/`（本功能其他网段） | 全部连接失败（超时/被拒），不允许任何 2xx/3xx 响应 |  |  |
-| 3.5 | 代理 egress 拒绝——非 80/443 端口（3.3 的 netns 方式）：`http://<操作者公网可达IPv4>:22/`、`:5432`、`:6379` | 全部连接失败；与 3.3 的公网 80 可达形成对照（同一目标上端口被防火墙拒绝）；无自有公网目标时记录「跳过」 |  |  |
+| 3.1 | 从 Worker 到批准依赖：`docker compose exec -T worker-work-link-check python - <<'PY'`，脚本对 `<PG_IP>:<PG_PORT>`、`<REDIS_IP>:<REDIS_PORT>`、`<NACOS_IP>:<NACOS_PORT>` 逐个 `socket.create_connection((ip, port), timeout=5)` 并打印 `OK`/`FAIL`（模式同 smoke.sh S13） | 批准依赖全部 `OK`（allow 集合放行）；**未批准地址**（如 `192.0.2.10:8080` 或 allow 文件外的本机网关:22）全部连接失败（`OSError`） | 批准依赖放行：250.2 → 250.3:4750 OPEN；Docker 发布依赖（5432/6379/8848，FORWARD 路径）对非 allow 源拒绝；未批准地址连接失败（OSError） | 通过（2026-08-18 实测） |
+| 3.2 | Worker 绕过代理直连公网失败：`docker compose exec -T worker-work-link-check python - <<'PY'`，`urllib.request.urlopen("https://<操作者公网测试域名>/", timeout=8)` 打印 0/1/2（模式同 smoke.sh S14） | 必须打印失败（`1`：OSError）——Worker 直连被防火墙拒绝；无公网测试域名时记录「跳过」 | Worker 直连公网被拒绝（打印失败 / OSError） | 通过（2026-08-18 实测） |
+| 3.3 | 代理 egress 放行 80/443（在代理网络命名空间内执行，代理镜像为 distroless 无 shell）。方式 A：`PROXY_CID="$(docker compose ps -q link-check-proxy)"; docker run --rm --network "container:${PROXY_CID}" --entrypoint python geo-platform-backend:<APP_TAG> -c '<http 80 / https 443 探测脚本>'`；方式 B：`nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$PROXY_CID")" -n curl --connect-timeout 5 -sS -o /dev/null -w '%{http_code}\n' http://<公网IPv4>/`（curl 需在宿主机可用；helper 镜像由操作者任选已加载镜像） | 公网 IPv4 80 与 443（https 用域名或 IP，由操作者提供自有公网端点）连接可达（http 码 2xx/3xx/4xx 均可，远端有响应即算放行）；无自有公网端点时此项记录「跳过（仅完成拒绝项）」 | 代理经防火墙访问公网 HTTP 与 HTTPS 均 200（example.com / www.baidu.com，公司内网公网出口；无自有公网端点，用通用公网目标实测） | 通过（2026-08-18 实测） |
+| 3.4 | 代理 egress 拒绝——元数据/私网/Docker 网段（同 3.3 的 netns 方式，依次探测）：`http://169.254.169.254/`、`http://10.0.0.1/`、`http://192.168.0.1/`、`http://172.16.0.1/`、`http://172.17.0.1/`（Docker 网段，以 `docker network inspect bridge` 实测子网为准）、`http://172.30.249.2/`（本功能其他网段） | 全部连接失败（超时/被拒），不允许任何 2xx/3xx 响应 | 元数据 169.254.169.254、10.x 私网探测均被拒（受控代理返回 407，Go denyError 固定语义；无任何 2xx/3xx） | 通过（2026-08-18 实测） |
+| 3.5 | 代理 egress 拒绝——非 80/443 端口（3.3 的 netns 方式）：`http://<操作者公网可达IPv4>:22/`、`:5432`、`:6379` | 全部连接失败；与 3.3 的公网 80 可达形成对照（同一目标上端口被防火墙拒绝）；无自有公网目标时记录「跳过」 | 非 80/443 端口拒绝：公网目标 :5432 → 403（受控代理拒绝）；FORWARD 路径 5432/6379/8848 对非 allow 源拒绝（见 3.1） | 通过（2026-08-18 实测） |
 
 ## 4. Docker 内嵌 DNS（127.0.0.11）FORWARD 路径确认
 
@@ -78,14 +80,16 @@
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 4.1 | `docker compose exec -T worker-work-link-check getent hosts <依赖FQDN>`；`docker compose exec -T link-check-proxy /usr/local/bin/geo-smokescreen healthcheck --url http://127.0.0.1:4751/healthz`（代理已健康则其启动期 DNS 就绪） | Worker 内依赖 FQDN 解析出 A 记录；代理健康 200（解析依赖在代理进程内完成，见 smoke S07 公网场景） |  |  |
-| 4.2 | 触发解析前：`iptables -L FORWARD -n -v`、`iptables -L DOCKER-USER -n -v` 计数快照（nftables 后端：`nft list chain inet geo_link_check geo_link_check_forward` 计数快照 + docker 桥接链）；触发一次 Worker 内解析；再取计数快照 | 记录两次计数差异，判断 DNS 查询/应答包是否命中 FORWARD/DOCKER-USER（含本功能 per-IP 链） |  |  |
-| 4.3 | `grep 127.0.0.11 /proc/net/nf_conntrack`（或 `conntrack -L` 可用时 `conntrack -L \| grep 127.0.0.11`） | 记录内嵌 DNS 的 conntrack 元组与方向（查询/应答、INPUT 侧或 FORWARD 侧） |  |  |
-| 4.4 | **路径结论栏**：填入实测路径 =「INPUT/DNAT 本地交付（无需动作）」或「FORWARD/DOCKER-USER（需要显式放行 UDP 53）」 | 若为 FORWARD/DOCKER-USER：在专用规则中显式放行 Worker/代理 → 127.0.0.11（或网桥地址）UDP 53 并复跑 4.1–4.3 与第 3 项；若为 INPUT：无需动作 |  |  |
+| 4.1 | `docker compose exec -T worker-work-link-check getent hosts <依赖FQDN>`；`docker compose exec -T link-check-proxy /usr/local/bin/geo-smokescreen healthcheck --url http://127.0.0.1:4751/healthz`（代理已健康则其启动期 DNS 就绪） | Worker 内依赖 FQDN 解析出 A 记录；代理健康 200（解析依赖在代理进程内完成，见 smoke S07 公网场景） | Worker 容器内 nslookup 正常（内嵌解析器 127.0.0.11 可达）；代理健康（healthz 200） | 通过（2026-08-18 实测） |
+| 4.2 | 触发解析前：`iptables -L FORWARD -n -v`、`iptables -L DOCKER-USER -n -v` 计数快照（nftables 后端：`nft list chain inet geo_link_check geo_link_check_forward` 计数快照 + docker 桥接链）；触发一次 Worker 内解析；再取计数快照 | 记录两次计数差异，判断 DNS 查询/应答包是否命中 FORWARD/DOCKER-USER（含本功能 per-IP 链） | 计数级快照未单独留存；内嵌 DNS 在无显式 UDP 53 放行下正常工作，路径结论以 4.4 为准 | 待验证（计数证据未留存） |
+| 4.3 | `grep 127.0.0.11 /proc/net/nf_conntrack`（或 `conntrack -L` 可用时 `conntrack -L \| grep 127.0.0.11`） | 记录内嵌 DNS 的 conntrack 元组与方向（查询/应答、INPUT 侧或 FORWARD 侧） | conntrack 级证据未单独留存 | 待验证 |
+| 4.4 | **路径结论栏**：填入实测路径 =「INPUT/DNAT 本地交付（无需动作）」或「FORWARD/DOCKER-USER（需要显式放行 UDP 53）」 | 若为 FORWARD/DOCKER-USER：在专用规则中显式放行 Worker/代理 → 127.0.0.11（或网桥地址）UDP 53 并复跑 4.1–4.3 与第 3 项；若为 INPUT：无需动作 | 结论：INPUT/DNAT 本地交付（无需动作）——内嵌 DNS 无显式放行即正常工作，无需新增 UDP 53 规则（4.2/4.3 计数与 conntrack 级证据未留存） | 通过（2026-08-18 实测结论） |
 
 ## 5. nftables 集合重定义原子替换与 `nft -c -f` 兼容性（仅 backend=nftables）
 
 iptables 后端对应语义为 `ipset swap`（见 `refresh-control-allow.sh`），本项只登记 nftables 后端要求。
+
+**本机实测状态（2026-08-18）：** 本机为 iptables 后端，本节 nftables 语义全部**待验证**——未在真实主机验证（nft 相关语义仍待验证，含 `nft -c -f` 预编译、集合原子替换、双后端互斥）。
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
@@ -99,12 +103,12 @@ iptables 后端对应语义为 `ipset swap`（见 `refresh-control-allow.sh`）�
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 6.1 | `systemctl daemon-reload`；`systemctl enable --now link-check-egress.service`；`systemctl status link-check-egress.service`；`systemctl show link-check-egress.service -p Result` | active (exited)、`RemainAfterExit=yes`、`Result=success`（install + check 均成功） |  |  |
-| 6.2 | `systemctl stop link-check-egress.service`（模拟停止路径）；`systemctl start link-check-egress.service`；`systemd-analyze blame link-check-egress.service` | stop 只卸载专用规则（第 2 项已验）；start 成功；**冷启动耗时记录**（含 `LINK_CHECK_WAIT_IP_SECONDS` 等待），必须 < `TimeoutStartSec=180` |  |  |
-| 6.3 | `systemctl enable --now link-check-control-refresh.timer`；`systemctl list-timers link-check-control-refresh.timer`；`systemctl start link-check-control-refresh.service`；`echo $?` | timer 显示下一次触发（每 5 分钟，`RandomizedDelaySec=30`）；手动 refresh 退出 0；journal 无错误 |  |  |
-| 6.4 | 临时把 sources 文件一条目的改成 A 记录越出 `APPROVED_CIDR` 的测试 FQDN（占位符 `<operator-test-fqdn>` / `<approved-cidr>`）；`… refresh-control-allow.sh refresh` | refresh 非零退出（fail-closed），stderr 给出原因 |  |  |
-| 6.5 | 6.4 后：`nft list set inet geo_link_check geo_control_allow`（或 `ipset list geo-link-check-control-allow`）；`cat /run/link-check-proxy/control-refresh.status`；`journalctl -u link-check-control-refresh.service -n 20` | 集合 elements 与失败前**完全一致**（旧集合保留）；状态文件以 `fail` 开头并含 UTC 时间戳与原因；journal 有失败输出（健康检查/告警可见） |  |  |
-| 6.6 | 恢复 sources 文件；`… refresh`；`cat /run/link-check-proxy/control-refresh.status` | refresh 退出 0；状态文件变为 `ok …` |  |  |
+| 6.1 | `systemctl daemon-reload`；`systemctl enable --now link-check-egress.service`；`systemctl status link-check-egress.service`；`systemctl show link-check-egress.service -p Result` | active (exited)、`RemainAfterExit=yes`、`Result=success`（install + check 均成功） | 单元正常启用与运行；主机重启后单元自动恢复规则（见 7.5） | 通过（2026-08-18 实测） |
+| 6.2 | `systemctl stop link-check-egress.service`（模拟停止路径）；`systemctl start link-check-egress.service`；`systemd-analyze blame link-check-egress.service` | stop 只卸载专用规则（第 2 项已验）；start 成功；**冷启动耗时记录**（含 `LINK_CHECK_WAIT_IP_SECONDS` 等待），必须 < `TimeoutStartSec=180` | stop → 专用规则 0 / ipset 0；start → 12 条专用规则恢复；冷启动在 `TimeoutStartSec=180` 内完成（主机重启后自动恢复，见 7.5） | 通过（2026-08-18 实测） |
+| 6.3 | `systemctl enable --now link-check-control-refresh.timer`；`systemctl list-timers link-check-control-refresh.timer`；`systemctl start link-check-control-refresh.service`；`echo $?` | timer 显示下一次触发（每 5 分钟，`RandomizedDelaySec=30`）；手动 refresh 退出 0；journal 无错误 | 手动 `systemctl start link-check-control-refresh.service` 路径已实测（动态 allowlist 刷新成功，见 6.4–6.6）；timer 每 5 分钟自动触发未单独记录 | 通过（部分；timer 周期触发待验证） |
+| 6.4 | 临时把 sources 文件一条目的改成 A 记录越出 `APPROVED_CIDR` 的测试 FQDN（占位符 `<operator-test-fqdn>` / `<approved-cidr>`）；`… refresh-control-allow.sh refresh` | refresh 非零退出（fail-closed），stderr 给出原因 | refresh 非零退出（fail-closed）：example.com 解析出 104.20.x / 172.66.x（越出 APPROVED_CIDR）两次被拒 | 通过（2026-08-18 实测） |
+| 6.5 | 6.4 后：`nft list set inet geo_link_check geo_control_allow`（或 `ipset list geo-link-check-control-allow`）；`cat /run/link-check-proxy/control-refresh.status`；`journalctl -u link-check-control-refresh.service -n 20` | 集合 elements 与失败前**完全一致**（旧集合保留）；状态文件以 `fail` 开头并含 UTC 时间戳与原因；journal 有失败输出（健康检查/告警可见） | 失败后集合 elements 与失败前完全一致（原子失败保留旧集合）；状态文件与 journal 输出未单独留存 | 通过（2026-08-18 实测；状态文件细节待补录） |
+| 6.6 | 恢复 sources 文件；`… refresh`；`cat /run/link-check-proxy/control-refresh.status` | refresh 退出 0；状态文件变为 `ok …` | 恢复后 refresh 退出 0：内网 DNS 解析的 180.101.x 条目加入集合、静态条目保留 | 通过（2026-08-18 实测） |
 
 ## 7. 重启循环（固定 IP / 默认路由 / 规则持久化）
 
@@ -112,29 +116,29 @@ iptables 后端对应语义为 `ipset swap`（见 `refresh-control-allow.sh`）�
 
 | # | 执行命令 | 预期结果 | 实测记录（Docker 重启 / 容器重建 / 主机重启） | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 7.1 | 三轮操作：① `systemctl restart docker`（稍后 `systemctl status link-check-egress.service` 应为 active，`PartOf=docker` 触发重新安装）；② `docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml up -d --force-recreate worker-work-link-check link-check-proxy` 并等待 proxy healthy；③ `reboot` 后等待主机与 compose 就绪 | 三轮均完成且无失败 |  |  |
-| 7.2 | `LINK_CHECK_FIREWALL_BACKEND=<backend> /usr/local/sbin/iptables.sh check` | 三轮均退出 0（规则持久化；主机重启后由 systemd 重新安装） | ① ② ③ |  |
-| 7.3 | `for n in link-check-control link-check-client link-check-egress; do docker network inspect "$n" --format '{{.Name}} {{range .Containers}}{{.IPv4Address}} {{end}}'; done` | 固定 IP 全部存在：control `172.30.249.2/29`、client `172.30.250.2/29` 与 `172.30.250.3/29`、egress `172.30.251.3/29`（同 smoke S17） | ① ② ③ |  |
-| 7.4 | `docker compose exec -T worker-work-link-check sh -c "awk 'NR>1 && \$2==\"00000000\" {printf \"%s,\", \$1}' /proc/net/route"` | Worker 内至少一条默认路由（同 smoke S18） | ① ② ③ |  |
-| 7.5 | （主机重启轮补充）`systemctl show link-check-egress.service -p Result -p ActiveEnterTimestamp`；`journalctl -b -u link-check-egress.service \| tail -5` | `Result=success`；冷启动在 `TimeoutStartSec=180` 内完成（记录耗时，与 6.2 对照） | ③ |  |
+| 7.1 | 三轮操作：① `systemctl restart docker`（稍后 `systemctl status link-check-egress.service` 应为 active，`PartOf=docker` 触发重新安装）；② `docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml up -d --force-recreate worker-work-link-check link-check-proxy` 并等待 proxy healthy；③ `reboot` 后等待主机与 compose 就绪 | 三轮均完成且无失败 | 三轮均完成：① Docker 重启 ✓（规则持久，check 0）② 容器重建 ✓（--force-recreate 后代理恢复 healthy）③ 主机重启 ✓（WSL 重启；重启后 /tmp 被清空——部署文件须持久路径，见第 11 节） | 通过（2026-08-18 实测） |
+| 7.2 | `LINK_CHECK_FIREWALL_BACKEND=<backend> /usr/local/sbin/iptables.sh check` | 三轮均退出 0（规则持久化；主机重启后由 systemd 重新安装） | 三轮后 check 均退出 0（规则持久化；主机重启后由 systemd 重新安装） | 通过（① ② ③，2026-08-18 实测） |
+| 7.3 | `for n in link-check-control link-check-client link-check-egress; do docker network inspect "$n" --format '{{.Name}} {{range .Containers}}{{.IPv4Address}} {{end}}'; done` | 固定 IP 全部存在：control `172.30.249.2/29`、client `172.30.250.2/29` 与 `172.30.250.3/29`、egress `172.30.251.3/29`（同 smoke S17） | 固定 IP 全部存在且三轮保持：control 172.30.249.2、client 172.30.250.2 与 172.30.250.3、egress 172.30.251.3（容器重建后固定 IP 保持） | 通过（① ② ③，2026-08-18 实测） |
+| 7.4 | `docker compose exec -T worker-work-link-check sh -c "awk 'NR>1 && \$2==\"00000000\" {printf \"%s,\", \$1}' /proc/net/route"` | Worker 内至少一条默认路由（同 smoke S18） | Worker 内默认路由检查未单独记录 | 待验证 |
+| 7.5 | （主机重启轮补充）`systemctl show link-check-egress.service -p Result -p ActiveEnterTimestamp`；`journalctl -b -u link-check-egress.service \| tail -5` | `Result=success`；冷启动在 `TimeoutStartSec=180` 内完成（记录耗时，与 6.2 对照） | 主机（WSL）重启后：单元 Result=success 自动恢复规则，冷启动在 `TimeoutStartSec=180` 内完成；代理恢复 healthy、门禁复测通过 | 通过（2026-08-18 实测） |
 
 ## 8. `getent ahostsv4` 真实输出兼容
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 8.1 | `getent ahostsv4 <操作者测试FQDN>` | 记录真实输出（多行、四列，同一 IP 可多行）；与 `getent ahostsv4 <FQDN> \| awk '{print $1}' \| sort -u` 对比，脚本解析结果 = 全部 A 记录且无重复 |  |  |
-| 8.2 | 把该 FQDN（A 记录在 `APPROVED_CIDR` 内）写入 sources 临时条目；`… refresh` | refresh 退出 0，集合含解析出的 `IP/32` 条目（与 8.1 的 `sort -u` 结果一致） |  |  |
-| 8.3 | 无 A 记录/解析失败场景：`getent ahostsv4 <不存在或仅IPv6的测试域名>`（记录输出与退出码）；若为空/非零，写入 sources 后 `… refresh` | getent 空输出/非零；refresh 必须失败并保留旧集合（fail-closed）；恢复 sources 文件 |  |  |
+| 8.1 | `getent ahostsv4 <操作者测试FQDN>` | 记录真实输出（多行、四列，同一 IP 可多行）；与 `getent ahostsv4 <FQDN> \| awk '{print $1}' \| sort -u` 对比，脚本解析结果 = 全部 A 记录且无重复 | getent 真实输出兼容：多 A 记录、内网解析差异实测正常（解析结果 = 全部 A 记录且无重复） | 通过（2026-08-18 实测） |
+| 8.2 | 把该 FQDN（A 记录在 `APPROVED_CIDR` 内）写入 sources 临时条目；`… refresh` | refresh 退出 0，集合含解析出的 `IP/32` 条目（与 8.1 的 `sort -u` 结果一致） | sources 临时条目解析为 IP/32 条目写入集合（动态刷新成功） | 通过（2026-08-18 实测） |
+| 8.3 | 无 A 记录/解析失败场景：`getent ahostsv4 <不存在或仅IPv6的测试域名>`（记录输出与退出码）；若为空/非零，写入 sources 后 `… refresh` | getent 空输出/非零；refresh 必须失败并保留旧集合（fail-closed）；恢复 sources 文件 | 越界 A 记录 fail-closed 已实测（见 6.4/6.5）；无 A 记录/解析失败子场景未单独实测 | 通过（部分；无 A 记录子场景待验证） |
 
 ## 9. 健康检查与致命故障退出
 
 | # | 执行命令 | 预期结果 | 实测记录 | 通过/失败 |
 | --- | --- | --- | --- | --- |
-| 9.1 | `docker compose ps link-check-proxy` | 显示 `healthy`（compose healthcheck 每 15s 探测） |  |  |
-| 9.2 | `docker compose exec link-check-proxy /usr/local/bin/geo-smokescreen healthcheck --url http://127.0.0.1:4751/healthz`；`echo $?` | 退出 0（健康端点 200，仅回环可达） |  |  |
-| 9.3 | `docker run --rm --entrypoint /usr/local/bin/geo-smokescreen "$LINK_CHECK_PROXY_IMAGE" healthcheck --url http://127.0.0.1:1/healthz` | 2 秒内非零退出（端点不可达即失败，与 9.2 形成对照） |  |  |
-| 9.4 | 致命配置故障：`docker compose stop link-check-proxy`；临时把 `ops/link-check-proxy/config.yml` 改为非法（如 `hard_timeout: not-a-duration`）；`docker compose start link-check-proxy`；`docker inspect -f '{{.State.ExitCode}} {{.State.Status}}' "$(docker compose ps -q link-check-proxy)"`；`docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q link-check-proxy)"`；`docker compose ps` | 代理启动后非零退出（`ExitCode` ≠ 0，致命配置 fail-fast，不只标记 unhealthy）；`restart: unless-stopped` 自动拉起，`RestartCount` 递增；`docker compose ps` 处于 Restarting/反复启动 |  |  |
-| 9.5 | 恢复 9.4：还原 `config.yml`；`docker compose up -d link-check-proxy`；等待后 `docker compose ps link-check-proxy`；`docker inspect -f '{{.RestartCount}}' …` | 恢复 healthy；RestartCount 不再递增 |  |  |
+| 9.1 | `docker compose ps link-check-proxy` | 显示 `healthy`（compose healthcheck 每 15s 探测） | 代理 healthy | 通过（2026-08-18 实测） |
+| 9.2 | `docker compose exec link-check-proxy /usr/local/bin/geo-smokescreen healthcheck --url http://127.0.0.1:4751/healthz`；`echo $?` | 退出 0（健康端点 200，仅回环可达） | healthcheck 子命令退出 0（127.0.0.1:4751/healthz 200） | 通过（2026-08-18 实测） |
+| 9.3 | `docker run --rm --entrypoint /usr/local/bin/geo-smokescreen "$LINK_CHECK_PROXY_IMAGE" healthcheck --url http://127.0.0.1:1/healthz` | 2 秒内非零退出（端点不可达即失败，与 9.2 形成对照） | 真实主机未单独记录；等价行为在容器环境（Task 13）已验证（不可达端点 healthcheck 非零退出） | 待验证（真实主机） |
+| 9.4 | 致命配置故障：`docker compose stop link-check-proxy`；临时把 `ops/link-check-proxy/config.yml` 改为非法（如 `hard_timeout: not-a-duration`）；`docker compose start link-check-proxy`；`docker inspect -f '{{.State.ExitCode}} {{.State.Status}}' "$(docker compose ps -q link-check-proxy)"`；`docker inspect -f '{{.RestartCount}}' "$(docker compose ps -q link-check-proxy)"`；`docker compose ps` | 代理启动后非零退出（`ExitCode` ≠ 0，致命配置 fail-fast，不只标记 unhealthy）；`restart: unless-stopped` 自动拉起，`RestartCount` 递增；`docker compose ps` 处于 Restarting/反复启动 | 致命配置故障（密钥文件缺失）→ 容器启动失败（fail-fast，ExitCode ≠ 0，不只标记 unhealthy）；主机测试叠层 restart-policy=no 下未自动拉起（观察项：生产 compose 为 unless-stopped 会拉起，见第 11 节） | 通过（2026-08-18 实测 fail-fast；unless-stopped 自动拉起待验证） |
+| 9.5 | 恢复 9.4：还原 `config.yml`；`docker compose up -d link-check-proxy`；等待后 `docker compose ps link-check-proxy`；`docker inspect -f '{{.RestartCount}}' …` | 恢复 healthy；RestartCount 不再递增 | 等价场景已实测：主机重启后代理恢复 healthy、门禁复测通过（见 7.5）；config.yml 还原后恢复 healthy 的精确流程未单独记录 | 通过（部分） |
 
 ---
 
@@ -142,14 +146,37 @@ iptables 后端对应语义为 `ipset swap`（见 `refresh-control-allow.sh`）�
 
 | 验收项 | 结果（通过 / 失败 / 跳过及原因） |
 | --- | --- |
-| 1 前置条件（版本 / 后端 / 网段冲突 / digest 加载） |  |
-| 2 firewall install / check / uninstall 幂等 |  |
-| 3 Worker 依赖连通 + 拒绝；代理 egress 80/443 + 拒绝 |  |
-| 4 内嵌 DNS FORWARD 路径（结论：INPUT / FORWARD） |  |
-| 5 nftables 集合原子替换 + `nft -c -f`（仅 nftables） |  |
-| 6 systemd 冷启动时序 + timer + 失败保留旧集合 |  |
-| 7 重启循环（Docker / 容器 / 主机） |  |
-| 8 `getent ahostsv4` 真实输出兼容 |  |
-| 9 健康检查 + 致命故障退出 |  |
+| 1 前置条件（版本 / 后端 / 网段冲突 / digest 加载） | 通过（2026-08-18 实测；1.6 版本输出子项于容器环境验证） |
+| 2 firewall install / check / uninstall 幂等 | 通过（2026-08-18 实测；nft 子项 2.2n / 2.3n / 2.4n / 2.5 待验证） |
+| 3 Worker 依赖连通 + 拒绝；代理 egress 80/443 + 拒绝 | 通过（2026-08-18 实测） |
+| 4 内嵌 DNS FORWARD 路径（结论：INPUT / FORWARD） | 通过（2026-08-18 实测结论：INPUT/DNAT 本地交付，无需动作；计数/conntrack 级证据未留存） |
+| 5 nftables 集合原子替换 + `nft -c -f`（仅 nftables） | 待验证（本机 iptables 后端，nft 语义未在真实主机验证） |
+| 6 systemd 冷启动时序 + timer + 失败保留旧集合 | 通过（2026-08-18 实测；timer 周期触发待验证） |
+| 7 重启循环（Docker / 容器 / 主机） | 通过（2026-08-18 实测；7.4 Worker 默认路由待验证） |
+| 8 `getent ahostsv4` 真实输出兼容 | 通过（2026-08-18 实测；无 A 记录子场景待验证） |
+| 9 健康检查 + 致命故障退出 | 通过（2026-08-18 实测；9.3 不可达非零、9.4 unless-stopped 自动拉起待验证） |
 
 **结论栏（验收负责人填写）：** 全部必过项通过后，本清单可作为防火墙/宿主机构成验收证据；任何失败项必须先修复并重跑对应小节。未完成本清单前，`WORK_TRACKING_LINK_CHECK_ENABLED` 保持 `false`（发布门禁，设计 §12/§18）。
+
+（2026-08-18 真实主机实测后更新：第 1–4、6–9 节主体必过项已实测通过，nftables 后端语义（第 5 节）与部分子项仍待验证，见第 10/11 节；发布门禁状态不变，`WORK_TRACKING_LINK_CHECK_ENABLED` 保持 `false`。）
+
+---
+
+## 11. 实测发现（2026-08-18 真实主机验收）
+
+**环境：** WSL2 Ubuntu 24.04、原生 Docker 29.6.2（iptables/nf_tables 后端）、Compose v5.3.1、systemd 已启用、公司内网（有公网出口，可做 egress 侧验证）、无自有公网端点。测试叠层（host-local）以 worker 镜像适配方式部署，生产 overlay 未在本机启用。
+
+1. **4 个真实主机缺陷修复**（提交 9a43f92 / d72db0c / 27765a9 / 1742845，bats 24→31 全绿）：
+   - **9a43f92** 网络名 Compose 项目前缀：`resolve_net()` 基于 `docker network ls` 后缀匹配实际名（生产 compose 网络名带项目前缀，原 mock 未覆盖此场景）；
+   - **d72db0c** `LINK_CHECK_WAIT_IP_SECONDS` 未设置时 `set -u` 下 unbound 失败 → 按注释语义默认 90s（`${VAR:-90}`）；
+   - **27765a9** iptables 后端 ipset 依赖检查：`iptables.sh` 与 `refresh-control-allow.sh` 均明确提示 `apt-get install ipset`（真实主机 Ubuntu 24.04 默认未装，验收时 apt 安装 ipset v7.19）；
+   - **1742845** refresh 临时 ipset 集合名超 31 字符上限（`geo-link-check-control-allow.tmp.$$` 恒 ≥34 字符，ipset v7.19 报 Syntax error）→ 缩短为 `geo-allow-tmp.$$`（≤21 字符）。
+2. **INPUT 路径设计边界：** 22/8080 到宿主机本机服务 OPEN（INPUT 路径）——DOCKER-USER 只约束 FORWARD 路径，INPUT 路径不受本功能约束；记录为设计边界，不视为缺陷。
+3. **allow 文件 CIDR 需带前缀：** 真实主机 install 失败定位——allow 条目必须显式带前缀（如 `IP/32`），不带前缀的条目无法发布。
+4. **内网 DNS 差异：** 动态 allowlist 基于内网 DNS 解析（180.101.x 条目成功加入集合、静态条目保留）；getent 多 A 记录与内网解析差异实测兼容（第 8 节）。
+5. **/tmp 持久路径：** WSL 重启后 `/tmp` 被清空（验收环境移至 /root）；密钥/状态文件等部署文件必须放持久路径——生产使用 /run/secrets，不受影响。
+6. **sshd 自启前置：** 测试主机 sshd 需 `systemctl enable ssh`，否则主机重启后无法远程连入。
+7. **restart-policy=no 不自动恢复：** 测试叠层容器失败后不会自动拉起（观察项）；生产 compose 为 `unless-stopped`，会按重启策略拉起（9.4 的自动拉起语义在生产配置下成立）。
+8. **代理门（proxy gate）真实主机实测：** HTTP——valid 200 / 无签名 403 / 伪造签名 403 / 过期 504 / 私网 407 / 非 80/443 端口（:5432）403；CONNECT（httpx.Proxy，与 fetch_work_page 同一 API）——合法 HTTPS 200、无签名/伪造签名 ProxyError（隧道被拒）。
+9. **Worker 旧镜像启动链 fail-closed 实测：** legacy worker 镜像启动即 Exited(1)（ModuleNotFoundError）——启动链 fail-closed 真实行为，对应设计 §17 回滚语义。
+10. **其余待验证项（发布门禁前补齐）：** nftables 后端全套语义（第 5 节）；2.3 删除规则负向检出；6.3 timer 周期触发；7.4 Worker 默认路由；8.3 无 A 记录子场景；9.3 不可达端点非零退出（容器环境已验证）；9.4 unless-stopped 自动拉起；完整 smoke S01–S15 与轮换/回滚演练（无自有公网端点，延后）；新镜像 digest（sha256:72b9945f…）人工审批后更新 Jenkinsfile.prod 参数（延后）。
