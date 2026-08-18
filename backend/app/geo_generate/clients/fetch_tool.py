@@ -11,12 +11,12 @@ from urllib.parse import urljoin
 
 import httpx
 
-from app.geo_generate.agents.fetch_security import FetchSecurityError, UrlSecurityPolicy
-from app.geo_generate.agents.playwright_runtime import (
+from app.geo_generate.clients.fetch_security import FetchSecurityError, UrlSecurityPolicy
+from app.geo_generate.clients.playwright_runtime import (
     PlaywrightFetchError,
     PlaywrightRuntime,
 )
-from app.geo_generate.services.skeleton_body_extract import extract_article_body
+from app.geo_generate.clients.body_extract import extract_article_body
 
 logger = logging.getLogger(__name__)
 

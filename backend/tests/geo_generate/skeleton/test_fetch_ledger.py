@@ -6,8 +6,8 @@ import asyncio
 
 import pytest
 
-from app.geo_generate.agents.fetch_security import FetchSecurityError
-from app.geo_generate.agents.fetch_tool import FetchLedger, FetchOutcome
+from app.geo_generate.clients.fetch_security import FetchSecurityError
+from app.geo_generate.clients.fetch_tool import FetchLedger, FetchOutcome
 
 
 def test_concurrent_duplicate_url_fetches_once() -> None:

@@ -39,8 +39,8 @@ def fake_llm(client):
     from unittest.mock import Mock
 
     from app.geo_generate.api.deps import get_generate_llm_factory
-    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-    from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+    from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
     from app.main import app
 
     content_by_key = {
@@ -61,7 +61,7 @@ def fake_llm(client):
 def fake_kb(client):
     """注入 FakeKnowledgeBaseClient；记录 ingest/delete，不连真实 KB。"""
     from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
     from app.main import app
 
     kb = FakeKnowledgeBaseClient()
@@ -118,7 +118,7 @@ def auth_enabled_client(session_factory, monkeypatch):
             session.close()
 
     from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
 
     app.dependency_overrides[get_db] = override_get_db
     # 独立 create_app() 实例，不共享 client 的 Fake KB 覆盖

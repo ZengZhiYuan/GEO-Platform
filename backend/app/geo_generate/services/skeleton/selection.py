@@ -60,7 +60,7 @@ def combo_url_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     citation_count 缺省 0、ai_platform_counts 缺省 {}、
     quoted_texts 缺省 []、normalized_url 缺省用 url。
 
-    公开导出供预算淘汰（skeleton_context_budget）复用，
+    公开导出供预算淘汰（context_budget）复用，
     保证淘汰顺序与选择排序一致（单一事实来源）。
 
     入参来自 combo 快照（Stage B 分类行聚合，数值字段由分类阶段

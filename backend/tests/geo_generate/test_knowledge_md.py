@@ -1,7 +1,7 @@
 """知识项整份 Markdown 渲染与解析纯函数测试。"""
 
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-from app.geo_generate.services.knowledge_md import (
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.services.knowledge.markdown import (
     parse_knowledge_markdown,
     render_knowledge_markdown,
 )

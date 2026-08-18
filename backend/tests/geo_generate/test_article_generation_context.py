@@ -621,7 +621,7 @@ def test_rejects_corrupted_snapshot_keys(db, live_target_brand):
 
 
 def test_readonly_knowledge_does_not_create_template_items(db, live_target_brand):
-    from app.geo_generate.services.knowledge import (
+    from app.geo_generate.services.knowledge.service import (
         get_current_knowledge_markdown_readonly,
     )
 

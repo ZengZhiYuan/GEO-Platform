@@ -4,7 +4,7 @@ ReAct 组合路径（LangGraph 预置 agent + fetch_url 工具）与 ``analyze_c
 占位均已移除。Stage C 组合由任务化 Worker 接线为「选 N → 抓取 → 预算淘汰 →
 ``synthesize_combo``」流程，落地于
 ``app.geo_generate.services.skeleton.combo_execution`` 与
-``app.geo_generate.services.skeleton_synthesize.synthesize_combo``；
+``app.geo_generate.services.skeleton.synthesize.synthesize_combo``；
 本文件仅保留数据结构。
 """
 

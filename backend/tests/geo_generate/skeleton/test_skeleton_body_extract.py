@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.geo_generate.services.skeleton_body_extract import (
+from app.geo_generate.clients.body_extract import (
     _Candidate,
     _score_candidate,
     extract_article_body,

@@ -13,21 +13,26 @@ def test_repositories_base_module_removed():
 
 
 def test_skeleton_agent_prompt_single_source():
-    """骨架 Agent Prompt 唯一事实源是 services/prompts.py;agents/ 下不得有重复定义文件。"""
-    assert not (GEO_GENERATE_ROOT / "agents" / "skeleton_prompts.py").exists(), (
-        "agents/skeleton_prompts.py 已并入 services/prompts.py,不得复活"
+    """骨架 Agent Prompt 唯一事实源是 services/skeleton/prompts.py;clients/ 下不得有重复定义文件。"""
+    assert not (GEO_GENERATE_ROOT / "agents").exists(), (
+        "顶层 agents/ 已改名 clients/,不得复活"
     )
-    prompts_src = (GEO_GENERATE_ROOT / "services" / "prompts.py").read_text(encoding="utf-8")
+    assert not (GEO_GENERATE_ROOT / "clients" / "skeleton_prompts.py").exists(), (
+        "clients/skeleton_prompts.py 不存在,骨架 Prompt 唯一事实源在 services/skeleton/prompts.py"
+    )
+    prompts_src = (
+        GEO_GENERATE_ROOT / "services" / "skeleton" / "prompts.py"
+    ).read_text(encoding="utf-8")
     assert "def build_skeleton_system_prompt" in prompts_src, (
-        "骨架 Agent Prompt 构建函数应定义在 services/prompts.py"
+        "骨架 Agent Prompt 构建函数应定义在 services/skeleton/prompts.py"
     )
     # ReAct 组合路径删除后 skeleton_agent 不再消费骨架 Prompt（组合由
-    # skeleton.combo_execution 接线）；守护意图不变：agents/ 下不得出现
+    # skeleton.combo_execution 接线）；守护意图不变：clients/ 下不得出现
     # 骨架 Prompt 构建函数定义。
-    for path in (GEO_GENERATE_ROOT / "agents").glob("*.py"):
+    for path in (GEO_GENERATE_ROOT / "clients").glob("*.py"):
         text = path.read_text(encoding="utf-8")
         assert "def build_skeleton_system_prompt" not in text, (
-            f"骨架 Agent Prompt 构建函数不得定义在 agents/: {path.name}"
+            f"骨架 Agent Prompt 构建函数不得定义在 clients/: {path.name}"
         )
 
 
@@ -43,8 +48,10 @@ def test_schemas_do_not_import_services():
 
 
 def test_prompts_god_module_removed():
-    """services/prompts.py 拆分后仅保留骨架 Agent 段落,不再聚合其余 5 个子域 Prompt。"""
-    prompts_src = (GEO_GENERATE_ROOT / "services" / "prompts.py").read_text(encoding="utf-8")
+    """services/skeleton/prompts.py 仅保留骨架 Agent 段落,不再聚合其余 5 个子域 Prompt。"""
+    prompts_src = (
+        GEO_GENERATE_ROOT / "services" / "skeleton" / "prompts.py"
+    ).read_text(encoding="utf-8")
     for symbol in (
         "AI_SUMMARIZE_SYSTEM_PROMPT",
         "COMPETITOR_ALIAS_SYSTEM_PROMPT",
@@ -52,8 +59,12 @@ def test_prompts_god_module_removed():
         "ARTICLE_GENERATION_SYSTEM_PROMPT",
         "CLASSIFICATION_PROMPT_VERSION",
     ):
-        assert symbol not in prompts_src, f"services/prompts.py 不应再包含 {symbol}"
-    assert "build_skeleton_system_prompt" in prompts_src, "骨架 Agent 段落应保留在 services/prompts.py"
+        assert symbol not in prompts_src, (
+            f"services/skeleton/prompts.py 不应再包含 {symbol}"
+        )
+    assert "build_skeleton_system_prompt" in prompts_src, (
+        "骨架 Agent 段落应保留在 services/skeleton/prompts.py"
+    )
 
 
 def test_services_subpackages_exist():
@@ -86,3 +97,40 @@ def test_services_subpackages_exist():
         "skeleton_classification.py",
     ):
         assert not (services_dir / legacy).exists(), f"旧顶层模块应已删除: {legacy}"
+
+
+def test_services_root_no_flat_regrowth():
+    """结构归位后 services/ 根与 geo_generate 根不得再出现平铺的 skeleton/knowledge 文件。"""
+    services_dir = GEO_GENERATE_ROOT / "services"
+    for pattern in ("skeleton_*.py", "knowledge*.py", "prompts.py"):
+        offenders = [p.name for p in services_dir.glob(pattern)]
+        assert offenders == [], f"services/ 根不得再出现平铺文件: {offenders}"
+    assert not (GEO_GENERATE_ROOT / "knowledge_template.py").exists(), (
+        "geo_generate 根不得再出现 knowledge_template.py"
+    )
+
+    for expected in (
+        "skeleton/synthesize.py",
+        "skeleton/selection.py",
+        "skeleton/guide_schema.py",
+        "skeleton/context_budget.py",
+        "skeleton/prompts.py",
+        "skeleton/combo_types.py",
+        "knowledge/service.py",
+        "knowledge/markdown.py",
+        "knowledge/prompts.py",
+        "knowledge/client.py",
+        "knowledge/template.py",
+    ):
+        assert (services_dir / expected).exists(), f"缺少归位文件: {expected}"
+
+    clients_dir = GEO_GENERATE_ROOT / "clients"
+    for expected in (
+        "body_extract.py",
+        "fetch_tool.py",
+        "fetch_security.py",
+        "playwright_runtime.py",
+        "chromium_process_runtime.py",
+        "doh_resolver.py",
+    ):
+        assert (clients_dir / expected).exists(), f"缺少 clients/ 文件: {expected}"

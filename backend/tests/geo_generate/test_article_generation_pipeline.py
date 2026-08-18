@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +23,7 @@ from app.geo_generate.models import (
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.article_generation.prompt import GeneratedArticleOutput
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     FakeKnowledgeBaseClient,
     KnowledgeBaseNotConfiguredError,
 )
@@ -48,12 +47,10 @@ SENSITIVE_KEY = "sk-secret-key-should-not-appear"
 SENSITIVE_UPSTREAM = "upstream raw body with secrets"
 
 
-def _final_output_json(
+def _final_output_md(
     *, title: str = "适合发布的标题", content: str = "## 直接回答\n\n正文"
 ) -> str:
-    return json.dumps(
-        {"title": title, "content_markdown": content}, ensure_ascii=False
-    )
+    return f"# {title}\n\n{content}"
 
 
 class RecordingSessionFactory:
@@ -303,7 +300,7 @@ def test_pipeline_claims_generates_and_completes(
     session_factory, pending_article_with_live_context
 ):
     recording = RecordingSessionFactory(session_factory)
-    model = RecordingModel([AIMessage(content=_final_output_json())], recording)
+    model = RecordingModel([AIMessage(content=_final_output_md())], recording)
     kb = FakeKnowledgeBaseClient()
 
     outcome = run_article_generation(
@@ -341,7 +338,7 @@ def test_kb_client_close_called_once_on_success(
 ):
     """成功生成时，注入的 KB 客户端 close() 恰好调用一次。"""
     kb = CloseRecordingKnowledgeBaseClient()
-    model = FakeToolCallingChatModel([AIMessage(content=_final_output_json())])
+    model = FakeToolCallingChatModel([AIMessage(content=_final_output_md())])
     outcome = run_article_generation(
         session_factory=session_factory,
         article_id=pending_article_with_live_context,
@@ -359,7 +356,7 @@ def test_kb_client_close_error_does_not_fail_generation(
     """close() 抛错（如 httpx transport teardown）不得把已成功的生成翻转成 failed。"""
     kb = CloseRecordingKnowledgeBaseClient(close_error=RuntimeError("close teardown boom"))
     model = FakeToolCallingChatModel(
-        [AIMessage(content=_final_output_json(title="close 后仍成功", content="## 直接回答\n\n正文"))]
+        [AIMessage(content=_final_output_md(title="close 后仍成功", content="## 直接回答\n\n正文"))]
     )
     outcome = run_article_generation(
         session_factory=session_factory,
@@ -460,7 +457,7 @@ def test_kb_not_configured_fails_with_controlled_summary(
             f"missing config {SENSITIVE_KEY} {SENSITIVE_PROMPT}"
         )
 
-    model = FakeToolCallingChatModel([AIMessage(content=_final_output_json())])
+    model = FakeToolCallingChatModel([AIMessage(content=_final_output_md())])
     outcome = run_article_generation(
         session_factory=session_factory,
         article_id=pending_article_with_live_context,
@@ -483,7 +480,7 @@ def test_kb_not_configured_fails_with_controlled_summary(
 def test_missing_live_guide_fails_with_public_message(
     session_factory, pending_article_without_guide
 ):
-    model = FakeToolCallingChatModel([AIMessage(content=_final_output_json())])
+    model = FakeToolCallingChatModel([AIMessage(content=_final_output_md())])
     run_article_generation(
         session_factory=session_factory,
         article_id=pending_article_without_guide,
@@ -545,7 +542,7 @@ def test_soft_delete_during_generation_leaves_cas_false(
             )
 
     model = SoftDeleteThenSucceedModel(
-        [AIMessage(content=_final_output_json(title="不应写入", content="不应写入正文"))]
+        [AIMessage(content=_final_output_md(title="不应写入", content="不应写入正文"))]
     )
     outcome = run_article_generation(
         session_factory=session_factory,
@@ -647,7 +644,7 @@ def test_default_factories_build_model_and_kb(
     def fake_build_model(settings=None):
         captured["model_calls"] += 1
         return FakeToolCallingChatModel(
-            [AIMessage(content=_final_output_json(title="默认工厂标题", content="默认工厂正文"))]
+            [AIMessage(content=_final_output_md(title="默认工厂标题", content="默认工厂正文"))]
         )
 
     def fake_from_settings(cls, settings=None):

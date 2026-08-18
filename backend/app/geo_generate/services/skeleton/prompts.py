@@ -11,8 +11,8 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from app.geo_generate.agents.skeleton_agent import ComboInput, ComboUrlInput
-from app.geo_generate.services.skeleton_guide_schema import (
+from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlInput
+from app.geo_generate.services.skeleton.guide_schema import (
     GuideJson,
     dump_guide_json,
     guide_json_schema_for_prompt,

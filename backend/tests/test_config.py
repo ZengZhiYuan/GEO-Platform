@@ -1567,21 +1567,21 @@ def test_article_generation_agent_trace_settings_defaults(tmp_path):
     assert settings.GEO_GENERATE_AGENT_TRACE_DIR == str(tmp_path / "trace")
 
 
-def test_article_generation_agent_trace_dir_created_and_failfast(tmp_path):
+def test_article_generation_agent_trace_dir_created_and_tolerates_blocked(tmp_path):
     created = tmp_path / "trace_created"
     settings = make_settings(
         REPORT_STORAGE_DIR=str(tmp_path),
         GEO_GENERATE_AGENT_TRACE_DIR=str(created),
     )
     assert created.is_dir()
-    # 不可创建路径 fail-fast（与 REPORT_STORAGE_DIR 同约束）
+    # 轨迹目录是辅助诊断日志：不可创建仅告警，不阻止服务启动（与 REPORT_STORAGE_DIR 的 fail-fast 不同）
     blocked = tmp_path / "blocked"
     blocked.write_text("x", encoding="utf-8")
-    with pytest.raises(ValidationError):
-        make_settings(
-            REPORT_STORAGE_DIR=str(tmp_path),
-            GEO_GENERATE_AGENT_TRACE_DIR=str(blocked / "sub"),
-        )
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        GEO_GENERATE_AGENT_TRACE_DIR=str(blocked / "sub"),
+    )
+    assert settings.GEO_GENERATE_AGENT_TRACE_DIR == str(blocked / "sub")
 
 
 @pytest.mark.parametrize(

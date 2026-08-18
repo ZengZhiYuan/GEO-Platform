@@ -7,9 +7,9 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.timezone import now_store
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.task_inputs import material_input_hash
 
@@ -295,7 +295,7 @@ def test_ai_summary_llm_runs_outside_db_transaction(db, ready_material):
     """组装 template_md/material_texts 后 commit 结束读事务，再调 LLM。"""
     from unittest.mock import Mock
 
-    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.knowledge.service import execute_ai_summary
 
     llm = Mock()
     saw_open_txn = {"value": False}
@@ -324,7 +324,7 @@ def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
     from unittest.mock import Mock
 
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.knowledge.service import execute_ai_summary
     from app.geo_generate.services.llm import GenerateLlmError
 
     captured_contexts = []
@@ -358,8 +358,8 @@ def test_ai_summary_missing_template_title_records_validation_failure(
     """Codex P1：LLM 成功但缺模板标题（校验失败）必须同 call_id 补记 validation 记录。"""
     from types import SimpleNamespace
 
-    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.services.knowledge.service import execute_ai_summary
     from app.geo_generate.services.llm import GenerateLlm
 
     captured = []

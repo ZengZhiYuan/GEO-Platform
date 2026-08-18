@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from app.geo_generate.services.skeleton_selection import select_combo_urls
+from app.geo_generate.services.skeleton.selection import select_combo_urls
 
 
 def _url(

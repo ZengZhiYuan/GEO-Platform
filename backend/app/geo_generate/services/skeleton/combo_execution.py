@@ -19,18 +19,18 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
-from app.geo_generate.agents.chromium_process_runtime import (
+from app.geo_generate.clients.chromium_process_runtime import (
     get_process_playwright_runtime,
     run_on_process_loop,
 )
-from app.geo_generate.agents.doh_resolver import DohDnsResolver
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import (
+from app.geo_generate.clients.doh_resolver import DohDnsResolver
+from app.geo_generate.clients.fetch_security import UrlSecurityPolicy
+from app.geo_generate.clients.fetch_tool import (
     FetchOutcome,
     TieredUrlFetcher,
 )
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
@@ -42,17 +42,17 @@ from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.skeleton.prompts import (
     SKELETON_SYNTHESIZE_PROMPT_VERSION,
     build_skeleton_synthesize_json_user_prompt,
     build_skeleton_synthesize_markdown_user_prompt,
 )
-from app.geo_generate.services.skeleton_context_budget import (
+from app.geo_generate.services.skeleton.context_budget import (
     fit_urls_to_context_budget,
 )
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
-from app.geo_generate.services.skeleton_selection import select_combo_urls
-from app.geo_generate.services.skeleton_synthesize import synthesize_combo
+from app.geo_generate.services.skeleton.guide_schema import GuideJson
+from app.geo_generate.services.skeleton.selection import select_combo_urls
+from app.geo_generate.services.skeleton.synthesize import synthesize_combo
 from app.geo_monitoring.models import MonitorProject
 
 logger = logging.getLogger(__name__)

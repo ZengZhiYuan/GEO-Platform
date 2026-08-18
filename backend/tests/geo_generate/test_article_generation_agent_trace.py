@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -20,16 +19,14 @@ from app.geo_generate.services.article_generation.agent_trace import (
 from app.geo_generate.services.article_generation.prompt import (
     ArticleGenerationPrompts,
 )
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     FakeKnowledgeBaseClient,
     SearchHit,
 )
 from app.geo_generate.services.llm import GenerateLlmError
 
 TARGET_BRAND_ID = 7
-JSON_FINAL = json.dumps(
-    {"title": "标题", "content_markdown": "正文段落"}, ensure_ascii=False
-)
+FINAL_MARKDOWN = "# 标题\n\n正文段落"
 
 
 def _llm_result(message: AIMessage) -> LLMResult:
@@ -147,7 +144,7 @@ def test_handler_extracts_reasoning_and_tool_call_and_result():
 
 def test_run_article_agent_records_full_trace_with_prompts_and_tools():
     model = FakeToolCallingChatModel(
-        [_tool_call_ai("保湿成分"), AIMessage(content=JSON_FINAL)]
+        [_tool_call_ai("保湿成分"), AIMessage(content=FINAL_MARKDOWN)]
     )
     kb = FakeKnowledgeBaseClient(
         search_hits=[
@@ -183,7 +180,7 @@ def test_run_article_agent_records_full_trace_with_prompts_and_tools():
 
 def test_run_article_agent_keeps_steps_when_parse_fails():
     model = FakeToolCallingChatModel(
-        [_tool_call_ai("保湿成分"), AIMessage(content="not-json")]
+        [_tool_call_ai("保湿成分"), AIMessage(content="## 无一级标题的正文")]
     )
     kb = FakeKnowledgeBaseClient(
         search_hits=[SearchHit(raw_id="h1", content="成分正文")], search_total=1
