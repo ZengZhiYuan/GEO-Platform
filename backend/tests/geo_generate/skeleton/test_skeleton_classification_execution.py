@@ -1,12 +1,14 @@
-"""按信源分类 Worker：认领、复用、落库、增量 combo、fencing。"""
+"""按信源分类 Worker：认领、复用、落库、增量 combo、fencing；默认 LLM 工厂。"""
 
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta
+from datetime import timedelta
+from types import SimpleNamespace
 
 from sqlalchemy import select
 
+from app.core.llm_failure_log import LLMFailureSource
 from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
 from app.geo_generate.models import (
     SkeletonAnalysisRun,
@@ -15,22 +17,26 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
-from app.geo_generate.services.llm import GenerateLlmError
+from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
 from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
 from app.geo_generate.services.skeleton.classification_execution import (
+    _build_default_skeleton_classify_llm,
+    _resolve_classify_llm,
     execute_classification_task,
 )
 from app.geo_monitoring.models import MonitorProject
-from tests.geo_generate.skeleton.test_skeleton_classification import (
+from tests.geo_generate.skeleton.conftest import (
     CODE_A,
     CODE_B,
+    NOW,
+    WINDOW_END,
+    WINDOW_START,
     FakeLlm,
+    _create_project,
+    _seed_run,
     valid_response_for,
 )
 
-NOW = datetime(2026, 8, 13, 12, 0, 0)
-WINDOW_START = datetime(2026, 7, 9)
-WINDOW_END = datetime(2026, 8, 9)
 CODE_FAQ = SKELETON_ARTICLE_TYPES[6].code
 FROZEN_MODEL = "frozen-classify"
 HISTORICAL_MODEL = "historical-model"
@@ -49,38 +55,6 @@ def _snapshot_url(url: str) -> dict:
         "ai_platform_counts": {"deepseek": 1},
         "quoted_texts": [f"quote-{url}"],
     }
-
-
-def _create_project(db, *, name: str = "skel-cls") -> MonitorProject:
-    row = MonitorProject(project_name=name, status="active", tenant_id=9)
-    db.add(row)
-    db.flush()
-    return row
-
-
-def _seed_run(db, project: MonitorProject, **overrides) -> SkeletonAnalysisRun:
-    params = overrides.pop(
-        "params",
-        {
-            "classify_model": FROZEN_MODEL,
-            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
-            "classify_batch_size": 20,
-        },
-    )
-    run = skeleton_repo.create_run(
-        db,
-        project_id=project.id,
-        tenant_id=project.tenant_id,
-        window_start=WINDOW_START,
-        window_end=WINDOW_END,
-        top_n=30,
-        params=params,
-    )
-    run.status = "running"
-    for key, value in overrides.items():
-        setattr(run, key, value)
-    db.flush()
-    return run
 
 
 def _classification_task_row(
@@ -116,7 +90,14 @@ def _seed_classification_task(
     url_total = len(urls) + sum(len(item[1]) for item in extra)
     run = _seed_run(
         db,
-        project,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+        status="running",
+        params={
+            "classify_model": FROZEN_MODEL,
+            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+            "classify_batch_size": 20,
+        },
         source_count=1 + len(extra),
         url_total=url_total,
         **(run_overrides or {}),
@@ -273,7 +254,17 @@ def test_execute_classification_task_reuses_historical_classification(
     project = _create_project(db, name="skel-reuse")
     reuse_url = "https://a.example/reuse"
     miss_url = "https://a.example/miss"
-    prior = _seed_run(db, project, status="succeeded")
+    prior = _seed_run(
+        db,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+        status="succeeded",
+        params={
+            "classify_model": FROZEN_MODEL,
+            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+            "classify_batch_size": 20,
+        },
+    )
     skeleton_repo.bulk_insert_classifications(
         db,
         [
@@ -705,3 +696,135 @@ def test_missing_project_fails_with_redacted_summary(db, session_factory):
     assert refreshed.url_classification_failed == 1
     assert refreshed.combo_total == 0
     assert _combos(db, run.id) == []
+
+
+# ---------------------------------------------------------------------------
+# 默认分类 LLM 工厂：failure_context 与冻结模型覆盖
+# （并入自 test_skeleton_classify_llm_factory）
+# ---------------------------------------------------------------------------
+
+
+def test_build_default_skeleton_classify_llm_passes_failure_context(monkeypatch):
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "skeleton-classify"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["failure_context"] = failure_context
+        captured["failure_sink"] = failure_sink
+        captured["settings"] = settings
+        return _StubLlm()
+
+    monkeypatch.setattr(GenerateLlm, "from_settings", classmethod(_from_settings))
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "skeleton-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="skeleton-classify",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    llm = _build_default_skeleton_classify_llm(
+        settings,
+        run_id=9,
+        project_id=3,
+        tenant_id=7,
+    )
+    assert llm.model == "skeleton-classify"
+    ctx = captured["failure_context"]
+    assert ctx.source is LLMFailureSource.GEO_GENERATE_SKELETON_CLASSIFY
+    assert ctx.operation == "classify_skeleton_urls"
+    assert ctx.biz_type == "skeleton_analysis_run"
+    assert ctx.biz_id == "9"
+    assert ctx.project_id == 3
+    assert ctx.run_id == 9
+    assert ctx.tenant_id == 7
+    assert captured["failure_sink"] == "skeleton-sink"
+    assert captured["settings"].GEO_GENERATE_LLM_MODEL == "skeleton-classify"
+
+
+def test_build_default_skeleton_classify_llm_overlays_frozen_classify_model(
+    monkeypatch,
+):
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "frozen-classify"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["settings"] = settings
+        return _StubLlm()
+
+    monkeypatch.setattr(GenerateLlm, "from_settings", classmethod(_from_settings))
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "skeleton-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="runtime-classify",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    llm = _build_default_skeleton_classify_llm(
+        settings,
+        run_id=9,
+        project_id=3,
+        tenant_id=7,
+        classify_model="frozen-classify",
+    )
+    received = captured["settings"]
+    assert llm.model == "frozen-classify"
+    assert received.GEO_GENERATE_LLM_MODEL == "frozen-classify"
+    assert received.GEO_GENERATE_LLM_BASE_URL == "https://llm.example/v1"
+    assert received.GEO_GENERATE_LLM_API_KEY == "sk-fake"
+    assert received.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 30
+
+
+def test_resolve_classify_llm_default_path_overlays_frozen_classify_model(monkeypatch):
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "frozen-classify"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["settings"] = settings
+        return _StubLlm()
+
+    monkeypatch.setattr(GenerateLlm, "from_settings", classmethod(_from_settings))
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "skeleton-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="runtime-classify",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    llm = _resolve_classify_llm(
+        None,
+        settings=settings,
+        run_id=9,
+        project_id=3,
+        tenant_id=7,
+        classify_model="frozen-classify",
+    )
+    received = captured["settings"]
+    assert llm.model == "frozen-classify"
+    assert received.GEO_GENERATE_LLM_MODEL == "frozen-classify"

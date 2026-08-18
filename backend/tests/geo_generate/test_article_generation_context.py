@@ -32,34 +32,6 @@ from app.geo_monitoring.models import Brand, BrandAlias, MonitorProject
 
 NOW = datetime(2026, 8, 10, 12, 0, 0)
 
-GUIDE_JSON = {
-    "schema_version": 1,
-    "title_pattern": {
-        "template": "{主题}攻略",
-        "examples": ["北京三日游攻略"],
-        "notes": "标题包含核心关键词",
-    },
-    "sections": [
-        {
-            "order": 1,
-            "role": "hook",
-            "heading_pattern": "为什么选择{主题}",
-            "purpose": "开头制造吸引力",
-            "fill": {
-                "information_types": ["适用人群"],
-                "sentence_patterns": ["{人群}最关心的{话题}"],
-                "evidence_usage": ["引用样本使用体验"],
-            },
-            "citation_hotspot": {
-                "is_hotspot": True,
-                "evidence": "样本都提到{要点}",
-            },
-        }
-    ],
-    "overall_fill_guidance": ["按 hook 展开全文"],
-    "source_observations": ["样本标题均含关键词"],
-}
-
 
 def _article_snapshot_fields(**overrides: Any) -> dict[str, Any]:
     fields = dict(
@@ -117,7 +89,6 @@ def seed_usable_guide(
     tenant_id: int = 100,
     article_type_name: str = "攻略类",
     status: str = "succeeded",
-    guide_json: dict | None = None,
 ) -> SkeletonAnalysisRun:
     completed_at = now_store() + timedelta(minutes=completed_offset_minutes)
     run = SkeletonAnalysisRun(
@@ -155,7 +126,6 @@ def seed_usable_guide(
             status=status,
             citation_count=1,
             guide_markdown=guide_markdown,
-            guide_json=guide_json,
         )
     )
     db.flush()
@@ -427,7 +397,6 @@ def test_context_does_not_fallback_when_latest_run_lacks_combo(
         article_type_code="form_howto",
         guide_markdown="旧骨架",
         completed_offset_minutes=-10,
-        guide_json=GUIDE_JSON,
     )
     seed_usable_guide(
         db,
@@ -436,7 +405,6 @@ def test_context_does_not_fallback_when_latest_run_lacks_combo(
         article_type_code="form_news",
         guide_markdown="新 run 其他骨架",
         completed_offset_minutes=0,
-        guide_json=GUIDE_JSON,
     )
     db.commit()
 
@@ -457,7 +425,6 @@ def test_load_live_context_includes_all_current_text(
         article_type_code="form_howto",
         guide_markdown="当前最新骨架",
         completed_offset_minutes=0,
-        guide_json=GUIDE_JSON,
     )
     db.commit()
 
@@ -479,7 +446,8 @@ def test_load_live_context_includes_all_current_text(
     )
     assert context.competitors[0].keys() == {"brand_id", "brand_name", "aliases"}
     assert context.guide["guide_markdown"] == "当前最新骨架"
-    assert context.guide["guide_json"] == GUIDE_JSON
+    # guide_json 不再注入生成上下文
+    assert "guide_json" not in context.guide
 
     serialized = repr(context)
     assert "OSS-SECRET" not in serialized
@@ -508,7 +476,6 @@ def test_empty_knowledge_still_returns_structure(db, live_target_brand):
         domain="example.com",
         article_type_code="form_howto",
         guide_markdown="空知识骨架",
-        guide_json=GUIDE_JSON,
     )
     db.commit()
 
@@ -519,48 +486,25 @@ def test_empty_knowledge_still_returns_structure(db, live_target_brand):
     assert context.links == ()
     assert context.competitors == ()
     assert context.guide["guide_markdown"] == "空知识骨架"
-    assert context.guide["guide_json"] == GUIDE_JSON
     assert isinstance(context.knowledge_markdown, str)
 
 
-def test_context_rejects_guide_without_guide_json(db, generating_article, seed_live_knowledge):
-    """guide_markdown 非空但 guide_json 为 NULL 的历史行对新生成链路不可用。"""
+def test_context_accepts_guide_without_guide_json(db, generating_article, seed_live_knowledge):
+    """骨架单阶段化后 guide_json 不再产出：只有 guide_markdown 的骨架可用。"""
     seed_usable_guide(
         db,
         project_id=generating_article.project_id,
         domain="example.com",
         article_type_code="form_howto",
-        guide_markdown="历史骨架（无 guide_json）",
-        guide_json=None,
+        guide_markdown="当前骨架（无 guide_json）",
     )
     db.commit()
 
-    with pytest.raises(ArticleGenerationContextError) as exc_info:
-        load_live_article_generation_context(
-            db, article_id=generating_article.id
-        )
-    assert exc_info.value.public_message == "当前发布配置缺少可用文章骨架"
-
-
-def test_context_rejects_guide_with_empty_guide_json(
-    db, generating_article, seed_live_knowledge
-):
-    """guide_json 为空 dict 同样视为不可用（guide_json 必须非空）。"""
-    seed_usable_guide(
-        db,
-        project_id=generating_article.project_id,
-        domain="example.com",
-        article_type_code="form_howto",
-        guide_markdown="空 guide_json 骨架",
-        guide_json={},
+    context = load_live_article_generation_context(
+        db, article_id=generating_article.id
     )
-    db.commit()
-
-    with pytest.raises(ArticleGenerationContextError) as exc_info:
-        load_live_article_generation_context(
-            db, article_id=generating_article.id
-        )
-    assert exc_info.value.public_message == "当前发布配置缺少可用文章骨架"
+    assert context.guide["guide_markdown"] == "当前骨架（无 guide_json）"
+    assert "guide_json" not in context.guide
 
 
 def test_rejects_non_generating_and_deleted_articles(db, live_target_brand):

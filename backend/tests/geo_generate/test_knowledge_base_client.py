@@ -18,29 +18,8 @@ from app.geo_generate.services.knowledge.client import (
     SearchHit,
     SearchResult,
 )
+from tests.geo_generate.conftest import API_KEY, BASE_URL, _sample_doc
 from tests.test_config import make_settings
-
-
-BASE_URL = "https://kb.example.test"
-API_KEY = "kb-test-api-key"
-
-
-def _sample_doc(**overrides: Any) -> KbDocument:
-    data = {
-        "resource_type": "brand",
-        "brand_key": "42",
-        "title": "素材标题",
-        "content_markdown": "# 标题\n\n正文",
-        "tags": {
-            "content_type": "material",
-            "project_id": "7",
-            "material_id": "99",
-            "content_hash": "abc",
-            "tenant_id": "biz-tenant",
-        },
-    }
-    data.update(overrides)
-    return KbDocument(**data)
 
 
 # ---- Fake -----------------------------------------------------------------

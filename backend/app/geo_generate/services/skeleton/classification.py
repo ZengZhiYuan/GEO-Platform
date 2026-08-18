@@ -26,40 +26,68 @@ __all__ = [
 CLASSIFICATION_PROMPT_VERSION = 1
 CLASSIFICATION_QUOTED_TEXT_PROMPT_SAMPLES = 2
 
+# system prompt 模板：完整三引号字符串一览最终形态，
+# {article_type_listing} 为文章类型清单渲染结果，经 str.format 插入。
+_CLASSIFICATION_SYSTEM_PROMPT_TEMPLATE = """\
+你是 GEO 信源文章类型分类器。
+请根据每个 URL 的 url / title / quoted_text，从下列 12 类中选择唯一 article_type_code。
+必须只从清单选择 code，禁止自造类型；按约定 schema 输出结构化结果。
+classifications 必须恰好覆盖 User Prompt 中全部 0-based index，且不重复。
+中文输出不要使用繁体中文，使用简体中文。
+
+文章类型清单：
+{article_type_listing}"""
+
+# user prompt 模板：一览最终结构；{url_blocks} 为本批全部 URL 块渲染结果，
+# 经 str.format 插入。
+_CLASSIFICATION_USER_PROMPT_TEMPLATE = """\
+信源站点：{site_name}（{normalized_domain}）
+本批共 {batch_size} 个 URL，请为每个 index 返回一个 article_type_code。
+
+{url_blocks}"""
+
+# 校验失败修正 user prompt 模板：{base_user_prompt} 为原始输入，
+# {last_index} 为期望最大 index，{invalid_output} 为上次完整输出。
+_CLASSIFICATION_CORRECTION_USER_PROMPT_TEMPLATE = """\
+{base_user_prompt}
+上次输出未通过业务校验。请重新输出完整结构化结果：classifications 必须恰好覆盖 index 0..{last_index} 且不重复，article_type_code 必须属于系统提示中的 12 类白名单。
+上次完整输出：
+{invalid_output}
+"""
+
 
 def build_classification_system_prompt() -> str:
-    lines = [
-        "你是 GEO 信源文章类型分类器。",
-        "请根据每个 URL 的 url / title / quoted_text，从下列 12 类中选择唯一 article_type_code。",
-        "必须只从清单选择 code，禁止自造类型；按约定 schema 输出结构化结果。",
-        "classifications 必须恰好覆盖 User Prompt 中全部 0-based index，且不重复。",
-        "中文输出不要使用繁体中文，使用简体中文。",
-        "",
-        "文章类型清单：",
-    ]
-    for item in SKELETON_ARTICLE_TYPES:
-        lines.append(f"- {item.code} | {item.name} | {item.description}")
-    return "\n".join(lines)
+    listing = "\n".join(
+        f"- {item.code} | {item.name} | {item.description}"
+        for item in SKELETON_ARTICLE_TYPES
+    )
+    return _CLASSIFICATION_SYSTEM_PROMPT_TEMPLATE.format(
+        article_type_listing=listing
+    )
+
+def _render_classification_url_block(index: int, item: CitedUrl) -> list[str]:
+    """渲染单个 URL 分类块：[index] + url/title + quoted_text 采样。"""
+    quotes = item.quoted_texts[:CLASSIFICATION_QUOTED_TEXT_PROMPT_SAMPLES]
+    lines = [f"[{index}]", f"url: {item.url}", f"title: {item.title or ''}"]
+    if quotes:
+        lines.append("quoted_text:")
+        lines.extend(f"- {quote}" for quote in quotes)
+    else:
+        lines.append("quoted_text: (none)")
+    return lines
 
 def build_classification_user_prompt(*, source: SourceGroup, batch: list[CitedUrl]) -> str:
-    lines = [
-        f"信源站点：{source.site_name}（{source.normalized_domain}）",
-        f"本批共 {len(batch)} 个 URL，请为每个 index 返回一个 article_type_code。",
-        "",
-    ]
+    block_lines: list[str] = []
     for index, item in enumerate(batch):
-        quotes = item.quoted_texts[:CLASSIFICATION_QUOTED_TEXT_PROMPT_SAMPLES]
-        lines.append(f"[{index}]")
-        lines.append(f"url: {item.url}")
-        lines.append(f"title: {item.title or ''}")
-        if quotes:
-            lines.append("quoted_text:")
-            for quote in quotes:
-                lines.append(f"- {quote}")
-        else:
-            lines.append("quoted_text: (none)")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+        block_lines.extend(_render_classification_url_block(index, item))
+        block_lines.append("")
+    prompt = _CLASSIFICATION_USER_PROMPT_TEMPLATE.format(
+        site_name=source.site_name,
+        normalized_domain=source.normalized_domain,
+        batch_size=len(batch),
+        url_blocks="\n".join(block_lines),
+    )
+    return prompt.rstrip() + "\n"
 
 def build_classification_correction_user_prompt(
     *,
@@ -67,13 +95,10 @@ def build_classification_correction_user_prompt(
     invalid_output: str,
     expected_n: int,
 ) -> str:
-    return (
-        f"{base_user_prompt}\n"
-        "上次输出未通过业务校验。请重新输出完整结构化结果："
-        f"classifications 必须恰好覆盖 index 0..{expected_n - 1} 且不重复，"
-        "article_type_code 必须属于系统提示中的 12 类白名单。\n"
-        "上次完整输出：\n"
-        f"{invalid_output}\n"
+    return _CLASSIFICATION_CORRECTION_USER_PROMPT_TEMPLATE.format(
+        base_user_prompt=base_user_prompt,
+        last_index=expected_n - 1,
+        invalid_output=invalid_output,
     )
 
 TModel = TypeVar("TModel", bound=BaseModel)

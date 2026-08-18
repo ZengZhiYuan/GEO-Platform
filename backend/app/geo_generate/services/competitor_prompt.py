@@ -19,19 +19,22 @@ COMPETITOR_ALIAS_SYSTEM_PROMPT = """你是竞品别名生成助手。
 """
 
 
+# user prompt 模板：一览最终结构；{description_line} / {url_line} 为可选行，
+# 有值时形如「\n竞品描述：…」，无值时为空串（该行整体省略）。
+_COMPETITOR_ALIAS_USER_PROMPT_TEMPLATE = """\
+请为下列竞品生成别名 JSON 数组。
+竞品名称：{brand_name}{description_line}{url_line}
+只输出 JSON 字符串数组。"""
+
+
 def build_competitor_alias_user_prompt(
     *,
     brand_name: str,
     description: str | None,
     url: str | None,
 ) -> str:
-    lines = [
-        "请为下列竞品生成别名 JSON 数组。",
-        f"竞品名称：{brand_name}",
-    ]
-    if description:
-        lines.append(f"竞品描述：{description}")
-    if url:
-        lines.append(f"竞品URL：{url}")
-    lines.append("只输出 JSON 字符串数组。")
-    return "\n".join(lines)
+    return _COMPETITOR_ALIAS_USER_PROMPT_TEMPLATE.format(
+        brand_name=brand_name,
+        description_line=f"\n竞品描述：{description}" if description else "",
+        url_line=f"\n竞品URL：{url}" if url else "",
+    )

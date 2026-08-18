@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,7 +12,8 @@ from openai import APIConnectionError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.timezone import now_store
+import logging
+
 from app.geo_generate.models import (
     GenerateArticle,
     SkeletonAnalysisRun,
@@ -22,6 +22,8 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.schemas.articles import ArticleCreateRequest
+from app.geo_generate.services import articles as article_service
 from app.geo_generate.services.article_generation.prompt import GeneratedArticleOutput
 from app.geo_generate.services.knowledge.client import (
     FakeKnowledgeBaseClient,
@@ -38,8 +40,16 @@ from app.geo_generate.services.article_generation.service import (  # noqa: E402
     _sanitize_article_generation_error,
     run_article_generation,
 )
-from tests.geo_generate.test_article_generation_agent import (  # noqa: E402
+from tests.geo_generate.conftest import (
     FakeToolCallingChatModel,
+    _article_snapshot_fields,
+    _load_article,
+    _load_article_including_deleted,
+    _seed_usable_guide,
+    live_target_brand,
+    pending_article_with_live_context,
+    pending_article_without_guide,
+    seed_valid_generation_selection,
 )
 
 SENSITIVE_PROMPT = "SENSITIVE_PROMPT_DO_NOT_LEAK"
@@ -106,194 +116,6 @@ class CloseRecordingKnowledgeBaseClient(FakeKnowledgeBaseClient):
         self.close_calls += 1
         if self.close_error is not None:
             raise self.close_error
-
-
-def _article_snapshot_fields(**overrides: Any) -> dict[str, Any]:
-    fields = dict(
-        optimization_analysis_id=10,
-        optimization_issue_ids=[101],
-        optimization_snapshot={
-            "analysis": {"id": 10, "status": "succeeded"},
-            "issues": [
-                {
-                    "id": 101,
-                    "issue_text": "选题问题",
-                    "reason_prompt": "内部理由提示词-不得出现",
-                }
-            ],
-        },
-        publication_source={
-            "source_id": "example.com",
-            "source_name": "Example",
-            "source_category_code": "media",
-            "source_category_name": "媒体",
-        },
-        adapted_platform=[
-            {"platform_code": "deepseek", "platform_name": "DeepSeek"},
-        ],
-        article_type={
-            "article_type_code": "form_howto",
-            "article_type_name": "攻略类",
-        },
-        image=[],
-        status="pending",
-        title=None,
-        tenant_id=100,
-    )
-    fields.update(overrides)
-    return fields
-
-
-def _seed_usable_guide(
-    db: Session,
-    *,
-    project_id: int,
-    domain: str = "example.com",
-    article_type_code: str = "form_howto",
-    guide_markdown: str = "可用骨架 Markdown",
-    tenant_id: int = 100,
-) -> SkeletonAnalysisRun:
-    completed_at = now_store()
-    run = SkeletonAnalysisRun(
-        project_id=project_id,
-        tenant_id=tenant_id,
-        status="succeeded",
-        window_start=completed_at - timedelta(days=30),
-        window_end=completed_at,
-        top_n=30,
-        completed_at=completed_at,
-    )
-    db.add(run)
-    db.flush()
-    combo_tasks = tasks_repo.insert_combo_tasks(
-        db,
-        [
-            {
-                "run_id": run.id,
-                "tenant_id": tenant_id,
-                "kind": "combo",
-                "normalized_domain": domain,
-                "site_name": domain,
-                "article_type_code": article_type_code,
-                "article_type_name": "攻略类",
-                "input_snapshot": {"urls": []},
-                "status": "succeeded",
-            }
-        ],
-    )
-    db.add(
-        SkeletonArticleGuide(
-            skeleton_task_id=combo_tasks[0].id,
-            run_id=run.id,
-            tenant_id=tenant_id,
-            status="succeeded",
-            citation_count=1,
-            guide_markdown=guide_markdown,
-            # 新生成链路要求同时具备非空 guide_json 与 guide_markdown
-            guide_json={
-                "schema_version": 1,
-                "title_pattern": {
-                    "template": "{主题}攻略",
-                    "examples": ["示例标题"],
-                    "notes": "标题包含核心关键词",
-                },
-                "sections": [
-                    {
-                        "order": 1,
-                        "role": "hook",
-                        "heading_pattern": "为什么选择{主题}",
-                        "purpose": "开头制造吸引力",
-                        "fill": {
-                            "information_types": ["适用人群"],
-                            "sentence_patterns": ["{人群}最关心的{话题}"],
-                            "evidence_usage": ["引用样本使用体验"],
-                        },
-                        "citation_hotspot": {
-                            "is_hotspot": True,
-                            "evidence": "样本都提到{要点}",
-                        },
-                    }
-                ],
-                "overall_fill_guidance": ["按 hook 展开全文"],
-                "source_observations": ["样本标题均含关键词"],
-            },
-        )
-    )
-    db.flush()
-    return run
-
-
-@pytest.fixture
-def live_target_brand(db: Session) -> Brand:
-    project = MonitorProject(
-        project_name="文章生成流水线项目",
-        status="active",
-        tenant_id=100,
-    )
-    db.add(project)
-    db.flush()
-    brand = Brand(
-        project_id=project.id,
-        brand_name="流水线目标品牌",
-        brand_type="target",
-        status="active",
-        official_domain="brand.test",
-        description="目标品牌描述",
-        tenant_id=100,
-    )
-    db.add(brand)
-    db.commit()
-    db.refresh(brand)
-    return brand
-
-
-@pytest.fixture
-def pending_article_with_live_context(db: Session, live_target_brand: Brand) -> int:
-    _seed_usable_guide(db, project_id=live_target_brand.project_id)
-    row = article_repo.create_article(
-        db,
-        **_article_snapshot_fields(
-            project_id=live_target_brand.project_id,
-            target_brand_id=live_target_brand.id,
-        ),
-    )
-    db.commit()
-    db.refresh(row)
-    return int(row.id)
-
-
-@pytest.fixture
-def pending_article_without_guide(db: Session, live_target_brand: Brand) -> int:
-    row = article_repo.create_article(
-        db,
-        **_article_snapshot_fields(
-            project_id=live_target_brand.project_id,
-            target_brand_id=live_target_brand.id,
-        ),
-    )
-    db.commit()
-    db.refresh(row)
-    return int(row.id)
-
-
-def _load_article(session_factory, article_id: int) -> GenerateArticle:
-    with session_factory() as db:
-        row = article_repo.get_by_id(db, article_id)
-        assert row is not None
-        # 脱离会话后仍可读属性
-        db.expunge(row)
-        return row
-
-
-def _load_article_including_deleted(
-    session_factory, article_id: int
-) -> GenerateArticle:
-    with session_factory() as db:
-        row = db.execute(
-            select(GenerateArticle).where(GenerateArticle.id == article_id)
-        ).scalar_one()
-        db.expunge(row)
-        return row
 
 
 def test_pipeline_claims_generates_and_completes(
@@ -672,32 +494,117 @@ def test_default_factories_build_model_and_kb(
     assert captured["kb_calls"] == 1
 
 
-def test_actor_timeout_closeout_fails_with_controlled_summary(
-    session_factory, pending_article_with_live_context
+def test_run_article_generation_logs_claim_skip(session_factory, caplog):
+    with caplog.at_level(logging.INFO):
+        outcome = run_article_generation(
+            session_factory=session_factory,
+            article_id=999999,
+        )
+    assert outcome == "skipped"
+    assert any("[文章生成] 认领跳过" in r.message for r in caplog.records)
+
+
+def test_run_article_generation_logs_success_milestones(
+    session_factory, pending_article_with_live_context, caplog
 ):
-    """Actor 墙钟超时（TimeLimitExceeded）应落 failed 且摘要受控。
-
-    dramatiq 2.2.0 的 ``dramatiq.middleware.time_limit.TimeLimitExceeded`` 继承
-    BaseException（非 Exception），service 生成段外层 BaseException 收尾路径将其
-    落 failed，摘要为受控「文章生成超时」，不泄漏 Prompt / 检索原文。
-    """
-    from dramatiq.middleware.time_limit import TimeLimitExceeded
-
-    class TimeoutModel(FakeToolCallingChatModel):
-        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            raise TimeLimitExceeded("actor time limit exceeded")
-
-    model = TimeoutModel()
-    outcome = run_article_generation(
-        session_factory=session_factory,
-        article_id=pending_article_with_live_context,
-        model_factory=lambda: model,
-        kb_client_factory=lambda: FakeKnowledgeBaseClient(),
+    model = FakeToolCallingChatModel(
+        [
+            AIMessage(content="# 日志标题\n\n日志正文")
+        ]
     )
-    article = _load_article(session_factory, pending_article_with_live_context)
+    with caplog.at_level(logging.INFO):
+        outcome = run_article_generation(
+            session_factory=session_factory,
+            article_id=pending_article_with_live_context,
+            model_factory=lambda: model,
+            kb_client_factory=lambda: FakeKnowledgeBaseClient(),
+        )
+    assert outcome == "succeeded"
+    joined = "\n".join(r.message for r in caplog.records)
+    assert "[文章生成] 开始执行" in joined
+    assert "[文章生成] 认领成功" in joined
+    assert "[文章生成] 终态 succeeded" in joined
+
+
+def test_agent_failure_writes_llm_failure_audit(
+    session_factory, pending_article_with_live_context, monkeypatch, caplog
+):
+    """agent 外层失败写共享 LLM 失败审计：不泄露 Prompt 全文/检索原文/密钥。"""
+    from app.core.llm_failure_log import LLMFailureSource
+    from app.geo_generate.services.article_generation import service as pipeline
+
+    captured: list = []
+    request = httpx.Request("POST", "https://llm.test/v1/chat/completions")
+
+    class TransportErrorModel(FakeToolCallingChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise APIConnectionError(request=request)
+
+    monkeypatch.setattr(
+        pipeline,
+        "build_llm_failure_sink",
+        lambda settings=None: captured.append,
+    )
+
+    with caplog.at_level(logging.INFO):
+        outcome = run_article_generation(
+            session_factory=session_factory,
+            article_id=pending_article_with_live_context,
+            model_factory=lambda: TransportErrorModel(),
+            kb_client_factory=lambda: FakeKnowledgeBaseClient(),
+        )
+
     assert outcome == "failed"
-    assert article.status == "failed"
-    assert article.error_summary is not None
-    assert article.error_summary["message"] == "文章生成超时"
-    assert article.error_summary["stage"] == "pipeline"
-    assert article.error_summary["exc_type"] == "TimeLimitExceeded"
+    assert len(captured) == 1
+    record = captured[0]
+    assert record.source == LLMFailureSource.GEO_GENERATE_ARTICLE_GENERATION.value
+    assert record.operation == "generate_article_agent"
+    assert record.biz_type == "article"
+    assert record.biz_id == str(pending_article_with_live_context)
+    assert record.project_id is not None
+    assert record.tenant_id == 100
+    assert record.failure_stage == "invoke"
+    assert record.error_category == "network"
+    assert record.error_code == "connection_error"
+    assert record.attempts == 1
+    assert record.started_at is not None
+    assert record.finished_at is not None
+    # 不保存 Prompt 全文 / 检索原文 / 密钥
+    assert record.rendered_prompt is None
+    assert record.raw_response is None
+    assert "sk-" not in (record.error_message or "")
+    assert any("[文章生成] 终态 failed" in r.message for r in caplog.records)
+
+
+def test_create_generated_articles_logs_dispatch_success(db, target_brand, caplog):
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
+    db.commit()
+    dispatched: list[int] = []
+
+    def dispatch(article_id: int) -> None:
+        dispatched.append(article_id)
+
+    with caplog.at_level(logging.INFO):
+        result = article_service.create_generated_articles(
+            db,
+            project_id=target_brand.project_id,
+            payload=ArticleCreateRequest(
+                optimization_analysis_id=analysis.id,
+                optimization_issue_ids=[issue.id],
+                articles=[
+                    {
+                        "publication_source_id": "keep.example",
+                        "article_type_code": "form_howto",
+                        "image_ids": [],
+                    }
+                ],
+            ),
+            dispatch=dispatch,
+        )
+
+    assert len(result.items) == 1
+    assert dispatched == [result.items[0].id]
+    joined = "\n".join(r.message for r in caplog.records)
+    assert "[文章生成] 批量创建受理" in joined
+    assert "[文章生成] 投递成功" in joined
+    assert "队列=article_generation" in joined

@@ -188,24 +188,6 @@ def ai_ready_material(db, target_brand):
     return row
 
 
-@pytest.fixture
-def ai_pending_material(db, target_brand):
-    row = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="ai-pending.pdf",
-        material_type="pdf",
-        file_size_bytes=10,
-        oss_id="OSS-AI-PENDING",
-        status="pending",
-        content_hash="1" * 64,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
-
-
 def test_ai_summary_sync_success_writes_ai_revisions(
     client, db, ai_ready_material, fake_llm
 ):
@@ -250,19 +232,6 @@ def test_ai_summary_rejects_missing_material(client, ai_ready_material, fake_llm
     )
     body = client.post(path, json={"material_ids": [ai_ready_material.id, 999999]}).json()
     assert body["code"] == 40400
-    fake_llm.generate_text.assert_not_called()
-
-
-def test_ai_summary_rejects_non_ready_material(client, ai_pending_material, fake_llm):
-    path = (
-        f"/api/geo-generate/projects/{ai_pending_material.project_id}"
-        "/brand-kb/ai-summaries"
-    )
-    response = client.post(
-        path, json={"material_ids": [ai_pending_material.id]}
-    )
-    assert response.status_code == 409
-    assert response.json()["code"] == 40941
     fake_llm.generate_text.assert_not_called()
 
 

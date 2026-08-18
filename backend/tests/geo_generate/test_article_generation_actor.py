@@ -6,7 +6,14 @@ import logging
 
 import pytest
 
+from app.geo_generate.services.article_generation.service import run_article_generation
+from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
 from app.worker.actors import article_generation as actor_module
+from tests.geo_generate.conftest import (
+    FakeToolCallingChatModel,
+    _load_article,
+    pending_article_with_live_context,
+)
 
 
 def test_article_generation_actor_contract():
@@ -120,3 +127,34 @@ def test_actor_does_not_log_succeeded_when_pipeline_records_business_failure(
     assert "[geo-generate] queue=article_generation biz_id=555" in msg
     assert "status=failed" in msg
     assert "status=succeeded" not in msg
+
+
+def test_actor_timeout_closeout_fails_with_controlled_summary(
+    session_factory, pending_article_with_live_context
+):
+    """Actor 墙钟超时（TimeLimitExceeded）应落 failed 且摘要受控。
+
+    dramatiq 2.2.0 的 ``dramatiq.middleware.time_limit.TimeLimitExceeded`` 继承
+    BaseException（非 Exception），service 生成段外层 BaseException 收尾路径将其
+    落 failed，摘要为受控「文章生成超时」，不泄漏 Prompt / 检索原文。
+    """
+    from dramatiq.middleware.time_limit import TimeLimitExceeded
+
+    class TimeoutModel(FakeToolCallingChatModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise TimeLimitExceeded("actor time limit exceeded")
+
+    model = TimeoutModel()
+    outcome = run_article_generation(
+        session_factory=session_factory,
+        article_id=pending_article_with_live_context,
+        model_factory=lambda: model,
+        kb_client_factory=lambda: FakeKnowledgeBaseClient(),
+    )
+    article = _load_article(session_factory, pending_article_with_live_context)
+    assert outcome == "failed"
+    assert article.status == "failed"
+    assert article.error_summary is not None
+    assert article.error_summary["message"] == "文章生成超时"
+    assert article.error_summary["stage"] == "pipeline"
+    assert article.error_summary["exc_type"] == "TimeLimitExceeded"
