@@ -1,5 +1,6 @@
 """作品引用追踪请求与响应 Schema。"""
 
+from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
@@ -17,13 +18,22 @@ def _strip_required(value: str) -> str:
 class TrackedWorkCreateInput(BaseModel):
     """手动添加/导入复用的单条作品输入。"""
 
-    title: str = Field(min_length=1, max_length=255)
+    title: str = Field(min_length=1)
     url: str = Field(min_length=1, max_length=2048)
 
     @field_validator("title", "url")
     @classmethod
     def strip_required_fields(cls, value: str) -> str:
         return _strip_required(value)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackedWorkImportRow:
+    """文件解析链保留的原始数据行；row_no 是 Excel 物理行号（表头为第 1 行）。"""
+
+    row_no: int
+    title: str
+    url: str
 
 
 class TrackedWorkBatchCreate(BaseModel):
@@ -177,9 +187,24 @@ class TrackedWorkBatchResult(BaseModel):
     projection_pending_count: int = 0
 
 
+class TrackedWorkImportSkippedItem(BaseModel):
+    """导入成功侧跳过的重复行；row_no 是原始 Excel 物理行号。"""
+
+    row_no: int
+    title: str
+    url: str
+    reason: str
+    message: str
+    duplicate_of_row_no: int | None = None
+    existing_work_id: int | None = None
+
+
 class TrackedWorkImportResult(TrackedWorkBatchResult):
     file_name: str
     parsed_row_count: int
+    unique_row_count: int
+    skipped_count: int
+    skipped_items: list[TrackedWorkImportSkippedItem]
 
 
 class TrackedWorkAliasRead(BaseModel):
