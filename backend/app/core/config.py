@@ -73,6 +73,28 @@ def _validate_nacos_addresses(value: str) -> str:
     return value
 
 
+# 解析逗号分隔的整数列表（投影重试延迟等），空白项忽略
+def _parse_comma_separated_int_list(value: str | list[str] | None) -> list[int]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        items = value
+    else:
+        items = str(value).split(",")
+    parsed: list[int] = []
+    for item in items:
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            parsed.append(int(token))
+        except ValueError as exc:
+            raise ValueError(
+                "must be a comma-separated list of integers"
+            ) from exc
+    return parsed
+
+
 # 解析逗号分隔的 API Key 列表并去重
 def _parse_comma_separated_keys(value: str | list[str] | None) -> list[str]:
     if value is None:
@@ -276,17 +298,76 @@ class Settings(BaseSettings):
     )
     WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY: int = Field(default=4, ge=1, le=64)
     WORK_TRACKING_LINK_CHECK_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
-    WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
+    # 周期复查以「维护业务日」为间隔；兼容发布期换算由使用方按天计算，不再直接
+    # 计算 checked_at + 24 小时（任务 7 将替换边界逻辑本身）。
+    WORK_TRACKING_LINK_CHECK_RECHECK_DAYS: int = Field(default=1, ge=1, le=30)
     WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
+    WORK_TRACKING_LINK_CHECK_JITTER_SECONDS: int = Field(
+        default=7200, ge=0, le=86400
+    )
+    WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY: int = Field(
+        default=1, ge=1, le=64
+    )
+    # 同域名最小请求间隔（秒）：防止集中导入期间对同一域名突发打满限流
+    WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS: int = Field(
+        default=1, ge=1, le=3600
+    )
 
     # 作品引用投影（写/读开关分离；回填、对账与容量验收完成前 READ 保持 false）
     WORK_CITATION_PROJECTION_ENABLED: bool = False
+    WORK_CITATION_WORK_STATE_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_SCHEDULER_ENABLED: bool = False
+    WORK_CITATION_FINE_GRAINED_LOCK_ENABLED: bool = False
     WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
     WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
-    WORK_CITATION_PROJECTION_LEASE_SECONDS: int = Field(default=900, ge=60, le=3600)
     WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
-    WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=5, ge=1, le=20)
-    WORK_CITATION_PROJECTION_BACKFILL_DAYS: int = Field(default=366, ge=1, le=3660)
+    # 全局活动上限与 P0/P1 保留槽位：三者必须满足 P0 + P1 == MAX_IN_FLIGHT
+    WORK_CITATION_PROJECTION_MAX_IN_FLIGHT: int = Field(default=8, ge=1, le=64)
+    WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS: int = Field(default=7, ge=0, le=64)
+    WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS: int = Field(default=1, ge=0, le=64)
+    WORK_CITATION_PROJECTION_SAME_PROJECT_RUN_BARRIER_ENABLED: bool = True
+    # 消息交付租约：Scheduler 认领并把消息交给 Broker 后、Actor 确认开始前的短租约
+    WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS: int = Field(
+        default=120, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS: int = Field(
+        default=360, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS: int = Field(
+        default=360, ge=1, le=86400
+    )
+    WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS: int = Field(
+        default=120, ge=1, le=86400
+    )
+    WORK_CITATION_RUN_MAX_AFFECTED_WORKS: int = Field(default=2000, ge=1)
+    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）
+    WORK_CITATION_MAINTENANCE_ENABLED: bool = True
+    WORK_CITATION_MAINTENANCE_HOUR: int = Field(default=4, ge=0, le=23)
+    WORK_CITATION_MAINTENANCE_MINUTE: int = Field(default=0, ge=0, le=59)
+    WORK_CITATION_MAINTENANCE_TIMEZONE: str = "Asia/Shanghai"
+    WORK_CITATION_MAINTENANCE_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_CITATION_MAINTENANCE_MAX_CANDIDATES: int = Field(default=5000, ge=1)
+    WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=4, ge=1, le=20)
+    WORK_CITATION_PROJECTION_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=300, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_STATEMENT_TIMEOUT_SECONDS: int = Field(
+        default=120, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_LOCK_TIMEOUT_SECONDS: int = Field(
+        default=5, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS: str = "30,120,300"
+    # Run 缺失状态补偿回看窗口（与作品回看 WORK_CITATION_WORK_BACKFILL_DAYS 解耦）
+    WORK_CITATION_PROJECTION_BACKFILL_DAYS: int = Field(default=180, ge=1, le=3660)
+    WORK_CITATION_WORK_BACKFILL_DAYS: int = Field(default=30, ge=1, le=3660)
+    WORK_CITATION_RECONCILE_INCREMENTAL_LOOKBACK_HOURS: int = Field(
+        default=48, ge=1, le=8760
+    )
+    WORK_CITATION_RECONCILE_DAILY_SAMPLE_PERCENT: int = Field(
+        default=1, ge=0, le=100
+    )
+    WORK_CITATION_RECONCILE_WEEKLY_FULL_DRY_RUN_ENABLED: bool = False
 
     # 平台适配器
     DOUBAO_ENABLED: bool = False
@@ -504,6 +585,12 @@ class Settings(BaseSettings):
     # 解析逗号分隔的 API Key 原始配置
     def parsed_api_keys(self, raw_value: str) -> list[str]:
         return _parse_comma_separated_keys(raw_value)
+
+    # 解析投影重试延迟秒数列表（升序，例如 "30,120,300"）
+    def parsed_work_citation_projection_retry_delays(self) -> list[int]:
+        return _parse_comma_separated_int_list(
+            self.WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS
+        )
 
     # 解析元宝平台 JSON 凭证配置
     def parsed_yuanbao_credentials(self) -> list[YuanbaoCredential]:
@@ -771,6 +858,25 @@ class Settings(BaseSettings):
                 "WORK_CITATION_PROJECTION_ENABLED=true is required when "
                 "WORK_CITATION_PROJECTION_READ_ENABLED=true"
             )
+
+        if (
+            self.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS
+            <= self.WORK_CITATION_PROJECTION_ACTOR_TIME_LIMIT_SECONDS
+        ):
+            raise ValueError(
+                "projection execution lease must exceed actor time limit"
+            )
+        if (
+            self.WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS
+            < self.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS
+        ):
+            raise ValueError("run barrier lease must cover execution lease")
+        if (
+            self.WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS
+            + self.WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS
+            != self.WORK_CITATION_PROJECTION_MAX_IN_FLIGHT
+        ):
+            raise ValueError("P0/P1 reserved slots must equal max in flight")
 
         api_key_platforms = (
             ("DOUBAO", self.DOUBAO_ENABLED, self.DOUBAO_MODEL, self.DOUBAO_API_KEYS),

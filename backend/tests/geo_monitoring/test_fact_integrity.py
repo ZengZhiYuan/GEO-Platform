@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
@@ -584,4 +584,190 @@ def test_orphan_issue_count_uses_full_count_not_sample_limit(db, session_factory
         assert len(report.issue_samples["ORPHAN_OBSERVATION"]) <= _SAMPLE_BOUND
         assert len(report.issue_samples["ORPHAN_OBSERVATION"]) > 0
     finally:
+        shutdown_id_generator()
+
+
+# ---------------------------------------------------------------------------
+# Task 6：Run 发布原子状态触发（passed + RunState pending + source_generation）
+# ---------------------------------------------------------------------------
+
+
+def _project_source_generation(db, project_id: int) -> int:
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+
+    value = db.execute(
+        select(WorkCitationProjectProjectionState.source_generation).where(
+            WorkCitationProjectProjectionState.project_id == project_id
+        )
+    ).scalar_one_or_none()
+    return int(value) if value is not None else 0
+
+
+def test_publish_passed_atomically_creates_run_state_bumps_generation_and_kicks_post_commit(
+    db, session_factory, monkeypatch
+):
+    """passed 与 RunState pending、source_generation 递增同事务；kick 严格在提交后。"""
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectionState
+
+    init_segment_ids(session_factory)
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+    kick_calls: list[bool] = []
+
+    def _kick_with_post_commit_proof():
+        # kick 必须发生在 commit 之后：新会话必须能读到已提交的 passed 与 pending
+        with session_factory() as check_db:
+            run_row = check_db.get(MonitorRun, seeded_run_id)
+            state_row = check_db.execute(
+                select(WorkCitationProjectionState).where(
+                    WorkCitationProjectionState.run_id == seeded_run_id
+                )
+            ).scalar_one_or_none()
+            assert run_row.fact_integrity_status == "passed"
+            assert state_row is not None
+            assert state_row.status == "pending"
+        kick_calls.append(True)
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_dispatch."
+        "kick_work_citation_projection_dispatch",
+        _kick_with_post_commit_proof,
+    )
+    try:
+        seeded = _seed_base_run(db)
+        run = seeded["run"]
+        seeded_run_id = run.id
+        published = publish_run_after_integrity_check(db, run.id)
+        assert published.fact_integrity_status == "passed"
+        assert kick_calls == [True]
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == run.id
+            )
+        ).scalar_one()
+        assert state.status == "pending"
+        assert _project_source_generation(db, run.project_id) == 1
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
+def test_publish_bump_failure_rolls_back_passed_and_run_state_atomically(
+    session_factory, monkeypatch
+):
+    """source_generation 递增失败时，passed 与 RunState 不得部分提交。"""
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import (
+        WorkCitationProjectProjectionState,
+        WorkCitationProjectionState,
+    )
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+
+    def _bump_failure(db, project_id):
+        raise RuntimeError("bump failed")
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_state."
+        "bump_project_source_generation",
+        _bump_failure,
+    )
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as seed_db:
+            seeded = _seed_base_run(seed_db)
+            run_id = seeded["run"].id
+            project_id = seeded["project"].id
+        pub_db = session_factory()
+        try:
+            with pytest.raises(RuntimeError):
+                publish_run_after_integrity_check(pub_db, run_id)
+        finally:
+            pub_db.rollback()
+            pub_db.close()
+        with session_factory() as check_db:
+            run_row = check_db.get(MonitorRun, run_id)
+            assert run_row.fact_integrity_status == "pending"
+            state = check_db.execute(
+                select(WorkCitationProjectionState).where(
+                    WorkCitationProjectionState.run_id == run_id
+                )
+            ).scalar_one_or_none()
+            assert state is None
+            project_state = check_db.execute(
+                select(WorkCitationProjectProjectionState).where(
+                    WorkCitationProjectProjectionState.project_id == project_id
+                )
+            ).scalar_one_or_none()
+            assert project_state is None
+    finally:
+        get_settings.cache_clear()
+        shutdown_id_generator()
+
+
+def test_audit_fail_and_repass_each_bump_source_generation(db, session_factory, monkeypatch):
+    """passed→failed（审计）与重新 passed 均递增项目 source_generation。"""
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import (
+        MonitorProject,
+        WorkCitationProjectionState,
+    )
+
+    init_segment_ids(session_factory)
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.fact_integrity.invalidate_project_scope_cache",
+        lambda project_id: None,
+    )
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_dispatch."
+        "kick_work_citation_projection_dispatch",
+        lambda: None,
+    )
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    get_settings.cache_clear()
+    try:
+        seeded = _seed_base_run(db)
+        run = seeded["run"]
+        project_id = run.project_id
+        observation = seeded["observation"]
+
+        # 1) 首次通过：pending RunState + generation 1
+        publish_run_after_integrity_check(db, run.id)
+        state = db.execute(
+            select(WorkCitationProjectionState).where(
+                WorkCitationProjectionState.run_id == run.id
+            )
+        ).scalar_one()
+        assert state.status == "pending"
+        assert _project_source_generation(db, project_id) == 1
+
+        # 模拟 Run Actor 已完成后，审计发现事实损坏：passed→failed 递增代数
+        state.status = "completed"
+        db.commit()
+        other = MonitorProject(project_name="审计再损坏", status="active")
+        db.add(other)
+        db.flush()
+        observation.project_id = other.id
+        db.commit()
+
+        result = audit_recent_eligible_run_integrity(db, within_hours=24)
+        assert result.failed_run_count >= 1
+        db.refresh(state)
+        assert state.status == "stale"
+        assert _project_source_generation(db, project_id) == 2
+
+        # 2) 修复后重新发布通过：再次递增代数，RunState 回到 pending
+        observation.project_id = project_id
+        db.commit()
+        republished = publish_run_after_integrity_check(db, run.id)
+        assert republished.fact_integrity_status == "passed"
+        db.refresh(state)
+        assert state.status == "pending"
+        assert _project_source_generation(db, project_id) == 3
+    finally:
+        get_settings.cache_clear()
         shutdown_id_generator()

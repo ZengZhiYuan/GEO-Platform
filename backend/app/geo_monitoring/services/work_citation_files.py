@@ -366,6 +366,25 @@ def build_export_workbook(
     )
     for item in items:
         citation = item["citation_summary"]
+        if citation is None:
+            # 投影读路径无快照或查询越界：作品级统计尚未计算，导出为空单元格而非零
+            platform_labels = ""
+            prompt_previews = ""
+            counts = ("", "", "", "")
+        else:
+            platform_labels = "、".join(
+                platform["base_platform_label"]
+                for platform in citation["platforms"]
+            )
+            prompt_previews = "\n".join(
+                prompt["prompt_text"] for prompt in citation["citing_prompts_preview"]
+            )
+            counts = (
+                citation["citation_count"],
+                citation["citing_prompt_count"],
+                citation["first_cited_at"],
+                citation["last_cited_at"],
+            )
         summary.append(
             [
                 _safe_excel_text(item["title"]),
@@ -377,22 +396,9 @@ def build_export_workbook(
                     item["published_at_source"], item["published_at_source"]
                 ),
                 item["created_at"],
-                citation["citation_count"],
-                citation["citing_prompt_count"],
-                citation["first_cited_at"],
-                citation["last_cited_at"],
-                _safe_excel_text(
-                    "、".join(
-                        platform["base_platform_label"]
-                        for platform in citation["platforms"]
-                    )
-                ),
-                _safe_excel_text(
-                    "\n".join(
-                        prompt["prompt_text"]
-                        for prompt in citation["citing_prompts_preview"]
-                    )
-                ),
+                *counts,
+                _safe_excel_text(platform_labels),
+                _safe_excel_text(prompt_previews),
             ]
         )
     _style_export_sheet(
