@@ -187,9 +187,24 @@ class TrackedWorkBatchResult(BaseModel):
     projection_pending_count: int = 0
 
 
+class TrackedWorkImportSkippedItem(BaseModel):
+    """导入成功侧跳过的重复行；row_no 是原始 Excel 物理行号。"""
+
+    row_no: int
+    title: str
+    url: str
+    reason: str
+    message: str
+    duplicate_of_row_no: int | None = None
+    existing_work_id: int | None = None
+
+
 class TrackedWorkImportResult(TrackedWorkBatchResult):
     file_name: str
     parsed_row_count: int
+    unique_row_count: int
+    skipped_count: int
+    skipped_items: list[TrackedWorkImportSkippedItem]
 
 
 class TrackedWorkAliasRead(BaseModel):

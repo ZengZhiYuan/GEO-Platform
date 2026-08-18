@@ -302,9 +302,9 @@ def import_works(
     content: bytes,
     filename: str,
 ) -> dict:
-    items = parse_import_file(content, filename=filename)
-    result = tracking.create_works(db, project_id, items)
-    result.update({"file_name": filename, "parsed_row_count": len(items)})
+    rows = parse_import_file(content, filename=filename)
+    result = tracking.create_import_works(db, project_id, rows)
+    result.update({"file_name": filename, "parsed_row_count": len(rows)})
     return result
 
 

@@ -91,6 +91,30 @@ def test_mentioned_brand_identity_is_required_in_openapi(client) -> None:
     }
 
 
+def _xlsx_bytes(rows: list[tuple[str, str]]) -> bytes:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题"])
+    for url, title in rows:
+        sheet.append([url, title])
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def _upload_import_xlsx(client, project_id: int, rows: list[tuple[str, str]]):
+    return client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "works.xlsx",
+                _xlsx_bytes(rows),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+
 def _create_work(client, project_id: int, *, url: str, title: str = "测试文章") -> dict:
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
@@ -1243,6 +1267,145 @@ def test_import_parser_error_exposes_reason(client, project_id) -> None:
     assert error["field"] == "file"
     assert error["reason"] == "formula_not_allowed"
     assert error["message"] == "不允许公式单元格"
+
+
+def test_import_skips_file_and_project_duplicate_urls(client, project_id) -> None:
+    existing = _create_work(client, project_id, url="https://example.com/already")
+
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [
+            ("https://EXAMPLE.com/new#fragment", "首次保留"),
+            ("https://example.com/new", "文件内重复"),
+            ("https://example.com/already", "库内重复"),
+            ("https://example.com/created", "新建作品"),
+        ],
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["parsed_row_count"] == 4
+    assert data["unique_row_count"] == 3
+    assert data["created_count"] == 2
+    assert data["skipped_count"] == 2
+    assert data["skipped_items"] == [
+        {
+            "row_no": 3,
+            "title": "文件内重复",
+            "url": "https://example.com/new",
+            "reason": "duplicate_in_file",
+            "message": "作品链接与文件第 2 行重复，已跳过",
+            "duplicate_of_row_no": 2,
+            "existing_work_id": None,
+        },
+        {
+            "row_no": 4,
+            "title": "库内重复",
+            "url": "https://example.com/already",
+            "reason": "duplicate_in_project",
+            "message": "作品链接已在当前项目追踪，未重复创建",
+            "duplicate_of_row_no": None,
+            "existing_work_id": existing["id"],
+        },
+    ]
+
+
+def test_import_with_only_project_duplicates_succeeds_without_creating_work(
+    client, project_id
+) -> None:
+    _create_work(client, project_id, url="https://example.com/existing-only")
+
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [("https://example.com/existing-only", "已存在")],
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["created_count"] == 0
+    assert data["items"] == []
+    assert data["projection_pending_count"] == 0
+    assert data["link_check_queued"] is False
+    assert data["skipped_items"][0]["reason"] == "duplicate_in_project"
+
+
+def test_import_rechecks_concurrent_duplicate_and_creates_other_rows(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    original_create_works = work_citation_tracking.create_works
+    injected = False
+
+    def create_with_one_competitor(database, target_project_id, items):
+        nonlocal injected
+        if not injected:
+            injected = True
+            with session_factory() as competitor_db:
+                original_create_works(
+                    competitor_db,
+                    target_project_id,
+                    [TrackedWorkCreateInput(title="竞争写入", url=items[0].url)],
+                )
+        return original_create_works(database, target_project_id, items)
+
+    monkeypatch.setattr(
+        work_citation_tracking, "create_works", create_with_one_competitor
+    )
+    result = work_citation_files.import_works(
+        db,
+        project_id,
+        content=_xlsx_bytes(
+            [
+                ("https://example.com/race-a", "A"),
+                ("https://example.com/race-b", "B"),
+            ]
+        ),
+        filename="race.xlsx",
+    )
+
+    assert result["created_count"] == 1
+    assert result["skipped_items"][0]["reason"] == "duplicate_in_project"
+    assert result["skipped_items"][0]["url"] == "https://example.com/race-a"
+
+
+def test_import_invalid_url_fails_atomically_with_physical_row(client, project_id) -> None:
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [
+            ("not-a-valid-url", "无效链接"),
+            ("https://example.com/valid-b", "有效二"),
+        ],
+    )
+
+    body = response.json()
+    assert body["code"] == 42215, body
+    error = body["data"]["errors"][0]
+    assert error["row_no"] == 2
+    assert error["field"] == "url"
+    assert error["reason"] == "invalid_url"
+    assert error["message"] == "作品链接无效"
+
+    works = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+    ).json()["data"]
+    assert works["total"] == 0
+
+
+def test_citation_tracking_openapi_exposes_import_dedup_fields(client) -> None:
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+    import_result = schemas["TrackedWorkImportResult"]
+    assert import_result["properties"]["unique_row_count"]["type"] == "integer"
+    assert import_result["properties"]["skipped_count"]["type"] == "integer"
+    skipped_items = import_result["properties"]["skipped_items"]
+    assert skipped_items["type"] == "array"
+    skipped = schemas[skipped_items["items"]["$ref"].split("/")[-1]]
+    assert skipped["properties"]["duplicate_of_row_no"]["anyOf"][0]["type"] == "integer"
+    assert skipped["properties"]["existing_work_id"]["anyOf"][0]["type"] == "integer"
+    assert skipped["required"] == ["row_no", "title", "url", "reason", "message"]
 
 
 def test_export_contains_summary_and_citation_detail_sheets(
