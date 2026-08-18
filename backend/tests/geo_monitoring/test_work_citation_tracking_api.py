@@ -1741,7 +1741,17 @@ def test_export_contains_summary_and_citation_detail_sheets(
     assert response.status_code == 200, response.text
     assert response.content.startswith(b"PK")
     workbook = openpyxl.load_workbook(BytesIO(response.content), read_only=True)
-    assert workbook.sheetnames == ["作品汇总", "引用明细"]
+    # 查询范围元数据表置于作品汇总之前；原有两张表继续存在
+    assert workbook.sheetnames == ["查询范围", "作品汇总", "引用明细"]
+    scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
+    scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
+    assert scope_sheet["请求开始"] == "2026-07-31T16:00:00+00:00"
+    assert scope_sheet["请求结束"] == "2026-08-07T16:00:00+00:00"
+    # 实时读路径（开关关闭）构造 complete 等效范围
+    assert scope_sheet["状态"] == "complete"
+    assert scope_sheet["是否完整"] == "是"
+    assert scope_sheet["实际开始"] == scope_sheet["请求开始"]
+    assert scope_sheet["实际结束"] == scope_sheet["请求结束"]
     summary = list(workbook["作品汇总"].iter_rows(values_only=True))
     details = list(workbook["引用明细"].iter_rows(values_only=True))
     summary_header = {name: index for index, name in enumerate(summary[0])}
@@ -1755,6 +1765,17 @@ def test_export_contains_summary_and_citation_detail_sheets(
     assert len(details) == 3
     assert details[1][detail_header["引用标题"]] == "测试文章"
     assert details[1][detail_header["提及品牌"]] == "目标品牌"
+    # 导出文本不含 URL/Prompt 以外的敏感信息（无凭证、无鉴权头）
+    all_text = "\n".join(
+        str(cell)
+        for sheet in workbook.worksheets
+        for row in sheet.iter_rows(values_only=True)
+        for cell in row
+        if cell is not None
+    )
+    assert "sk-" not in all_text
+    assert "Authorization" not in all_text
+    assert "Bearer" not in all_text
 
 
 @pytest.mark.parametrize(
