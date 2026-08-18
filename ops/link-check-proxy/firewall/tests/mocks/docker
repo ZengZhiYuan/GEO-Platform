@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 #
-# docker mock：只支持 install 预检用到的 `docker network inspect <net> --format <fmt>`。
-# 数据源（bats setup 注入，分号分隔 name=value）：
-#   MOCK_DOCKER_SUBNETS   e.g. link-check-client=172.30.250.0/29;link-check-control=...
-#   MOCK_DOCKER_IPS       e.g. link-check-client=172.30.250.2/29 172.30.250.3/29;...
+# docker mock：支持 install 预检用到的 `docker network inspect <net> --format <fmt>`
+# 与 `docker network ls --format {{.Name}}`。
+# 数据源（bats setup 注入）：
+#   MOCK_DOCKER_SUBNETS   分号分隔 name=value，e.g. link-check-client=172.30.250.0/29;...
+#   MOCK_DOCKER_IPS       分号分隔 name=value，e.g. link-check-client=172.30.250.2/29 172.30.250.3/29;...
+#   MOCK_DOCKER_NETWORK_NAMES  分号分隔实际网络名列表（network ls 输出），
+#                              e.g. geo-platform-backend_link-check-control;...
 # 记录每次调用到 $MOCK_STATE/docker.calls。
 
 set -u
@@ -26,7 +29,24 @@ map_get() { # map_var_name key
   return 1
 }
 
-if [[ $# -lt 4 || "$1" != "network" || "$2" != "inspect" ]]; then
+if [[ $# -lt 4 || "$1" != "network" ]]; then
+  record "unsupported $*"
+  echo "unsupported docker invocation: $*" >&2
+  exit 1
+fi
+
+if [[ "$2" == "ls" ]]; then
+  # docker network ls --format {{.Name}}：输出实际网络名（Compose 项目前缀场景由
+  # MOCK_DOCKER_NETWORK_NAMES 注入带前缀名；未设置时无网络）
+  record "$*"
+  IFS=';' read -r -a names <<<"${MOCK_DOCKER_NETWORK_NAMES:-}"
+  for n in "${names[@]:-}"; do
+    printf '%s\n' "$n"
+  done
+  exit 0
+fi
+
+if [[ "$2" != "inspect" ]]; then
   record "unsupported $*"
   echo "unsupported docker invocation: $*" >&2
   exit 1

@@ -32,6 +32,8 @@ setup() {
 
   export MOCK_DOCKER_SUBNETS="link-check-control=172.30.249.0/29;link-check-client=172.30.250.0/29;link-check-egress=172.30.251.0/29"
   export MOCK_DOCKER_IPS="link-check-control=172.30.249.2/29;link-check-client=172.30.250.2/29 172.30.250.3/29;link-check-egress=172.30.251.3/29"
+  # 无 Compose 项目前缀场景（默认）：network ls 返回逻辑名本身
+  export MOCK_DOCKER_NETWORK_NAMES="link-check-control;link-check-client;link-check-egress"
   export MOCK_NFT_TABLES=""
   export MOCK_NFT_INSTALLED="0"
   export MOCK_NFT_FAIL="0"
@@ -491,4 +493,35 @@ write_allow() {
   [ -z "$(ls "$MOCK_STATE/status/" | grep -v '^control-refresh.status$' || true)" ]
   grep -q '^fail ' "$MOCK_STATE/status/control-refresh.status"
   unset MOCK_NFT_FAIL_CF
+}
+
+@test "25 网络名带 Compose 项目前缀时 install 成功（network ls 解析实际名）" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # docker compose 默认给网络加项目名前缀：network ls 返回带前缀实际名，
+  # 子网/固定 IP 数据同样按实际名 key（若脚本仍按逻辑名 inspect 将查不到）
+  export MOCK_DOCKER_NETWORK_NAMES="geo-platform-backend_link-check-control;geo-platform-backend_link-check-client;geo-platform-backend_link-check-egress"
+  export MOCK_DOCKER_SUBNETS="geo-platform-backend_link-check-control=172.30.249.0/29;geo-platform-backend_link-check-client=172.30.250.0/29;geo-platform-backend_link-check-egress=172.30.251.0/29"
+  export MOCK_DOCKER_IPS="geo-platform-backend_link-check-control=172.30.249.2/29;geo-platform-backend_link-check-client=172.30.250.2/29 172.30.250.3/29;geo-platform-backend_link-check-egress=172.30.251.3/29"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 子网/IP 预检必须按解析后的实际名命中
+  grep -q '^network ls --format' "$MOCK_STATE/docker.calls"
+  grep -q '^network inspect geo-platform-backend_link-check-control --format' "$MOCK_STATE/docker.calls"
+  grep -q '^network inspect geo-platform-backend_link-check-client --format' "$MOCK_STATE/docker.calls"
+  grep -q '^network inspect geo-platform-backend_link-check-egress --format' "$MOCK_STATE/docker.calls"
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
+}
+
+@test "26 network ls 无匹配名时拒绝安装并提示前缀与不存在" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # 模拟 Compose 只建了两张网络（egress 未建）：control/client 解析并校验通过，
+  # egress 在 network ls 无匹配 → 拒绝安装并给出前缀提示
+  export MOCK_DOCKER_NETWORK_NAMES="geo-platform-backend_link-check-control;geo-platform-backend_link-check-client"
+  export MOCK_DOCKER_SUBNETS="geo-platform-backend_link-check-control=172.30.249.0/29;geo-platform-backend_link-check-client=172.30.250.0/29"
+  export MOCK_DOCKER_IPS="geo-platform-backend_link-check-control=172.30.249.2/29;geo-platform-backend_link-check-client=172.30.250.2/29 172.30.250.3/29"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"link-check-egress"* && "$output" == *"不存在"* ]]
+  # 错误消息给出前缀提示，便于运维按 docker network ls 核对实际名
+  [[ "$output" == *"前缀"* ]]
 }

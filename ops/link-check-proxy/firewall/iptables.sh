@@ -200,15 +200,35 @@ docker_network_ips() {
   docker network inspect "$1" --format '{{range .Containers}}{{.IPv4Address}} {{end}}' 2>/dev/null || return 1
 }
 
+# 逻辑网络名 -> 实际网络名：docker compose 默认给网络加项目名前缀
+# （如项目 geo-platform-backend 产生 geo-platform-backend_link-check-control）。
+# 按 `(^|_)<逻辑名>$` 后缀匹配 network ls 输出；无匹配返回空（由调用方 die）。
+resolve_net() {
+  local logical=$1 n actual=""
+  while IFS= read -r n; do
+    if [[ -n "$n" && ( "$n" == "$logical" || "$n" == *_"$logical" ) ]]; then
+      actual=$n
+      break
+    fi
+  done < <(docker network ls --format '{{.Name}}' 2>/dev/null || true)
+  printf '%s' "$actual"
+}
+
 # 校验三张专用网络存在且子网与 Compose 一致，并等待固定容器 IP 实际分配。
 # 容器 IP 等待上限 LINK_CHECK_WAIT_IP_SECONDS（默认 90s，0 = 立即失败），
 # 以覆盖 docker.service 先于 compose 容器就绪的启动竞态。
 preflight_networks() {
-  local net subnet ips deadline missing
+  local net subnet ips deadline missing actual
   local -a have=()
+  local -A real_nets=()
   for net in link-check-control link-check-client link-check-egress; do
-    if ! subnet=$(docker_network_subnet "$net"); then
-      die "docker 网络 $net 不存在（先 docker compose up -f docker-compose.yml -f docker-compose.link-check-proxy.yml）"
+    actual=$(resolve_net "$net")
+    if [[ -z "$actual" ]]; then
+      die "docker 网络 $net 不存在（docker network ls 未找到匹配名，实际名可能带 Compose 项目前缀，先 docker compose up -f docker-compose.yml -f docker-compose.link-check-proxy.yml）"
+    fi
+    real_nets[$net]=$actual
+    if ! subnet=$(docker_network_subnet "$actual"); then
+      die "docker 网络 $net 不存在（实际名 $actual，先 docker compose up -f docker-compose.yml -f docker-compose.link-check-proxy.yml）"
     fi
     if [[ "$subnet" != "${EXPECTED_SUBNETS[$net]}" ]]; then
       die "docker 网络 $net 实际子网 $subnet 与预期 ${EXPECTED_SUBNETS[$net]} 不一致，禁止安装"
@@ -216,8 +236,9 @@ preflight_networks() {
   done
   deadline=$(( SECONDS + LINK_CHECK_WAIT_IP_SECONDS ))
   for net in link-check-control link-check-client link-check-egress; do
+    actual=${real_nets[$net]}
     while :; do
-      ips=$(docker_network_ips "$net" || true)
+      ips=$(docker_network_ips "$actual" || true)
       missing=0
       read -r -a have <<<"${FIXED_IPS[$net]}"
       for ip in "${have[@]}"; do
@@ -230,7 +251,7 @@ preflight_networks() {
         break
       fi
       if (( SECONDS >= deadline )); then
-        die "网络 $net 未发现预期固定 IP（${have[*]}），当前已分配: ${ips:-无}"
+        die "网络 $net（实际名 $actual）未发现预期固定 IP（${have[*]}），当前已分配: ${ips:-无}"
       fi
       sleep 1
     done
