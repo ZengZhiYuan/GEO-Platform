@@ -1080,7 +1080,9 @@ def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
         )
     assert exc_info.value.code == 42215
     assert exc_info.value.data == {
-        "errors": [{"field": "file", "message": "导入文件没有作品数据"}]
+        "errors": [
+            {"field": "file", "reason": "empty_import", "message": "导入文件没有作品数据"}
+        ]
     }
 
 
@@ -1195,6 +1197,52 @@ def test_xlsx_import_accepts_more_than_manual_batch_limit(client, project_id) ->
     assert body["code"] == 0, body
     assert body["data"]["parsed_row_count"] == 101
     assert body["data"]["created_count"] == 101
+
+
+def test_parse_import_file_preserves_physical_excel_row_numbers() -> None:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题"])
+    sheet.append(["https://example.com/one", "第一篇"])
+    sheet.append(["", ""])
+    sheet.append(["https://example.com/two", "第二篇"])
+    output = BytesIO()
+    workbook.save(output)
+
+    rows = work_citation_files.parse_import_file(
+        output.getvalue(), filename="rows.xlsx"
+    )
+
+    assert [(row.row_no, row.title, row.url) for row in rows] == [
+        (2, "第一篇", "https://example.com/one"),
+        (4, "第二篇", "https://example.com/two"),
+    ]
+
+
+def test_import_parser_error_exposes_reason(client, project_id) -> None:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题"])
+    sheet["A2"] = "https://example.com/formula"
+    sheet["B2"] = '=CONCAT("不允许", "公式")'
+    output = BytesIO()
+    workbook.save(output)
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "formula.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    error = response.json()["data"]["errors"][0]
+    assert error["field"] == "file"
+    assert error["reason"] == "formula_not_allowed"
+    assert error["message"] == "不允许公式单元格"
 
 
 def test_export_contains_summary_and_citation_detail_sheets(

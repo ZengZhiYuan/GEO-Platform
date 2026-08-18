@@ -1,5 +1,6 @@
 """作品引用追踪请求与响应 Schema。"""
 
+from dataclasses import dataclass
 from typing import Generic, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
@@ -24,6 +25,15 @@ class TrackedWorkCreateInput(BaseModel):
     @classmethod
     def strip_required_fields(cls, value: str) -> str:
         return _strip_required(value)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackedWorkImportRow:
+    """文件解析链保留的原始数据行；row_no 是 Excel 物理行号（表头为第 1 行）。"""
+
+    row_no: int
+    title: str
+    url: str
 
 
 class TrackedWorkBatchCreate(BaseModel):
