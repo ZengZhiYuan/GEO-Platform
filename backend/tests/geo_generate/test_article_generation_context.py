@@ -523,29 +523,29 @@ def test_empty_knowledge_still_returns_structure(db, live_target_brand):
     assert isinstance(context.knowledge_markdown, str)
 
 
-def test_context_rejects_guide_without_guide_json(db, generating_article, seed_live_knowledge):
-    """guide_markdown 非空但 guide_json 为 NULL 的历史行对新生成链路不可用。"""
+def test_context_accepts_guide_without_guide_json(db, generating_article, seed_live_knowledge):
+    """骨架单阶段化后 guide_json 不再产出：只有 guide_markdown 的骨架可用。"""
     seed_usable_guide(
         db,
         project_id=generating_article.project_id,
         domain="example.com",
         article_type_code="form_howto",
-        guide_markdown="历史骨架（无 guide_json）",
+        guide_markdown="当前骨架（无 guide_json）",
         guide_json=None,
     )
     db.commit()
 
-    with pytest.raises(ArticleGenerationContextError) as exc_info:
-        load_live_article_generation_context(
-            db, article_id=generating_article.id
-        )
-    assert exc_info.value.public_message == "当前发布配置缺少可用文章骨架"
+    context = load_live_article_generation_context(
+        db, article_id=generating_article.id
+    )
+    assert context.guide["guide_markdown"] == "当前骨架（无 guide_json）"
+    assert context.guide["guide_json"] is None
 
 
-def test_context_rejects_guide_with_empty_guide_json(
+def test_context_accepts_guide_with_empty_guide_json(
     db, generating_article, seed_live_knowledge
 ):
-    """guide_json 为空 dict 同样视为不可用（guide_json 必须非空）。"""
+    """guide_json 为空 dict 同样可用（新链路不消费 guide_json）。"""
     seed_usable_guide(
         db,
         project_id=generating_article.project_id,
@@ -556,11 +556,11 @@ def test_context_rejects_guide_with_empty_guide_json(
     )
     db.commit()
 
-    with pytest.raises(ArticleGenerationContextError) as exc_info:
-        load_live_article_generation_context(
-            db, article_id=generating_article.id
-        )
-    assert exc_info.value.public_message == "当前发布配置缺少可用文章骨架"
+    context = load_live_article_generation_context(
+        db, article_id=generating_article.id
+    )
+    assert context.guide["guide_markdown"] == "空 guide_json 骨架"
+    assert context.guide["guide_json"] == {}
 
 
 def test_rejects_non_generating_and_deleted_articles(db, live_target_brand):

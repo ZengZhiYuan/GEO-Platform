@@ -653,12 +653,8 @@ def get_current_succeeded_guide(
     if row is None:
         return None
     guide, task = row
-    if (
-        guide is None
-        or not (guide.guide_markdown or "").strip()
-        or not guide.guide_json
-    ):
-        # 新生成链路只使用同时具备非空 guide_json 与非空 guide_markdown 的 guide；
-        # 历史行只有 guide_markdown、guide_json 为 NULL 或空 dict 时视为不可用。
+    if guide is None or not (guide.guide_markdown or "").strip():
+        # 骨架已单阶段化：只产出 guide_markdown，guide_json 不再生成；
+        # 有非空 guide_markdown 即视为可用。
         return None
     return run, SkeletonGuideRecord(guide=guide, task=task)

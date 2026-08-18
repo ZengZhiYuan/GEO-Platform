@@ -13,7 +13,7 @@ def test_repositories_base_module_removed():
 
 
 def test_skeleton_agent_prompt_single_source():
-    """骨架 Agent Prompt 唯一事实源是 services/skeleton/prompts.py;clients/ 下不得有重复定义文件。"""
+    """骨架 Prompt 唯一事实源是 services/skeleton/prompts.py;clients/ 下不得有重复定义文件。"""
     assert not (GEO_GENERATE_ROOT / "agents").exists(), (
         "顶层 agents/ 已改名 clients/,不得复活"
     )
@@ -23,16 +23,16 @@ def test_skeleton_agent_prompt_single_source():
     prompts_src = (
         GEO_GENERATE_ROOT / "services" / "skeleton" / "prompts.py"
     ).read_text(encoding="utf-8")
-    assert "def build_skeleton_system_prompt" in prompts_src, (
-        "骨架 Agent Prompt 构建函数应定义在 services/skeleton/prompts.py"
+    assert "def build_skeleton_synthesize_markdown_system_prompt" in prompts_src, (
+        "骨架 synthesize Prompt 构建函数应定义在 services/skeleton/prompts.py"
     )
-    # ReAct 组合路径删除后 skeleton_agent 不再消费骨架 Prompt（组合由
-    # skeleton.combo_execution 接线）；守护意图不变：clients/ 下不得出现
-    # 骨架 Prompt 构建函数定义。
+    # ReAct 组合路径删除后 prompts.py 只保留单阶段 synthesize 段落（组合由
+    # skeleton.combo_execution 接线）；守护意图不变：clients/ 下不得出现骨架
+    # Prompt 构建函数定义。
     for path in (GEO_GENERATE_ROOT / "clients").glob("*.py"):
         text = path.read_text(encoding="utf-8")
-        assert "def build_skeleton_system_prompt" not in text, (
-            f"骨架 Agent Prompt 构建函数不得定义在 clients/: {path.name}"
+        assert "def build_skeleton_synthesize_markdown_system_prompt" not in text, (
+            f"骨架 Prompt 构建函数不得定义在 clients/: {path.name}"
         )
 
 
@@ -48,7 +48,7 @@ def test_schemas_do_not_import_services():
 
 
 def test_prompts_god_module_removed():
-    """services/skeleton/prompts.py 仅保留骨架 Agent 段落,不再聚合其余 5 个子域 Prompt。"""
+    """services/skeleton/prompts.py 仅保留骨架 prompt 段落,不再聚合其余 5 个子域 Prompt。"""
     prompts_src = (
         GEO_GENERATE_ROOT / "services" / "skeleton" / "prompts.py"
     ).read_text(encoding="utf-8")
@@ -62,8 +62,8 @@ def test_prompts_god_module_removed():
         assert symbol not in prompts_src, (
             f"services/skeleton/prompts.py 不应再包含 {symbol}"
         )
-    assert "build_skeleton_system_prompt" in prompts_src, (
-        "骨架 Agent 段落应保留在 services/skeleton/prompts.py"
+    assert "build_skeleton_synthesize_markdown_system_prompt" in prompts_src, (
+        "骨架 prompt 段落应保留在 services/skeleton/prompts.py"
     )
 
 

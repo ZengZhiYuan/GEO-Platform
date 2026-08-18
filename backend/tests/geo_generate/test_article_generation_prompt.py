@@ -9,7 +9,6 @@ from pydantic import ValidationError
 
 from app.geo_generate.services.article_generation.context import ArticleGenerationContext
 from app.geo_generate.services.article_generation.prompt import (
-    ARTICLE_GENERATION_PROMPT_VERSION,
     ARTICLE_GENERATION_SYSTEM_PROMPT,
     ArticleGenerationPrompts,
     GeneratedArticleOutput,
@@ -163,10 +162,6 @@ def test_generated_article_output_strips_title_and_content():
     assert output.content_markdown == "正文段落"
 
 
-def test_prompt_version_constant():
-    assert ARTICLE_GENERATION_PROMPT_VERSION == "article_generation_v5"
-
-
 def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_style():
     prompts = build_article_generation_prompts(_full_context())
     system = prompts.system
@@ -241,23 +236,21 @@ def test_build_article_generation_prompts_no_longer_inlines_material_and_competi
     assert "websearch" in prompts.system
     assert "【内容立场】" in prompts.system
     assert "Markdown 图片" in prompts.system
-    assert "Prompt-Version: article_generation_v5" in prompts.system
+    assert "Prompt-Version:" not in prompts.system
     assert "OSS-SECRET" not in prompts.user
     assert "reason_prompt" not in prompts.user
 
 
 def test_competitor_name_list_renders_only_name_metadata():
-    """竞品名单节只渲染 brand_id / 名称 / 启用别名，不含描述、链接与知识正文。"""
+    """竞品名单节以 Markdown 列表渲染 brand_id / 名称 / 启用别名，不含描述、链接与知识正文。"""
     prompts = build_article_generation_prompts(_full_context())
 
     section = _section_body(prompts.user, "## 当前项目竞品名单")
-    assert "brand_id" in section
-    assert "brand_name" in section
-    assert "aliases" in section
-    assert "竞品甲" in section
-    assert "竞品别名" in section
+    assert "- brand_id=88：竞品甲（别名：竞品别名）" in section
 
     for forbidden in (
+        "brand_name",
+        "aliases",
         "kb_aliases",
         "description",
         "url",
@@ -266,8 +259,127 @@ def test_competitor_name_list_renders_only_name_metadata():
         "竞品描述",
         "https://competitor.example",
         "竞品知识哨兵",
+        "{",
+        "}",
     ):
         assert forbidden not in section
+
+
+def test_publication_section_renders_markdown_without_internal_codes():
+    """目标发布配置渲染为 Markdown 列表：仅名称，剔除 source/article_type/platform 内部编码。"""
+    prompts = build_article_generation_prompts(_full_context())
+
+    section = _section_body(prompts.user, "## 目标发布配置")
+    assert "- 目标信源：Example媒体（媒体）" in section
+    assert "- 文章类型：攻略类" in section
+    assert "- 适配平台：DeepSeek" in section
+    for forbidden in (
+        "source_id",
+        "source_category_code",
+        "article_type_code",
+        "platform_code",
+        "example.com",
+        "form_howto",
+        "{",
+        "}",
+    ):
+        assert forbidden not in section
+
+
+def test_issues_section_renders_markdown_with_whitelisted_fields():
+    """每条选题仅渲染问题/核心词/优化依据 + priority/类型标签；内部 ID、时间戳与平台指标不注入。"""
+    prompts = build_article_generation_prompts(_full_context())
+
+    section = _section_body(prompts.user, "## 全部选题与优化依据")
+    assert "### 选题 1（优先级：high｜类型：场景问题）" in section
+    assert "- 问题：选题哨兵：如何选择合适的产品？" in section
+    assert "- 核心词：核心词哨兵" in section
+    assert "- 优化依据：优化理由哨兵：回答未覆盖核心场景" in section
+    for forbidden in (
+        "platform_results",
+        "needs_optimization",
+        "severity",
+        "analyzed_at",
+        "contains_brand",
+        "prompt_id",
+        "core_keyword_id",
+        "analysis",
+        "monitor_run_ids",
+        "{",
+        "}",
+    ):
+        assert forbidden not in section
+
+
+def test_issues_section_numbers_multiple_issues():
+    """多条选题按序编号；缺 priority/类型时标题不带括号。"""
+    snapshot = {
+        "issues": [
+            {"prompt_text": "问题甲", "priority": "high"},
+            {"prompt_text": "问题乙"},
+        ]
+    }
+    prompts = build_article_generation_prompts(
+        _full_context(optimization_snapshot=snapshot)
+    )
+
+    section = _section_body(prompts.user, "## 全部选题与优化依据")
+    assert "### 选题 1（优先级：high）" in section
+    assert "\n### 选题 2\n" in section
+    assert section.index("### 选题 1") < section.index("### 选题 2")
+
+
+def test_issues_section_skips_issues_without_prompt_text_and_handles_empty():
+    """无 prompt_text 的选题整条跳过；跳过或 issues 为空时段落显示（无）。"""
+    prompts = build_article_generation_prompts(
+        _full_context(
+            optimization_snapshot={"issues": [{"id": 1, "core_keyword": "孤儿核心词"}]}
+        )
+    )
+    section = _section_body(prompts.user, "## 全部选题与优化依据")
+    assert "孤儿核心词" not in section
+    assert "（无）" in section
+
+
+def test_brand_profile_section_renders_markdown():
+    """品牌档案渲染为 Markdown 列表：品牌名/别名/官方域名/简介。"""
+    prompts = build_article_generation_prompts(_full_context())
+
+    section = _section_body(prompts.user, "## 当前目标品牌档案")
+    assert "- 品牌名：品牌哨兵" in section
+    assert "- 启用别名：别名哨兵" in section
+    assert "- 官方域名：brand.example" in section
+    assert "- 品牌简介：品牌档案哨兵描述" in section
+    assert "{" not in section
+
+
+def test_brand_profile_section_omits_empty_optional_fields():
+    """别名为空、域名与简介缺失时对应行不渲染，仅保留品牌名。"""
+    prompts = build_article_generation_prompts(
+        _full_context(
+            brand_profile={
+                "brand_name": "品牌哨兵",
+                "aliases": [],
+                "official_domain": "",
+                "description": "",
+            }
+        )
+    )
+    section = _section_body(prompts.user, "## 当前目标品牌档案")
+    assert "- 品牌名：品牌哨兵" in section
+    assert "启用别名" not in section
+    assert "官方域名" not in section
+    assert "品牌简介" not in section
+
+
+def test_links_section_renders_markdown():
+    """品牌链接渲染为 Markdown 纯文本列表（名称：URL），不使用 JSON 或 []() 链接格式。"""
+    prompts = build_article_generation_prompts(_full_context())
+
+    section = _section_body(prompts.user, "## 当前全部品牌链接")
+    assert "- 官网：https://brand.example/品牌链接哨兵" in section
+    assert "{" not in section
+    assert "](" not in section
 
 
 def test_build_article_generation_prompts_excludes_image_and_reason_prompt():
@@ -319,13 +431,16 @@ def test_prompt_includes_sections_summary_and_full_markdown_guide():
     """「当前信源文章骨架」段按 sections 摘要展示结构指令，并保留完整 Markdown 写作指导。"""
     prompts = build_article_generation_prompts(_full_context())
 
-    # 骨架段同时包含元数据 JSON、sections 摘要与完整 Markdown 写作指导
+    # 骨架段只保留 sections 摘要与完整 Markdown 写作指导；
+    # 元数据与「目标发布配置」重复，不再注入
     assert "## 当前信源文章骨架" in prompts.user
     assert "完整骨架 Markdown" in prompts.user
     assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
-    # 元数据不含 guide_markdown / guide_json（sections 摘要单独渲染）
+    skeleton_section = _section_body(prompts.user, "## 当前信源文章骨架")
+    assert "元数据" not in skeleton_section
+    assert "run_id" not in prompts.user
+    assert "normalized_domain" not in prompts.user
     assert "guide_markdown" not in prompts.user
-    assert '"run_id": 501' in prompts.user
 
     # sections 摘要：逐节展示 order / role / heading_pattern / purpose
     assert "### 骨架 sections 摘要" in prompts.user
@@ -445,6 +560,70 @@ def test_prompt_renders_v2_h2_without_h3():
     assert "1. H2：事件概述" in prompts.user
     assert "2. H2：延伸影响" in prompts.user
     assert "H3：" not in prompts.user
+
+
+def test_prompt_renders_v3_guidance_in_sections_summary():
+    """v3 guide_json：sections 摘要同时渲染 H2/H3 与各节点 guidance 写作要点。"""
+    guide_json = {
+        "schema_version": 3,
+        "title_pattern": "{事件}+{动作}+{影响}",
+        "sections": [
+            {
+                "heading_pattern": "事件概述",
+                "purpose": "交代核心事实",
+                "guidance": "给出时间线与核心数字",
+            },
+            {
+                "heading_pattern": "项目亮点",
+                "purpose": "概括项目亮点",
+                "guidance": "逐条列出亮点并用样本证据支撑",
+                "subsections": [
+                    {
+                        "heading_pattern": "技术呈现",
+                        "purpose": "说明技术与效果",
+                        "guidance": "引用效果数据，避免空泛形容",
+                    },
+                ],
+            },
+        ],
+    }
+    context = _full_context(
+        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
+    )
+    prompts = build_article_generation_prompts(context)
+    assert "标题模式：{事件}+{动作}+{影响}" in prompts.user
+    assert "1. H2：事件概述" in prompts.user
+    assert "2. H2：项目亮点" in prompts.user
+    assert "2.1 H3：技术呈现" in prompts.user
+    # 节级与子节级 guidance 要点随摘要渲染
+    assert "；要点：给出时间线与核心数字" in prompts.user
+    assert "；要点：逐条列出亮点并用样本证据支撑" in prompts.user
+    assert "；要点：引用效果数据，避免空泛形容" in prompts.user
+    # 完整 Markdown 指导仍保留
+    assert "完整指导" in prompts.user
+
+
+def test_prompt_v3_missing_guidance_skips_rendering():
+    """v3 数据缺 guidance（历史防御）时只跳过要点渲染，结构照常展示。"""
+    guide_json = {
+        "schema_version": 3,
+        "title_pattern": "{事件}+{影响}",
+        "sections": [
+            {"heading_pattern": "事件概述", "purpose": "交代核心事实"},
+            {
+                "heading_pattern": "延伸影响",
+                "purpose": "概括影响",
+                "subsections": [{"heading_pattern": "后续", "purpose": "说明后续"}],
+            },
+        ],
+    }
+    context = _full_context(
+        guide={"run_id": 501, "guide_markdown": "完整指导", "guide_json": guide_json}
+    )
+    prompts = build_article_generation_prompts(context)
+    assert "1. H2：事件概述" in prompts.user
+    assert "2.1 H3：后续" in prompts.user
+    assert "；要点：" not in prompts.user
 
 
 def test_prompt_keeps_v1_sections_summary_compatible():

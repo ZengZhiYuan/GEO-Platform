@@ -22,41 +22,56 @@ AI_SUMMARIZE_SYSTEM_PROMPT = """你是品牌知识库归纳助手。
 """
 
 
+# user prompt 模板：一览最终结构；{template_md} 为知识模板整份 md，
+# {materials_block} 为全部素材块拼接结果，均经 str.format 插入。
+_AI_SUMMARIZE_USER_PROMPT_TEMPLATE = """\
+请在既有品牌知识基础上，结合下列素材更新内容。本次为全量覆盖：人工编辑内容允许被覆盖。请严格按模板标题输出整份 Markdown，只输出 md，不编造。
+
+## 当前品牌知识（模板结构含既有内容）
+
+{template_md}
+
+## 所选素材解析全文
+
+{materials_block}"""
+
+# 单个素材块模板：{index} 为 1-based 序号，{text} 为素材解析全文。
+_MATERIAL_BLOCK_TEMPLATE = """\
+### 素材 {index}
+
+{text}
+
+"""
+
+
+def _render_user_prompt(template_md: str, materials_block: str) -> str:
+    return _AI_SUMMARIZE_USER_PROMPT_TEMPLATE.format(
+        template_md=template_md,
+        materials_block=materials_block,
+    )
+
+
 def build_ai_summarize_user_prompt(
     *,
     template_md: str,
     material_texts: list[str],
 ) -> str:
-    """拼接知识模板整份 md 与素材全文，并按 AI_SUMMARIZE_MAX_USER_PROMPT_CHARS 裁剪。"""
-    header = (
-        "请在既有品牌知识基础上，结合下列素材更新内容。"
-        "本次为全量覆盖：人工编辑内容允许被覆盖。"
-        "请严格按模板标题输出整份 Markdown，只输出 md，不编造。\n\n"
-    )
-    template_block = f"## 当前品牌知识（模板结构含既有内容）\n\n{template_md.strip()}\n\n"
-    materials_header = "## 所选素材解析全文\n\n"
-
-    budget = AI_SUMMARIZE_MAX_USER_PROMPT_CHARS - len(header) - len(template_block) - len(
-        materials_header
-    )
+    """填充知识模板整份 md 与素材全文，并按 AI_SUMMARIZE_MAX_USER_PROMPT_CHARS 裁剪。"""
+    template_body = template_md.strip()
+    # 无素材时的整段长度即固定开销；余量全部留给素材块
+    budget = AI_SUMMARIZE_MAX_USER_PROMPT_CHARS - len(_render_user_prompt(template_body, ""))
     if budget < 0:
         # 模板本身过大：保留指令头，裁剪模板，素材省略。
-        fixed = header + "## 当前品牌知识（模板结构含既有内容）\n\n"
-        remain = AI_SUMMARIZE_MAX_USER_PROMPT_CHARS - len(fixed) - len("\n\n## 所选素材解析全文\n\n")
-        truncated_template = template_md.strip()
-        if remain < 0:
-            remain = 0
-        if len(truncated_template) > remain:
-            truncated_template = truncated_template[:remain]
-        return (
-            f"{fixed}{truncated_template}\n\n"
-            f"## 所选素材解析全文\n\n"
-        )[:AI_SUMMARIZE_MAX_USER_PROMPT_CHARS]
+        remain = AI_SUMMARIZE_MAX_USER_PROMPT_CHARS - len(_render_user_prompt("", ""))
+        truncated_template = template_body[: max(remain, 0)]
+        return _render_user_prompt(truncated_template, "")[
+            :AI_SUMMARIZE_MAX_USER_PROMPT_CHARS
+        ]
 
     parts: list[str] = []
     used = 0
     for index, text in enumerate(material_texts, start=1):
-        block = f"### 素材 {index}\n\n{text.strip()}\n\n"
+        block = _MATERIAL_BLOCK_TEMPLATE.format(index=index, text=text.strip())
         if used + len(block) > budget:
             remain = budget - used
             if remain <= 0:
@@ -67,7 +82,7 @@ def build_ai_summarize_user_prompt(
         parts.append(block)
         used += len(block)
 
-    prompt = header + template_block + materials_header + "".join(parts)
+    prompt = _render_user_prompt(template_body, "".join(parts))
     if len(prompt) > AI_SUMMARIZE_MAX_USER_PROMPT_CHARS:
         return prompt[:AI_SUMMARIZE_MAX_USER_PROMPT_CHARS]
     return prompt

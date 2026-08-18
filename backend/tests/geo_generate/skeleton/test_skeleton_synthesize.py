@@ -121,8 +121,8 @@ def test_markdown_prompt_includes_bodies_and_skeleton_instructions() -> None:
     assert "示例站" in user_prompt
     assert URL_A in user_prompt
     assert _BODY_A in user_prompt
-    # system：版本串、简短骨架输出要求、不输出 JSON
-    assert "Prompt-Version: skeleton_synthesize_v4" in system_prompt
+    # system：简短骨架输出要求、不输出 JSON，不携带内部版本标记
+    assert "Prompt-Version:" not in system_prompt
     assert "简短" in system_prompt and "骨架" in system_prompt
     assert "标题模式" in system_prompt
     assert "不输出 JSON" in system_prompt
