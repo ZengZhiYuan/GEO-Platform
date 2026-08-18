@@ -41,6 +41,9 @@ from app.geo_monitoring.services.citation_urls import (
     CitationUrlMatchKey,
     build_citation_url_match_key,
 )
+from app.geo_monitoring.services.domain_source_types import (
+    resolve_source_types_for_domains,
+)
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
@@ -269,6 +272,11 @@ def create_works(
             status_code=409,
         )
 
+    # 创建前按域名批量解析分类（单次缓存查询，无 N+1）；只读缓存表，不写回。
+    source_types_by_domain = resolve_source_types_for_domains(
+        db, project_id, {entry[3] for entry in prepared}
+    )
+
     created: list[TrackedWork] = []
     created_projection_states: list[WorkCitationWorkProjectionState] = []
     discovered_at = now_store()
@@ -279,6 +287,7 @@ def create_works(
     )
     try:
         for title, url, key, domain in prepared:
+            resolved_type, classifier_version = source_types_by_domain[domain]
             work = TrackedWork(
                 project_id=project_id,
                 title=title,
@@ -288,7 +297,8 @@ def create_works(
                 url_match_hash=key.sha256,
                 normalized_domain=domain,
                 source_name=domain,
-                source_type="other",
+                source_type=resolved_type,
+                source_classifier_version=classifier_version,
                 link_status="checking",
             )
             stamp_tenant_fields(work)
