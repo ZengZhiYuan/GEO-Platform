@@ -18,6 +18,8 @@ x-backend-common: &backend-common
     - TZ=${APP_TIMEZONE:-Asia/Shanghai}
     - DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}
     - REPORT_STORAGE_DIR=/app/backend/data/reports
+    - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
+    - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
   volumes:
     - reports_data:/app/backend/data/reports
   restart: unless-stopped
@@ -128,6 +130,8 @@ services:
       - TZ=${APP_TIMEZONE:-Asia/Shanghai}
       - DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}
       - REPORT_STORAGE_DIR=/app/backend/data/reports
+      - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
+      - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
       - SCHEDULER_ENABLED=true
     command: >
       python -m app.scheduler.main

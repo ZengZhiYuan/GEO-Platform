@@ -204,6 +204,8 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
@@ -1543,3 +1545,30 @@ def test_runtime_summary_exposes_rank_decay_factor_as_string(tmp_path):
     analysis = settings.runtime_summary()["analysis"]
     assert analysis["rank_competitiveness_decay_factor"] == "0.65"
     assert isinstance(analysis["rank_competitiveness_decay_factor"], str)
+
+
+# ---------------------------------------------------------------------------
+# 生成文章工作台 agentic RAG：agent 循环预算与 Actor 墙钟兜底（职责不混用）
+# ---------------------------------------------------------------------------
+
+
+def test_article_generation_agent_settings_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS == 25
+    assert settings.GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS == 1800
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
+    ],
+)
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_article_generation_agent_settings_reject_non_positive(
+    field_name, invalid, tmp_path
+):
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: invalid})
