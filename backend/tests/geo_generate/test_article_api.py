@@ -64,7 +64,7 @@ def _create_article(
         adapted_platform=[{"platform_code": "deepseek", "platform_name": "DeepSeek"}],
         article_type=article_type
         if article_type is not None
-        else {"code": "guide", "name": "攻略"},
+        else {"article_type_code": "guide", "article_type_name": "攻略"},
         image=image if image is not None else [],
         status=status,
         title=title,
@@ -238,10 +238,12 @@ def test_list_articles_items_omit_heavy_fields(
     for item in body["data"]["items"]:
         assert "content_markdown" not in item
         assert "optimization_snapshot" not in item
-        assert "article_type" not in item
         assert "image" not in item
         assert "publication_source" in item
         assert "adapted_platform" in item
+        # 列表项现返回文章类型（体裁）：{name, type}
+        assert "article_type" in item
+        assert item["article_type"] == {"name": "攻略", "type": "guide"}
         assert "created_at" in item
         assert "updated_at" in item
 
@@ -288,7 +290,7 @@ def test_get_article_detail_returns_edit_fields_only(
         optimization_issue_ids=[101, 102],
         optimization_snapshot=snapshot,
         publication_source={"id": "src-1", "name": "示例信源"},
-        article_type={"code": "guide", "name": "攻略"},
+        article_type={"article_type_code": "guide", "article_type_name": "攻略"},
         image=[{"id": img2.id}, {"id": img1.id}],
         generation_started_at=started,
         generation_completed_at=completed,
