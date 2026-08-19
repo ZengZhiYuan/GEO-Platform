@@ -22,6 +22,7 @@ class ComboUrlInput:
     citation_count: int
     ai_platform_counts: dict[str, int]
     quoted_texts: list[str]
+    normalized_domain: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,7 @@ class ComboInput:
     site_name: str
     article_type: SkeletonArticleType
     urls: list[ComboUrlInput]
+    analysis_dimension: str = "source_type"
 
 
 @dataclass(frozen=True, slots=True)

@@ -115,7 +115,13 @@ def complete_running_attempt(
 
 
 def insert_combo_tasks(db: Session, rows: Sequence[dict]) -> list[SkeletonTask]:
-    created = [SkeletonTask(**fields) for fields in rows]
+    # 兼容历史调用方；新清单始终显式携带 dimension。
+    normalized_rows = []
+    for fields in rows:
+        item = dict(fields)
+        item.setdefault("analysis_dimension", "source_type")
+        normalized_rows.append(item)
+    created = [SkeletonTask(**fields) for fields in normalized_rows]
     db.add_all(created)
     db.flush()
     return created

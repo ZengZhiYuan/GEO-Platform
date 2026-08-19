@@ -6,21 +6,11 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-from app.core.id_generator_runtime import next_segment_id
-from app.core.timezone import now_store
 from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.skeleton.citations import load_top_source_groups
 from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
-from app.geo_monitoring.models import MonitorRun, Prompt, PromptSet
-from app.geo_monitoring.observation_models import (
-    CURRENT_FACT_SCHEMA_VERSION,
-    CURRENT_METRIC_VERSION,
-    CURRENT_NORMALIZATION_VERSION,
-    Observation,
-    ObservationCitation,
-)
-from tests.geo_monitoring.observation_factories import ensure_fact_tables
+from app.geo_monitoring.observation_models import ObservationCitation
 from tests.geo_generate.skeleton.conftest import _create_project, _seed_citations
 
 FIXED_NOW = datetime(2026, 8, 13, 12, 0, 0)
@@ -71,14 +61,17 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     tasks = _tasks_for_run(db, run.id)
 
     assert result.status == "running"
-    assert result.source_count == 10
+    assert result.source_count == 20
     assert result.url_total == 60
     assert result.elapsed_ms >= 0
     assert result.run_id == run.id
     assert persisted.status == "running"
-    assert persisted.source_count == 10
+    assert persisted.source_count == 20
     assert persisted.url_total == 60
-    assert persisted.params == frozen_params
+    assert {key: persisted.params[key] for key in frozen_params} == frozen_params
+    assert persisted.params["project_prompt_coverage_count"] == 1
+    assert persisted.params["project_platform_coverage_count"] == 1
+    assert persisted.params["project_run_coverage_count"] == 1
     assert persisted.started_at == FIXED_NOW
     assert persisted.completed_at is None
     assert len(tasks) == 20
@@ -88,7 +81,10 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     )
     assert all(t.next_dispatch_at == FIXED_NOW for t in tasks)
     assert all(t.status == "pending" for t in tasks)
-    assert all(set(t.input_snapshot) == {"urls"} for t in tasks)
+    assert all(
+        set(t.input_snapshot) == {"source_metrics", "project_metrics", "urls"}
+        for t in tasks
+    )
     assert all(t.input_snapshot["urls"] for t in tasks)
     assert all(t.normalized_domain for t in tasks)
     assert all(t.site_name for t in tasks)
@@ -109,7 +105,7 @@ def test_classification_snapshot_survives_source_data_mutation(db, session_facto
     tasks = _tasks_for_run(db, run.id)
     assert len(tasks) == 1
     snapshot = dict(tasks[0].input_snapshot)
-    assert set(snapshot) == {"urls"}
+    assert set(snapshot) == {"source_metrics", "project_metrics", "urls"}
     assert tasks[0].normalized_domain == "src-00.example.com"
     assert tasks[0].site_name == "站点00"
     urls = snapshot["urls"]
@@ -123,11 +119,15 @@ def test_classification_snapshot_survives_source_data_mutation(db, session_facto
             "normalized_url",
             "title",
             "citation_count",
+            "prompt_coverage_count",
+            "run_coverage_count",
             "ai_platform_counts",
             "quoted_texts",
         }
         assert item["normalized_url"] == item["url"]
         assert item["citation_count"] == 1
+        assert item["prompt_coverage_count"] == 1
+        assert item["run_coverage_count"] == 1
         assert item["ai_platform_counts"] == {"deepseek": 1}
         assert item["quoted_texts"]
 
@@ -313,7 +313,6 @@ def test_dispatch_runs_after_manifest_commit_and_survives_send_failure(
 def test_dispatch_helper_continues_remaining_ids_after_one_send_failure(
     db, session_factory, monkeypatch
 ):
-    from app.geo_generate.services.skeleton import preparation as prep_mod
     from app.worker.actors import skeleton_analysis as actor_mod
 
     project = _create_project(db, name="skel-helper-send", tenant_id=100)

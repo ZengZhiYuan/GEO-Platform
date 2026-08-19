@@ -91,12 +91,25 @@ def _log_preparation(
 
 def _input_snapshot(source: SourceGroup) -> dict:
     return {
+        "source_metrics": {
+            "citation_count": source.citation_count,
+            "prompt_coverage_count": source.prompt_coverage_count,
+            "platform_coverage_count": source.platform_coverage_count,
+            "run_coverage_count": source.run_coverage_count,
+        },
+        "project_metrics": {
+            "prompt_coverage_count": source.project_prompt_coverage_count,
+            "platform_coverage_count": source.project_platform_coverage_count,
+            "run_coverage_count": source.project_run_coverage_count,
+        },
         "urls": [
             {
                 "url": item.url,
                 "normalized_url": item.normalized_url,
                 "title": item.title,
                 "citation_count": item.citation_count,
+                "prompt_coverage_count": item.prompt_coverage_count,
+                "run_coverage_count": item.run_coverage_count,
                 "ai_platform_counts": dict(item.ai_platform_counts),
                 "quoted_texts": list(item.quoted_texts),
             }
@@ -249,6 +262,15 @@ def prepare_skeleton_run(
     sources = sorted(sources, key=lambda item: item.normalized_domain)
     source_count = len(sources)
     url_total = sum(len(item.urls) for item in sources)
+    frozen_params = dict(claimed_run.params)
+    if sources:
+        frozen_params.update(
+            {
+                "project_prompt_coverage_count": sources[0].project_prompt_coverage_count,
+                "project_platform_coverage_count": sources[0].project_platform_coverage_count,
+                "project_run_coverage_count": sources[0].project_run_coverage_count,
+            }
+        )
     task_ids: list[int] = []
     status: Literal["running", "succeeded", "skipped"] = (
         "running" if sources else "succeeded"
@@ -308,7 +330,7 @@ def prepare_skeleton_run(
             run,
             source_count=source_count,
             url_total=url_total,
-            params=claimed_run.params,
+            params=frozen_params,
             status=status,
         )
         write_db.commit()

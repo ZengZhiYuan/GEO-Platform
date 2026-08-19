@@ -57,6 +57,8 @@ class SourceCitationUrlFact:
     site_name: str | None
     quoted_text: str | None
     platform_code: str | None
+    prompt_id: int | None
+    run_id: int | None
 
 
 def _decimal_str(value: Decimal | None) -> str | None:
@@ -156,6 +158,7 @@ def _resolve_source_observation_scope(
     prompt_ids: Collection[int] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    end_exclusive: bool = False,
 ) -> tuple[Any, ObservationScope, dict[str, Any]]:
     """Build ObservationScope for source queries (API / dashboard / warm actor)."""
     from app.geo_monitoring.services.prompt_taxonomy_filter import (
@@ -174,6 +177,7 @@ def _resolve_source_observation_scope(
                 run_id=run_id,
                 start_at=start_at,
                 end_at=end_at,
+                end_exclusive=end_exclusive,
                 prompt_ids=filtered_prompt_ids,
                 platform_codes=platform_codes,
                 latest_snapshot=True,
@@ -231,6 +235,7 @@ def _resolve_source_observation_scope(
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
+        end_exclusive=end_exclusive,
         prompt_ids=filtered_prompt_ids,
         platform_codes=platform_codes,
     )
@@ -246,6 +251,7 @@ def resolve_source_url_observation_scope(
     prompt_ids: Collection[int] | None,
     start_at: datetime | None,
     end_at: datetime | None,
+    end_exclusive: bool = False,
 ) -> tuple[Any, ObservationScope, dict[str, Any]]:
     """解析项目级 source-urls 使用的 ObservationScope，供只读消费者复用。"""
     return _resolve_source_observation_scope(
@@ -257,6 +263,7 @@ def resolve_source_url_observation_scope(
         prompt_ids=prompt_ids,
         start_at=start_at,
         end_at=end_at,
+        end_exclusive=end_exclusive,
     )
 
 
@@ -1292,7 +1299,9 @@ def _load_observation_source_url_rows(
     ]
     if include_evidence:
         columns.extend([ObservationCitation.site_name, ObservationCitation.quoted_text])
-    columns.append(Observation.platform_code)
+    columns.extend(
+        [Observation.platform_code, Observation.prompt_id, Observation.run_id]
+    )
     stmt = (
         select(*columns)
         .select_from(Observation)
@@ -1330,10 +1339,10 @@ def iter_source_citation_url_facts(
     for row in rows:
         citation_id, normalized_domain_value, domain_value, normalized_url_value, url_value, title_value, *tail = row
         if include_evidence:
-            site_name, quoted_text, platform_code = tail
+            site_name, quoted_text, platform_code, prompt_id, run_id = tail
         else:
             site_name = quoted_text = None
-            (platform_code,) = tail
+            platform_code, prompt_id, run_id = tail
         source_url = normalized_url_value or url_value
         normalized_url = _normalize_url(source_url)
         if normalized_url is None:
@@ -1354,6 +1363,8 @@ def iter_source_citation_url_facts(
             site_name=site_name,
             quoted_text=quoted_text,
             platform_code=platform_code,
+            prompt_id=int(prompt_id) if prompt_id is not None else None,
+            run_id=int(run_id) if run_id is not None else None,
         )
 
 

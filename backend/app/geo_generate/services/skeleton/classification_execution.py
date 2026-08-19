@@ -20,6 +20,8 @@ from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.skeleton.citations import CitedUrl, SourceGroup
+from app.geo_generate.services.skeleton.dimensions import source_scored_urls
+from app.geo_generate.services.skeleton.manifest import ensure_dimension_combo_manifest
 from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
     classify_source_urls,
@@ -85,6 +87,8 @@ def _urls_from_snapshot(snapshot: dict) -> list[CitedUrl]:
                 citation_count=int(item.get("citation_count") or 0),
                 ai_platform_counts=dict(item.get("ai_platform_counts") or {}),
                 quoted_texts=list(item.get("quoted_texts") or []),
+                prompt_coverage_count=int(item.get("prompt_coverage_count") or 0),
+                run_coverage_count=int(item.get("run_coverage_count") or 0),
             )
         )
     return urls
@@ -95,8 +99,11 @@ def _source_from_context(ctx: _TaskContext) -> SourceGroup:
     return SourceGroup(
         normalized_domain=ctx.normalized_domain,
         site_name=ctx.site_name or ctx.normalized_domain,
-        citation_count=0,
+        citation_count=int((ctx.snapshot.get("source_metrics") or {}).get("citation_count") or 0),
         urls=_urls_from_snapshot(ctx.snapshot),
+        prompt_coverage_count=int((ctx.snapshot.get("source_metrics") or {}).get("prompt_coverage_count") or 0),
+        platform_coverage_count=int((ctx.snapshot.get("source_metrics") or {}).get("platform_coverage_count") or 0),
+        run_coverage_count=int((ctx.snapshot.get("source_metrics") or {}).get("run_coverage_count") or 0),
     )
 
 
@@ -263,6 +270,7 @@ def _classification_row(
     code: str | None,
     model_name: str | None,
     prompt_version: int,
+    scored: Any | None = None,
 ) -> dict[str, Any]:
     return {
         "run_id": ctx.run_id,
@@ -276,6 +284,10 @@ def _classification_row(
         "title": cited.title,
         "article_type_code": code,
         "citation_count": int(cited.citation_count),
+        "prompt_coverage_count": int(cited.prompt_coverage_count),
+        "run_coverage_count": int(cited.run_coverage_count),
+        "source_score": getattr(scored, "source_score", None),
+        "source_score_breakdown": getattr(scored, "score_breakdown", None),
         "ai_platform_counts": dict(cited.ai_platform_counts),
         "quoted_texts": list(cited.quoted_texts),
         "model_name": model_name,
@@ -340,6 +352,9 @@ def _persist_success(
     prompt_version: int,
     now: datetime,
 ) -> tuple[Literal["succeeded", "skipped"], list[int]]:
+    scored_by_url = {
+        item.normalized_url: item for item in source_scored_urls(source)
+    }
     classification_rows = [
         _classification_row(
             ctx=ctx,
@@ -348,10 +363,10 @@ def _persist_success(
             code=codes.get(cited.url),
             model_name=model_name_by_url.get(cited.url),
             prompt_version=prompt_version,
+            scored=scored_by_url.get(cited.normalized_url),
         )
         for cited in source.urls
     ]
-    combo_rows = _combo_rows(ctx=ctx, source=source, codes=codes, now=now)
     classified_delta = sum(1 for cited in source.urls if codes.get(cited.url))
     failed_delta = len(source.urls) - classified_delta
     db = session_factory()
@@ -367,21 +382,17 @@ def _persist_success(
             db.rollback()
             return "skipped", []
         skeleton_repo.bulk_insert_classifications(db, classification_rows)
-        created_combos = (
-            tasks_repo.insert_combo_tasks(db, combo_rows) if combo_rows else []
-        )
         if not skeleton_repo.atomic_increment_after_classification(
             db,
             run_id=ctx.run_id,
             classified_delta=classified_delta,
             failed_delta=failed_delta,
-            combo_delta=len(created_combos),
+            combo_delta=0,
         ):
             db.rollback()
             return "skipped", []
-        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
         db.commit()
-        return "succeeded", [int(row.id) for row in created_combos]
+        return "succeeded", []
     except Exception:
         db.rollback()
         raise
@@ -412,6 +423,7 @@ def _persist_failure(
                 db.rollback()
                 return "skipped"
             db.commit()
+            ensure_dimension_combo_manifest(session_factory, ctx.run_id, now=now)
             return "failed"
         except Exception:
             db.rollback()
@@ -437,6 +449,7 @@ def _persist_failure(
             db.rollback()
             return "skipped"
         db.commit()
+        ensure_dimension_combo_manifest(session_factory, ctx.run_id, now=now)
         return "failed"
     except Exception:
         db.rollback()
@@ -456,6 +469,9 @@ def _apply_classification_failure_rows(
     existing = skeleton_repo.list_existing_classification_hashes(
         db, run_id=ctx.run_id, url_hashes=hashes
     )
+    scored_by_url = {
+        item.normalized_url: item for item in source_scored_urls(source)
+    }
     null_rows: list[dict[str, Any]] = []
     for cited in source.urls:
         url_hash = _url_hash(cited.normalized_url)
@@ -472,6 +488,7 @@ def _apply_classification_failure_rows(
                     ctx.params.get("classification_prompt_version")
                     or CLASSIFICATION_PROMPT_VERSION
                 ),
+                scored=scored_by_url.get(cited.normalized_url),
             )
         )
     if null_rows:
@@ -484,7 +501,6 @@ def _apply_classification_failure_rows(
         combo_delta=0,
     ):
         return False
-    skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
     return True
 
 
@@ -521,6 +537,8 @@ def persist_lease_exhausted_failure(
             db.rollback()
             return False
         db.commit()
+        if parent_running:
+            ensure_dimension_combo_manifest(session_factory, ctx.run_id, now=now)
         return True
     except Exception:
         db.rollback()
@@ -789,5 +807,8 @@ def execute_classification_task(
         )
 
     if outcome == "succeeded":
+        combo_ids = ensure_dimension_combo_manifest(
+            session_factory, ctx.run_id, now=now
+        )
         _dispatch_combo_ids(dispatch_combos, combo_ids)
     return outcome

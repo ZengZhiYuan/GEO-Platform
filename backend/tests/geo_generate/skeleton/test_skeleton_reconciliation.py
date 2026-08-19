@@ -22,8 +22,6 @@ from app.geo_generate.services.skeleton.reconciliation import (
 )
 from tests.geo_generate.skeleton.conftest import (
     NOW,
-    WINDOW_END,
-    WINDOW_START,
     _seed_run,
 )
 
@@ -230,7 +228,7 @@ def test_resets_expired_running_below_max_then_redispatches(db, session_factory)
     assert result.dispatched == 1
 
 
-def test_expired_classification_at_max_attempts_writes_null_rows_no_combo(
+def test_expired_classification_at_max_attempts_keeps_champion_combo(
     db, session_factory
 ):
     urls = ["https://max.example/a", "https://max.example/b"]
@@ -285,12 +283,14 @@ def test_expired_classification_at_max_attempts_writes_null_rows_no_combo(
         .all()
     )
     refreshed_run = _refresh_run(db, run.id)
-    assert combos == []
+    assert len(combos) == 1
+    assert combos[0].analysis_dimension == "source_champion"
     assert refreshed_run.url_classification_failed == 2
     assert refreshed_run.url_classified == 0
-    assert refreshed_run.combo_total == 0
-    assert dispatched == []
+    assert refreshed_run.combo_total == 1
+    assert dispatched == [combos[0].id]
     assert result.failed_expired == 1
+    assert result.dispatched == 1
     assert again.failed_expired == 0
     assert refreshed_run.url_classification_failed == 2
 
@@ -827,6 +827,7 @@ def test_orphan_scans_find_dangling_guides_and_tasks(db):
         run_id=777777,  # 不存在的 run
         tenant_id=9,
         kind="combo",
+        analysis_dimension="source_type",
         normalized_domain="ghost.example",
         article_type_code=CODE_HOWTO,
         article_type_name=CODE_HOWTO,

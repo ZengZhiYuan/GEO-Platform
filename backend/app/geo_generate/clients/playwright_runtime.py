@@ -113,12 +113,19 @@ class PlaywrightRuntime:
                     raise PlaywrightFetchError("playwright_http_error") from exc
                 if response is None or not 200 <= response.status < 300:
                     raise PlaywrightFetchError("playwright_http_error")
-                html = await page.content()
+                try:
+                    html = await page.content()
+                except Exception as exc:  # noqa: BLE001 — 映射页面读取竞态
+                    raise PlaywrightFetchError("playwright_http_error") from exc
                 if len(html.encode("utf-8")) > self._max_bytes:
                     raise PlaywrightFetchError("rendered_html_too_large")
+                try:
+                    title = await page.title()
+                except Exception as exc:  # noqa: BLE001 — 映射页面读取竞态
+                    raise PlaywrightFetchError("playwright_http_error") from exc
                 return RenderedPage(
                     final_url=page.url,
-                    title=await page.title(),
+                    title=title,
                     html=html,
                     aborted_requests=list(aborted),
                 )

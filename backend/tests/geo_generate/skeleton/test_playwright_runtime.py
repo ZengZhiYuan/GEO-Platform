@@ -8,7 +8,10 @@ from typing import Any
 import pytest
 
 from app.geo_generate.clients.fetch_security import FetchSecurityError, UrlSecurityPolicy
-from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.clients.playwright_runtime import (
+    PlaywrightFetchError,
+    PlaywrightRuntime,
+)
 
 
 async def _public_resolver(host: str) -> list[str]:
@@ -61,9 +64,13 @@ class _FakePage:
         return _FakeResponse(200)
 
     async def content(self) -> str:
+        if self._context.read_error_on == "content":
+            raise RuntimeError("page is navigating")
         return self._context.html
 
     async def title(self) -> str:
+        if self._context.read_error_on == "title":
+            raise RuntimeError("page is navigating")
         return self._context.title
 
 
@@ -73,6 +80,7 @@ class _FakeContext:
         self.route_handlers: list[Any] = []
         self.html = factory.html
         self.title = factory.title
+        self.read_error_on = factory.read_error_on
 
     async def route(self, _pattern: str, handler: Any) -> None:
         self.route_handlers.append(handler)
@@ -123,6 +131,7 @@ class FakePlaywrightFactory:
         html: str = "<html><body>ok</body></html>",
         title: str = "Example",
         launch_delay: float = 0.0,
+        read_error_on: str | None = None,
     ) -> None:
         self.browser_launches = 0
         self.contexts_created = 0
@@ -131,6 +140,7 @@ class FakePlaywrightFactory:
         self.html = html
         self.title = title
         self.launch_delay = launch_delay
+        self.read_error_on = read_error_on
 
     async def __call__(self) -> _FakePlaywright:
         return _FakePlaywright(self)
@@ -175,6 +185,32 @@ def test_context_route_blocks_private_subresource() -> None:
             "https://example.com/a", security_policy=policy_rejecting_private
         )
         assert "http://127.0.0.1/internal.js" in result.aborted_requests
+        await runtime.aclose()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("read_error_on", ["content", "title"])
+def test_page_read_failure_is_mapped_to_controlled_fetch_error(
+    read_error_on: str,
+) -> None:
+    async def _run() -> None:
+        fake_playwright_factory = FakePlaywrightFactory(read_error_on=read_error_on)
+        runtime = PlaywrightRuntime(
+            timeout_seconds=30,
+            concurrency=1,
+            executable_path=None,
+            max_html_bytes=2_000_000,
+            factory=fake_playwright_factory,
+        )
+
+        with pytest.raises(PlaywrightFetchError) as exc_info:
+            await runtime.render_html(
+                "https://example.com/a", security_policy=allow_public_example
+            )
+
+        assert exc_info.value.code == "playwright_http_error"
+        assert fake_playwright_factory.contexts_closed == 1
         await runtime.aclose()
 
     asyncio.run(_run())

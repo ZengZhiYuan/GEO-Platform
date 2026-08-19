@@ -25,6 +25,7 @@ from app.geo_generate.services.skeleton.classification_execution import (
 from app.geo_generate.services.skeleton.combo_execution import (
     persist_lease_exhausted_failure as persist_expired_combo,
 )
+from app.geo_generate.services.skeleton.manifest import ensure_dimension_combo_manifest
 
 logger = logging.getLogger(__name__)
 
@@ -358,18 +359,24 @@ def _counters_differ(run: SkeletonAnalysisRun, counters: dict[str, int]) -> bool
 def _repair_and_finalize(
     session_factory: Callable[[], Session], run_id: int, *, now: datetime
 ) -> tuple[bool, bool]:
+    # 分类屏障和清单生成由同一幂等入口负责；worker 丢失或 send 失败时，
+    # reconciliation 仍能补齐四维任务后再修复父 run 计数。
+    ensure_dimension_combo_manifest(session_factory, run_id, now=now)
     db = _open(session_factory)
     try:
         run = db.execute(
             select(SkeletonAnalysisRun).where(
                 SkeletonAnalysisRun.id == run_id,
-                SkeletonAnalysisRun.status == "running",
                 SkeletonAnalysisRun.is_deleted.is_(False),
             )
         ).scalar_one_or_none()
         if run is None:
             db.rollback()
             return False, False
+        if run.status != "running":
+            finalized = run.completed_at is not None
+            db.rollback()
+            return False, finalized
         issues = _validate_run_integrity(db, run_id)
         if issues:
             logger.error(

@@ -97,6 +97,7 @@ async def _markdown_stage(
         site_name=combo.site_name,
         domain=combo.normalized_domain,
         article_type_name=combo.article_type.name,
+        analysis_dimension=combo.analysis_dimension,
     )
     user_prompt = build_skeleton_synthesize_markdown_user_prompt(
         combo=combo,

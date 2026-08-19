@@ -14,6 +14,7 @@ relationship，不依赖数据库级联；引用完整性和归属校验由仓�
 """
 
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
@@ -22,6 +23,7 @@ from sqlalchemy import (
     DateTime,
     Index,
     Integer,
+    Numeric,
     SmallInteger,
     String,
     Text,
@@ -548,6 +550,10 @@ class SkeletonUrlClassification(BaseModel):
     citation_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    prompt_coverage_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    run_coverage_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_score: Mapped[Decimal | None] = mapped_column(Numeric(7, 3), nullable=True)
+    source_score_breakdown: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     ai_platform_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     quoted_texts: Mapped[list | None] = mapped_column(JSON_VALUE)
     model_name: Mapped[str | None] = mapped_column(String(128))
@@ -598,17 +604,18 @@ class SkeletonArticleGuide(BaseModel):
     guide_markdown: Mapped[str | None] = mapped_column(Text)
     # 结构化骨架（schema_version=2，仅标题模式与 H2/H3 层级）；历史行保持 NULL 不回填
     guide_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
-    # 最终参与 JSON / Markdown 两阶段 LLM 输入的 URL 主键 id 集合
+    # 最终参与单阶段 Markdown LLM 输入的 URL 主键 id 集合
     llm_input_url_ids: Mapped[list[int] | None] = mapped_column(
         JSON_VALUE, nullable=True
     )
+    selection_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     model_name: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", nullable=False
     )
 
 
-# 骨架分析子任务：按信源分类或按「信源 × 文章类型」组合执行。
+# 骨架分析子任务：按信源分类，或按四种分析维度执行组合任务。
 class SkeletonTask(BaseModel):
     __tablename__ = "geo_skeleton_task"
     __table_args__ = (
@@ -617,9 +624,18 @@ class SkeletonTask(BaseModel):
             name="ck_geo_skeleton_task_kind",
         ),
         CheckConstraint(
-            "(kind = 'classification' AND article_type_code IS NULL)"
-            " OR (kind = 'combo' AND article_type_code IS NOT NULL)",
-            name="ck_geo_skeleton_task_article_type_by_kind",
+            "(kind = 'classification' AND analysis_dimension IS NULL"
+            " AND normalized_domain IS NOT NULL AND article_type_code IS NULL)"
+            " OR (kind = 'combo' AND analysis_dimension IS NOT NULL AND ("
+            "(analysis_dimension = 'source_type'"
+            " AND normalized_domain IS NOT NULL AND article_type_code IS NOT NULL)"
+            " OR (analysis_dimension = 'cross_source_type'"
+            " AND normalized_domain IS NULL AND article_type_code IS NOT NULL)"
+            " OR (analysis_dimension = 'source_champion'"
+            " AND normalized_domain IS NOT NULL AND article_type_code IS NULL)"
+            " OR (analysis_dimension = 'global_champion'"
+            " AND normalized_domain IS NULL AND article_type_code IS NULL)))",
+            name="ck_geo_skeleton_task_dimension_identity",
         ),
         CheckConstraint(
             "status IN ('pending','running','succeeded','failed')",
@@ -633,20 +649,73 @@ class SkeletonTask(BaseModel):
             sqlite_where=text("kind = 'classification' AND is_deleted = 0"),
         ),
         Index(
-            "uq_geo_skeleton_task_combo_domain_type",
+            "uq_geo_skeleton_task_source_type",
             "run_id", "normalized_domain", "article_type_code",
             unique=True,
-            postgresql_where=text("kind = 'combo' AND is_deleted = false"),
-            sqlite_where=text("kind = 'combo' AND is_deleted = 0"),
+            postgresql_where=text(
+                "kind = 'combo' AND analysis_dimension = 'source_type' "
+                "AND is_deleted = false"
+            ),
+            sqlite_where=text(
+                "kind = 'combo' AND analysis_dimension = 'source_type' "
+                "AND is_deleted = 0"
+            ),
+        ),
+        Index(
+            "uq_geo_skeleton_task_cross_source_type",
+            "run_id", "article_type_code",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'combo' AND analysis_dimension = 'cross_source_type' "
+                "AND is_deleted = false"
+            ),
+            sqlite_where=text(
+                "kind = 'combo' AND analysis_dimension = 'cross_source_type' "
+                "AND is_deleted = 0"
+            ),
+        ),
+        Index(
+            "uq_geo_skeleton_task_source_champion",
+            "run_id", "normalized_domain",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'combo' AND analysis_dimension = 'source_champion' "
+                "AND is_deleted = false"
+            ),
+            sqlite_where=text(
+                "kind = 'combo' AND analysis_dimension = 'source_champion' "
+                "AND is_deleted = 0"
+            ),
+        ),
+        Index(
+            "uq_geo_skeleton_task_global_champion",
+            "run_id",
+            unique=True,
+            postgresql_where=text(
+                "kind = 'combo' AND analysis_dimension = 'global_champion' "
+                "AND is_deleted = false"
+            ),
+            sqlite_where=text(
+                "kind = 'combo' AND analysis_dimension = 'global_champion' "
+                "AND is_deleted = 0"
+            ),
         ),
         Index("ix_geo_skeleton_task_run_kind_status", "run_id", "kind", "status", "id"),
+        Index(
+            "ix_geo_skeleton_task_run_dimension_status",
+            "run_id",
+            "analysis_dimension",
+            "status",
+            "id",
+        ),
         Index("ix_geo_skeleton_task_dispatch_due", "status", "next_dispatch_at", "id"),
         Index("ix_geo_skeleton_task_lease_due", "status", "lease_expires_at", "id"),
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    analysis_dimension: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    normalized_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     article_type_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     article_type_name: Mapped[str | None] = mapped_column(String(64), nullable=True)

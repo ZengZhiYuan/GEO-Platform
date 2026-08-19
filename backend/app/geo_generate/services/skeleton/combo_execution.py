@@ -1,7 +1,7 @@
-"""单组合 Worker：认领、事务外两阶段合成与抓取、带 fencing 的成功/失败短事务。
+"""单组合 Worker：认领、事务外单阶段合成与抓取、带 fencing 的成功/失败短事务。
 
 Stage C 组合算法（SPEC §6/§7/§8）：快照选 N → 只抓入选 → 上下文预算兜底淘汰 →
-两阶段无工具 synthesize（JSON guide_json → Markdown 写作指导）。
+单阶段无工具 synthesize（直接生成 Markdown 骨架）。
 任务化外壳（认领 / lease / 恢复 / 计数 / 终态）保留自骨架分析逐任务化。
 """
 
@@ -11,8 +11,9 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
 import httpx
@@ -36,7 +37,7 @@ from app.geo_generate.services.skeleton.combo_types import (
     ComboUrlInput,
     FetchSummary,
 )
-from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.article_types import SkeletonArticleType, get_skeleton_article_type
 from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
@@ -289,11 +290,14 @@ def _recover_context_from_claimed(
 
 def _combo_from_context(ctx: _TaskContext) -> ComboInput:
     """从 task 顶层身份字段重建 combo 输入，忽略 snapshot 根级历史同名键。"""
-def _combo_from_context(ctx: _TaskContext) -> ComboInput:
     type_code = str(ctx.article_type_code or "")
     article_type = get_skeleton_article_type(type_code)
     if article_type is None:
-        raise ValueError(f"unknown article_type_code: {type_code}")
+        article_type = SkeletonArticleType(
+            code="champion_single_article",
+            name="冠军文章单篇拆解",
+            description="只分析最终采用的一篇冠军文章，不进行多文章归纳",
+        )
     urls: list[ComboUrlInput] = []
     for item in ctx.snapshot.get("urls") or []:
         url = str(item["url"])
@@ -304,13 +308,19 @@ def _combo_from_context(ctx: _TaskContext) -> ComboInput:
                 citation_count=int(item.get("citation_count") or 0),
                 ai_platform_counts=dict(item.get("ai_platform_counts") or {}),
                 quoted_texts=list(item.get("quoted_texts") or []),
+                normalized_domain=(
+                    str(item["normalized_domain"])
+                    if item.get("normalized_domain")
+                    else None
+                ),
             )
         )
     return ComboInput(
-        normalized_domain=ctx.normalized_domain,
-        site_name=ctx.site_name or ctx.normalized_domain,
+        normalized_domain=ctx.normalized_domain or "multi-source",
+        site_name=ctx.site_name or ctx.normalized_domain or "多信源",
         article_type=article_type,
         urls=urls,
+        analysis_dimension=str(ctx.snapshot.get("analysis_dimension") or "source_type"),
     )
 
 
@@ -321,7 +331,7 @@ def _build_synthesize_llm(
     project_id: int,
     tenant_id: int | None,
 ) -> GenerateLlm:
-    """骨架组合两阶段合成的默认 LLM：failure_context 携带调用链，生产强制配置。"""
+    """骨架组合单阶段合成的默认 LLM：failure_context 携带调用链，生产强制配置。"""
     from app.core.llm_failure_log import (
         LLMCallContext,
         LLMFailureSource,
@@ -353,6 +363,7 @@ def _combo_url_snapshot(item: ComboUrlInput, normalized_url: str) -> dict[str, A
         "citation_count": item.citation_count,
         "ai_platform_counts": dict(item.ai_platform_counts),
         "quoted_texts": list(item.quoted_texts),
+        "normalized_domain": item.normalized_domain,
     }
 
 
@@ -379,6 +390,74 @@ def _build_fetch_summary(outcomes: list[FetchOutcome]) -> FetchSummary:
     )
 
 
+async def _execute_champion_logic(
+    *,
+    snapshot: dict,
+    combo: ComboInput,
+    fetcher: _RecordingFetcher,
+    llm: GenerateLlm,
+    max_attempts: int,
+    max_prompt_chars: int,
+    run_id: int,
+) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
+    """冠军维度严格按快照排名逐篇尝试，成功后只把一篇文章交给合成。"""
+    normalized_by_url = {
+        str(item["url"]): str(item.get("normalized_url") or item["url"])
+        for item in snapshot.get("urls") or []
+    }
+    for item in combo.urls[:3]:
+        outcome = await fetcher.fetch_once(
+            item.url, quoted_texts=tuple(item.quoted_texts or ())
+        )
+        if not outcome.ok or not outcome.text or not outcome.text.strip():
+            continue
+        bodies = {item.url: outcome.text}
+        final_urls = fit_urls_to_context_budget(
+            [item],
+            bodies,
+            build_json_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
+                combo=combo, urls=urls, bodies=bodies
+            ),
+            build_markdown_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
+                combo=combo, urls=urls, bodies=bodies
+            ),
+            max_prompt_chars=max_prompt_chars,
+        )
+        if not final_urls:
+            return (
+                ComboResult(
+                    status="skipped",
+                    skip_reason="context_budget_exceeded",
+                    markdown=None,
+                    fetch_summary=_build_fetch_summary(list(fetcher.outcomes)),
+                ),
+                list(fetcher.outcomes),
+                [],
+            )
+        result = await synthesize_combo(
+            combo=combo,
+            final_urls=final_urls,
+            bodies=bodies,
+            llm=llm,
+            max_attempts=max_attempts,
+            fetch_summary=_build_fetch_summary(list(fetcher.outcomes)),
+        )
+        hashes = []
+        if result.status == "succeeded":
+            hashes = [_url_hash(normalized_by_url.get(item.url, item.url))]
+        return result, list(fetcher.outcomes), hashes
+    return (
+        ComboResult(
+            status="skipped",
+            skip_reason="champion_fetch_failed",
+            markdown=None,
+            fetch_summary=_build_fetch_summary(list(fetcher.outcomes)),
+        ),
+        list(fetcher.outcomes),
+        [],
+    )
+
+
 async def _execute_combo_logic(
     *,
     snapshot: dict,
@@ -392,7 +471,7 @@ async def _execute_combo_logic(
     run_id: int,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> tuple[ComboResult, list[FetchOutcome], list[str]]:
-    """组合事务外执行：选 N → 只抓入选 → 预算淘汰 → 两阶段合成。
+    """组合事务外执行：选 N → 只抓入选 → 预算淘汰 → 单阶段合成。
 
     可测中间层：Stage C worker 调用本函数，测试直接注入 stub fetcher / Fake LLM。
     - 未入选 URL 不抓取（fetch_status 保持 not_attempted，由落库端不改动）。
@@ -401,22 +480,34 @@ async def _execute_combo_logic(
     - 0 最终 URL / JSON invalid_output / 非 retryable LLM 错误均落到
       ComboResult.status ∈ {succeeded, skipped}（models 约束仅这两态）。
     - 返回 (result, fetch_outcomes, llm_url_hashes)；llm_url_hashes 为最终
-      参与两阶段 LLM 输入的 URL 的 SHA-256(normalized_url)，供落库反查 id。
+      参与单阶段 LLM 输入的 URL 的 SHA-256(normalized_url)，供落库反查 id。
     """
+    if snapshot.get("analysis_dimension") in {"source_champion", "global_champion"}:
+        return await _execute_champion_logic(
+            snapshot=snapshot,
+            combo=combo,
+            fetcher=fetcher,
+            llm=llm,
+            max_attempts=max_attempts,
+            max_prompt_chars=max_prompt_chars,
+            run_id=run_id,
+        )
+
     normalized_by_url = {
         str(item["url"]): str(item.get("normalized_url") or item["url"])
         for item in snapshot.get("urls") or []
     }
 
-    # 1) 选 N：快照 → select_combo_urls（纯快照，不抓取、不调 LLM）
-    snapshots = select_combo_urls(
-        [
-            _combo_url_snapshot(item, normalized_by_url.get(item.url, item.url))
-            for item in combo.urls
-        ],
-        select_k=select_k,
+    # cross_source_type 已在清单阶段冻结 K_effective 和各信源代表，不再二次截断。
+    frozen_snapshots = [
+        _combo_url_snapshot(item, normalized_by_url.get(item.url, item.url))
+        for item in combo.urls
+    ]
+    snapshots = (
+        frozen_snapshots
+        if snapshot.get("analysis_dimension") == "cross_source_type"
+        else select_combo_urls(frozen_snapshots, select_k=select_k)
     )
-    selected_urls = [snapshot["url"] for snapshot in snapshots]
 
     # 2) 并发抓入选 URL（信号量限制并发防过载；结果按 URL 落 bodies，
     #    与完成顺序无关。quoted_texts 透传供正文抽取加权）
@@ -447,12 +538,35 @@ async def _execute_combo_logic(
             combo=combo, urls=urls, bodies=bodies
         ),
         max_prompt_chars=max_prompt_chars,
+        min_distinct_domains=(
+            2 if snapshot.get("analysis_dimension") == "cross_source_type" else 1
+        ),
+        protected_urls=set(
+            (snapshot.get("selection") or {}).get("representative_urls") or ()
+        ),
     )
 
-    # 4) 两阶段合成；非 retryable LLM 错误映射为 skipped（models 仅允许
+    # 4) 单阶段合成；非 retryable LLM 错误映射为 skipped（models 仅允许
     #    succeeded/skipped，SPEC §13「failed 或现有等价失败态」）。
     #    fetch_summary 用真实抓取台账（含失败），guide 行 fetch_* 保持台账事实。
     fetch_summary = _build_fetch_summary(list(fetcher.outcomes))
+    if snapshot.get("analysis_dimension") == "cross_source_type":
+        remaining_domains = {
+            item.normalized_domain
+            for item in final_urls
+            if item.normalized_domain
+        }
+        if len(remaining_domains) < 2:
+            return (
+                ComboResult(
+                    status="skipped",
+                    skip_reason="insufficient_sources_after_fetch_or_budget",
+                    markdown=None,
+                    fetch_summary=fetch_summary,
+                ),
+                list(fetcher.outcomes),
+                [],
+            )
     try:
         result = await synthesize_combo(
             combo=combo,
@@ -552,9 +666,10 @@ def _guide_row(
     result: ComboResult,
     model_name: str | None,
     llm_url_hashes: list[str],
+    fetch_outcomes: list[FetchOutcome],
     url_id_by_hash: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    """组装 guide 行；guide_json / llm_input_url_ids 仅 succeeded 时有值。"""
+    """组装 guide 行；新结果 guide_json 为空，llm_input_url_ids 仅成功时有值。"""
     summary = result.fetch_summary
     guide_markdown = result.markdown if result.status == "succeeded" else None
     guide_json = result.guide_json if result.status == "succeeded" else None
@@ -567,20 +682,83 @@ def _guide_row(
         ]
         if not llm_input_url_ids:
             llm_input_url_ids = None
+    selection_summary = dict(ctx.snapshot.get("selection") or {})
+    selection_summary["attempts"] = [
+        {
+            "url": outcome.url,
+            "ok": outcome.ok,
+            "method": outcome.method,
+            "error": outcome.fallback_error or outcome.primary_error,
+        }
+        for outcome in fetch_outcomes
+    ]
+    guide_urls = combo.urls
+    if ctx.snapshot.get("analysis_dimension") in {"source_champion", "global_champion"}:
+        candidates = list(ctx.snapshot.get("candidates") or ctx.snapshot.get("urls") or [])
+        original = (ctx.snapshot.get("selection") or {}).get("original_champion")
+        selected = next(
+            (outcome.url for outcome in fetch_outcomes if outcome.ok), None
+        )
+        rank = next(
+            (
+                int(item.get("rank") or index)
+                for index, item in enumerate(candidates, start=1)
+                if selected and str(item.get("url")) == selected
+            ),
+            None,
+        )
+        original_score = next(
+            (
+                item.get("global_score") or item.get("source_score")
+                for item in candidates
+                if str(item.get("normalized_url")) == str(original)
+            ),
+            None,
+        )
+        selected_score = next(
+            (
+                item.get("global_score") or item.get("source_score")
+                for item in candidates
+                if selected and str(item.get("url")) == selected
+            ),
+            None,
+        )
+        gap = None
+        if original_score is not None and selected_score is not None:
+            gap = str(
+                (Decimal(str(original_score)) - Decimal(str(selected_score))).quantize(
+                    Decimal("0.001")
+                )
+            )
+        selection_summary.update(
+            {
+                "original_champion": original,
+                "selected_article": selected,
+                "fallback_rank": rank,
+                "score_gap": gap,
+                "selection_reason": (
+                "top_ranked"
+                if selected and str(selected) == str(next((item.get("url") for item in candidates), ""))
+                else "near_top_fallback" if selected else "no_eligible_fallback"
+                ),
+            }
+        )
+        guide_urls = [item for item in combo.urls if item.url == selected]
     return {
         "skeleton_task_id": ctx.task_id,
         "tenant_id": ctx.tenant_id,
         "status": result.status,
         "skip_reason": result.skip_reason,
-        "url_count": len(combo.urls),
-        "citation_count": sum(int(item.citation_count) for item in combo.urls),
-        "ai_platform_counts": _merge_platform_counts(combo.urls),
+        "url_count": len(guide_urls),
+        "citation_count": sum(int(item.citation_count) for item in guide_urls),
+        "ai_platform_counts": _merge_platform_counts(guide_urls),
         "fetch_total": summary.total,
         "fetch_succeeded": summary.succeeded,
         "fetch_method_counts": _normalize_method_counts(summary.method_counts),
         "guide_markdown": guide_markdown,
         "guide_json": guide_json,
         "llm_input_url_ids": llm_input_url_ids,
+        "selection_summary": selection_summary,
         "model_name": model_name,
         "prompt_version": SKELETON_SYNTHESIZE_PROMPT_VERSION,
     }
@@ -639,6 +817,7 @@ def _persist_success(
                     result=result,
                     model_name=model_name,
                     llm_url_hashes=llm_url_hashes,
+                    fetch_outcomes=fetch_outcomes,
                     url_id_by_hash=url_id_by_hash,
                 )
             ],

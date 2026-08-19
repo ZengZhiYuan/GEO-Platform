@@ -6,8 +6,11 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.timezone import from_store
+from app.geo_monitoring.observation_models import Observation
 from app.geo_monitoring.services.source_analysis import (
     SourceCitationUrlFact,
     iter_source_citation_url_facts,
@@ -26,6 +29,8 @@ class CitedUrl:
     citation_count: int
     ai_platform_counts: dict[str, int]
     quoted_texts: list[str]
+    prompt_coverage_count: int = 0
+    run_coverage_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -34,6 +39,12 @@ class SourceGroup:
     site_name: str
     citation_count: int
     urls: list[CitedUrl]
+    prompt_coverage_count: int = 0
+    platform_coverage_count: int = 0
+    run_coverage_count: int = 0
+    project_prompt_coverage_count: int = 0
+    project_platform_coverage_count: int = 0
+    project_run_coverage_count: int = 0
 
 
 def load_top_source_groups(
@@ -55,8 +66,9 @@ def load_top_source_groups(
         run_ids=None,
         platform_codes=None,
         prompt_ids=None,
-        start_at=window_start,
-        end_at=window_end,
+        start_at=from_store(window_start),
+        end_at=from_store(window_end),
+        end_exclusive=True,
     )
     domain_counts: dict[str, int] = defaultdict(int)
     for fact in iter_source_citation_url_facts(db, scope):
@@ -70,6 +82,24 @@ def load_top_source_groups(
             domain_counts.items(), key=lambda item: (-item[1], item[0])
         )[:top_n]
     ]
+    project_conditions = [
+        Observation.run_id.in_(scope.eligible.run_ids),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+    ]
+    if scope.prompt_ids is not None:
+        project_conditions.append(Observation.prompt_id.in_(scope.prompt_ids))
+    if scope.platform_codes is not None:
+        project_conditions.append(
+            Observation.platform_code.in_(scope.platform_codes)
+        )
+    project_metrics = db.execute(
+        select(
+            func.count(func.distinct(Observation.prompt_id)),
+            func.count(func.distinct(Observation.platform_code)),
+            func.count(func.distinct(Observation.run_id)),
+        ).where(*project_conditions)
+    ).one()
     return _materialize_source_groups(
         iter_source_citation_url_facts(
             db,
@@ -79,13 +109,21 @@ def load_top_source_groups(
         ),
         domain_counts=domain_counts,
         selected_domains=selected_domains,
+        project_metrics=tuple(int(value or 0) for value in project_metrics),
     )
 
 
 def _materialize_source_groups(
-    facts, *, domain_counts: dict[str, int], selected_domains: list[str]
+    facts,
+    *,
+    domain_counts: dict[str, int],
+    selected_domains: list[str],
+    project_metrics: tuple[int, int, int] = (0, 0, 0),
 ) -> list[SourceGroup]:
     domain_site_name: dict[str, str | None] = {}
+    domain_prompts: dict[str, set[int]] = defaultdict(set)
+    domain_platforms: dict[str, set[str]] = defaultdict(set)
+    domain_runs: dict[str, set[int]] = defaultdict(set)
     # domain -> url_key -> accumulator
     url_buckets: dict[str, dict[str, _UrlAcc]] = defaultdict(dict)
 
@@ -95,6 +133,12 @@ def _materialize_source_groups(
         site = (fact.site_name or "").strip() or None
         if domain_site_name[domain] is None and site:
             domain_site_name[domain] = site
+        if fact.prompt_id is not None:
+            domain_prompts[domain].add(int(fact.prompt_id))
+        if fact.platform_code:
+            domain_platforms[domain].add(str(fact.platform_code))
+        if fact.run_id is not None:
+            domain_runs[domain].add(int(fact.run_id))
 
         url_key = fact.normalized_url
         bucket = url_buckets[domain]
@@ -116,6 +160,12 @@ def _materialize_source_groups(
                 site_name=domain_site_name[domain] or domain,
                 citation_count=domain_counts[domain],
                 urls=urls,
+                prompt_coverage_count=len(domain_prompts[domain]),
+                platform_coverage_count=len(domain_platforms[domain]),
+                run_coverage_count=len(domain_runs[domain]),
+                project_prompt_coverage_count=project_metrics[0],
+                project_platform_coverage_count=project_metrics[1],
+                project_run_coverage_count=project_metrics[2],
             )
         )
     return groups
@@ -129,6 +179,8 @@ class _UrlAcc:
         "citation_count",
         "platform_counts",
         "quoted_texts",
+        "prompt_ids",
+        "run_ids",
         "_seen_quotes",
     )
 
@@ -139,6 +191,8 @@ class _UrlAcc:
         self.citation_count = 0
         self.platform_counts: dict[str, int] = {}
         self.quoted_texts: list[str] = []
+        self.prompt_ids: set[int] = set()
+        self.run_ids: set[int] = set()
         self._seen_quotes: set[str] = set()
 
     def add(self, fact: SourceCitationUrlFact) -> None:
@@ -150,6 +204,10 @@ class _UrlAcc:
             self.title = title
         platform = fact.platform_code or ""
         self.platform_counts[platform] = self.platform_counts.get(platform, 0) + 1
+        if fact.prompt_id is not None:
+            self.prompt_ids.add(int(fact.prompt_id))
+        if fact.run_id is not None:
+            self.run_ids.add(int(fact.run_id))
         quote = (fact.quoted_text or "").strip()
         if (
             quote
@@ -167,4 +225,6 @@ class _UrlAcc:
             citation_count=self.citation_count,
             ai_platform_counts=dict(self.platform_counts),
             quoted_texts=list(self.quoted_texts),
+            prompt_coverage_count=len(self.prompt_ids),
+            run_coverage_count=len(self.run_ids),
         )

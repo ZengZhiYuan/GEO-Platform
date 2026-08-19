@@ -254,6 +254,36 @@
 - Red-Green TDD：先改测试（11 项断言按预期失败）再实现，`test_article_generation_prompt.py` 33 passed。
 - 生成域全量回归 `backend/tests/geo_generate`：1111 passed / 1 failed（`test_prepare_skeleton_run_creates_classification_manifest` 为本机 `.env` 环境敏感的既有失败，`GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过，与本次改动无依赖关系）。
 - 文档：AgenticRAG SPEC §4.2 已同步。
+## 2026-08-18 多维度文章骨架分析
+
+### 变更摘要
+
+骨架分析统一扩展为四种维度：`source_type`、`cross_source_type`、`source_champion`、`global_champion`。引用事实和 URL 分类各执行一次，分类全部进入终态后幂等生成四维 combo 清单。
+
+- 单信源与多信源使用不同的 Decimal 引用评分公式并保存分子、分母、权重和版本。
+- 多信源类型采用每信源保底、剩余名额竞争、动态单信源限额和标题去重；冠军维度不区分文章类型。
+- 全局冠军按“每信源原始冠军 → 全局评分”两阶段选拔；抓取失败仅允许尝试评分相差不超过 5 分且排名前 3 的候选，并记录完整选择台账。
+- 新增运行历史、运行详情、四维结果列表和结果详情查询 API；不接入文章生成阶段，不新增前端页面。
+- 代码审核修复：拒绝空维度 combo；跨信源执行不再按原始 `select_k` 二次截断；近似标题去重统一复用既有规则；上下文预算优先保留各信源代表并覆盖冠军单篇；共享 URL 抓取状态采用成功优先收敛，任务级尝试台账写入 guide；查询改为 SQL 状态筛选与分页，四维缺失项返回 0。
+
+### 影响范围
+
+- 代码：骨架引用快照、分类执行、四维清单、冠军抓取、reconciliation、查询 API 与响应 schema。
+- 数据库：新增 URL 覆盖/评分字段、任务 `analysis_dimension`、guide `selection_summary`；历史 combo 回填为 `source_type`。
+- 测试：评分、四维清单、模型约束、迁移 SQL 与查询契约专项。
+- 文档：本文件；`生成文章工作台/2026-08-18-多维度文章骨架分析/SPEC.md`、`PLAN.md`。
+
+### 验证方式
+
+```bash
+backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_generate/skeleton
+backend/.venv/Scripts/python.exe -m pytest -q backend/tests/geo_generate
+backend/.venv/Scripts/alembic.exe -c backend/alembic.ini heads
+backend/.venv/Scripts/alembic.exe -c backend/alembic.ini upgrade head --sql
+backend/.venv/Scripts/python.exe -m pip check
+```
+
+验证结果：代码审核修复后骨架专项 `416 passed`，生成域回归 `1100 passed`，监测 ObservationScope / 信源分析兼容专项 `22 passed, 37 skipped`；Ruff 检查通过，Alembic 为单 head `geo_generate_0011` 且离线升级 SQL 生成成功。测试使用 Fake LLM 与 mock HTTP，不访问真实 LLM 或网页；迁移检查仅生成离线 SQL，不连接或修改数据库。
 
 ## 2026-08-18 文章生成输出改 Markdown、失败审计修复与轨迹目录迁移
 

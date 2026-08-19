@@ -12,6 +12,8 @@
 >
 > **当前行为（2026-08-13 起）**：下文「单长 Actor 串行 Stage A/B/C」「进程内 `gather_bounded` 组合并发」「Playwright 绑定单次 run」已被 [骨架分析逐任务化与同步初始化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md) 覆盖。父 run 只做快照与计数；人工 POST 同步 Stage A；分类/组合为 `geo_skeleton_task`。历史决策背景保留，已被覆盖条款已标注。
 
+> **维度扩展（2026-08-18）**：本 SPEC 的单信源 × 文章类型行为由 [多维度文章骨架分析 SPEC](../2026-08-18-多维度文章骨架分析/SPEC.md) 统一扩展。当前实现额外产出 `cross_source_type`、`source_champion`、`global_champion`，并提供 run/结果查询 API；评分、冠军兜底和分类完成屏障以新 SPEC 为准。
+
 ## 1. 文档目标
 
 **最终目的：让按骨架生成并发布到对应信源平台的文章，更容易被 AI 应用（DeepSeek、豆包等监测平台）通过 websearch 工具检索到并被引用。**
