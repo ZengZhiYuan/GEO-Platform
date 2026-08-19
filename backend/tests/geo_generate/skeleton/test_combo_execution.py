@@ -249,15 +249,18 @@ def _seed_combo_task(
     *,
     run: SkeletonAnalysisRun,
     snapshot: dict,
+    analysis_dimension: str = "source_type",
 ) -> SkeletonTask:
+    champion = analysis_dimension in {"source_champion", "global_champion"}
     task = SkeletonTask(
         run_id=run.id,
         tenant_id=run.tenant_id,
         kind="combo",
+        analysis_dimension=analysis_dimension,
         normalized_domain="example.com",
         site_name="示例站",
-        article_type_code="form_howto",
-        article_type_name="攻略类",
+        article_type_code=None if champion else "form_howto",
+        article_type_name=None if champion else "攻略类",
         input_snapshot=snapshot,
         status="running",
         attempt_count=1,
@@ -314,10 +317,10 @@ def _persist(
         run_id=run.id,
         project_id=run.project_id,
         tenant_id=run.tenant_id,
-        normalized_domain="example.com",
-        site_name="示例站",
-        article_type_code="form_howto",
-        article_type_name="攻略类",
+        normalized_domain=task.normalized_domain,
+        site_name=task.site_name,
+        article_type_code=task.article_type_code,
+        article_type_name=task.article_type_name,
         snapshot=snapshot,
         params=dict(run.params or {}),
         unauthorized=False,
@@ -362,6 +365,257 @@ def _fetch_success(url: str) -> FetchOutcome:
 # ---------------------------------------------------------------------------
 # 测试用例
 # ---------------------------------------------------------------------------
+
+
+def test_champion_fallback_uses_one_article_and_persists_selection(
+    db, session_factory, project, run
+):
+    urls = [
+        _cited(URL_A, citation_count=10),
+        _cited(URL_B, citation_count=9),
+        _cited(URL_C, citation_count=8),
+    ]
+    rows = _insert_classifications(
+        db, run_id=run.id, project_id=project.id, urls=urls
+    )
+    combo, _ = _combo_and_snapshot(urls)
+    combo = ComboInput(
+        normalized_domain=combo.normalized_domain,
+        site_name=combo.site_name,
+        article_type=combo.article_type,
+        urls=combo.urls,
+        analysis_dimension="source_champion",
+    )
+    candidates = [
+        {
+            "url": item.url,
+            "normalized_url": item.normalized_url,
+            "title": item.title,
+            "citation_count": item.citation_count,
+            "ai_platform_counts": item.ai_platform_counts,
+            "quoted_texts": item.quoted_texts,
+            "rank": index,
+            "source_score": score,
+        }
+        for index, (item, score) in enumerate(
+            zip(urls, ("92.000", "89.000", "87.000"), strict=True), start=1
+        )
+    ]
+    snapshot = {
+        "analysis_dimension": "source_champion",
+        "urls": candidates,
+        "candidates": candidates,
+        "selection": {"original_champion": URL_A},
+    }
+    fetcher = _RecordingFetcher(
+        FakeFetcher(
+            {
+                URL_A: FetchOutcome.failure(url=URL_A, primary_error="http_error"),
+                URL_B: _fetch_success(URL_B),
+                URL_C: _fetch_success(URL_C),
+            }
+        )
+    )
+    llm = FakeLlm()
+
+    result, fetch_outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=3, fetcher=fetcher, llm=llm, run_id=run.id
+    )
+
+    assert result.status == "succeeded"
+    assert fetcher._inner.calls == [URL_A, URL_B]
+    assert llm_url_hashes == [_url_hash(URL_B)]
+    assert URL_B in llm.text_calls[0]["user_prompt"]
+    assert URL_A not in llm.text_calls[0]["user_prompt"]
+    assert URL_C not in llm.text_calls[0]["user_prompt"]
+    assert "单篇文章结构拆解" in llm.text_calls[0]["user_prompt"]
+    assert "不要归纳多篇文章共同特征" in llm.text_calls[0]["system_prompt"]
+    assert "样本标题与正文中反复出现" not in llm.text_calls[0]["system_prompt"]
+
+    task = _seed_combo_task(
+        db,
+        run=run,
+        snapshot=snapshot,
+        analysis_dimension="source_champion",
+    )
+    _persist(
+        db,
+        session_factory,
+        run=run,
+        task=task,
+        combo=combo,
+        snapshot=snapshot,
+        result=result,
+        fetch_outcomes=fetch_outcomes,
+        llm_url_hashes=llm_url_hashes,
+    )
+    guide = _load_only_guide(db, task.id)
+    assert guide.url_count == 1
+    assert guide.citation_count == 9
+    assert guide.llm_input_url_ids == [rows[_url_hash(URL_B)].id]
+    assert guide.selection_summary["original_champion"] == URL_A
+    assert guide.selection_summary["selected_article"] == URL_B
+    assert guide.selection_summary["fallback_rank"] == 2
+    assert guide.selection_summary["score_gap"] == "3.000"
+    assert guide.selection_summary["selection_reason"] == "near_top_fallback"
+    assert [item["url"] for item in guide.selection_summary["attempts"]] == [
+        URL_A,
+        URL_B,
+    ]
+
+
+def test_champion_skips_without_llm_when_single_article_exceeds_context_budget(run):
+    cited = _cited(URL_A, citation_count=10)
+    combo, snapshot = _combo_and_snapshot([cited])
+    combo = ComboInput(
+        normalized_domain=combo.normalized_domain,
+        site_name=combo.site_name,
+        article_type=combo.article_type,
+        urls=combo.urls,
+        analysis_dimension="source_champion",
+    )
+    snapshot.update(
+        {
+            "analysis_dimension": "source_champion",
+            "candidates": snapshot["urls"],
+            "selection": {"original_champion": URL_A},
+        }
+    )
+    llm = FakeLlm()
+    fetcher = _RecordingFetcher(FakeFetcher({URL_A: _fetch_success(URL_A)}))
+
+    result, outcomes, hashes = _run_execute(
+        combo,
+        snapshot,
+        select_k=1,
+        fetcher=fetcher,
+        llm=llm,
+        max_prompt_chars=10,
+        run_id=run.id,
+    )
+
+    assert result.status == "skipped"
+    assert result.skip_reason == "context_budget_exceeded"
+    assert len(outcomes) == 1
+    assert hashes == []
+    assert llm.text_calls == []
+
+
+def test_cross_source_type_skips_when_fetch_leaves_one_source():
+    article_type = get_skeleton_article_type("form_howto")
+    assert article_type is not None
+    urls = [
+        ComboUrlInput(
+            url=URL_A,
+            title="A",
+            citation_count=10,
+            ai_platform_counts={"deepseek": 1},
+            quoted_texts=[],
+            normalized_domain="a.example",
+        ),
+        ComboUrlInput(
+            url=URL_B,
+            title="B",
+            citation_count=9,
+            ai_platform_counts={"deepseek": 1},
+            quoted_texts=[],
+            normalized_domain="b.example",
+        ),
+    ]
+    combo = ComboInput(
+        normalized_domain="multi-source",
+        site_name="多信源",
+        article_type=article_type,
+        urls=urls,
+        analysis_dimension="cross_source_type",
+    )
+    snapshot = {
+        "analysis_dimension": "cross_source_type",
+        "urls": [
+            {
+                "url": item.url,
+                "normalized_url": item.url,
+                "normalized_domain": item.normalized_domain,
+                "title": item.title,
+                "citation_count": item.citation_count,
+                "ai_platform_counts": item.ai_platform_counts,
+                "quoted_texts": [],
+            }
+            for item in urls
+        ],
+    }
+    fetcher = _RecordingFetcher(
+        FakeFetcher(
+            {
+                URL_A: _fetch_success(URL_A),
+                URL_B: FetchOutcome.failure(url=URL_B, primary_error="http_error"),
+            }
+        )
+    )
+    llm = FakeLlm()
+
+    result, _outcomes, llm_url_hashes = _run_execute(
+        combo, snapshot, select_k=2, fetcher=fetcher, llm=llm
+    )
+
+    assert result.status == "skipped"
+    assert result.skip_reason == "insufficient_sources_after_fetch_or_budget"
+    assert llm_url_hashes == []
+    assert llm.parsed_calls == []
+
+
+def test_cross_source_execution_uses_frozen_effective_selection_without_retruncation():
+    article_type = get_skeleton_article_type("form_howto")
+    assert article_type is not None
+    urls = [
+        ComboUrlInput(
+            url=f"https://{index}.example/article",
+            title=f"标题 {index}",
+            citation_count=10 - index,
+            ai_platform_counts={"deepseek": 1},
+            quoted_texts=["引用"],
+            normalized_domain=f"{index}.example",
+        )
+        for index in range(5)
+    ]
+    combo = ComboInput(
+        normalized_domain="multi-source",
+        site_name="多信源",
+        article_type=article_type,
+        urls=urls,
+        analysis_dimension="cross_source_type",
+    )
+    snapshot = {
+        "analysis_dimension": "cross_source_type",
+        "urls": [
+            {
+                "url": item.url,
+                "normalized_url": item.url,
+                "normalized_domain": item.normalized_domain,
+            }
+            for item in urls
+        ],
+        "selection": {
+            "k_requested": 2,
+            "k_effective": 5,
+            "representative_urls": [item.url for item in urls],
+        },
+    }
+    fetcher = _RecordingFetcher(
+        FakeFetcher({item.url: _fetch_success(item.url) for item in urls})
+    )
+
+    result, outcomes, _hashes = _run_execute(
+        combo,
+        snapshot,
+        select_k=2,
+        fetcher=fetcher,
+        llm=FakeLlm(),
+    )
+
+    assert result.status == "succeeded"
+    assert len(outcomes) == 5
+    assert {outcome.url for outcome in outcomes} == {item.url for item in urls}
 
 
 def test_concurrent_fetch_respects_semaphore_and_fetches_all_selected():

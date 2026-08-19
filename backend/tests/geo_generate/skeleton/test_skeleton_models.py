@@ -80,6 +80,7 @@ def test_skeleton_task_combo_requires_article_type(db):
         run_id=run.id,
         tenant_id=run.tenant_id,
         kind="combo",
+        analysis_dimension="source_type",
         normalized_domain="example.com",
         article_type_code=None,
         input_snapshot={},
@@ -88,6 +89,117 @@ def test_skeleton_task_combo_requires_article_type(db):
     db.add(row)
     with pytest.raises(IntegrityError):
         db.flush()
+
+
+@pytest.mark.parametrize(
+    ("dimension", "domain", "article_type"),
+    [
+        ("source_type", "example.com", "form_howto"),
+        ("cross_source_type", None, "form_howto"),
+        ("source_champion", "example.com", None),
+        ("global_champion", None, None),
+    ],
+)
+def test_skeleton_task_accepts_four_analysis_dimensions(
+    db, skeleton_run, dimension, domain, article_type
+):
+    row = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="combo",
+        analysis_dimension=dimension,
+        normalized_domain=domain,
+        article_type_code=article_type,
+        input_snapshot={"dimension": dimension},
+        status="pending",
+    )
+    db.add(row)
+    db.commit()
+    assert row.analysis_dimension == dimension
+
+
+def test_skeleton_task_rejects_invalid_dimension_identity(db, skeleton_run):
+    row = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="combo",
+        analysis_dimension="cross_source_type",
+        normalized_domain="example.com",
+        article_type_code="form_howto",
+        input_snapshot={},
+        status="pending",
+    )
+    db.add(row)
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_skeleton_task_rejects_combo_without_analysis_dimension(db, skeleton_run):
+    row = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="combo",
+        analysis_dimension=None,
+        normalized_domain="example.com",
+        article_type_code="form_howto",
+        input_snapshot={},
+        status="pending",
+    )
+    db.add(row)
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_skeleton_task_dimension_indexes_exist():
+    index_names = {idx.name for idx in SkeletonTask.__table__.indexes}
+    assert "uq_geo_skeleton_task_source_type" in index_names
+    assert "uq_geo_skeleton_task_cross_source_type" in index_names
+    assert "uq_geo_skeleton_task_source_champion" in index_names
+    assert "uq_geo_skeleton_task_global_champion" in index_names
+    assert "ix_geo_skeleton_task_run_dimension_status" in index_names
+
+
+def test_url_classification_and_guide_store_dimension_metadata(db, skeleton_run):
+    url_row = SkeletonUrlClassification(
+        run_id=skeleton_run.id,
+        project_id=skeleton_run.project_id,
+        tenant_id=skeleton_run.tenant_id,
+        normalized_domain="example.com",
+        url="https://example.com/a",
+        normalized_url="https://example.com/a",
+        url_hash="b" * 64,
+        citation_count=3,
+        prompt_coverage_count=2,
+        run_coverage_count=1,
+        source_score="72.500",
+        source_score_breakdown={"version": "citation_score_v1"},
+    )
+    db.add(url_row)
+    db.commit()
+    assert url_row.prompt_coverage_count == 2
+    assert str(url_row.source_score) == "72.500"
+
+    task = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="combo",
+        analysis_dimension="source_champion",
+        normalized_domain="example.com",
+        input_snapshot={},
+        status="succeeded",
+    )
+    db.add(task)
+    db.commit()
+    guide = SkeletonArticleGuide(
+        skeleton_task_id=task.id,
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        status="succeeded",
+        selection_summary={"selection_reason": "top_ranked"},
+    )
+    db.add(guide)
+    db.commit()
+    assert guide.selection_summary["selection_reason"] == "top_ranked"
 
 
 def test_skeleton_task_defaults_and_tenant(db):
@@ -131,6 +243,7 @@ def test_skeleton_task_combo_partial_unique(db, skeleton_run):
         run_id=skeleton_run.id,
         tenant_id=9,
         kind="combo",
+        analysis_dimension="source_type",
         normalized_domain="example.com",
         article_type_code="how_to",
         article_type_name="攻略类",
@@ -148,14 +261,17 @@ def test_skeleton_task_indexes_and_kind_status_checks_exist():
     table = SkeletonTask.__table__
     index_names = {idx.name for idx in table.indexes}
     assert "uq_geo_skeleton_task_classification_domain" in index_names
-    assert "uq_geo_skeleton_task_combo_domain_type" in index_names
+    assert "uq_geo_skeleton_task_source_type" in index_names
+    assert "uq_geo_skeleton_task_cross_source_type" in index_names
+    assert "uq_geo_skeleton_task_source_champion" in index_names
+    assert "uq_geo_skeleton_task_global_champion" in index_names
     assert "ix_geo_skeleton_task_run_kind_status" in index_names
     assert "ix_geo_skeleton_task_dispatch_due" in index_names
     assert "ix_geo_skeleton_task_lease_due" in index_names
     assert "ix_geo_skeleton_task_tenant_project" not in index_names
     check_names = {c.name for c in table.constraints if hasattr(c, "sqltext")}
     assert "ck_geo_skeleton_task_kind" in check_names
-    assert "ck_geo_skeleton_task_article_type_by_kind" in check_names
+    assert "ck_geo_skeleton_task_dimension_identity" in check_names
     assert "ck_geo_skeleton_task_status" in check_names
     run_checks = {
         c.name for c in SkeletonAnalysisRun.__table__.constraints if hasattr(c, "sqltext")
@@ -180,6 +296,7 @@ def _seed_combo_task(db, skeleton_run, *, domain: str = "example.com") -> Skelet
         run_id=skeleton_run.id,
         tenant_id=skeleton_run.tenant_id,
         kind="combo",
+        analysis_dimension="source_type",
         normalized_domain=domain,
         article_type_code="form_howto",
         article_type_name="攻略类",
@@ -290,6 +407,7 @@ def test_guide_second_insert_same_task_rejected_by_unique(db, skeleton_run):
         run_id=skeleton_run.id,
         tenant_id=skeleton_run.tenant_id,
         kind="combo",
+        analysis_dimension="source_type",
         normalized_domain="example.com",
         article_type_code="form_howto",
         article_type_name="攻略类",

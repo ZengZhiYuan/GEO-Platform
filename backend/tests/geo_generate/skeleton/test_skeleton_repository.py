@@ -25,7 +25,6 @@ from tests.geo_generate.skeleton.conftest import (
     _classification_row_by_hash,
     _classification_task_row,
     _seed_run,
-    pending_skeleton_run,
 )
 
 
@@ -170,6 +169,41 @@ def test_bulk_update_fetch_outcomes_scopes_to_run_and_hash(db, classified_rows):
     assert classified_rows[0].fetch_error == "fetch_failed"
     assert classified_rows[1].fetch_status == "not_attempted"
     assert twin.fetch_status == "not_attempted"
+
+
+def test_bulk_update_fetch_outcomes_does_not_overwrite_success_with_later_failure(
+    db, classified_rows
+):
+    target = classified_rows[0]
+    repo.bulk_update_fetch_outcomes(
+        db,
+        run_id=target.run_id,
+        outcomes=[
+            repo.FetchOutcomeUpdate(
+                url_hash=target.url_hash,
+                status="succeeded",
+                method="trafilatura",
+                error=None,
+            )
+        ],
+    )
+    repo.bulk_update_fetch_outcomes(
+        db,
+        run_id=target.run_id,
+        outcomes=[
+            repo.FetchOutcomeUpdate(
+                url_hash=target.url_hash,
+                status="skipped",
+                method=None,
+                error="http_error",
+            )
+        ],
+    )
+    db.refresh(target)
+
+    assert target.fetch_status == "succeeded"
+    assert target.fetch_method == "trafilatura"
+    assert target.fetch_error is None
 
 
 def test_bulk_update_fetch_outcomes_requires_method_when_succeeded(

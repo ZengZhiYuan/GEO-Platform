@@ -169,7 +169,7 @@
 | 品牌形象 | `GET/PUT .../brand-kb/profile` 读写目标品牌名称、介绍与 `logo_oss_id`；换 Logo 经 `confirm-batch` 确认新对象后尽力删除旧对象（删除失败不回滚） |
 | 待优化问题列表 | `GET .../optimization-issues`：有最新 `succeeded` 批次则返回其 issues；否则冷启动 ensure；broker 不可用时投影 `analysis_run_status=none`，不抛 `50343` |
 | 人工优化分析 | `POST .../optimization-analysis-runs`：异步入队；进行中冲突 → `40948`；broker 不可用抛 `50343` |
-| 人工骨架分析 | `POST .../skeleton-analysis-runs`：请求内同步 Stage A（冻结窗口 / Top N / 分类 task 清单并首轮分发），分类与组合异步；绕过间隔幂等；进行中冲突 → `40948`；broker 预检失败 → `50343` 零写入；不新增骨架 run 列表查询接口 |
+| 人工骨架分析 | `POST .../skeleton-analysis-runs`：请求内同步 Stage A（冻结窗口 / Top N / 分类 task 清单并首轮分发），分类与组合异步；绕过间隔幂等；进行中冲突 → `40948`；broker 预检失败 → `50343` 零写入；配套提供 run/结果查询 GET 接口 |
 | 发布配置候选 | `POST .../article-config-candidates`：骨架分析结果只读投影；无可用骨架 → `50346`；分析非成功 → `40946` |
 | 批量生成文章 | `POST .../generate-articles`：创建前复验后写 `pending` 文章并异步投递；写库前 broker 不可用 → `50343`；信源/类型失效 → `40947` |
 | 文章 CRUD | 列表/详情/保存已实装；仅 `completed` 可保存（`40944`）；任意状态软删且不联动 OSS |
@@ -461,14 +461,14 @@ API 不生成 OSS 访问 URL。
 | `window_end` | string | 分析窗口终点（`now`） |
 | `source_count` | integer | 已冻结的 Top N 信源数（= 分类 task 数） |
 | `url_total` | integer | 这些信源的去重 URL 总数 |
-| `combo_total` | integer | 组合 task 数；初始化为 `0`，随分类成功递增 |
+| `combo_total` | integer | 分类全部终态后按四维 manifest 一次确定的组合 task 数 |
 | `combo_succeeded` | integer | 组合写出成功骨架数；POST 返回时通常为 `0` |
 | `combo_skipped` | integer | 组合业务跳过数（guide `skipped`，对应 task `succeeded`） |
 | `combo_failed` | integer | 组合执行失败数（lease 耗尽或未捕获基础设施失败；不写成功骨架） |
 | `initialization_elapsed_ms` | integer | 本请求内 Stage A 初始化耗时（毫秒，≥ 0） |
 | `error_message` | string/null | Stage A 失败时的脱敏 `error_summary.message`；成功为 `null`。不返回 task `error_summary` / `input_snapshot` |
 
-`partial_success` 是分类/组合全部终态后的父 run 终态（存在分类失败或 `combo_skipped`/`combo_failed`，且至少一条组合成功）；本接口成功返回时通常尚未到达该终态。本主题不新增骨架 run 列表查询接口。
+`partial_success` 是分类/组合全部终态后的父 run 终态（存在分类失败或 `combo_skipped`/`combo_failed`，且至少一条组合成功）；本接口成功返回时通常尚未到达该终态。运行历史和四维结果通过下列 GET 接口查询。
 
 ### 2.22 ArticleListItem（文章列表项）
 
@@ -1712,7 +1712,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/optimization-an
 - 成功 `status`：`running`（分类清单已提交）/ `succeeded`（窗口内无信源）/ `failed`（Stage A 受控失败，`error_message` 为脱敏摘要）。
 - 同项目已有 `pending`/`running` → HTTP `409` / `40948`（`骨架分析任务执行中`），`data={"id","status"}`。
 - broker 预检失败 → `50343` 零写入、不创建 run。prepare 过程中单条发送失败不把已提交的 `running` run 改回失败，由 reconciliation 补投。
-- 本主题不新增骨架 run 列表查询接口；联调可用本响应计数、worker 日志（`[骨架分析]`）或查库。下游继续使用最新 `succeeded` / `partial_success` run（新 run `running` 时仍指向上一可用快照）。
+- 下列 GET 接口支持运行历史、运行详情、四维结果列表和结果详情；下游继续使用最新 `succeeded` / `partial_success` run（新 run `running` 时仍指向上一可用快照）。
 - 建议客户端 timeout **≥ 60 秒**。本请求只做引用聚合 SQL 与分类清单提交，不含分类 LLM / 抓取；生产 Stage A 墙钟需上线后用真实 PostgreSQL 观察。
 
 **错误码：** `40400`、`40948`、`50343`、`422`、`40101`。
@@ -1745,6 +1745,21 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/skeleton-analys
   }
 }
 ```
+
+### 12.4 骨架分析运行与结果查询
+
+以下接口均使用项目/租户归属校验；项目、run、task 不存在、软删或越权统一返回 `40400`：
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| GET | `/projects/{project_id}/skeleton-analysis-runs` | 分页查询运行历史，支持 `status` |
+| GET | `/projects/{project_id}/skeleton-analysis-runs/{run_id}` | 查询运行详情与四维状态聚合；无任务维度返回 0 |
+| GET | `/projects/{project_id}/skeleton-analysis-runs/{run_id}/results` | 数据库分页查询结果，支持 `analysis_dimension`、`status`、`normalized_domain`、`article_type_code` |
+| GET | `/projects/{project_id}/skeleton-analysis-runs/{run_id}/results/{task_id}` | 查询任务候选、评分、选择、逐任务抓取台账与骨架产物 |
+
+列表接口使用统一分页响应；结果列表不返回完整候选快照或 Markdown，结果详情才返回 `guide_json`、`guide_markdown` 和完整选择快照。任务状态会映射为有效结果状态：`pending/running/failed` 直接返回，成功 task 按 guide 映射为 `succeeded/skipped`。`analysis_dimension` 和 `status` 传入未定义值时返回统一参数校验错误 `code=422`。
+
+结果详情额外返回 `started_at`、`completed_at`、`fetch_method_counts` 和 `candidates`。`candidates[]` 在冻结候选字段上补充 `eligible_for_fetch`、`selection_reason`、`fetch_status`、`fetch_method`、`fetch_error`；任务自己的抓取尝试来自 guide 的 `selection_summary.attempts`，不依赖四维任务共享的 URL 汇总状态。
 
 ---
 
@@ -2030,7 +2045,7 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 | 文章列表/详情/保存/软删；发布配置候选只读投影 | 文章发布到信源平台、索引提交或引用效果验证 |
 | `POST .../generate-articles` 创建 `pending` 并投递 `article_generation`；Worker 异步生成 | 优化分析同步完成（始终异步） |
 | `POST .../optimization-analysis-runs` 入队受理 | |
-| `POST .../skeleton-analysis-runs` 同步完成 Stage A（冻结窗口、分类清单、首轮分发） | 骨架 run 列表查询接口（不新增）；分类 LLM / 组合 Agent 仍异步，不在本请求内等待 |
+| `POST .../skeleton-analysis-runs` 同步完成 Stage A（冻结窗口、分类清单、首轮分发）；GET 接口查询 run 列表/详情和四维结果列表/详情 | 分类 LLM / 组合 Agent 仍异步，不在触发请求内等待 |
 
 - `/parse`、`/ai-summaries` 的成功响应表示本请求承诺的同步处理已结束（素材终态或任务终态）；不得把进行中的 `parsing` / `rebuilding` 当作完成。
 

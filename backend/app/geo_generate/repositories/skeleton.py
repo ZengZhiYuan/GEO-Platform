@@ -298,6 +298,12 @@ def bulk_update_fetch_outcomes(
             .where(
                 SkeletonUrlClassification.run_id == run_id,
                 SkeletonUrlClassification.url_hash == outcome.url_hash,
+                SkeletonUrlClassification.is_deleted.is_(False),
+                *(
+                    (SkeletonUrlClassification.fetch_status != "succeeded",)
+                    if outcome.status == "skipped"
+                    else ()
+                ),
             )
             .values(
                 fetch_status=outcome.status,

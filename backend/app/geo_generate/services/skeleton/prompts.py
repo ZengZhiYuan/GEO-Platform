@@ -61,10 +61,28 @@ _SKELETON_SYNTHESIZE_MARKDOWN_USER_PROMPT_TEMPLATE = """\
 ## 组合上下文
 - 信源站点：{site_name}（{normalized_domain}）
 - 文章类型：{article_type_code} {article_type_name}
+- 分析语义：{analysis_semantics}
 - 参与分析的文章数：{url_count}
 
 {url_listing}
 请输出骨架 Markdown 纯文本。"""
+
+_SKELETON_CHAMPION_MARKDOWN_SYSTEM_PROMPT = """\
+你是 GEO（Generative Engine Optimization，生成式引擎优化）内容结构分析专家。输入只包含最终采用的一篇冠军文章，请直接拆解该文章的实际骨架。
+
+# 分析原则
+- 不要归纳多篇文章共同特征，不虚构跨样本规律或来源差异；
+- 保持原文的标题、开头、H2/H3、段落推进与结尾顺序，提炼为可读的结构说明；
+- 标出证据、数据、案例和被引片段在结构中的位置及作用；
+- 具体对象只作为示例，输出仍应便于理解和复用；
+- 只依据给定正文和引用事实，不补充外部信息。
+
+# 输出格式
+- 第一行用「# 标题模式：」概括该篇标题的构成；
+- 用「## 写法参数」拆解组织、语感、标志性用词和篇幅；
+- 按原文顺序用「##」和必要的「###」列出正文结构，每节另起一行以「要点：」说明内容、写法、证据与被引位置；
+- 只输出 Markdown 纯文本，不输出 JSON，不用代码围栏。
+"""
 
 
 def _render_skeleton_url_listing(
@@ -91,11 +109,14 @@ def build_skeleton_synthesize_markdown_system_prompt(
     site_name: str,
     domain: str,
     article_type_name: str,
+    analysis_dimension: str = "source_type",
 ) -> str:
     """Markdown 阶段 system prompt：基于正文归纳简短 Markdown 骨架。
 
     单阶段产出：一次调用直接得到标题模式 + 写法参数 + H2/H3 章节结构与每节要点。
     """
+    if analysis_dimension in {"source_champion", "global_champion"}:
+        return _SKELETON_CHAMPION_MARKDOWN_SYSTEM_PROMPT.rstrip("\n")
     return _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE.rstrip("\n")
 
 
@@ -106,11 +127,17 @@ def build_skeleton_synthesize_markdown_user_prompt(
     bodies: Mapping[str, str],
 ) -> str:
     """Markdown 阶段 user prompt：组合上下文 + 最终 URL 集合及正文。"""
+    analysis_semantics = (
+        "单篇文章结构拆解，只描述该篇文章的标题、开头、层级、证据和引用位置"
+        if combo.analysis_dimension in {"source_champion", "global_champion"}
+        else "综合多篇样本，提炼共同结构、来源差异和适用边界"
+    )
     return _SKELETON_SYNTHESIZE_MARKDOWN_USER_PROMPT_TEMPLATE.format(
         site_name=combo.site_name,
         normalized_domain=combo.normalized_domain,
         article_type_code=combo.article_type.code,
         article_type_name=combo.article_type.name,
+        analysis_semantics=analysis_semantics,
         url_count=len(urls),
         url_listing="\n".join(_render_skeleton_url_listing(urls, bodies)),
     )

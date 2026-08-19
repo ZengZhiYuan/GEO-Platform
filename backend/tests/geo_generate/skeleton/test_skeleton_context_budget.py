@@ -7,9 +7,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-
-import pytest
+from collections.abc import Callable, Sequence
 
 from app.geo_generate.services.skeleton.combo_types import ComboUrlInput
 from app.geo_generate.services.skeleton.context_budget import fit_urls_to_context_budget
@@ -22,6 +20,7 @@ def _url(
     citation_count: int = 0,
     ai_platform_counts: dict[str, int] | None = None,
     quoted_texts: list[str] | None = None,
+    normalized_domain: str | None = None,
 ) -> ComboUrlInput:
     """构造 ComboUrlInput；URL 固定为 https://example.com/<name>。"""
     return ComboUrlInput(
@@ -30,6 +29,7 @@ def _url(
         citation_count=citation_count,
         ai_platform_counts=dict(ai_platform_counts or {}),
         quoted_texts=list(quoted_texts or []),
+        normalized_domain=normalized_domain,
     )
 
 
@@ -69,6 +69,50 @@ class TestAllFit:
 
 
 class TestOverBudget:
+    def test_cross_source_budget_preserves_distinct_source_representatives(self):
+        selected = [
+            _url("a-high", citation_count=10, normalized_domain="a.example"),
+            _url("a-mid", citation_count=9, normalized_domain="a.example"),
+            _url("b-low", citation_count=1, normalized_domain="b.example"),
+        ]
+        bodies = _bodies(*selected)
+
+        final = fit_urls_to_context_budget(
+            selected,
+            bodies,
+            build_json_prompt=_make_builder(base=10, per_url=50),
+            build_markdown_prompt=_make_builder(base=10, per_url=50),
+            max_prompt_chars=110,
+            min_distinct_domains=2,
+        )
+
+        assert [item.normalized_domain for item in final] == ["a.example", "b.example"]
+
+    def test_cross_source_budget_evicts_extras_before_all_representatives(self):
+        selected = [
+            _url("a-high", citation_count=10, normalized_domain="a.example"),
+            _url("a-extra", citation_count=9, normalized_domain="a.example"),
+            _url("b-low", citation_count=2, normalized_domain="b.example"),
+            _url("c-low", citation_count=1, normalized_domain="c.example"),
+        ]
+        bodies = _bodies(*selected)
+
+        final = fit_urls_to_context_budget(
+            selected,
+            bodies,
+            build_json_prompt=_make_builder(base=10, per_url=50),
+            build_markdown_prompt=_make_builder(base=10, per_url=50),
+            max_prompt_chars=160,
+            min_distinct_domains=2,
+            protected_urls={selected[0].url, selected[2].url, selected[3].url},
+        )
+
+        assert [item.normalized_domain for item in final] == [
+            "a.example",
+            "b.example",
+            "c.example",
+        ]
+
     def test_json_over_budget_evicts_low_priority_tail(self):
         """JSON 阶段超预算时，从低优先级尾部淘汰直到 fit。"""
         selected = [

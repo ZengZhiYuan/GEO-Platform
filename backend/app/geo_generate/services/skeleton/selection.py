@@ -54,6 +54,16 @@ def _is_near_duplicate(norm: str, seen: set[str]) -> bool:
     return any(norm == s or norm in s or s in norm for s in seen)
 
 
+def normalize_title(title: str | None) -> str | None:
+    """供不同骨架选样策略复用同一近似标题归一化规则。"""
+    return _normalize_title(title or "")
+
+
+def is_near_duplicate_title(norm: str, seen: set[str]) -> bool:
+    """供不同骨架选样策略复用同一近似标题判断。"""
+    return _is_near_duplicate(norm, seen)
+
+
 def combo_url_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     """SPEC §5 六级排序键；缺失字段按等价默认值参与排序。
 

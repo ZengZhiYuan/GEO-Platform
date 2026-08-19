@@ -28,9 +28,6 @@ from app.geo_monitoring.models import MonitorProject
 from tests.geo_generate.skeleton.conftest import (
     CODE_A,
     CODE_B,
-    NOW,
-    WINDOW_END,
-    WINDOW_START,
     FakeLlm,
     _create_project,
     _seed_run,
@@ -189,14 +186,31 @@ def test_execute_classification_task_success_creates_combo_tasks(db, session_fac
 
     assert outcome == "succeeded"
     combos = _combos(db, run.id)
-    assert {c.article_type_code for c in combos} == {CODE_A, CODE_FAQ}
+    assert [c.analysis_dimension for c in combos].count("source_type") == 2
+    assert [c.analysis_dimension for c in combos].count("source_champion") == 1
+    source_type_combos = [
+        combo for combo in combos if combo.analysis_dimension == "source_type"
+    ]
+    assert {c.article_type_code for c in source_type_combos} == {CODE_A, CODE_FAQ}
     assert all(c.status == "pending" for c in combos)
     assert all(c.next_dispatch_at is not None for c in combos)
-    assert all(set(c.input_snapshot) == {"urls"} for c in combos)
+    assert all(
+        set(c.input_snapshot)
+        == {
+            "analysis_dimension",
+            "selection_strategy_version",
+            "champion_max_gap",
+            "champion_max_rank",
+            "urls",
+            "candidates",
+            "selection",
+        }
+        for c in combos
+    )
     assert all(c.input_snapshot["urls"] for c in combos)
     assert all(c.normalized_domain == "a.example" for c in combos)
     assert all(c.site_name == "站点-a.example" for c in combos)
-    assert {c.article_type_code: c.article_type_name for c in combos} == {
+    assert {c.article_type_code: c.article_type_name for c in source_type_combos} == {
         SKELETON_ARTICLE_TYPES[0].code: SKELETON_ARTICLE_TYPES[0].name,
         CODE_FAQ: SKELETON_ARTICLE_TYPES[6].name,
     }
@@ -214,13 +228,13 @@ def test_execute_classification_task_success_creates_combo_tasks(db, session_fac
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.url_classified == 2
     assert refreshed.url_classification_failed == 0
-    assert refreshed.combo_total == 2
+    assert refreshed.combo_total == 3
     assert refreshed.status == "running"
     assert dispatched == [c.id for c in sorted(combos, key=lambda item: item.id)]
     assert len(fake_llm.calls) == 1
 
 
-def test_execute_classification_task_zero_valid_types_succeeds_without_combos(
+def test_execute_classification_task_zero_valid_types_keeps_champion_dimension(
     db, session_factory
 ):
     run, task = _seed_classification_task(db, urls=["https://a.example/none"])
@@ -235,17 +249,19 @@ def test_execute_classification_task_zero_valid_types_succeeds_without_combos(
     )
 
     assert outcome == "succeeded"
-    assert _combos(db, run.id) == []
+    combos = _combos(db, run.id)
+    assert len(combos) == 1
+    assert combos[0].analysis_dimension == "source_champion"
     rows = _classifications(db, run.id)
     assert len(rows) == 1
     assert rows[0].article_type_code is None
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.url_classified == 0
     assert refreshed.url_classification_failed == 1
-    assert refreshed.combo_total == 0
-    assert refreshed.status == "failed"
+    assert refreshed.combo_total == 1
+    assert refreshed.status == "running"
     assert _refresh_task(db, task.id).status == "succeeded"
-    assert dispatched == []
+    assert dispatched == [combos[0].id]
 
 
 def test_execute_classification_task_reuses_historical_classification(
@@ -464,11 +480,14 @@ def test_late_attempt_1_fenced_after_attempt_2(db, session_factory):
     assert outcome == "skipped"
     assert len(_classifications(db, run.id)) == 1
     combos = _combos(db, run.id)
-    assert len(combos) == 1
+    assert {combo.analysis_dimension for combo in combos} == {
+        "source_type",
+        "source_champion",
+    }
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.url_classified == 1
-    assert refreshed.combo_total == 1
-    assert dispatched == [combos[0].id]
+    assert refreshed.combo_total == 2
+    assert dispatched == [combo.id for combo in combos]
     assert _refresh_task(db, task.id).attempt_count == 2
 
 
@@ -520,10 +539,13 @@ def test_last_classification_finalizes_when_existing_combos_terminal(
     assert outcome == "succeeded"
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     db.refresh(refreshed)
-    assert refreshed.status == "partial_success"
-    assert refreshed.combo_total == 1
+    assert refreshed.status == "running"
+    assert refreshed.combo_total == 2
     assert refreshed.url_classification_failed == 1
-    assert _combos(db, run.id)  # 既有 combo，无新增
+    assert {combo.analysis_dimension for combo in _combos(db, run.id)} == {
+        "source_type",
+        "source_champion",
+    }
 
 
 def test_success_with_pending_sibling_does_not_finalize(db, session_factory):
@@ -545,7 +567,7 @@ def test_success_with_pending_sibling_does_not_finalize(db, session_factory):
     db.expire_all()
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.status == "running"
-    assert refreshed.combo_total == 1
+    assert refreshed.combo_total == 0
 
 
 def test_reuse_lookup_failure_after_claim_persists_failed(
@@ -656,11 +678,13 @@ def test_worker_ignores_stale_snapshot_identity_fields(db, session_factory):
     assert "Task Site" in fake_llm.calls[0]["user_prompt"]
     assert "stale.example" not in fake_llm.calls[0]["user_prompt"]
     combos = _combos(db, run.id)
-    assert len(combos) == 1
-    assert combos[0].normalized_domain == "task.example"
-    assert combos[0].site_name == "Task Site"
-    assert set(combos[0].input_snapshot) == {"urls"}
-    assert combos[0].input_snapshot["urls"]
+    assert {combo.analysis_dimension for combo in combos} == {
+        "source_type",
+        "source_champion",
+    }
+    assert all(combo.normalized_domain == "task.example" for combo in combos)
+    assert all(combo.site_name == "Task Site" for combo in combos)
+    assert all(combo.input_snapshot["urls"] for combo in combos)
 
 
 def test_missing_project_fails_with_redacted_summary(db, session_factory):
@@ -694,8 +718,10 @@ def test_missing_project_fails_with_redacted_summary(db, session_factory):
     assert {row.article_type_code for row in rows} == {None}
     refreshed = db.get(SkeletonAnalysisRun, run.id)
     assert refreshed.url_classification_failed == 1
-    assert refreshed.combo_total == 0
-    assert _combos(db, run.id) == []
+    assert refreshed.combo_total == 1
+    combos = _combos(db, run.id)
+    assert len(combos) == 1
+    assert combos[0].analysis_dimension == "source_champion"
 
 
 # ---------------------------------------------------------------------------
