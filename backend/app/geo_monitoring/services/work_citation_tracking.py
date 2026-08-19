@@ -311,7 +311,8 @@ def create_works(
                 source_name=domain,
                 source_type=resolved_type,
                 source_classifier_version=classifier_version,
-                link_status="checking",
+                # 手动新增与批量导入统一默认 normal；链接检查器后续按检查结果改写
+                link_status="normal",
             )
             stamp_tenant_fields(work)
             db.add(work)
@@ -616,11 +617,16 @@ def _serialize_pending_work_projection(state: WorkCitationWorkProjectionState) -
 def _eligible_event_select(
     project_id: int,
     *,
-    start_at: datetime,
-    end_at: datetime,
-    platform_codes: list[str] | None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    platform_codes: list[str] | None = None,
     work_ids: list[int] | None = None,
 ):
+    """合格引用事件查询；``start_at``/``end_at``/``platform_codes`` 缺省时不设边界。
+
+    引用天数等全历史统计复用同一事件关系但取消时间与平台边界；调用方仍需显式
+    传 ``work_ids`` 限定范围（为空时返回 None，与旧行为一致）。
+    """
     conditions = [
         *_alias_conditions(project_id),
         TrackedWork.project_id == project_id,
@@ -630,14 +636,16 @@ def _eligible_event_select(
         Observation.status == "success",
         Observation.is_valid.is_(True),
         Observation.collected_at.is_not(None),
-        Observation.collected_at >= start_at,
-        Observation.collected_at < end_at,
         ObservationCitation.is_citation.is_(True),
         MonitorRun.is_deleted.is_(False),
         MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
         MonitorRun.analysis_status.in_(("completed", "partial_success")),
         MonitorRun.fact_integrity_status == "passed",
     ]
+    if start_at is not None:
+        conditions.append(Observation.collected_at >= start_at)
+    if end_at is not None:
+        conditions.append(Observation.collected_at < end_at)
     tenant_id = list_tenant_filter()
     if tenant_id is not None:
         conditions.append(TrackedWork.tenant_id == tenant_id)
@@ -933,6 +941,46 @@ def _load_work_analytics(
             0, summaries[work_id]["citing_prompt_count"] - 1
         )
     return summaries
+
+
+def _load_work_citation_days(
+    db: Session,
+    project_id: int,
+    work_id: int,
+    *,
+    project_tz: ZoneInfo,
+) -> int:
+    """作品全历史被引用天数：引用事件数不为 0 的去重自然日，不受时间/平台筛选影响。
+
+    实时读路径按事件 collected_at 折算项目时区自然日；投影读路径直接统计
+    ``WorkCitationEvent.stat_date`` 去重数（投影写入时已按项目时区折算）。
+    """
+    if _projection_read_enabled():
+        return int(
+            db.scalar(
+                select(func.count(func.distinct(WorkCitationEvent.stat_date))).where(
+                    WorkCitationEvent.project_id == project_id,
+                    WorkCitationEvent.work_id == work_id,
+                )
+            )
+            or 0
+        )
+    statement = _eligible_event_select(
+        project_id,
+        start_at=None,
+        end_at=None,
+        platform_codes=None,
+        work_ids=[work_id],
+    )
+    if statement is None:  # pragma: no cover - work_ids 恒非空
+        return 0
+    subquery = statement.subquery()
+    collected_times = db.execute(
+        select(subquery.c.collected_at).select_from(subquery).distinct()
+    ).scalars().all()
+    return len(
+        {from_store(value).astimezone(project_tz).date() for value in collected_times}
+    )
 
 
 def get_summary(
@@ -1443,7 +1491,16 @@ def get_work_detail(
         # 兼容期镜像顶层共享范围；后续大版本移除该冗余字段
         data["calculated_period"] = scope_payload["calculated_period"]
     if query_scope.has_calculated_period:
-        data["citation_summary"] = summaries[work.id]
+        # 详情摘要与列表口径分离：范围统计去掉 citation_count，改为全历史引用天数
+        summary = dict(summaries[work.id])
+        summary.pop("citation_count", None)
+        summary["citation_days"] = _load_work_citation_days(
+            db,
+            project_id,
+            work.id,
+            project_tz=ZoneInfo(project.timezone),
+        )
+        data["citation_summary"] = summary
     else:
         data["citation_summary"] = None
     data.update(
