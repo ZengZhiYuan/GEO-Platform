@@ -259,6 +259,49 @@ def test_import_classifies_source_type(client, project_id, session_factory) -> N
     assert body["data"]["items"][0]["source_type"] == "news_media"
 
 
+def test_import_classifies_unknown_domain_via_llm(client, project_id, monkeypatch) -> None:
+    """导入链路：未命中域名经 LLM 分类，响应 source_type 为分类后最终值。"""
+    import json
+
+    from app.core.config import get_settings
+    from app.geo_monitoring.agents.llm import AgentLLMResult
+    from app.geo_monitoring.agents.schemas import (
+        DomainSourceTypeLLMItem,
+        DomainSourceTypeLLMOutput,
+    )
+    from app.geo_monitoring.services import work_citation_tracking
+
+    monkeypatch.setenv("WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED", "true")
+    get_settings.cache_clear()
+
+    class FakeLLM:
+        async def generate_structured(self, request):
+            items = [
+                DomainSourceTypeLLMItem(domain=item["domain"], source_type="content_social")
+                for item in json.loads(request.variables["items_json"])
+            ]
+            return AgentLLMResult(
+                parsed=DomainSourceTypeLLMOutput(items=items),
+                prompt_version="1.2.0",
+                input_metadata={},
+                model="fake-model",
+                prompt_tokens=None,
+                completion_tokens=None,
+                raw_text="",
+            )
+
+    monkeypatch.setattr(
+        work_citation_tracking, "create_agent_llm_client", lambda *a, **k: FakeLLM()
+    )
+    response = _upload_import_xlsx(
+        client, project_id, [("https://llm-import.example.com/p", "导入作品")]
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["source_type"] == "content_social"
+
+
 def test_import_creates_works_with_default_normal_link_status(
     client, project_id
 ) -> None:

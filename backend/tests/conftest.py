@@ -50,6 +50,8 @@ for _env_key, _env_value in {
     "AGENT_LLM_MODEL": "test-agent-model",
     "API_AUTH_ENABLED": "false",
     "WORK_CITATION_TRACKING_ENABLED": "true",
+    # 测试默认关闭作品新增 LLM 域名分类，保护既有创建测试行为；新功能测试显式开启
+    "WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED": "false",
     "API_AUTH_TOKEN_MAP_JSON": "[]",
     "NACOS_PASSWORD": "",
     "NACOS_ACCESS_TOKEN": "",
