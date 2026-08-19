@@ -397,47 +397,9 @@ def build_export_workbook(
         platform_codes=platform_codes,
         max_events=settings.WORK_TRACKING_EXPORT_MAX_EVENTS,
     )
-    scope_payload = list_result.query_scope.to_payload()
     workbook = openpyxl.Workbook()
-    scope_sheet = workbook.active
-    scope_sheet.title = "查询范围"
-    scope_sheet.append(
-        [
-            "请求开始",
-            "请求结束",
-            "实际开始",
-            "实际结束",
-            "状态",
-            "是否完整",
-            "原因",
-            "计算水位",
-            "平台筛选",
-        ]
-    )
-    calculated = scope_payload["calculated_period"]
-    scope_sheet.append(
-        [
-            format_export_datetime(scope_payload["requested_period"]["start_at"]),
-            format_export_datetime(scope_payload["requested_period"]["end_at"]),
-            format_export_datetime(calculated["start_at"])
-            if calculated is not None
-            else "",
-            format_export_datetime(calculated["end_at"])
-            if calculated is not None
-            else "",
-            scope_payload["status"],
-            "是" if scope_payload["is_complete"] else "否",
-            scope_payload["reason"] or "",
-            format_export_datetime(scope_payload["calculated_through"]),
-            "、".join(platform_codes or []),
-        ]
-    )
-    _style_export_sheet(
-        scope_sheet,
-        [26, 26, 26, 26, 14, 12, 30, 26, 32],
-    )
-
-    summary = workbook.create_sheet("作品汇总")
+    summary = workbook.active
+    summary.title = "作品汇总"
     summary.append(
         [
             "作品标题",

@@ -30,6 +30,7 @@ class LLMFailureSource(StrEnum):
     """已登记的 LLM 调用来源；禁止业务代码传入任意字符串。"""
 
     GEO_MONITORING_ANALYSIS = "geo_monitoring.analysis"
+    GEO_MONITORING_WORK_SOURCE_CLASSIFY = "geo_monitoring.work_source_classify"
     GEO_MONITORING_AI_GENERATION = "geo_monitoring.ai_generation"
     GEO_MONITORING_EVALUATION_TAGS = "geo_monitoring.evaluation_tags"
     GEO_GENERATE_COMPETITOR_ALIAS = "geo_generate.competitor_alias"
