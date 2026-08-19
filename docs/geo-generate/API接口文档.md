@@ -479,6 +479,7 @@ API 不生成 OSS 访问 URL。
 | `status` | string | 见 [附录 B.5](#b5-文章状态-articlestatus) |
 | `publication_source` | object | 发布信源快照 JSON，原样透传 |
 | `adapted_platform` | object[] | 适配平台快照 JSON 列表 |
+| `article_type` | object/null | 文章类型（体裁）：`{ "name": 中文展示名, "type": 稳定业务编码 }`；取自选中的发布配置候选 `PublicationArticleType`，仅由 list 接口返回，详情接口不返回 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 

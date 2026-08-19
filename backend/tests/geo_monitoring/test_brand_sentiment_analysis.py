@@ -1302,8 +1302,8 @@ def test_sentiment_running_and_incompatible_excluded_observation(client, session
         "/api/geo-monitoring/brand-sentiment/overview",
         params={
             "project_id": seeded["project_id"],
-            "start_at": "2026-07-16T00:00:00",
-            "end_at": "2026-07-16T23:59:59",
+            "start_at": "2026-07-16T00:00:00+00:00",
+            "end_at": "2026-07-16T23:59:59+00:00",
         },
     )
     data = response.json()["data"]
@@ -1367,10 +1367,44 @@ def test_sentiment_phrases_latest_seen_at_is_max_collected_at(client, session_fa
         and item["normalized_phrase"] == "归一positive"
     )
     assert positive["latest_seen_at"] is not None
+    # 出参必须归一化为 UTC Z；SQLite 下 naive 写入值视为已按 UTC 存储
+    assert positive["latest_seen_at"].endswith("Z"), positive["latest_seen_at"]
     assert (
-        _dt_bs.fromisoformat(positive["latest_seen_at"])
+        _dt_bs.fromisoformat(positive["latest_seen_at"]).replace(tzinfo=None)
         == _dt_bs(2026, 7, 16, 11, 30, 0)
     )
+
+
+def test_sentiment_scope_rejects_naive_time_bounds(client, session_factory):
+    """时间筛选必须带时区偏移，裸时间（无 tzinfo）返回 422。"""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-16T00:00:00",
+            "end_at": "2026-07-16T23:59:59",
+        },
+    )
+    assert response.json()["code"] == 422
+    assert "时区" in response.json()["message"]
+
+
+def test_sentiment_data_scope_echoes_normalized_utc(client, session_factory):
+    """data_scope 回显的 start_at/end_at 必须归一化为 UTC Z，不回显原偏移。"""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-16T00:00:00+08:00",
+            "end_at": "2026-07-17T00:00:00+08:00",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data_scope = response.json()["data"]["data_scope"]
+    assert data_scope["start_at"] == "2026-07-15T16:00:00Z"
+    assert data_scope["end_at"] == "2026-07-16T16:00:00Z"
 
 
 def test_sentiment_trend_daily_presence_observation(client, session_factory):
@@ -1380,8 +1414,8 @@ def test_sentiment_trend_daily_presence_observation(client, session_factory):
         "/api/geo-monitoring/brand-sentiment/trend",
         params={
             "project_id": seeded["project_id"],
-            "start_at": "2026-07-16T00:00:00",
-            "end_at": "2026-07-16T23:59:59",
+            "start_at": "2026-07-16T00:00:00+00:00",
+            "end_at": "2026-07-16T23:59:59+00:00",
         },
     )
     assert response.status_code == 200, response.text
@@ -1432,6 +1466,9 @@ def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
     assert item["answer_text"]
     assert str(item["answer_text"]).startswith("sent-")
     assert item["normalized_phrase"] == phrase
+    # run_completed_at 出参必须归一化为 UTC Z（seed 的 Run 均为终态）
+    assert item["run_completed_at"] is not None
+    assert item["run_completed_at"].endswith("Z"), item["run_completed_at"]
 
 
 
