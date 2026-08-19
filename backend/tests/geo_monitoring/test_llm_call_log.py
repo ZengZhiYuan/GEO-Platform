@@ -601,6 +601,37 @@ def test_run_llm_call_logs_maps_agent_code_to_operation(client, session_factory)
     assert missing.json()["code"] == 40400
 
 
+def test_llm_call_log_timestamps_serialized_as_utc(client, session_factory):
+    """时间出参必须归一化为 UTC Z 格式，不得输出 naive 裸时间。"""
+    base = now_store()
+    _seed_unified_log(
+        session_factory,
+        started_at=base - timedelta(days=1),
+        finished_at=base - timedelta(days=1),
+    )
+    response = client.get(
+        "/api/geo-monitoring/llm-call-logs",
+        params={"source": "geo_generate.competitor_alias"},
+    )
+    assert response.status_code == 200
+    item = response.json()["data"]["items"][0]
+    assert item["started_at"].endswith("Z"), item["started_at"]
+    assert item["finished_at"].endswith("Z"), item["finished_at"]
+
+
+def test_llm_call_log_time_filter_rejects_naive_datetime(client, session_factory):
+    """时间筛选必须带时区偏移，裸时间返回 422。"""
+    _seed_unified_log(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/llm-call-logs",
+        params={
+            "start_at": "2026-07-16T00:00:00",
+            "end_at": "2026-07-16T23:59:59",
+        },
+    )
+    assert response.json()["code"] == 422
+
+
 def test_llm_call_log_detail_missing_returns_40400(client, session_factory):
     response = client.get(
         "/api/geo-monitoring/llm-call-logs/00000000-0000-0000-0000-000000000000"

@@ -1842,8 +1842,9 @@ def test_export_contains_summary_and_citation_detail_sheets(
     assert workbook.sheetnames == ["查询范围", "作品汇总", "引用明细"]
     scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
     scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
-    assert scope_sheet["请求开始"] == "2026-07-31T16:00:00+00:00"
-    assert scope_sheet["请求结束"] == "2026-08-07T16:00:00+00:00"
+    # 导出时间统一按上海时区（UTC+8）显示，粒度到秒
+    assert scope_sheet["请求开始"] == "2026-08-01 00:00:00"
+    assert scope_sheet["请求结束"] == "2026-08-08 00:00:00"
     # 实时读路径（开关关闭）构造 complete 等效范围
     assert scope_sheet["状态"] == "complete"
     assert scope_sheet["是否完整"] == "是"

@@ -2576,14 +2576,15 @@ def test_export_query_scope_sheet_records_requested_and_calculated_period(
     assert workbook.sheetnames == ["查询范围", "作品汇总", "引用明细"]
     scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
     scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
-    assert scope_sheet["请求开始"] == "2026-05-31T16:00:00+00:00"
-    assert scope_sheet["请求结束"] == "2026-08-16T16:00:00+00:00"
-    assert scope_sheet["实际开始"] == "2026-05-31T16:00:00+00:00"
-    assert scope_sheet["实际结束"] == "2026-08-07T16:00:00+00:00"
+    # 导出时间统一按上海时区（UTC+8）显示，粒度到秒
+    assert scope_sheet["请求开始"] == "2026-06-01 00:00:00"
+    assert scope_sheet["请求结束"] == "2026-08-17 00:00:00"
+    assert scope_sheet["实际开始"] == "2026-06-01 00:00:00"
+    assert scope_sheet["实际结束"] == "2026-08-08 00:00:00"
     assert scope_sheet["状态"] == "partial"
     assert scope_sheet["是否完整"] == "否"
     assert scope_sheet["原因"] == "projection_range_incomplete"
-    assert scope_sheet["计算水位"] == "2026-08-07T16:00:00+00:00"
+    assert scope_sheet["计算水位"] == "2026-08-08 00:00:00"
     assert scope_sheet["平台筛选"] in ("", None)
     details = list(workbook["引用明细"].iter_rows(values_only=True))
     header = {name: index for index, name in enumerate(details[0])}

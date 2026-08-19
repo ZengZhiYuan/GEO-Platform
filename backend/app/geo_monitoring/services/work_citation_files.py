@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 import struct
 from zipfile import BadZipFile, ZipFile
+from zoneinfo import ZoneInfo
 
 import openpyxl
 import xlrd
@@ -16,8 +16,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
+from app.core.timezone import now_store
 from app.geo_monitoring.work_citation_schemas import TrackedWorkImportRow
 from app.geo_monitoring.services import work_citation_tracking as tracking
+from app.geo_monitoring.services.exports import format_export_datetime
 
 
 XLS_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
@@ -415,14 +417,18 @@ def build_export_workbook(
     calculated = scope_payload["calculated_period"]
     scope_sheet.append(
         [
-            scope_payload["requested_period"]["start_at"],
-            scope_payload["requested_period"]["end_at"],
-            calculated["start_at"] if calculated is not None else "",
-            calculated["end_at"] if calculated is not None else "",
+            format_export_datetime(scope_payload["requested_period"]["start_at"]),
+            format_export_datetime(scope_payload["requested_period"]["end_at"]),
+            format_export_datetime(calculated["start_at"])
+            if calculated is not None
+            else "",
+            format_export_datetime(calculated["end_at"])
+            if calculated is not None
+            else "",
             scope_payload["status"],
             "是" if scope_payload["is_complete"] else "否",
             scope_payload["reason"] or "",
-            scope_payload["calculated_through"] or "",
+            format_export_datetime(scope_payload["calculated_through"]),
             "、".join(platform_codes or []),
         ]
     )
@@ -467,8 +473,8 @@ def build_export_workbook(
             counts = (
                 citation["citation_count"],
                 citation["citing_prompt_count"],
-                citation["first_cited_at"],
-                citation["last_cited_at"],
+                format_export_datetime(citation["first_cited_at"]),
+                format_export_datetime(citation["last_cited_at"]),
             )
         summary.append(
             [
@@ -476,11 +482,11 @@ def build_export_workbook(
                 _safe_excel_text(item["source_url"]),
                 _safe_excel_text(item["source_name"]),
                 item["link_status_label"],
-                item["published_at"],
+                format_export_datetime(item["published_at"]),
                 PUBLISHED_AT_SOURCE_LABELS.get(
                     item["published_at_source"], item["published_at_source"]
                 ),
-                item["created_at"],
+                format_export_datetime(item["created_at"]),
                 *counts,
                 _safe_excel_text(platform_labels),
                 _safe_excel_text(prompt_previews),
@@ -519,8 +525,8 @@ def build_export_workbook(
             [
                 _safe_excel_text(item["title"]),
                 _safe_excel_text(item["source_url"]),
-                monitoring_at,
-                source_collected_at,
+                format_export_datetime(monitoring_at),
+                format_export_datetime(source_collected_at),
                 is_late_arrival,
                 _safe_excel_text(event["platform_name"]),
                 _safe_excel_text(event["prompt_text"]),
@@ -538,5 +544,9 @@ def build_export_workbook(
 
     output = BytesIO()
     workbook.save(output)
-    filename = f"work-citation-tracking-{project_id}-{datetime.now().strftime('%Y%m%d%H%M%S')}.xlsx"
+    # 文件名时间同样按上海时区展示（now_store 为 UTC aware）
+    filename = (
+        f"work-citation-tracking-{project_id}-"
+        f"{now_store().astimezone(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d%H%M%S')}.xlsx"
+    )
     return output.getvalue(), filename
