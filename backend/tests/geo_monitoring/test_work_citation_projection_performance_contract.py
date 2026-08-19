@@ -47,6 +47,7 @@ from app.geo_monitoring.services.work_citation_projection import (
 )
 from app.geo_monitoring.services.work_citation_projection_read import (
     load_projected_work_analytics,
+    realtime_complete_scope,
 )
 
 
@@ -104,14 +105,14 @@ def test_work_analytics_sql_count_does_not_grow_with_page_size(
     with session_factory() as s:
         start_at = datetime(2026, 8, 1, 0, 0, tzinfo=timezone.utc)
         end_at = datetime(2026, 8, 8, 0, 0, tzinfo=timezone.utc)
+        scope = realtime_complete_scope(start_at, end_at)
         small = _count_sql(
             s,
             lambda: load_projected_work_analytics(
                 s,
                 works,
                 project_id=1,
-                start_at=start_at,
-                end_at=end_at,
+                scope=scope,
                 platform_codes=None,
             ),
         )
@@ -120,14 +121,14 @@ def test_work_analytics_sql_count_does_not_grow_with_page_size(
     with session_factory() as s:
         start_at = datetime(2026, 8, 1, 0, 0, tzinfo=timezone.utc)
         end_at = datetime(2026, 8, 8, 0, 0, tzinfo=timezone.utc)
+        scope = realtime_complete_scope(start_at, end_at)
         large = _count_sql(
             s,
             lambda: load_projected_work_analytics(
                 s,
                 works_50,
                 project_id=1,
-                start_at=start_at,
-                end_at=end_at,
+                scope=scope,
                 platform_codes=None,
             ),
         )

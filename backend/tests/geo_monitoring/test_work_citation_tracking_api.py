@@ -1584,6 +1584,68 @@ def test_import_parser_error_exposes_reason(client, project_id) -> None:
     assert error["message"] == "不允许公式单元格"
 
 
+def test_import_missing_url_message_prefixes_physical_row(client, project_id) -> None:
+    response = _upload_import_xlsx(client, project_id, [("", "缺链接")])
+
+    body = response.json()
+    assert body["code"] == 42215, body
+    error = body["data"]["errors"][0]
+    assert error["row_no"] == 2
+    assert error["field"] == "url"
+    assert error["reason"] == "required_url"
+    assert error["message"] == "第 2 行：文章链接不能为空"
+
+
+def test_import_extra_column_message_prefixes_physical_row(client, project_id) -> None:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "", "文章标题"])
+    sheet.append(["https://example.com/extra", "多余值", "标题"])
+    output = BytesIO()
+    workbook.save(output)
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "extra.xlsx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 42215, body
+    error = body["data"]["errors"][0]
+    assert error["row_no"] == 2
+    assert error["reason"] == "unexpected_column_data"
+    assert error["message"] == "第 2 行：不允许表头之外的业务列"
+
+
+def test_import_row_limit_exceeded_reports_triggering_row(monkeypatch) -> None:
+    monkeypatch.setattr(
+        work_citation_files,
+        "get_settings",
+        lambda: SimpleNamespace(
+            WORK_TRACKING_IMPORT_MAX_BYTES=1024 * 1024,
+            WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES=1024 * 1024,
+            WORK_TRACKING_IMPORT_MAX_ROWS=3,
+        ),
+    )
+    with pytest.raises(BusinessException) as exc_info:
+        work_citation_files.parse_import_file(
+            _xlsx_bytes(
+                [(f"https://example.com/{index}", f"标题{index}") for index in range(5)]
+            ),
+            filename="many.xlsx",
+        )
+    error = exc_info.value.data["errors"][0]
+    assert error["row_no"] == 5
+    assert error["reason"] == "workbook_limit_exceeded"
+    assert error["message"] == "第 5 行：导入数据不能超过 3 行"
+
+
 def test_import_skips_file_and_project_duplicate_urls(client, project_id) -> None:
     existing = _create_work(client, project_id, url="https://example.com/already")
 
@@ -1702,12 +1764,47 @@ def test_import_invalid_url_fails_atomically_with_physical_row(client, project_i
     assert error["row_no"] == 2
     assert error["field"] == "url"
     assert error["reason"] == "invalid_url"
-    assert error["message"] == "作品链接无效"
+    assert error["message"] == "第 2 行：作品链接无效"
 
     works = client.get(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
     ).json()["data"]
     assert works["total"] == 0
+
+
+def test_import_empty_title_message_prefixes_physical_row(client, project_id) -> None:
+    response = _upload_import_xlsx(
+        client, project_id, [("https://example.com/no-title", "")]
+    )
+
+    body = response.json()
+    assert body["code"] == 42215, body
+    error = body["data"]["errors"][0]
+    assert error["row_no"] == 2
+    assert error["field"] == "title"
+    assert error["reason"] == "required_title"
+    assert error["message"] == "第 2 行：文章标题不能为空"
+
+
+def test_batch_duplicate_in_project_message_prefixes_row_no(client, project_id) -> None:
+    _create_work(client, project_id, url="https://example.com/already")
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "新作品", "url": "https://example.com/fresh"},
+                {"title": "重复", "url": "https://example.com/already"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 40944, body
+    error = body["data"]["errors"][0]
+    assert error["row_no"] == 2
+    assert error["reason"] == "duplicate_in_project"
+    assert error["message"] == "第 2 行：作品链接已在当前项目追踪"
 
 
 def test_citation_tracking_openapi_exposes_import_dedup_fields(client) -> None:
@@ -1741,7 +1838,17 @@ def test_export_contains_summary_and_citation_detail_sheets(
     assert response.status_code == 200, response.text
     assert response.content.startswith(b"PK")
     workbook = openpyxl.load_workbook(BytesIO(response.content), read_only=True)
-    assert workbook.sheetnames == ["作品汇总", "引用明细"]
+    # 查询范围元数据表置于作品汇总之前；原有两张表继续存在
+    assert workbook.sheetnames == ["查询范围", "作品汇总", "引用明细"]
+    scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
+    scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
+    assert scope_sheet["请求开始"] == "2026-07-31T16:00:00+00:00"
+    assert scope_sheet["请求结束"] == "2026-08-07T16:00:00+00:00"
+    # 实时读路径（开关关闭）构造 complete 等效范围
+    assert scope_sheet["状态"] == "complete"
+    assert scope_sheet["是否完整"] == "是"
+    assert scope_sheet["实际开始"] == scope_sheet["请求开始"]
+    assert scope_sheet["实际结束"] == scope_sheet["请求结束"]
     summary = list(workbook["作品汇总"].iter_rows(values_only=True))
     details = list(workbook["引用明细"].iter_rows(values_only=True))
     summary_header = {name: index for index, name in enumerate(summary[0])}
@@ -1755,6 +1862,17 @@ def test_export_contains_summary_and_citation_detail_sheets(
     assert len(details) == 3
     assert details[1][detail_header["引用标题"]] == "测试文章"
     assert details[1][detail_header["提及品牌"]] == "目标品牌"
+    # 导出文本不含 URL/Prompt 以外的敏感信息（无凭证、无鉴权头）
+    all_text = "\n".join(
+        str(cell)
+        for sheet in workbook.worksheets
+        for row in sheet.iter_rows(values_only=True)
+        for cell in row
+        if cell is not None
+    )
+    assert "sk-" not in all_text
+    assert "Authorization" not in all_text
+    assert "Bearer" not in all_text
 
 
 @pytest.mark.parametrize(
