@@ -15,7 +15,12 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.config import get_settings
+from app.core.llm_failure_log import build_llm_failure_sink
 from app.core.timezone import from_store, now_store, to_store
+from app.geo_monitoring.agents.llm import (
+    AgentLLMClient,
+    create_agent_llm_client,
+)
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkBatchCreate,
@@ -41,7 +46,9 @@ from app.geo_monitoring.services.citation_urls import (
     CitationUrlMatchKey,
     build_citation_url_match_key,
 )
+from app.geo_monitoring.services.analysis import build_agent_llm_config
 from app.geo_monitoring.services.domain_source_types import (
+    classify_domains_for_work_creation,
     resolve_source_types_for_domains,
 )
 from app.geo_monitoring.services.metadata import resolve_display_source_type
@@ -186,8 +193,15 @@ def create_works(
     db: Session,
     project_id: int,
     items: list[TrackedWorkCreateInput],
+    *,
+    llm_client: AgentLLMClient | None = None,
 ) -> dict:
-    """原子批量新增作品；任意一行非法或重复则整批不写入。"""
+    """原子批量新增作品；任意一行非法或重复则整批不写入。
+
+    创建事务提交后，若 WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED 开启且存在
+    未命中官方域名/缓存/规则的域名，请求内调用 LLM 域名分类并回写
+    TrackedWork.source_type（LLM 不进长事务）；LLM 失败降级 other，不回滚创建。
+    """
     _get_project(db, project_id)
     prepared: list[tuple[str, str, object, str]] = []
     seen: set[tuple[int, str, str]] = set()
@@ -356,6 +370,34 @@ def create_works(
             code=40944,
             status_code=409,
         ) from exc
+
+    if runtime_settings.WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED:
+        unknown_domains = {
+            entry[3]
+            for entry in prepared
+            if source_types_by_domain[entry[3]][0] == "other"
+        }
+        if unknown_domains:
+            client = llm_client or create_agent_llm_client(
+                build_agent_llm_config(runtime_settings),
+                failure_sink=build_llm_failure_sink(runtime_settings),
+            )
+            titles_by_domain: dict[str, list[str]] = {}
+            for title, _url, _key, domain in prepared:
+                if domain in unknown_domains:
+                    titles_by_domain.setdefault(domain, []).append(title)
+            classify_result = classify_domains_for_work_creation(
+                db,
+                project_id,
+                titles_by_domain,
+                llm_client=client,
+            )
+            for work in created:
+                final = classify_result.by_domain.get(work.normalized_domain)
+                if final is not None and final[0] != work.source_type:
+                    work.source_type = final[0]
+                    work.source_classifier_version = final[1]
+            db.commit()
 
     link_check_queued = False
     if (
