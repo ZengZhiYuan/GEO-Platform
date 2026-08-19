@@ -259,6 +259,49 @@ def test_import_classifies_source_type(client, project_id, session_factory) -> N
     assert body["data"]["items"][0]["source_type"] == "news_media"
 
 
+def test_import_classifies_unknown_domain_via_llm(client, project_id, monkeypatch) -> None:
+    """导入链路：未命中域名经 LLM 分类，响应 source_type 为分类后最终值。"""
+    import json
+
+    from app.core.config import get_settings
+    from app.geo_monitoring.agents.llm import AgentLLMResult
+    from app.geo_monitoring.agents.schemas import (
+        DomainSourceTypeLLMItem,
+        DomainSourceTypeLLMOutput,
+    )
+    from app.geo_monitoring.services import work_citation_tracking
+
+    monkeypatch.setenv("WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED", "true")
+    get_settings.cache_clear()
+
+    class FakeLLM:
+        async def generate_structured(self, request):
+            items = [
+                DomainSourceTypeLLMItem(domain=item["domain"], source_type="content_social")
+                for item in json.loads(request.variables["items_json"])
+            ]
+            return AgentLLMResult(
+                parsed=DomainSourceTypeLLMOutput(items=items),
+                prompt_version="1.2.0",
+                input_metadata={},
+                model="fake-model",
+                prompt_tokens=None,
+                completion_tokens=None,
+                raw_text="",
+            )
+
+    monkeypatch.setattr(
+        work_citation_tracking, "create_agent_llm_client", lambda *a, **k: FakeLLM()
+    )
+    response = _upload_import_xlsx(
+        client, project_id, [("https://llm-import.example.com/p", "导入作品")]
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["data"]["created_count"] == 1
+    assert body["data"]["items"][0]["source_type"] == "content_social"
+
+
 def test_import_creates_works_with_default_normal_link_status(
     client, project_id
 ) -> None:
@@ -1941,18 +1984,8 @@ def test_export_contains_summary_and_citation_detail_sheets(
     assert response.status_code == 200, response.text
     assert response.content.startswith(b"PK")
     workbook = openpyxl.load_workbook(BytesIO(response.content), read_only=True)
-    # 查询范围元数据表置于作品汇总之前；原有两张表继续存在
-    assert workbook.sheetnames == ["查询范围", "作品汇总", "引用明细"]
-    scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
-    scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
-    # 导出时间统一按上海时区（UTC+8）显示，粒度到秒
-    assert scope_sheet["请求开始"] == "2026-08-01 00:00:00"
-    assert scope_sheet["请求结束"] == "2026-08-08 00:00:00"
-    # 实时读路径（开关关闭）构造 complete 等效范围
-    assert scope_sheet["状态"] == "complete"
-    assert scope_sheet["是否完整"] == "是"
-    assert scope_sheet["实际开始"] == scope_sheet["请求开始"]
-    assert scope_sheet["实际结束"] == scope_sheet["请求结束"]
+    # 导出只含作品汇总与引用明细两张表，不再包含查询范围元数据表
+    assert workbook.sheetnames == ["作品汇总", "引用明细"]
     summary = list(workbook["作品汇总"].iter_rows(values_only=True))
     details = list(workbook["引用明细"].iter_rows(values_only=True))
     summary_header = {name: index for index, name in enumerate(summary[0])}

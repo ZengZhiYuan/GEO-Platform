@@ -292,6 +292,9 @@ class Settings(BaseSettings):
     WORK_TRACKING_IMPORT_MAX_ROWS: int = Field(default=1000, ge=1, le=1000)
     WORK_TRACKING_EXPORT_MAX_WORKS: int = Field(default=10000, ge=1)
     WORK_TRACKING_EXPORT_MAX_EVENTS: int = Field(default=50000, ge=1)
+    # 新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 域名分类
+    # 并写回 geo_domain_source_type 缓存表；关闭时未命中域名直接落 other
+    WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED: bool = True
     WORK_TRACKING_LINK_CHECK_ENABLED: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
