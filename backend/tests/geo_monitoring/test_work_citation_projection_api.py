@@ -9,9 +9,11 @@ import pytest
 from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
+from app.core.id_generator_runtime import next_segment_id
 from app.geo_monitoring.models import (
     MonitorProject,
     MonitorRun,
+    WorkCitationEvent,
     WorkCitationProjectionState,
     WorkCitationWorkProjectionState,
 )
@@ -2266,7 +2268,10 @@ def test_detail_shares_partial_scope_with_summary_and_works(
         == works["data"]["query_scope"]
     )
     assert detail["data"]["query_scope"]["status"] == "partial"
-    assert detail["data"]["citation_summary"]["citation_count"] == 2
+    summary = detail["data"]["citation_summary"]
+    assert "citation_count" not in summary
+    # 投影读路径按事件 business_at 折算自然日：单 run 事件共享 08-06 一个被引用日
+    assert summary["citation_days"] == 1
     assert detail["data"]["calculated_period"] == detail["data"]["query_scope"][
         "calculated_period"
     ]
@@ -2312,6 +2317,73 @@ def test_detail_unavailable_returns_null_summary_and_shared_scope(
     assert data["query_scope"]["calculated_period"] is None
     assert data["citation_summary"] is None
     assert data["projection"] is not None
+
+
+def test_detail_citation_days_ignore_time_filter_across_days(
+    client, session_factory, project_id, monkeypatch
+):
+    """引用天数统计全历史被引用日：窗口收窄只缩小范围统计，不影响 citation_days。"""
+    url = "https://example.com/detail-days-projection"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"], url=url
+    )
+    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    # 追加 stat_date=08-05 的事件（run 完成日 08-06 之外的另一天），验证跨日累计
+    with session_factory() as db:
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.project_id == project_id)
+        ).scalars().first()
+        db.add(
+            WorkCitationEvent(
+                project_id=project_id,
+                work_id=work["id"],
+                observation_id=next_segment_id(),
+                run_id=run.id,
+                prompt_id=1,
+                platform_code="qwen_web",
+                business_at=datetime(2026, 8, 5, 12, 0, 0),
+                stat_date=datetime(2026, 8, 5).date(),
+                source_collected_at=datetime(2026, 8, 5, 12, 0, 0),
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            )
+        )
+        db.commit()
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        wide = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+            f"{work['id']}",
+            params=_common_params(),
+        ).json()
+        narrow = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+            f"{work['id']}",
+            params={
+                "start_at": "2026-08-06T00:00:00+08:00",
+                "end_at": "2026-08-07T00:00:00+08:00",
+            },
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert wide["code"] == 0, wide
+    wide_summary = wide["data"]["citation_summary"]
+    assert wide_summary["citation_days"] == 2
+    assert wide_summary["first_cited_at"] == "2026-08-05T12:00:00+00:00"
+
+    assert narrow["code"] == 0, narrow
+    narrow_summary = narrow["data"]["citation_summary"]
+    assert narrow_summary is not None
+    assert "citation_count" not in narrow_summary
+    # 窗口只覆盖 08-06：范围统计收窄，但全历史引用天数不变
+    assert narrow_summary["citation_days"] == 2
+    assert narrow_summary["first_cited_at"] == "2026-08-06T12:00:00+00:00"
 
 
 def test_trend_shares_partial_scope_and_zero_fills_only_calculated_period(

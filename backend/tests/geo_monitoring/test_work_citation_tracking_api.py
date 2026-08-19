@@ -259,6 +259,24 @@ def test_import_classifies_source_type(client, project_id, session_factory) -> N
     assert body["data"]["items"][0]["source_type"] == "news_media"
 
 
+def test_import_creates_works_with_default_normal_link_status(
+    client, project_id
+) -> None:
+    """批量导入新建作品默认 link_status=normal（与手动新增一致）。"""
+    response = _upload_import_xlsx(
+        client,
+        project_id,
+        [("https://example.com/import-default-normal", "导入作品")],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["created_count"] == 1
+    item = body["data"]["items"][0]
+    assert item["link_status"] == "normal"
+    assert item["link_status_label"] == "正常"
+
+
 def _create_project(
     session_factory,
     *,
@@ -636,7 +654,8 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert body["data"]["total"] == 1
     assert body["data"]["items"][0]["id"] == created["id"]
     assert body["data"]["items"][0]["source_url"].endswith("#fragment")
-    assert body["data"]["items"][0]["link_status_label"] == "待检查"
+    assert body["data"]["items"][0]["link_status"] == "normal"
+    assert body["data"]["items"][0]["link_status_label"] == "正常"
 
     monitoring_v1_route = client.get(
         f"/api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works"
@@ -1034,7 +1053,7 @@ def test_list_and_detail_aggregate_without_loading_all_event_rows(
     assert listed["code"] == 0, listed
     assert listed["data"]["items"][0]["citation_summary"]["citation_count"] == 2
     assert detail["code"] == 0, detail
-    assert detail["data"]["citation_summary"]["citation_count"] == 2
+    assert detail["data"]["citation_summary"]["citation_days"] == 2
 
 
 def test_summary_list_detail_and_citations_use_observation_facts(
@@ -1090,7 +1109,7 @@ def test_summary_list_detail_and_citations_use_observation_facts(
     assert detail["code"] == 0, detail
     assert detail["data"]["published_at"].startswith("2026-07-23")
     assert detail["data"]["published_at_source"] == "json_ld"
-    assert detail["data"]["citation_summary"]["citation_count"] == 2
+    assert detail["data"]["citation_summary"]["citation_days"] == 2
 
     citations = client.get(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}/citations",
@@ -1130,6 +1149,90 @@ def test_summary_list_detail_and_citations_use_observation_facts(
     assert (
         sorted_works["data"]["items"][-1]["citation_summary"]["first_cited_at"] is None
     )
+
+
+def test_work_detail_citation_summary_replaces_count_with_citation_days(
+    client, session_factory, project_id
+) -> None:
+    """详情 citation_summary 去掉 citation_count，新增全历史引用天数（实时读路径）。"""
+    url = "https://example.com/articles/detail-days"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        url=url,
+    )
+    detail = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}",
+        params={
+            "start_at": "2026-08-01T00:00:00+08:00",
+            "end_at": "2026-08-08T00:00:00+08:00",
+        },
+    ).json()
+    assert detail["code"] == 0, detail
+    summary = detail["data"]["citation_summary"]
+    assert summary is not None
+    assert "citation_count" not in summary
+    assert summary["citation_days"] == 2  # 08-05 与 08-06 两个被引用日
+    # 其余范围统计字段保持不变
+    assert summary["citing_prompt_count"] == 2
+    assert summary["remaining_prompt_count"] == 1
+    assert len(summary["citing_prompts_preview"]) == 1
+    assert {
+        platform["base_platform"] for platform in summary["platforms"]
+    } == {"qwen", "doubao"}
+    assert summary["first_cited_at"] is not None
+    assert summary["last_cited_at"] is not None
+
+
+def test_work_detail_citation_days_ignore_time_and_platform_filters(
+    client, session_factory, project_id
+) -> None:
+    """引用天数是作品全历史统计：时间与平台筛选只影响范围统计，不影响 citation_days。"""
+    url = "https://example.com/articles/detail-days-filters"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        url=url,
+    )
+    # 窗口只覆盖 08-06 且平台限定 qwen_web：范围内无事件，但全历史仍有 2 个被引用日
+    detail = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}",
+        params={
+            "start_at": "2026-08-06T00:00:00+08:00",
+            "end_at": "2026-08-07T00:00:00+08:00",
+            "platform_codes": ["qwen_web"],
+        },
+    ).json()
+    assert detail["code"] == 0, detail
+    summary = detail["data"]["citation_summary"]
+    assert summary is not None
+    assert summary["citation_days"] == 2
+    assert summary["citing_prompt_count"] == 0
+    assert summary["first_cited_at"] is None
+    assert summary["platforms"] == []
+
+
+def test_work_detail_citation_days_zero_when_never_cited(
+    client, project_id
+) -> None:
+    """从未被引用的作品：citation_days 为真实零值。"""
+    work = _create_work(client, project_id, url="https://example.com/never-cited")
+    detail = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}",
+        params={
+            "start_at": "2026-08-01T00:00:00+08:00",
+            "end_at": "2026-08-08T00:00:00+08:00",
+        },
+    ).json()
+    assert detail["code"] == 0, detail
+    summary = detail["data"]["citation_summary"]
+    assert summary is not None
+    assert "citation_count" not in summary
+    assert summary["citation_days"] == 0
 
 
 def test_works_list_sorts_by_last_cited_at_and_citation_count(

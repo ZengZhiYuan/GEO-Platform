@@ -143,6 +143,22 @@ class WorkCitationSummary(BaseModel):
     remaining_prompt_count: int
 
 
+class WorkDetailCitationSummary(BaseModel):
+    """作品详情引用汇总：与列表摘要分离。
+
+    范围统计去掉 ``citation_count``，新增全历史 ``citation_days``：该作品被引用
+    次数不为 0 的去重自然日总和（按项目时区折算），不受请求时间与平台筛选影响。
+    """
+
+    citing_prompt_count: int
+    first_cited_at: str | None = None
+    last_cited_at: str | None = None
+    platforms: list[WorkPlatformSummary]
+    citing_prompts_preview: list[CitingPromptPreview]
+    remaining_prompt_count: int
+    citation_days: int
+
+
 class TrackedWorkRead(BaseModel):
     id: int
     title: str
@@ -238,7 +254,7 @@ class TrackedWorkDetail(TrackedWorkRead):
     canonical_url: str | None = None
     check_error_code: str | None = None
     aliases: list[TrackedWorkAliasRead]
-    citation_summary: WorkCitationSummary | None
+    citation_summary: WorkDetailCitationSummary | None
     projection: WorkProjectionRead | None = None
     calculated_period: CitationTrackingPeriod | None = None
     query_scope: CitationQueryScope
