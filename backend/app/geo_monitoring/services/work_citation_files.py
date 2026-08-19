@@ -41,6 +41,8 @@ def _import_error(
     row_no: int | None = None,
     field: str = "file",
 ) -> BusinessException:
+    if row_no is not None:
+        message = f"第 {row_no} 行：{message}"
     error = {"field": field, "reason": reason, "message": message}
     if row_no is not None:
         error["row_no"] = row_no
@@ -108,6 +110,7 @@ def _validate_table(rows: list[list[object]]) -> list[TrackedWorkImportRow]:
             raise _import_error(
                 f"导入数据不能超过 {settings.WORK_TRACKING_IMPORT_MAX_ROWS} 行",
                 reason="workbook_limit_exceeded",
+                row_no=row_no,
             )
     if not items:
         raise _import_error("导入文件没有作品数据", reason="empty_import")
@@ -358,7 +361,7 @@ def build_export_workbook(
     link_status: str | None,
 ) -> tuple[bytes, str]:
     settings = get_settings()
-    items, total = tracking.list_works(
+    list_result = tracking.list_works(
         db,
         project_id,
         start_at=start_at,
@@ -373,8 +376,8 @@ def build_export_workbook(
         page_size=settings.WORK_TRACKING_EXPORT_MAX_WORKS + 1,
     )
     if (
-        total > settings.WORK_TRACKING_EXPORT_MAX_WORKS
-        or len(items) > settings.WORK_TRACKING_EXPORT_MAX_WORKS
+        list_result.total > settings.WORK_TRACKING_EXPORT_MAX_WORKS
+        or len(list_result.items) > settings.WORK_TRACKING_EXPORT_MAX_WORKS
     ):
         raise BusinessException(
             "导出作品数超过上限，请缩小筛选范围",
@@ -382,19 +385,53 @@ def build_export_workbook(
             status_code=409,
         )
 
-    item_by_id = {item["id"]: item for item in items}
+    item_by_id = {item["id"]: item for item in list_result.items}
+    # 明细与汇总共用同一共享范围；不允许导出链重新依据 start/end 解析
     citation_rows = tracking.get_export_citation_rows(
         db,
         project_id,
         work_ids=list(item_by_id),
-        start_at=start_at,
-        end_at=end_at,
+        scope=list_result.query_scope,
         platform_codes=platform_codes,
         max_events=settings.WORK_TRACKING_EXPORT_MAX_EVENTS,
     )
+    scope_payload = list_result.query_scope.to_payload()
     workbook = openpyxl.Workbook()
-    summary = workbook.active
-    summary.title = "作品汇总"
+    scope_sheet = workbook.active
+    scope_sheet.title = "查询范围"
+    scope_sheet.append(
+        [
+            "请求开始",
+            "请求结束",
+            "实际开始",
+            "实际结束",
+            "状态",
+            "是否完整",
+            "原因",
+            "计算水位",
+            "平台筛选",
+        ]
+    )
+    calculated = scope_payload["calculated_period"]
+    scope_sheet.append(
+        [
+            scope_payload["requested_period"]["start_at"],
+            scope_payload["requested_period"]["end_at"],
+            calculated["start_at"] if calculated is not None else "",
+            calculated["end_at"] if calculated is not None else "",
+            scope_payload["status"],
+            "是" if scope_payload["is_complete"] else "否",
+            scope_payload["reason"] or "",
+            scope_payload["calculated_through"] or "",
+            "、".join(platform_codes or []),
+        ]
+    )
+    _style_export_sheet(
+        scope_sheet,
+        [26, 26, 26, 26, 14, 12, 30, 26, 32],
+    )
+
+    summary = workbook.create_sheet("作品汇总")
     summary.append(
         [
             "作品标题",
@@ -412,7 +449,7 @@ def build_export_workbook(
             "引用问题预览",
         ]
     )
-    for item in items:
+    for item in list_result.items:
         citation = item["citation_summary"]
         if citation is None:
             # 投影读路径无快照或查询越界：作品级统计尚未计算，导出为空单元格而非零

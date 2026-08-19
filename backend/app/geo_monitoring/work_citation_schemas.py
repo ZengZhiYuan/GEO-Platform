@@ -1,7 +1,7 @@
 """作品引用追踪请求与响应 Schema。"""
 
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -45,6 +45,21 @@ class CitationTrackingPeriod(BaseModel):
     end_at: str
 
 
+class CitationQueryScope(BaseModel):
+    """项目级共享统计范围（设计 §7.1）；所有数值型读接口的唯一范围权威来源。
+
+    ``calculated_period`` 为 ``unavailable`` 时为 ``null``；``reason`` 仅在非完整
+    或不可用时非空。``requested_period`` 始终为调用方请求区间。
+    """
+
+    requested_period: CitationTrackingPeriod
+    calculated_period: CitationTrackingPeriod | None
+    status: Literal["complete", "partial", "unavailable"]
+    is_complete: bool
+    reason: str | None
+    calculated_through: str | None
+
+
 class CitationTrackingDataScope(CitationTrackingPeriod):
     timezone: str
     platform_codes: list[str]
@@ -64,9 +79,10 @@ class CitationTrackingDataScope(CitationTrackingPeriod):
 
 class CitationTrackingOverview(BaseModel):
     tracked_work_count: int
-    cited_work_count: int
-    citation_count: int
-    citing_prompt_count: int
+    # 范围统计：unavailable 时统一为 null，绝不伪装为零；库存计数不受影响
+    cited_work_count: int | None
+    citation_count: int | None
+    citing_prompt_count: int | None
 
 
 class SourcePerformanceItem(BaseModel):
@@ -78,8 +94,9 @@ class SourcePerformanceItem(BaseModel):
     source_type_name: str
     source_type_label: str
     published_work_count: int
-    cited_work_count: int
-    citation_count: int
+    # 信源排行中属于请求范围的计数在 unavailable 时同样可空
+    cited_work_count: int | None
+    citation_count: int | None
 
 
 class CitationTrackingSummaryData(BaseModel):
@@ -87,6 +104,7 @@ class CitationTrackingSummaryData(BaseModel):
     data_scope: CitationTrackingDataScope
     overview: CitationTrackingOverview
     source_performance: list[SourcePerformanceItem]
+    query_scope: CitationQueryScope
 
 
 class WorkSource(BaseModel):
@@ -223,6 +241,7 @@ class TrackedWorkDetail(TrackedWorkRead):
     citation_summary: WorkCitationSummary | None
     projection: WorkProjectionRead | None = None
     calculated_period: CitationTrackingPeriod | None = None
+    query_scope: CitationQueryScope
 
 
 class MatchedCitationRead(BaseModel):
@@ -266,6 +285,7 @@ class CitationTrackingPage(BaseModel, Generic[PageItem]):
     total: int
     page: int
     page_size: int
+    query_scope: CitationQueryScope
 
 
 class DeleteTrackedWorkResult(BaseModel):
@@ -287,12 +307,15 @@ class WorkCitationTrendData(BaseModel):
     # 作品级投影读状态（覆盖 Run 水位）；原 run 级 version/updated_at 不再单独暴露
     projection: WorkProjectionRead
     items: list[WorkCitationTrendItem]
+    query_scope: CitationQueryScope
 
 
 class WorkCitationEvidencePage(CitationTrackingPage[WorkCitationItem]):
-    """证据分页保持精确事实行，并携带作品 coverage 状态（设计 §13.2）。"""
+    """证据分页保持精确事实行，并携带作品 coverage 状态与共享范围（设计 §13.2/§7.4）。"""
 
     projection: WorkProjectionRead | None = None
+    # 证据范围总数在 unavailable 时为 null；库存总数保持 int（作品列表分页）
+    total: int | None
 
 
 CitationTrackingSummaryResponse = ResponseModel[CitationTrackingSummaryData]
