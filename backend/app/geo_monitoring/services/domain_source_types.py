@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -17,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.core.timezone import now_store
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
@@ -37,6 +39,8 @@ from app.geo_monitoring.services.analysis import (
     build_run_analysis_failure_context,
 )
 from app.geo_monitoring.services.metadata import resolve_display_source_type
+
+logger = logging.getLogger(__name__)
 
 SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE = "source_domain_classifier"
 CLASSIFIER_VERSION = "domain-source-type-v1.1.0"
@@ -315,19 +319,19 @@ def classify_domain_by_rule(domain: str, official_domains: set[str]) -> str | No
     return None
 
 
-def resolve_source_types_for_domains(
+def _resolve_source_types_with_unknown(
     db: Session,
     project_id: int,
     domains: set[str],
-) -> dict[str, tuple[str, str | None]]:
-    """批量解析域名分类（官方域名→缓存→规则→other）。
+) -> tuple[dict[str, tuple[str, str | None]], set[str]]:
+    """批量解析域名分类，并返回未命中官方/缓存/规则的域名集合。
 
-    返回 domain -> (source_type, classifier_version)；classifier_version 仅缓存命中
-    时有值，官方域名/规则判定为 None。只读，不写缓存表。
+    解析优先级 官方域名→缓存→规则→other；classifier_version 仅缓存命中时有值。
     缓存查询不按 classifier_version 过滤，仅过滤软删除（与链接检查回填口径一致）。
+    只读，不写缓存表。
     """
     if not domains:
-        return {}
+        return {}, set()
     official = _load_official_domains_by_project(db, project_id)
     cache_rows = db.execute(
         select(DomainSourceType).where(
@@ -340,6 +344,7 @@ def resolve_source_types_for_domains(
     }
 
     result: dict[str, tuple[str, str | None]] = {}
+    unknown: set[str] = set()
     for domain in domains:
         if _matches_known_domain(domain, official):
             result[domain] = ("enterprise_official", None)
@@ -351,8 +356,121 @@ def resolve_source_types_for_domains(
         if rule_type:
             result[domain] = (rule_type, None)
             continue
+        unknown.add(domain)
         result[domain] = ("other", None)
-    return result
+    return result, unknown
+
+
+def resolve_source_types_for_domains(
+    db: Session,
+    project_id: int,
+    domains: set[str],
+) -> dict[str, tuple[str, str | None]]:
+    """批量解析域名分类（官方域名→缓存→规则→other），只读，不写缓存表。"""
+    resolved, _ = _resolve_source_types_with_unknown(db, project_id, domains)
+    return resolved
+
+
+@dataclass(frozen=True)
+class WorkDomainClassificationResult:
+    """作品新增/导入场景域名分类结果与 LLM 审计摘要。
+
+    - ``by_domain``：全量 domain -> (source_type, classifier_version)；LLM 结果为
+      (type, CLASSIFIER_VERSION)，官方/规则为 (type, None)，缓存命中为缓存值，
+      LLM 失败降级为 ("other", None)。
+    - 其余字段为 LLM 调用审计（无 run 上下文，不写 AgentExecution，仅日志）。
+    """
+
+    by_domain: dict[str, tuple[str, str | None]]
+    llm_classified_count: int
+    llm_call_count: int
+    model_name: str | None
+    degraded_count: int
+    degraded_domains: tuple[str, ...]
+    llm_batch_diagnostics: tuple[dict[str, Any], ...]
+
+
+def classify_domains_for_work_creation(
+    db: Session,
+    project_id: int,
+    domains_with_titles: dict[str, list[str]],
+    *,
+    llm_client: _LLMClientProtocol,
+    max_batch_domains: int = _DEFAULT_MAX_BATCH_DOMAINS,
+    max_batch_chars: int = _DEFAULT_MAX_BATCH_CHARS,
+) -> WorkDomainClassificationResult:
+    """作品新增/导入场景域名分类：官方域名→缓存→规则→LLM→other。
+
+    仅对未命中官方/缓存/规则的域名调用 LLM（缓存中已有 other 条目视为命中，
+    不重复分类）；LLM 分类成功的域名写入 geo_domain_source_type
+    （classification_source='llm'）并 commit。调用方保证在创建事务提交后调用
+    本函数（LLM 不进长事务）。批量域名一次聚合调用（分批阈值内单次请求）。
+    """
+    resolved, unknown = _resolve_source_types_with_unknown(
+        db, project_id, set(domains_with_titles)
+    )
+    cache_rows: dict[str, tuple[str, str, str | None]] = {}
+    llm_classified: dict[str, str] = {}
+    failed_domains: set[str] = set()
+    llm_calls = 0
+    model_name: str | None = None
+    batch_diagnostics: list[dict[str, Any]] = []
+    if unknown:
+        samples = [
+            _DomainSample(
+                domain=domain,
+                platform_codes=set(),
+                site_names=Counter(),
+                sample_titles=list(domains_with_titles[domain][:_MAX_TITLES_PER_DOMAIN]),
+            )
+            for domain in sorted(unknown)
+        ]
+        context = LLMCallContext.new(
+            source=LLMFailureSource.GEO_MONITORING_WORK_SOURCE_CLASSIFY,
+            operation=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
+            biz_type="tracked_work",
+            biz_id=str(project_id),
+            project_id=project_id,
+        )
+        llm_classified, failed_domains, llm_calls, model_name, batch_diagnostics = asyncio.run(
+            _classify_unknown_domains_with_llm(
+                llm_client,
+                samples,
+                run_id=0,  # 占位；request_id_prefix 提供时请求 run_id 为 None
+                project_id=project_id,
+                max_batch_domains=max_batch_domains,
+                max_batch_chars=max_batch_chars,
+                request_id_prefix=f"project-{project_id}-work-create",
+                failure_context=context,
+            )
+        )
+    by_domain: dict[str, tuple[str, str | None]] = dict(resolved)
+    for domain, source_type in llm_classified.items():
+        by_domain[domain] = (source_type, CLASSIFIER_VERSION)
+        cache_rows[domain] = (source_type, "llm", model_name)
+    for domain in failed_domains:
+        by_domain[domain] = ("other", None)
+    if failed_domains:
+        # 结构化降级审计（无 run 上下文，不写 AgentExecution）
+        logger.warning(
+            "work_domain_llm_classifier degraded=%d domains=%s llm_calls=%d classified=%d",
+            len(failed_domains),
+            ",".join(sorted(failed_domains)),
+            llm_calls,
+            len(llm_classified),
+        )
+    if cache_rows:
+        _upsert_cache(db, cache_rows, now=now_store())
+        db.commit()
+    return WorkDomainClassificationResult(
+        by_domain=by_domain,
+        llm_classified_count=len(llm_classified),
+        llm_call_count=llm_calls,
+        model_name=model_name,
+        degraded_count=len(failed_domains),
+        degraded_domains=tuple(sorted(failed_domains)),
+        llm_batch_diagnostics=tuple(batch_diagnostics),
+    )
 
 
 def _split_batches(
@@ -553,7 +671,12 @@ async def _classify_unknown_domains_with_llm(
     tenant_id: int | None = None,
     max_batch_domains: int,
     max_batch_chars: int,
+    request_id_prefix: str | None = None,
+    failure_context: LLMCallContext | None = None,
 ) -> tuple[dict[str, str], set[str], int, str | None, list[dict[str, Any]]]:
+    # 作品等无 run 场景必须同时提供 request_id 前缀与 failure_context；
+    # 均不提供时保持采集阶段 run 上下文行为。
+    assert (request_id_prefix is None) == (failure_context is None)
     classified: dict[str, str] = {}
     failed: set[str] = set()
     model_name: str | None = None
@@ -575,14 +698,18 @@ async def _classify_unknown_domains_with_llm(
             },
             output_schema=DomainSourceTypeLLMOutput,
             agent_code=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
-            request_id=f"run-{run_id}-source-domain-classifier-{batch_index}",
-            failure_context=build_run_analysis_failure_context(
+            request_id=(
+                f"{request_id_prefix if request_id_prefix is not None else f'run-{run_id}'}"
+                f"-source-domain-classifier-{batch_index}"
+            ),
+            failure_context=failure_context
+            or build_run_analysis_failure_context(
                 operation=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
                 run_id=run_id,
                 project_id=project_id,
                 tenant_id=tenant_id,
             ),
-            run_id=run_id,
+            run_id=None if request_id_prefix is not None else run_id,
             platform_code=None,
             extra_body={"enable_thinking": False},
             enable_json_mode=True,

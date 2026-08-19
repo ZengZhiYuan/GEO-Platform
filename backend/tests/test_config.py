@@ -56,6 +56,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_IMPORT_MAX_ROWS",
         "WORK_TRACKING_EXPORT_MAX_WORKS",
         "WORK_TRACKING_EXPORT_MAX_EVENTS",
+        "WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED",
         "WORK_TRACKING_LINK_CHECK_ENABLED",
         "WORK_TRACKING_LINK_CHECK_PROXY_URL",
         "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
@@ -407,6 +408,14 @@ def test_projection_concurrency_defaults(tmp_path):
     assert settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS == 120
     assert settings.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS == 360
     assert settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS == 180
+
+
+def test_work_tracking_llm_source_classify_enabled_defaults_true(tmp_path, monkeypatch):
+    # 测试环境 conftest 默认写入 false；默认值断言需移除该进程环境变量
+    monkeypatch.delenv("WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED", raising=False)
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED is True
     assert settings.WORK_CITATION_WORK_BACKFILL_DAYS == 30
     assert settings.WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS == "30,120,300"
 
