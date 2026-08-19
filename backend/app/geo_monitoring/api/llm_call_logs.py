@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
+from app.core.timezone import format_utc_datetime, to_store
 from app.geo_monitoring.services.runs import get_run
 from app.geo_monitoring.services.tenant_access import list_tenant_filter
 from app.models.llm_call_log import LLMCallLog
@@ -25,6 +26,17 @@ def _tenant_condition() -> list:
     if tenant_id is not None:
         conditions.append(LLMCallLog.tenant_id == tenant_id)
     return conditions
+
+
+def _require_aware_bound(value: datetime | None, *, name: str) -> datetime | None:
+    """校验时间筛选入参必须带时区偏移，并归一化为 UTC aware。"""
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise BusinessException(
+            message=f"{name} 必须包含时区偏移（如 Z 或 +00:00）", code=422
+        )
+    return to_store(value)
 
 
 def _summary_payload(row: LLMCallLog, *, agent_code_compat: bool = False) -> dict:
@@ -58,8 +70,8 @@ def _summary_payload(row: LLMCallLog, *, agent_code_compat: bool = False) -> dic
         "has_initial_parse_error": row.initial_parse_error is not None,
         "has_repair_raw_response": row.repair_raw_response is not None,
         "has_repair_parse_error": row.repair_parse_error is not None,
-        "started_at": row.started_at.isoformat() if row.started_at else None,
-        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+        "started_at": format_utc_datetime(row.started_at) if row.started_at else None,
+        "finished_at": format_utc_datetime(row.finished_at) if row.finished_at else None,
     }
     if agent_code_compat:
         # 兼容：旧 agent_code 字段已泛化为 operation
@@ -103,6 +115,8 @@ def list_llm_call_logs(
     end_at: datetime | None = Query(None),
     db: Session = Depends(get_db),
 ) -> dict:
+    start_at = _require_aware_bound(start_at, name="start_at")
+    end_at = _require_aware_bound(end_at, name="end_at")
     conditions = _tenant_condition()
     if source:
         conditions.append(LLMCallLog.source == source)
