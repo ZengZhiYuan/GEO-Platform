@@ -211,7 +211,7 @@ def create_works(
                         "row_no": row_no,
                         "field": field,
                         "reason": reason,
-                        "message": message,
+                        "message": f"第 {row_no} 行：{message}",
                     }
                 ]
             },
@@ -423,7 +423,7 @@ def _import_validation_error(
                     "row_no": row_no,
                     "field": field,
                     "reason": reason,
-                    "message": message,
+                    "message": f"第 {row_no} 行：{message}",
                 }
             ]
         },

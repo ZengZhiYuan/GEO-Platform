@@ -41,6 +41,8 @@ def _import_error(
     row_no: int | None = None,
     field: str = "file",
 ) -> BusinessException:
+    if row_no is not None:
+        message = f"第 {row_no} 行：{message}"
     error = {"field": field, "reason": reason, "message": message}
     if row_no is not None:
         error["row_no"] = row_no
@@ -108,6 +110,7 @@ def _validate_table(rows: list[list[object]]) -> list[TrackedWorkImportRow]:
             raise _import_error(
                 f"导入数据不能超过 {settings.WORK_TRACKING_IMPORT_MAX_ROWS} 行",
                 reason="workbook_limit_exceeded",
+                row_no=row_no,
             )
     if not items:
         raise _import_error("导入文件没有作品数据", reason="empty_import")
