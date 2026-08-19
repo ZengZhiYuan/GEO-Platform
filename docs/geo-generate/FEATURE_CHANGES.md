@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-19 文章列表接口返回文章类型 article_type
+
+### 变更摘要
+
+文章分页列表接口（`GET /api/geo-generate/projects/{project_id}/articles`）的列表项新增 `article_type` 字段，输出结构归一为 `{ "name": 中文展示名, "type": 稳定业务编码 }`：
+
+- `name`：取自文章存储的 `article_type_name`（如「攻略类」），写入时快照；
+- `type`：取自文章存储的 `article_type_code`（如 `form_howto`），稳定业务编码，一经使用不得改名。
+
+底层 `GenerateArticle.article_type` 为 `{"article_type_code", "article_type_name"}`（非空），此前列表响应模型 `ArticleListItem` 未暴露该字段而被静默丢弃，现通过 `ArticleListItem` 的 `field_validator("article_type", mode="before")` 将存储结构映射为对外 `{name, type}` 结构。详情接口（`ArticleDetail`）不受影响，仍不返回 `article_type`。
+
+### 影响范围
+
+- 代码：`schemas/articles.py`（`ArticleTypeRef`、`ArticleListItem.article_type`、`_map_article_type` 校验器）。
+- 文档：`docs/geo-generate/API接口文档.md` §2.22 新增 `article_type` 字段说明。
+- 测试：`tests/geo_generate/test_article_api.py` 修正原「列表不含 article_type」断言为「列表含 article_type 且结构为 {name, type}」，并将文章类型 fixture 由旧结构 `{code, name}` 对齐为生产结构 `{article_type_code, article_type_name}`。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate/test_article_api.py`：21 passed。
+
 ## 2026-08-18 文章生成 system prompt 首句改为文章类型角色定位
 
 ### 变更摘要
