@@ -2618,10 +2618,10 @@ def test_evidence_unavailable_returns_empty_items_and_null_total(
     assert data["projection"] is not None
 
 
-def test_export_query_scope_sheet_records_requested_and_calculated_period(
+def test_export_partial_range_details_only_actual_period(
     client, session_factory, project_id, monkeypatch
 ):
-    """导出首页写明请求范围、实际范围与完整性；明细只含实际区间数据。"""
+    """partial 范围导出不含查询范围表；明细只含实际区间数据。"""
     url = "https://example.com/export-query-scope"
     work = _create_work(client, project_id, url=url, title="范围导出作品")
     _seed_citation_facts(
@@ -2645,18 +2645,7 @@ def test_export_query_scope_sheet_records_requested_and_calculated_period(
 
     assert response.status_code == 200, response.text
     workbook = openpyxl.load_workbook(BytesIO(response.content), read_only=True)
-    assert workbook.sheetnames == ["查询范围", "作品汇总", "引用明细"]
-    scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
-    scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
-    assert scope_sheet["请求开始"] == "2026-05-31T16:00:00+00:00"
-    assert scope_sheet["请求结束"] == "2026-08-16T16:00:00+00:00"
-    assert scope_sheet["实际开始"] == "2026-05-31T16:00:00+00:00"
-    assert scope_sheet["实际结束"] == "2026-08-07T16:00:00+00:00"
-    assert scope_sheet["状态"] == "partial"
-    assert scope_sheet["是否完整"] == "否"
-    assert scope_sheet["原因"] == "projection_range_incomplete"
-    assert scope_sheet["计算水位"] == "2026-08-07T16:00:00+00:00"
-    assert scope_sheet["平台筛选"] in ("", None)
+    assert workbook.sheetnames == ["作品汇总", "引用明细"]
     details = list(workbook["引用明细"].iter_rows(values_only=True))
     header = {name: index for index, name in enumerate(details[0])}
     assert all(
@@ -2665,10 +2654,10 @@ def test_export_query_scope_sheet_records_requested_and_calculated_period(
     )
 
 
-def test_export_unavailable_leaves_range_cells_empty(
+def test_export_unavailable_leaves_stats_cells_empty(
     client, session_factory, project_id, monkeypatch
 ):
-    """unavailable 导出：范围统计单元格为空、引用明细为空，不写伪零。"""
+    """unavailable 导出：作品统计与引用明细为空，不写伪零。"""
     url = "https://example.com/export-unavailable"
     work = _create_work(client, project_id, url=url, title="不可用导出作品")
     _seed_citation_facts(
@@ -2703,11 +2692,7 @@ def test_export_unavailable_leaves_range_cells_empty(
 
     assert response.status_code == 200, response.text
     workbook = openpyxl.load_workbook(BytesIO(response.content), read_only=True)
-    scope_rows = list(workbook["查询范围"].iter_rows(values_only=True))
-    scope_sheet = dict(zip(scope_rows[0], scope_rows[1]))
-    assert scope_sheet["状态"] == "unavailable"
-    assert scope_sheet["实际开始"] in ("", None)
-    assert scope_sheet["实际结束"] in ("", None)
+    assert workbook.sheetnames == ["作品汇总", "引用明细"]
     summary = list(workbook["作品汇总"].iter_rows(values_only=True))
     header = {name: index for index, name in enumerate(summary[0])}
     assert summary[1][header["引用次数"]] in ("", None)
