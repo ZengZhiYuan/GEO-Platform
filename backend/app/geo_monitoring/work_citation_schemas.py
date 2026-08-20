@@ -1,11 +1,39 @@
 """作品引用追踪请求与响应 Schema。"""
 
 from dataclasses import dataclass
+from datetime import datetime
+import re
 from typing import Generic, Literal, TypeVar
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.response import ResponseModel
+from app.core.timezone import to_store
+
+# strptime 的 %H/%M 对单个数字宽容，这里先按格式严格要求 HH 两位零填充
+_PUBLISHED_AT_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?$")
+_PUBLISHED_AT_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def parse_published_at_text(value: str) -> datetime:
+    """解析导入/手工发稿时间：两种字符串格式，naive 按上海时区解释，返回 UTC aware。
+
+    非法格式或空白抛 ValueError，消息提示支持的两种格式。
+    """
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("发稿时间为空")
+    if not _PUBLISHED_AT_PATTERN.fullmatch(stripped):
+        raise ValueError("发稿时间格式应为 yyyy-MM-dd HH:mm 或 yyyy-MM-dd HH:mm:ss")
+    for fmt in _PUBLISHED_AT_FORMATS:
+        try:
+            parsed = datetime.strptime(stripped, fmt)
+        except ValueError:
+            continue
+        return to_store(parsed.replace(tzinfo=_SHANGHAI_TZ))
+    raise ValueError("发稿时间格式应为 yyyy-MM-dd HH:mm 或 yyyy-MM-dd HH:mm:ss")
 
 
 def _strip_required(value: str) -> str:
