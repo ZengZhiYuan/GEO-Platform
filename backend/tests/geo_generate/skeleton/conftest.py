@@ -423,6 +423,7 @@ def _seed_citations(
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
     )
     db.add(monitor_run)
     db.flush()

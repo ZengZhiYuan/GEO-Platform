@@ -37,7 +37,7 @@ from tests.geo_generate.skeleton.conftest import (
     valid_response_for,
 )
 
-CODE_FAQ = SKELETON_ARTICLE_TYPES[6].code
+CODE_FAQ = next(item.code for item in SKELETON_ARTICLE_TYPES if item.code == "form_faq")
 FROZEN_MODEL = "frozen-classify"
 HISTORICAL_MODEL = "historical-model"
 
@@ -198,7 +198,7 @@ def test_execute_classification_task_success_creates_combo_tasks(db, session_fac
     assert all(c.site_name == "站点-a.example" for c in combos)
     assert {c.article_type_code: c.article_type_name for c in combos} == {
         SKELETON_ARTICLE_TYPES[0].code: SKELETON_ARTICLE_TYPES[0].name,
-        CODE_FAQ: SKELETON_ARTICLE_TYPES[6].name,
+        CODE_FAQ: next(item.name for item in SKELETON_ARTICLE_TYPES if item.code == CODE_FAQ),
     }
     rows = _classifications(db, run.id)
     assert {row.url: row.article_type_code for row in rows} == {

@@ -44,7 +44,7 @@ from tests.geo_generate.skeleton.conftest import (
 from tests.geo_generate.skeleton.test_playwright_runtime import FakePlaywrightFactory
 
 CODE_HOWTO = SKELETON_ARTICLE_TYPES[0].code
-CODE_FAQ = SKELETON_ARTICLE_TYPES[6].code
+CODE_FAQ = next(item.code for item in SKELETON_ARTICLE_TYPES if item.code == "form_faq")
 FROZEN_AGENT = "frozen-agent"
 MD_OK = "# 骨架分析\n\n- 共同特征：示例\n"
 URL_A = "https://a.example/howto"

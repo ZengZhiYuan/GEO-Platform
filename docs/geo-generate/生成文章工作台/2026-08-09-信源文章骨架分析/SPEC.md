@@ -394,6 +394,8 @@ run 终态按以下确定性规则汇总：
 
 ## 附录 A：12 类文章类型清单
 
+> **2026-08-20 起被取代：** 分类体系已切换为产品一级分类 5 类（攻略类 / 游玩体验评价 / 榜单排名类 / 景区与服务问答 / 资讯类），当前事实以 `backend/app/geo_generate/article_types.py` 与 `docs/geo-generate/FEATURE_CHANGES.md` 2026-08-20 条目为准；下表仅作历史留档。
+
 code / 名称由用户提供；描述用于 LLM 分类判定依据，与 `backend/app/geo_generate/article_types.py` 保持一致。
 
 | # | code | 名称 | 描述 |

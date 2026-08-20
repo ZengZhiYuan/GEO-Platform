@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from sqlalchemy import select
 
@@ -55,9 +56,20 @@ def test_prepare_skeleton_run_creates_classification_manifest(
         "app.geo_generate.services.skeleton.preparation.now_store",
         lambda: FIXED_NOW,
     )
+    # 显式冻结 top_n=20，避免本地 .env / 环境配置影响断言。
+    settings = SimpleNamespace(
+        GEO_GENERATE_SKELETON_TOP_SOURCES=20,
+        GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=30,
+        GEO_GENERATE_LLM_MODEL="classify-model",
+        GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE=200,
+        GEO_GENERATE_SKELETON_SELECT_K=30,
+        GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS=20,
+        GEO_GENERATE_SKELETON_FETCH_MAX_BYTES=2_000_000,
+        GEO_GENERATE_SKELETON_FETCH_MAX_CHARS=8000,
+    )
     project = _create_project(db, tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=20, urls_per_domain=3)
-    run = create_skeleton_run(db, project_id=project.id)
+    run = create_skeleton_run(db, project_id=project.id, settings=settings)
     db.commit()
     frozen_params = dict(run.params or {})
 
@@ -71,12 +83,12 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     tasks = _tasks_for_run(db, run.id)
 
     assert result.status == "running"
-    assert result.source_count == 10
+    assert result.source_count == 20
     assert result.url_total == 60
     assert result.elapsed_ms >= 0
     assert result.run_id == run.id
     assert persisted.status == "running"
-    assert persisted.source_count == 10
+    assert persisted.source_count == 20
     assert persisted.url_total == 60
     assert persisted.params == frozen_params
     assert persisted.started_at == FIXED_NOW

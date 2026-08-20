@@ -23,34 +23,29 @@ __all__ = [
     "classify_source_urls",
 ]
 
-CLASSIFICATION_PROMPT_VERSION = 1
-CLASSIFICATION_QUOTED_TEXT_PROMPT_SAMPLES = 2
+CLASSIFICATION_PROMPT_VERSION = 2
+CLASSIFICATION_QUOTED_TEXT_PROMPT_SAMPLES = 5
 
-# system prompt 模板：完整三引号字符串一览最终形态，
-# {article_type_listing} 为文章类型清单渲染结果，经 str.format 插入。
 _CLASSIFICATION_SYSTEM_PROMPT_TEMPLATE = """\
 你是 GEO 信源文章类型分类器。
-请根据每个 URL 的 url / title / quoted_text，从下列 12 类中选择唯一 article_type_code。
+请根据每个 URL 的 title / quoted_text，从下列 {type_count} 类中选择唯一 article_type_code。
 必须只从清单选择 code，禁止自造类型；按约定 schema 输出结构化结果。
 classifications 必须恰好覆盖 User Prompt 中全部 0-based index，且不重复。
-中文输出不要使用繁体中文，使用简体中文。
+
 
 文章类型清单：
 {article_type_listing}"""
 
-# user prompt 模板：一览最终结构；{url_blocks} 为本批全部 URL 块渲染结果，
-# 经 str.format 插入。
+
 _CLASSIFICATION_USER_PROMPT_TEMPLATE = """\
 信源站点：{site_name}（{normalized_domain}）
 本批共 {batch_size} 个 URL，请为每个 index 返回一个 article_type_code。
 
 {url_blocks}"""
 
-# 校验失败修正 user prompt 模板：{base_user_prompt} 为原始输入，
-# {last_index} 为期望最大 index，{invalid_output} 为上次完整输出。
 _CLASSIFICATION_CORRECTION_USER_PROMPT_TEMPLATE = """\
 {base_user_prompt}
-上次输出未通过业务校验。请重新输出完整结构化结果：classifications 必须恰好覆盖 index 0..{last_index} 且不重复，article_type_code 必须属于系统提示中的 12 类白名单。
+上次输出未通过业务校验。请重新输出完整结构化结果：classifications 必须恰好覆盖 index 0..{last_index} 且不重复，article_type_code 必须属于系统提示中的 {type_count} 类白名单。
 上次完整输出：
 {invalid_output}
 """
@@ -62,7 +57,8 @@ def build_classification_system_prompt() -> str:
         for item in SKELETON_ARTICLE_TYPES
     )
     return _CLASSIFICATION_SYSTEM_PROMPT_TEMPLATE.format(
-        article_type_listing=listing
+        type_count=len(SKELETON_ARTICLE_TYPES),
+        article_type_listing=listing,
     )
 
 def _render_classification_url_block(index: int, item: CitedUrl) -> list[str]:
@@ -99,6 +95,7 @@ def build_classification_correction_user_prompt(
         base_user_prompt=base_user_prompt,
         last_index=expected_n - 1,
         invalid_output=invalid_output,
+        type_count=len(SKELETON_ARTICLE_TYPES),
     )
 
 TModel = TypeVar("TModel", bound=BaseModel)

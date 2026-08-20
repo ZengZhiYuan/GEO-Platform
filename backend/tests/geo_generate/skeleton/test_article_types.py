@@ -8,17 +8,10 @@ from app.geo_generate.article_types import (
 
 EXPECTED = [
     ("form_howto", "攻略类"),
-    ("form_explainer", "科普解释类"),
-    ("form_ranked_list", "排名类"),
-    ("form_roundup", "盘点推荐类"),
-    ("form_compare", "对比类"),
-    ("form_review", "评测体验类"),
-    ("form_faq", "问答类"),
-    ("form_news", "资讯报道类"),
-    ("form_notice", "公告通知类"),
-    ("form_product_spec", "产品服务详情类"),
-    ("form_case", "案例叙事类"),
-    ("form_opinion", "观点分析类"),
+    ("form_review", "游玩体验评价"),
+    ("form_ranked_list", "榜单排名类"),
+    ("form_faq", "景区与服务问答"),
+    ("form_news", "资讯类"),
 ]
 
 

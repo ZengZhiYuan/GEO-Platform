@@ -65,7 +65,7 @@ _DEFAULT_SELECT_K = 30
 _DEFAULT_FETCH_CONCURRENCY = 3
 _DEFAULT_FETCH_TIMEOUT = 20
 _DEFAULT_MAX_BYTES = 2_000_000
-_DEFAULT_MAX_CHARS = 8000
+_DEFAULT_MAX_CHARS = 10000
 # 页面抓取必须携带浏览器 UA：trip.com 系站点由 Whaleguard WAF 防护，
 # 无 UA 请求直接 432 拦截，导致组合级 all_urls_fetch_failed。
 _DEFAULT_FETCH_HEADERS = {

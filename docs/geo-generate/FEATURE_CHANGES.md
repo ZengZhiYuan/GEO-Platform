@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-20 信源 URL 分类体系切换为产品一级分类（5 类）
+
+### 变更摘要
+
+骨架 Stage B 信源 URL 分类的文章类型清单由旧 12 类切换为产品定义的一级分类体系 5 类：攻略类 / 游玩体验评价 / 榜单排名类 / 景区与服务问答 / 资讯类。二级分类（单日游、多日游、单点、目的地综合、特色主题、区域属地榜单等）后续独立讨论，本次不落库、不进 Prompt。
+
+code 沿用语义最近似的旧值（`form_howto` / `form_review` / `form_ranked_list` / `form_faq` / `form_news`），仍作为骨架表业务键，name 与 description 按新体系更新；删除 `form_explainer` / `form_roundup` / `form_compare` / `form_notice` / `form_product_spec` / `form_case` / `form_opinion` 共 7 类。
+
+`classification_prompt_version` 由 1 升为 2：该版本号是分类结果复用键的一部分，升级后旧 12 类体系下的历史分类结果不再被复用，新 run 全部按 5 类重新分类。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/article_types.py`（常量 12→5，code 沿用）；`services/skeleton/classification.py`（prompt version 1→2，system 与修正 prompt 中的类型数量由写死「12 类」改为随常量动态渲染）。
+- 下游 combo 合成、发布候选、文章生成均以 code 透传或查常量表，无改动。
+- 历史数据：已删除的 7 个旧 code 分类明细不再被复用（版本号隔离）；对应 combo 任务若被重跑会按 unknown code 报错，但 run 不可重跑，无实际触发路径；文章生成读取名称快照，不受影响。
+- 测试：`tests/geo_generate/skeleton/test_article_types.py` 目录快照更新为 5 类；`test_skeleton_classification_execution.py`、`test_skeleton_combo_execution.py` 中对 FAQ 类型的索引引用改为按 code 查找。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate`：1055 passed，9 failed 均为既有基线失败（`test_skeleton_preparation.py` 7 个、`test_skeleton_manual_trigger_api.py` 2 个，stash 还原改动后同样失败），本次改动未引入回归。
+
 ## 2026-08-20 骨架引用文本采样去重口径改为「前缀判重取最长」
 
 ### 变更摘要
@@ -8,18 +30,18 @@
 
 背景：同一 URL 被平台多次引用时，返回的引用片段常是同一段正文的不同截断版本（如 `AAAABBBCCCC` 与 `AAAABBBCCCCCCC`），旧精确去重会把它们判为不同而全部保留，产生大量同源短片段；新口径将它们合并为一份信息最全的长版本，提升下游分类 prompt 输入质量。实测（`tw.trip.com` 近 30 天 Top 10 URL，237 条原始引用）从精确去重 71 条收敛到前缀判重 49 条。
 
-保留既有约束：仍最多采样 3 条、每条存储截断 300 字；**比长用未截断的完整长度**，避免截断后误判。
+保留既有约束：**最多采样 5 条**（自 `_QUOTED_TEXT_MAX_SAMPLES` 3 提至 5）、每条存储截断 300 字；**比长用未截断的完整长度**，避免截断后误判。
 
 ### 影响范围
 
-- 代码：`services/skeleton/citations.py` `_UrlAcc`——新增 `_QUOTED_TEXT_PREFIX_LEN = 10`，`_seen_quotes`（精确去重 set）替换为 `_by_prefix`（前缀 → 下标）与 `_raw_lens`（平行完整长度）；`quoted_texts` 输出契约不变（最多 3 条、每条 ≤300 字）。
+- 代码：`services/skeleton/citations.py` `_UrlAcc`——新增 `_QUOTED_TEXT_PREFIX_LEN = 10`，`_seen_quotes`（精确去重 set）替换为 `_by_prefix`（前缀 → 下标）与 `_raw_lens`（平行完整长度）；`quoted_texts` 输出契约变为最多 5 条、每条 ≤300 字。
 - 脚本：`scripts/query_source_domain_urls.py` 复刻的 `_UrlAcc` 同步该口径，避免与生产漂移。
-- 测试：`tests/geo_generate/skeleton/test_skeleton_citations.py` 新增 `test_quoted_text_prefix_dedup_keeps_longest`（长版替换短版、短版后到不替换、不同前缀各自保留、最多 3 条）与 `test_quoted_text_prefix_dedup_truncates_longest_to_300`（按完整长度比长、存储截断 300）。
+- 测试：`tests/geo_generate/skeleton/test_skeleton_citations.py` 新增 `test_quoted_text_prefix_dedup_keeps_longest`（长版替换短版、短版后到不替换、不同前缀各自保留、最多 5 条）与 `test_quoted_text_prefix_dedup_truncates_longest_to_300`（按完整长度比长、存储截断 300）。
 - API 契约、数据库结构、迁移、前端无变化。
 
 ### 验证方式
 
-- `pytest -q tests/geo_generate/skeleton/test_skeleton_citations.py`：8 passed（含新增 2 个）。
+- `pytest -q tests/geo_generate/skeleton/test_skeleton_citations.py`：新增 2 个。
 - `tests/geo_generate/skeleton` 全量：9 个失败均为既有基线失败（`test_skeleton_preparation.py` 7 个、`test_skeleton_manual_trigger_api.py` 2 个，stash 还原后同样失败），本次改动未引入回归。
 
 ## 2026-08-19 文章列表接口返回文章类型 article_type

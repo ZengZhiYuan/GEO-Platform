@@ -8,19 +8,14 @@ class SkeletonArticleType:
     description: str
 
 
+# 2026-08-20 起切换为产品一级分类体系（5 类）；code 沿用语义最近似的旧值，
+# 仍作为骨架表业务键，一经使用不得改名。二级分类后续扩展，当前不落库。
 SKELETON_ARTICLE_TYPES: tuple[SkeletonArticleType, ...] = (
-    SkeletonArticleType("form_howto", "攻略类", "面向「怎么做 / 怎么玩 / 怎么办」的实操指南，以步骤、路线、方法为主，如旅游攻略、使用教程、避坑指南"),
-    SkeletonArticleType("form_explainer", "科普解释类", "解释概念、原理、背景知识，回答「是什么 / 为什么」，不以操作步骤为主"),
-    SkeletonArticleType("form_ranked_list", "排名类", "有明确名次或榜单结构的内容，如 Top10、排行榜、十大 XX"),
-    SkeletonArticleType("form_roundup", "盘点推荐类", "无严格名次的集合式盘点或推荐清单，如「值得去的 XX」「XX 合集」"),
-    SkeletonArticleType("form_compare", "对比类", "两个及以上品牌 / 产品 / 方案的对比分析，如「A vs B」「XX 和 XX 哪个好」"),
-    SkeletonArticleType("form_review", "评测体验类", "基于亲身体验或实测对单一对象的评价，如测评、开箱、体验记、住后感"),
-    SkeletonArticleType("form_faq", "问答类", "问答结构内容，一问一答或 FAQ 汇总，含知乎式提问与回答页"),
-    SkeletonArticleType("form_news", "资讯报道类", "具时效性的新闻报道、行业动态、事件进展"),
-    SkeletonArticleType("form_notice", "公告通知类", "官方公告、通知、政策发布、营业 / 活动安排等正式告知"),
-    SkeletonArticleType("form_product_spec", "产品服务详情类", "产品或服务的详情介绍页，如产品页、服务说明、价格 / 参数 / 预订页"),
-    SkeletonArticleType("form_case", "案例叙事类", "以具体案例或个人经历叙事为主，如游记、案例复盘、故事分享"),
-    SkeletonArticleType("form_opinion", "观点分析类", "作者观点、评论、趋势分析、行业洞察"),
+    SkeletonArticleType("form_howto", "攻略类", "面向「怎么玩 / 怎么安排」的实操指引，含单日游、多日游、单景点游玩、目的地综合与特色主题玩法，以行程路线、步骤、实用贴士为主"),
+    SkeletonArticleType("form_review", "游玩体验评价", "基于亲身游玩经历对景区、项目或服务的评价与体验分享，如体验记、游记式记录、好评 / 差评、避坑反馈等"),
+    SkeletonArticleType("form_ranked_list", "榜单排名类", "以榜单或排名形式组织的景区与游玩推荐，含区域属地榜单与特色主题榜单，如「杭州十大必去景点」「亲子游 Top5」「情侣游 Top5」等"),
+    SkeletonArticleType("form_faq", "景区与服务问答", "围绕景区、服务设施等的问答内容，一问一答或 FAQ 汇总"),
+    SkeletonArticleType("form_news", "资讯类", "城市文旅新闻与景区 / 品牌信息介绍，含行业动态、官方公告、活动信息与品牌介绍页"),
 )
 SKELETON_ARTICLE_TYPE_CODES = frozenset(item.code for item in SKELETON_ARTICLE_TYPES)
 _BY_CODE = {item.code: item for item in SKELETON_ARTICLE_TYPES}

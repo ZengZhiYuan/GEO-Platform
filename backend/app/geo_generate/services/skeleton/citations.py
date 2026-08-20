@@ -8,6 +8,7 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from app.core.timezone import to_store
 from app.geo_monitoring.services.source_analysis import (
     SourceCitationUrlFact,
     iter_source_citation_url_facts,
@@ -15,7 +16,7 @@ from app.geo_monitoring.services.source_analysis import (
 )
 
 _QUOTED_TEXT_MAX_LEN = 300
-_QUOTED_TEXT_MAX_SAMPLES = 3
+_QUOTED_TEXT_MAX_SAMPLES = 5
 # 前缀判重长度：去掉首尾空白后，前 N 字相同视为同一片段的截断版本（保留完整文本最长一份）
 _QUOTED_TEXT_PREFIX_LEN = 10
 
@@ -49,6 +50,11 @@ def load_top_source_groups(
     """按 source-urls 同口径聚合窗口内引用，并取 Top N 域名。"""
     if top_n <= 0:
         return []
+
+    # 窗口来自 SkeletonAnalysisRun 行（UTC 存储）；SQLite 等驱动读回后丢失 tzinfo，
+    # 统一归为 UTC aware，避免下游 _normalize_bound 把 naive 当项目本地时间导致窗口偏移。
+    window_start = to_store(window_start)
+    window_end = to_store(window_end)
 
     _project, scope, _data_scope = resolve_source_url_observation_scope(
         db,

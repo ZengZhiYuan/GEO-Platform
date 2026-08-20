@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
@@ -167,7 +167,8 @@ def citation_seed(db):
         project_id=project.id,
         prompt_set_id=prompt_set.id,
         run_no="RUN-END",
-        completed_at=END,
+        # 窗口为闭区间（completed_at <= end），须晚于 END 才会被排除。
+        completed_at=END + timedelta(seconds=1),
     )
     deleted_run = _add_run(
         db,
@@ -309,6 +310,66 @@ def citation_seed(db):
         "early_citation_id": early.id,
         "later_citation_id": later.id,
     }
+
+
+def test_naive_utc_window_from_db_row_includes_recent_run(db, citation_seed):
+    """DB 读回的 naive UTC window 按 UTC 解释，不按项目时区偏移。
+
+    回归场景：run.window_start/window_end 由 create_skeleton_run 以 UTC 计算，
+    SQLite / 部分驱动读回后丢失 tzinfo；preparation 原样透传给
+    resolve_source_url_observation_scope，naive 若被当作项目本地时间
+    （Asia/Shanghai），窗口会整体偏移 8 小时，最近完成的 run 被排除。
+    """
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt = db.execute(
+        select(Prompt).where(
+            Prompt.prompt_set_id == prompt_set.id,
+            Prompt.prompt_code == "p1",
+        )
+    ).scalar_one()
+    # 模拟真实时刻：UTC 06:00 完成的 run，窗口终点为 UTC 07:00（北京时间 15:00）。
+    # SQLite 读回形态为 naive，与生产 PostgreSQL aware 读回经 to_store 归一后等价。
+    completed_at = datetime(2026, 8, 20, 6, 0, 0)
+    run = _add_run(
+        db,
+        project_id=project_id,
+        prompt_set_id=prompt_set.id,
+        run_no="RUN-RECENT",
+        completed_at=completed_at,
+    )
+    obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+    obs.collected_at = completed_at
+    _add_citation(
+        db,
+        observation_id=obs.id,
+        citation_no=1,
+        url="https://recent.example/x",
+        domain="recent.example",
+        normalized_domain="recent.example",
+        title="近期引用",
+    )
+    db.commit()
+
+    # 复刻 preparation 入参形态：DB 读回的 naive UTC（无 tzinfo）。
+    window_end = datetime(2026, 8, 20, 7, 0, 0)
+    window_start = window_end - timedelta(days=30)
+    groups = load_top_source_groups(
+        db,
+        project_id=project_id,
+        window_start=window_start,
+        window_end=window_end,
+        top_n=30,
+    )
+    assert "recent.example" in [g.normalized_domain for g in groups]
 
 
 def test_excludes_soft_deleted_and_window_end_runs(db, citation_seed):
@@ -588,6 +649,8 @@ def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
         (3, "片段B"),
         (4, long_text),
         (5, "片段C"),
+        (6, "片段D"),
+        (7, "片段E"),
     ):
         _add_citation(
             db,
@@ -610,7 +673,8 @@ def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
         top_n=30,
     )
     quote_group = next(g for g in groups if g.normalized_domain == "quote.example")
-    assert quote_group.urls[0].quoted_texts == ["片段A", "片段B", "Z" * 300]
+    # 样本上限 5：片段A 去重后，片段B/长文本/片段C/片段D 依次保留，片段E 超限丢弃。
+    assert quote_group.urls[0].quoted_texts == ["片段A", "片段B", "Z" * 300, "片段C", "片段D"]
     assert all(len(t) <= 300 for t in quote_group.urls[0].quoted_texts)
 
 
@@ -661,7 +725,7 @@ def _quote_group_for_texts(db, citation_seed, texts):
 
 
 def test_quoted_text_prefix_dedup_keeps_longest(db, citation_seed):
-    """同前缀判重并保留最长：长版替换短版、短版后到不替换、不同前缀各自保留、最多 3 条。"""
+    """同前缀判重并保留最长：长版替换短版、短版后到不替换、不同前缀各自保留、最多 5 条。"""
     group = _quote_group_for_texts(
         db,
         citation_seed,
@@ -670,14 +734,18 @@ def test_quoted_text_prefix_dedup_keeps_longest(db, citation_seed):
             (2, "AAAABBBCCC"),           # 同前缀短版，后到不应替换
             (3, "DDDDEEEFFF"),           # 不同前缀
             (4, "HHHHIIIJJJ"),           # 不同前缀
-            (5, "KKKKLLLMMM"),           # 不同前缀，超过上限 3 被丢弃
+            (5, "KKKKLLLMMM"),           # 不同前缀
             (6, "AAAABBBCCCCCCGGGZZZ"),  # 同前缀更长，应替换为它
+            (7, "LLLLMMMNNN"),           # 不同前缀，占满第 5 条
+            (8, "MMMMNNNPPP"),           # 不同前缀，超过上限 5 被丢弃
         ),
     )
     assert group.urls[0].quoted_texts == [
         "AAAABBBCCCCCCGGGZZZ",
         "DDDDEEEFFF",
         "HHHHIIIJJJ",
+        "KKKKLLLMMM",
+        "LLLLMMMNNN",
     ]
 
 
