@@ -767,6 +767,7 @@ class TrackedWork(BaseModel):
     url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    author: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_type: Mapped[str] = mapped_column(
         String(50), default="other", server_default="other", nullable=False
     )
