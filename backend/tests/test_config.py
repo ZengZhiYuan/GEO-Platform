@@ -1687,3 +1687,20 @@ def test_article_generation_agent_settings_reject_non_positive(
 ):
     with pytest.raises(ValidationError):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: invalid})
+
+
+def test_analysis_stale_seconds_covers_analyze_run_actor_time_limit(tmp_path):
+    """死锁回归：stale 阈值必须 >= analyze_run actor 的 time_limit。
+
+    stale 阈值低于 actor time_limit 时，仍在正常运行（未超时被杀）的分析会被
+    误判 stale 重复入队；同一 Run 并发分析在引用回写阶段会因分批 UPDATE 锁序
+    不同触发 PostgreSQL 死锁（见
+    docs/change-notes/analysis-stage-citation-backfill-deadlock.md）。
+    """
+    from app.worker.actors.analysis import analyze_run
+
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    assert (
+        settings.ANALYSIS_STALE_SECONDS * 1000
+        >= analyze_run.options["time_limit"]
+    )
