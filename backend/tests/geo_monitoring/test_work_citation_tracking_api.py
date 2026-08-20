@@ -2547,3 +2547,87 @@ def test_delete_locks_work_row_writes_higher_generation_purge_recoverable_after_
     assert sent == [(work_id, 2, sent[0][2])]
     db.refresh(purge_state)
     assert purge_state.status == "dispatched"
+
+
+def test_manual_batch_create_with_author_and_published_at(
+    client, project_id, session_factory
+) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "手工作品",
+                    "url": "https://example.com/manual-author",
+                    "author": "张三",
+                    "published_at": "2026-08-20 09:30",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 0, response.json()
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/manual-author"
+            )
+        ).scalar_one()
+        assert work.author == "张三"
+        # SQLite 不保留 tzinfo，读回 naive UTC：09:30 上海 = 01:30 UTC
+        assert work.published_at == datetime(2026, 8, 20, 1, 30)
+        assert work.published_at_source == "article_record"
+
+
+def test_manual_batch_create_blank_author_stored_as_null(
+    client, project_id, session_factory
+) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "无作者",
+                    "url": "https://example.com/manual-no-author",
+                    "author": "   ",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/manual-no-author"
+            )
+        ).scalar_one()
+        assert work.author is None
+        assert work.published_at is None
+        assert work.published_at_source is None
+
+
+def test_manual_batch_create_invalid_published_at_rejected(
+    client, project_id, session_factory
+) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "坏时间",
+                    "url": "https://example.com/manual-bad-time",
+                    "published_at": "2026-08-20",
+                }
+            ]
+        },
+    )
+    # 校验错误按项目惯例返回 HTTP 200 + body code=422
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 422, response.json()
+    with session_factory() as db:
+        count = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/manual-bad-time"
+            )
+        ).scalar_one_or_none()
+        assert count is None

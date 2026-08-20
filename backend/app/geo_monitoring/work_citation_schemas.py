@@ -48,11 +48,31 @@ class TrackedWorkCreateInput(BaseModel):
 
     title: str = Field(min_length=1)
     url: str = Field(min_length=1, max_length=2048)
+    author: str | None = None
+    published_at: str | None = None
+    # 导入链路内部透传已解析的 UTC aware 时间；exclude 保证不出现在 OpenAPI
+    published_at_utc: datetime | None = Field(default=None, exclude=True)
 
     @field_validator("title", "url")
     @classmethod
     def strip_required_fields(cls, value: str) -> str:
         return _strip_required(value)
+
+    @field_validator("author")
+    @classmethod
+    def strip_optional_author(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @field_validator("published_at")
+    @classmethod
+    def validate_published_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parse_published_at_text(value)  # 格式校验，非法抛 ValueError → FastAPI 422
+        return value
 
 
 @dataclass(frozen=True, slots=True)
