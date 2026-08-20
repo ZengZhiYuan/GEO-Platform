@@ -1551,12 +1551,17 @@ def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
         assert template.content.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
         book = xlrd.open_workbook(file_contents=template.content)
         sheet = book.sheet_by_index(0)
-        assert sheet.row_values(0)[:2] == ["文章链接", "文章标题"]
+        assert sheet.row_values(0)[:4] == ["文章链接", "文章标题", "发稿时间", "作者"]
     else:
         assert template.content.startswith(b"PK")
         book = openpyxl.load_workbook(BytesIO(template.content), read_only=True)
         sheet = book["Sheet1"]
-        assert [sheet["A1"].value, sheet["B1"].value] == ["文章链接", "文章标题"]
+        assert [
+            sheet["A1"].value,
+            sheet["B1"].value,
+            sheet["C1"].value,
+            sheet["D1"].value,
+        ] == ["文章链接", "文章标题", "发稿时间", "作者"]
 
     with pytest.raises(BusinessException) as exc_info:
         work_citation_files.parse_import_file(
@@ -2547,3 +2552,237 @@ def test_delete_locks_work_row_writes_higher_generation_purge_recoverable_after_
     assert sent == [(work_id, 2, sent[0][2])]
     db.refresh(purge_state)
     assert purge_state.status == "dispatched"
+
+
+def test_manual_batch_create_with_author_and_published_at(
+    client, project_id, session_factory
+) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "手工作品",
+                    "url": "https://example.com/manual-author",
+                    "author": "张三",
+                    "published_at": "2026-08-20 09:30",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 0, response.json()
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/manual-author"
+            )
+        ).scalar_one()
+        assert work.author == "张三"
+        # SQLite 不保留 tzinfo，读回 naive UTC：09:30 上海 = 01:30 UTC
+        assert work.published_at == datetime(2026, 8, 20, 1, 30)
+        assert work.published_at_source == "article_record"
+
+
+def test_manual_batch_create_blank_author_stored_as_null(
+    client, project_id, session_factory
+) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "无作者",
+                    "url": "https://example.com/manual-no-author",
+                    "author": "   ",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/manual-no-author"
+            )
+        ).scalar_one()
+        assert work.author is None
+        assert work.published_at is None
+        assert work.published_at_source is None
+
+
+def test_manual_batch_create_invalid_published_at_rejected(
+    client, project_id, session_factory
+) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "坏时间",
+                    "url": "https://example.com/manual-bad-time",
+                    "published_at": "2026-08-20",
+                }
+            ]
+        },
+    )
+    # 校验错误按项目惯例返回 HTTP 200 + body code=422
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 422, response.json()
+    with session_factory() as db:
+        count = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/manual-bad-time"
+            )
+        ).scalar_one_or_none()
+        assert count is None
+
+
+def _xlsx_bytes_4col(rows: list[tuple[str, str, str, str]]) -> bytes:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题", "发稿时间", "作者"])
+    for url, title, published_at, author in rows:
+        sheet.append([url, title, published_at, author])
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def _upload_import_xlsx_4col(
+    client, project_id: int, rows: list[tuple[str, str, str, str]]
+):
+    return client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "works.xlsx",
+                _xlsx_bytes_4col(rows),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+
+def test_import_author_and_published_at_stored(
+    client, project_id, session_factory
+) -> None:
+    response = _upload_import_xlsx_4col(
+        client,
+        project_id,
+        [("https://example.com/import-author", "导入作品", "2026-08-20 09:30:15", "李四")],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["created_count"] == 1
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/import-author"
+            )
+        ).scalar_one()
+        assert work.author == "李四"
+        assert work.published_at == datetime(2026, 8, 20, 1, 30, 15)
+        assert work.published_at_source == "article_record"
+
+
+def test_import_legacy_two_column_template_still_works(client, project_id) -> None:
+    response = _upload_import_xlsx(
+        client, project_id, [("https://example.com/legacy", "旧模板")]
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 0, response.json()
+
+
+def test_import_invalid_published_at_fails_atomically_with_physical_row(
+    client, project_id, session_factory
+) -> None:
+    response = _upload_import_xlsx_4col(
+        client,
+        project_id,
+        [
+            ("https://example.com/ok-row", "正常行", "", ""),
+            ("https://example.com/bad-row", "坏行", "2026-08-20", ""),
+        ],
+    )
+    body = response.json()
+    assert body["code"] == 42215, body
+    assert body["data"]["errors"] == [
+        {
+            "row_no": 3,
+            "field": "published_at",
+            "reason": "invalid_published_at",
+            "message": (
+                "第 3 行：发稿时间格式应为 yyyy-MM-dd HH:mm "
+                "或 yyyy-MM-dd HH:mm:ss"
+            ),
+        }
+    ]
+    with session_factory() as db:
+        count = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url.in_(
+                    ["https://example.com/ok-row", "https://example.com/bad-row"]
+                )
+            )
+        ).scalar_one_or_none()
+        assert count is None
+
+
+def test_works_list_and_detail_return_author(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "带作者作品",
+                    "url": "https://example.com/list-author",
+                    "author": "王五",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    work_id = response.json()["data"]["items"][0]["id"]
+    list_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+        params={"keyword": "带作者作品"},
+    )
+    assert list_response.status_code == 200, list_response.text
+    item = list_response.json()["data"]["items"][0]
+    assert item["author"] == "王五"
+    detail_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_id}"
+    )
+    assert detail_response.status_code == 200, detail_response.text
+    assert detail_response.json()["data"]["author"] == "王五"
+
+
+def test_export_summary_includes_author_column(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "导出作者作品",
+                    "url": "https://example.com/export-author",
+                    "author": "赵六",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    export_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export",
+        params={
+            "start_at": "2026-08-01T00:00:00+08:00",
+            "end_at": "2026-08-08T00:00:00+08:00",
+        },
+    )
+    assert export_response.status_code == 200, export_response.text
+    workbook = openpyxl.load_workbook(BytesIO(export_response.content), read_only=True)
+    summary = list(workbook["作品汇总"].iter_rows(values_only=True))
+    header = {name: index for index, name in enumerate(summary[0])}
+    assert "作者" in header
+    assert summary[1][header["作者"]] == "赵六"

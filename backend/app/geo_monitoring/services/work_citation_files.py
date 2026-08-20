@@ -17,14 +17,19 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import now_store
-from app.geo_monitoring.work_citation_schemas import TrackedWorkImportRow
+from app.geo_monitoring.work_citation_schemas import (
+    TrackedWorkImportRow,
+    parse_published_at_text,
+)
 from app.geo_monitoring.services import work_citation_tracking as tracking
 from app.geo_monitoring.services.exports import format_export_datetime
 
 
 XLS_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
 XLSX_SIGNATURE = b"PK"
-IMPORT_HEADERS = ("文章链接", "文章标题")
+REQUIRED_IMPORT_HEADERS = ("文章链接", "文章标题")
+OPTIONAL_IMPORT_HEADERS = ("发稿时间", "作者")
+IMPORT_HEADERS = REQUIRED_IMPORT_HEADERS + OPTIONAL_IMPORT_HEADERS
 IMPORT_TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "assets"
 MAX_XLSX_ARCHIVE_MEMBERS = 200
 MAX_XLSX_COMPRESSION_RATIO = 100
@@ -68,14 +73,25 @@ def _validate_table(rows: list[list[object]]) -> list[TrackedWorkImportRow]:
         raise _import_error("未找到非空数据工作表", reason="invalid_header")
     headers = [_text(value) for value in rows[0]]
     nonempty_headers = [value for value in headers if value]
-    if len(nonempty_headers) != 2 or set(nonempty_headers) != set(IMPORT_HEADERS):
+    if not set(REQUIRED_IMPORT_HEADERS) <= set(nonempty_headers) or any(
+        value not in IMPORT_HEADERS for value in nonempty_headers
+    ):
         raise _import_error(
-            "表头必须且只能包含：文章链接、文章标题", reason="invalid_header"
+            "表头必须包含：文章链接、文章标题；可选：发稿时间、作者",
+            reason="invalid_header",
         )
     if len(set(nonempty_headers)) != len(nonempty_headers):
         raise _import_error("表头不能重复", reason="invalid_header")
-    header_index = {name: headers.index(name) for name in IMPORT_HEADERS}
+    header_index = {
+        name: headers.index(name) for name in IMPORT_HEADERS if name in nonempty_headers
+    }
     allowed_columns = set(header_index.values())
+
+    def _column(name: str) -> str:
+        index = header_index.get(name)
+        if index is None or index >= len(values):
+            return ""
+        return values[index]
 
     settings = get_settings()
     items: list[TrackedWorkImportRow] = []
@@ -91,23 +107,35 @@ def _validate_table(rows: list[list[object]]) -> list[TrackedWorkImportRow]:
                 reason="unexpected_column_data",
                 row_no=row_no,
             )
-        url = (
-            values[header_index["文章链接"]]
-            if header_index["文章链接"] < len(values)
-            else ""
-        )
-        title = (
-            values[header_index["文章标题"]]
-            if header_index["文章标题"] < len(values)
-            else ""
-        )
+        url = _column("文章链接")
+        title = _column("文章标题")
         if not url:
             raise _import_error(
                 "文章链接不能为空", reason="required_url", row_no=row_no, field="url"
             )
         # 标题非空与字符数校验延后到导入编排：文件内去重后只校验首次保留记录，
         # 后出现的文件内重复项可先被跳过，不校验其标题内容。
-        items.append(TrackedWorkImportRow(row_no=row_no, title=title, url=url))
+        published_at_raw = _column("发稿时间")
+        published_at = None
+        if published_at_raw:
+            try:
+                published_at = parse_published_at_text(published_at_raw)
+            except ValueError as exc:
+                raise _import_error(
+                    str(exc),
+                    reason="invalid_published_at",
+                    row_no=row_no,
+                    field="published_at",
+                ) from exc
+        items.append(
+            TrackedWorkImportRow(
+                row_no=row_no,
+                title=title,
+                url=url,
+                author=_column("作者"),
+                published_at=published_at,
+            )
+        )
         if len(items) > settings.WORK_TRACKING_IMPORT_MAX_ROWS:
             raise _import_error(
                 f"导入数据不能超过 {settings.WORK_TRACKING_IMPORT_MAX_ROWS} 行",
@@ -404,6 +432,7 @@ def build_export_workbook(
         [
             "作品标题",
             "作品链接",
+            "作者",
             "发布信源",
             "链接状态",
             "发布时间",
@@ -442,6 +471,7 @@ def build_export_workbook(
             [
                 _safe_excel_text(item["title"]),
                 _safe_excel_text(item["source_url"]),
+                _safe_excel_text(item["author"] or ""),
                 _safe_excel_text(item["source_name"]),
                 item["link_status_label"],
                 format_export_datetime(item["published_at"]),
@@ -456,7 +486,7 @@ def build_export_workbook(
         )
     _style_export_sheet(
         summary,
-        [32, 55, 28, 14, 24, 18, 24, 12, 14, 24, 24, 28, 48],
+        [32, 55, 14, 28, 14, 24, 18, 24, 12, 14, 24, 24, 28, 48],
     )
 
     details = workbook.create_sheet("引用明细")
