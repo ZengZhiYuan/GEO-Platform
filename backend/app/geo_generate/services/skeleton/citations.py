@@ -16,6 +16,8 @@ from app.geo_monitoring.services.source_analysis import (
 
 _QUOTED_TEXT_MAX_LEN = 300
 _QUOTED_TEXT_MAX_SAMPLES = 3
+# 前缀判重长度：去掉首尾空白后，前 N 字相同视为同一片段的截断版本（保留完整文本最长一份）
+_QUOTED_TEXT_PREFIX_LEN = 10
 
 
 @dataclass(frozen=True)
@@ -129,7 +131,8 @@ class _UrlAcc:
         "citation_count",
         "platform_counts",
         "quoted_texts",
-        "_seen_quotes",
+        "_by_prefix",
+        "_raw_lens",
     )
 
     def __init__(self, *, url_key: str) -> None:
@@ -139,7 +142,8 @@ class _UrlAcc:
         self.citation_count = 0
         self.platform_counts: dict[str, int] = {}
         self.quoted_texts: list[str] = []
-        self._seen_quotes: set[str] = set()
+        self._by_prefix: dict[str, int] = {}  # 前 N 字前缀 -> quoted_texts 下标
+        self._raw_lens: list[int] = []  # 与 quoted_texts 平行的完整文本长度（用于比长）
 
     def add(self, fact: SourceCitationUrlFact) -> None:
         self.citation_count += 1
@@ -151,13 +155,20 @@ class _UrlAcc:
         platform = fact.platform_code or ""
         self.platform_counts[platform] = self.platform_counts.get(platform, 0) + 1
         quote = (fact.quoted_text or "").strip()
-        if (
-            quote
-            and quote not in self._seen_quotes
-            and len(self.quoted_texts) < _QUOTED_TEXT_MAX_SAMPLES
-        ):
-            self._seen_quotes.add(quote)
-            self.quoted_texts.append(quote[:_QUOTED_TEXT_MAX_LEN])
+        if not quote:
+            return
+        # 同源判重：前 N 字相同视为同一片段的截断版本，保留完整文本最长的一份。
+        # 比长用未截断长度；存储仍截断到 _QUOTED_TEXT_MAX_LEN 以控制下游 prompt 成本。
+        key = quote[:_QUOTED_TEXT_PREFIX_LEN]
+        idx = self._by_prefix.get(key)
+        if idx is None:
+            if len(self.quoted_texts) < _QUOTED_TEXT_MAX_SAMPLES:
+                self._by_prefix[key] = len(self.quoted_texts)
+                self._raw_lens.append(len(quote))
+                self.quoted_texts.append(quote[:_QUOTED_TEXT_MAX_LEN])
+        elif len(quote) > self._raw_lens[idx]:
+            self._raw_lens[idx] = len(quote)
+            self.quoted_texts[idx] = quote[:_QUOTED_TEXT_MAX_LEN]
 
     def to_cited_url(self) -> CitedUrl:
         return CitedUrl(

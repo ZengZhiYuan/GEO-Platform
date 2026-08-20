@@ -1,5 +1,27 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-20 骨架引用文本采样去重口径改为「前缀判重取最长」
+
+### 变更摘要
+
+骨架 Stage A 引用聚合（`CitedUrl.quoted_texts`）的引用文本去重口径由「strip 后精确去重」改为「**去掉首尾空白后，前 10 字相同视为同源重复，重复组内保留完整文本最长的一份**」。
+
+背景：同一 URL 被平台多次引用时，返回的引用片段常是同一段正文的不同截断版本（如 `AAAABBBCCCC` 与 `AAAABBBCCCCCCC`），旧精确去重会把它们判为不同而全部保留，产生大量同源短片段；新口径将它们合并为一份信息最全的长版本，提升下游分类 prompt 输入质量。实测（`tw.trip.com` 近 30 天 Top 10 URL，237 条原始引用）从精确去重 71 条收敛到前缀判重 49 条。
+
+保留既有约束：仍最多采样 3 条、每条存储截断 300 字；**比长用未截断的完整长度**，避免截断后误判。
+
+### 影响范围
+
+- 代码：`services/skeleton/citations.py` `_UrlAcc`——新增 `_QUOTED_TEXT_PREFIX_LEN = 10`，`_seen_quotes`（精确去重 set）替换为 `_by_prefix`（前缀 → 下标）与 `_raw_lens`（平行完整长度）；`quoted_texts` 输出契约不变（最多 3 条、每条 ≤300 字）。
+- 脚本：`scripts/query_source_domain_urls.py` 复刻的 `_UrlAcc` 同步该口径，避免与生产漂移。
+- 测试：`tests/geo_generate/skeleton/test_skeleton_citations.py` 新增 `test_quoted_text_prefix_dedup_keeps_longest`（长版替换短版、短版后到不替换、不同前缀各自保留、最多 3 条）与 `test_quoted_text_prefix_dedup_truncates_longest_to_300`（按完整长度比长、存储截断 300）。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q tests/geo_generate/skeleton/test_skeleton_citations.py`：8 passed（含新增 2 个）。
+- `tests/geo_generate/skeleton` 全量：9 个失败均为既有基线失败（`test_skeleton_preparation.py` 7 个、`test_skeleton_manual_trigger_api.py` 2 个，stash 还原后同样失败），本次改动未引入回归。
+
 ## 2026-08-19 文章列表接口返回文章类型 article_type
 
 ### 变更摘要

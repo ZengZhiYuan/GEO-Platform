@@ -612,3 +612,84 @@ def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
     quote_group = next(g for g in groups if g.normalized_domain == "quote.example")
     assert quote_group.urls[0].quoted_texts == ["片段A", "片段B", "Z" * 300]
     assert all(len(t) <= 300 for t in quote_group.urls[0].quoted_texts)
+
+
+def _quote_group_for_texts(db, citation_seed, texts):
+    """为同一个 quote.example URL 装配多条引用，返回该域名的 SourceGroup（复用窗口内 run）。"""
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p-quote",
+        prompt_text="片段",
+    )
+    db.add(prompt)
+    db.flush()
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+    )
+    for no, text in texts:
+        _add_citation(
+            db,
+            observation_id=obs.id,
+            citation_no=no,
+            url="https://quote.example/q",
+            domain="quote.example",
+            normalized_domain="quote.example",
+            quoted_text=text,
+            title="Q",
+            site_name="Quote",
+        )
+    db.commit()
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        top_n=30,
+    )
+    return next(g for g in groups if g.normalized_domain == "quote.example")
+
+
+def test_quoted_text_prefix_dedup_keeps_longest(db, citation_seed):
+    """同前缀判重并保留最长：长版替换短版、短版后到不替换、不同前缀各自保留、最多 3 条。"""
+    group = _quote_group_for_texts(
+        db,
+        citation_seed,
+        (
+            (1, "AAAABBBCCCCCCGGG"),     # 前缀 AAAABBBCCC，先到
+            (2, "AAAABBBCCC"),           # 同前缀短版，后到不应替换
+            (3, "DDDDEEEFFF"),           # 不同前缀
+            (4, "HHHHIIIJJJ"),           # 不同前缀
+            (5, "KKKKLLLMMM"),           # 不同前缀，超过上限 3 被丢弃
+            (6, "AAAABBBCCCCCCGGGZZZ"),  # 同前缀更长，应替换为它
+        ),
+    )
+    assert group.urls[0].quoted_texts == [
+        "AAAABBBCCCCCCGGGZZZ",
+        "DDDDEEEFFF",
+        "HHHHIIIJJJ",
+    ]
+
+
+def test_quoted_text_prefix_dedup_truncates_longest_to_300(db, citation_seed):
+    """取最长按完整文本长度比较，存储仍截断到 300 字。"""
+    group = _quote_group_for_texts(
+        db,
+        citation_seed,
+        (
+            (1, "A" * 10 + "B" * 290),  # 300 字，先到
+            (2, "A" * 10 + "C" * 390),  # 400 字，同前缀后到更长，应替换（截断后内容不同）
+        ),
+    )
+    assert group.urls[0].quoted_texts == ["A" * 10 + "C" * 290]
+    assert all(len(t) <= 300 for t in group.urls[0].quoted_texts)
