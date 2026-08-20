@@ -866,6 +866,7 @@ def _serialize_work_base(work: TrackedWork) -> dict:
         "normalized_url": work.normalized_url,
         "normalized_domain": work.normalized_domain,
         "source_name": work.source_name or work.normalized_domain,
+        "author": work.author,
         "source_type": source_type,
         "source_type_label": source_type_label,
         "source": source,

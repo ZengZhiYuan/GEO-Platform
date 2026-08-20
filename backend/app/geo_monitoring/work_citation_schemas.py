@@ -217,6 +217,7 @@ class TrackedWorkRead(BaseModel):
     normalized_url: str
     normalized_domain: str
     source_name: str
+    author: str | None = None
     source_type: str
     source_type_label: str
     source: WorkSource

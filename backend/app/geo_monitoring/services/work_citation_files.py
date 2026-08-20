@@ -432,6 +432,7 @@ def build_export_workbook(
         [
             "作品标题",
             "作品链接",
+            "作者",
             "发布信源",
             "链接状态",
             "发布时间",
@@ -470,6 +471,7 @@ def build_export_workbook(
             [
                 _safe_excel_text(item["title"]),
                 _safe_excel_text(item["source_url"]),
+                _safe_excel_text(item["author"] or ""),
                 _safe_excel_text(item["source_name"]),
                 item["link_status_label"],
                 format_export_datetime(item["published_at"]),
@@ -484,7 +486,7 @@ def build_export_workbook(
         )
     _style_export_sheet(
         summary,
-        [32, 55, 28, 14, 24, 18, 24, 12, 14, 24, 24, 28, 48],
+        [32, 55, 14, 28, 14, 24, 18, 24, 12, 14, 24, 24, 28, 48],
     )
 
     details = workbook.create_sheet("引用明细")

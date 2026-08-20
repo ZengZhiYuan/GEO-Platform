@@ -2723,3 +2723,61 @@ def test_import_invalid_published_at_fails_atomically_with_physical_row(
             )
         ).scalar_one_or_none()
         assert count is None
+
+
+def test_works_list_and_detail_return_author(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "带作者作品",
+                    "url": "https://example.com/list-author",
+                    "author": "王五",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    work_id = response.json()["data"]["items"][0]["id"]
+    list_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+        params={"keyword": "带作者作品"},
+    )
+    assert list_response.status_code == 200, list_response.text
+    item = list_response.json()["data"]["items"][0]
+    assert item["author"] == "王五"
+    detail_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_id}"
+    )
+    assert detail_response.status_code == 200, detail_response.text
+    assert detail_response.json()["data"]["author"] == "王五"
+
+
+def test_export_summary_includes_author_column(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {
+                    "title": "导出作者作品",
+                    "url": "https://example.com/export-author",
+                    "author": "赵六",
+                }
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    export_response = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export",
+        params={
+            "start_at": "2026-08-01T00:00:00+08:00",
+            "end_at": "2026-08-08T00:00:00+08:00",
+        },
+    )
+    assert export_response.status_code == 200, export_response.text
+    workbook = openpyxl.load_workbook(BytesIO(export_response.content), read_only=True)
+    summary = list(workbook["作品汇总"].iter_rows(values_only=True))
+    header = {name: index for index, name in enumerate(summary[0])}
+    assert "作者" in header
+    assert summary[1][header["作者"]] == "赵六"
