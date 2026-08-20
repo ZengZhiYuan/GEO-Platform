@@ -1551,12 +1551,17 @@ def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
         assert template.content.startswith(bytes.fromhex("D0CF11E0A1B11AE1"))
         book = xlrd.open_workbook(file_contents=template.content)
         sheet = book.sheet_by_index(0)
-        assert sheet.row_values(0)[:2] == ["文章链接", "文章标题"]
+        assert sheet.row_values(0)[:4] == ["文章链接", "文章标题", "发稿时间", "作者"]
     else:
         assert template.content.startswith(b"PK")
         book = openpyxl.load_workbook(BytesIO(template.content), read_only=True)
         sheet = book["Sheet1"]
-        assert [sheet["A1"].value, sheet["B1"].value] == ["文章链接", "文章标题"]
+        assert [
+            sheet["A1"].value,
+            sheet["B1"].value,
+            sheet["C1"].value,
+            sheet["D1"].value,
+        ] == ["文章链接", "文章标题", "发稿时间", "作者"]
 
     with pytest.raises(BusinessException) as exc_info:
         work_citation_files.parse_import_file(
