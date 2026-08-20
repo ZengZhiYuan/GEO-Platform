@@ -2631,3 +2631,95 @@ def test_manual_batch_create_invalid_published_at_rejected(
             )
         ).scalar_one_or_none()
         assert count is None
+
+
+def _xlsx_bytes_4col(rows: list[tuple[str, str, str, str]]) -> bytes:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.append(["文章链接", "文章标题", "发稿时间", "作者"])
+    for url, title, published_at, author in rows:
+        sheet.append([url, title, published_at, author])
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def _upload_import_xlsx_4col(
+    client, project_id: int, rows: list[tuple[str, str, str, str]]
+):
+    return client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/import",
+        files={
+            "file": (
+                "works.xlsx",
+                _xlsx_bytes_4col(rows),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+
+
+def test_import_author_and_published_at_stored(
+    client, project_id, session_factory
+) -> None:
+    response = _upload_import_xlsx_4col(
+        client,
+        project_id,
+        [("https://example.com/import-author", "导入作品", "2026-08-20 09:30:15", "李四")],
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["created_count"] == 1
+    with session_factory() as db:
+        work = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url == "https://example.com/import-author"
+            )
+        ).scalar_one()
+        assert work.author == "李四"
+        assert work.published_at == datetime(2026, 8, 20, 1, 30, 15)
+        assert work.published_at_source == "article_record"
+
+
+def test_import_legacy_two_column_template_still_works(client, project_id) -> None:
+    response = _upload_import_xlsx(
+        client, project_id, [("https://example.com/legacy", "旧模板")]
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["code"] == 0, response.json()
+
+
+def test_import_invalid_published_at_fails_atomically_with_physical_row(
+    client, project_id, session_factory
+) -> None:
+    response = _upload_import_xlsx_4col(
+        client,
+        project_id,
+        [
+            ("https://example.com/ok-row", "正常行", "", ""),
+            ("https://example.com/bad-row", "坏行", "2026-08-20", ""),
+        ],
+    )
+    body = response.json()
+    assert body["code"] == 42215, body
+    assert body["data"]["errors"] == [
+        {
+            "row_no": 3,
+            "field": "published_at",
+            "reason": "invalid_published_at",
+            "message": (
+                "第 3 行：发稿时间格式应为 yyyy-MM-dd HH:mm "
+                "或 yyyy-MM-dd HH:mm:ss"
+            ),
+        }
+    ]
+    with session_factory() as db:
+        count = db.execute(
+            select(TrackedWork).where(
+                TrackedWork.source_url.in_(
+                    ["https://example.com/ok-row", "https://example.com/bad-row"]
+                )
+            )
+        ).scalar_one_or_none()
+        assert count is None

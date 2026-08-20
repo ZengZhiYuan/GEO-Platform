@@ -82,6 +82,9 @@ class TrackedWorkImportRow:
     row_no: int
     title: str
     url: str
+    author: str = ""
+    # 已由 parse_published_at_text 解析为 UTC aware
+    published_at: datetime | None = None
 
 
 class TrackedWorkBatchCreate(BaseModel):

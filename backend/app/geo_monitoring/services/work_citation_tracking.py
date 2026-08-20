@@ -586,7 +586,12 @@ def create_import_works(
             continue
         first_row_by_key[dedupe_key] = row.row_no
         try:
-            item = TrackedWorkCreateInput(title=row.title, url=row.url)
+            item = TrackedWorkCreateInput(
+                title=row.title,
+                url=row.url,
+                author=row.author,
+                published_at_utc=row.published_at,
+            )
         except Exception:
             raise _import_validation_error(
                 row.row_no,
