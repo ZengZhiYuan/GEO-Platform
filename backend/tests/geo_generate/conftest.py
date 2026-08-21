@@ -525,6 +525,8 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
                 skeleton_task_id=combo_tasks[0].id,
                 run_id=run.id,
                 tenant_id=tenant_id,
+                article_type_code=guide["article_type_code"],
+                article_subtype_code=guide.get("article_subtype_code", ""),
                 **{
                     key: value
                     for key, value in guide.items()
@@ -533,6 +535,7 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
                         "normalized_domain",
                         "site_name",
                         "article_type_code",
+                        "article_subtype_code",
                         "article_type_name",
                     }
                 },
@@ -651,6 +654,7 @@ def _seed_usable_guide(
         skeleton_task_id=combo_tasks[0].id,
         run_id=run.id,
         tenant_id=100,
+        article_type_code="form_howto",
         status="succeeded",
         url_count=1,
         citation_count=1,

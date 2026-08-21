@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 FetchOnce = Callable[[str], Awaitable["FetchOutcome"]]
 
 _DEFAULT_MAX_BYTES = 2_000_000
-_DEFAULT_MAX_CHARS = 8000
+_DEFAULT_MAX_CHARS = 20_000
 _MAX_REDIRECTS = 5
 
 

@@ -163,8 +163,26 @@ def _clear_stale_started_at(
 
 
 def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
-    classified, failed = db.execute(
+    fetch_succeeded, fetch_failed, classified, failed = db.execute(
         select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (SkeletonUrlClassification.fetch_status == "succeeded", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (SkeletonUrlClassification.fetch_status == "failed", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
             func.coalesce(
                 func.sum(
                     case(
@@ -238,6 +256,8 @@ def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
         )
     ).one()
     return {
+        "url_fetch_succeeded": int(fetch_succeeded or 0),
+        "url_fetch_failed": int(fetch_failed or 0),
         "url_classified": int(classified or 0),
         "url_classification_failed": int(failed or 0),
         "combo_total": combo_total,
@@ -346,7 +366,9 @@ def _count_orphan_tasks(db: Session) -> int:
 
 def _counters_differ(run: SkeletonAnalysisRun, counters: dict[str, int]) -> bool:
     return (
-        int(run.url_classified) != counters["url_classified"]
+        int(run.url_fetch_succeeded) != counters["url_fetch_succeeded"]
+        or int(run.url_fetch_failed) != counters["url_fetch_failed"]
+        or int(run.url_classified) != counters["url_classified"]
         or int(run.url_classification_failed) != counters["url_classification_failed"]
         or int(run.combo_total) != counters["combo_total"]
         or int(run.combo_succeeded) != counters["combo_succeeded"]
@@ -383,6 +405,8 @@ def _repair_and_finalize(
         repaired = False
         if _counters_differ(run, counters):
             expected = {
+                "url_fetch_succeeded": int(run.url_fetch_succeeded),
+                "url_fetch_failed": int(run.url_fetch_failed),
                 "url_classified": int(run.url_classified),
                 "url_classification_failed": int(run.url_classification_failed),
                 "combo_total": int(run.combo_total),

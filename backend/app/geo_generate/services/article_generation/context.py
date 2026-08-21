@@ -182,7 +182,9 @@ def load_live_article_generation_context(
             "run_id": run.id,
             "normalized_domain": task.normalized_domain,
             "site_name": task.site_name,
-            "article_type_code": task.article_type_code,
+            "article_type_code": (
+                guide.article_subtype_code or guide.article_type_code
+            ),
             "article_type_name": task.article_type_name,
             # 骨架单阶段化后只消费 guide_markdown；guide_json 字段保留在表中但不再注入
             "guide_markdown": guide.guide_markdown,

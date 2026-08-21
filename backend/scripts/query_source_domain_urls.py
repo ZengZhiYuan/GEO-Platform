@@ -23,10 +23,11 @@ LLM_MODEL（可选 LLM_TIMEOUT_SECONDS），推荐不落库；也可直接修改
   可选命令行参数（会覆盖脚本配置变量）：
   [--project-id <ID>] [--domain ...] [--days 30] [--max-urls 150] \
   [--batch-size 20] [--db <连接串>] [--out <csv>] [--limit 20] \
-  [--list-projects] [--dry-run]
+  [--list-projects] [--dry-run] [--stats-only]
 
   --list-projects  仅列出可用 project（id / name）后退出，便于确认 PROJECT_ID。
   --dry-run        只抓取 Top URL 并打印，不调用 LLM（用于先验证取数，避免浪费费用）。
+  --stats-only     只统计各批输入 LLM 的字符总数，不调用 LLM、不写 CSV。
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ if str(_BACKEND_ROOT) not in sys.path:
 #    连接串优先取环境变量 DB_URL，LLM 凭据优先取 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
 #    环境变量（推荐，不落库）；未设置时回退为占位符，仅用于 --help / 提示，
 #    不会建立真实连接、不会发起付费 LLM 调用。
-DB_URL = os.environ.get("DB_URL") or "postgresql+psycopg2://USER:PASSWORD@HOST:5432/DBNAME"
+DB_URL = os.environ.get("DB_URL") or "postgresql+psycopg2://user:pass@host:5432/dbname"
 
 # LLM 配置（用于真实分类调用，付费）
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL") or "https://api.openai.com/v1"
@@ -74,6 +75,7 @@ BATCH_SIZE = 100
 OUT_PATH = Path("../.tmp/classified_urls.csv")
 PREVIEW_LIMIT = 20
 DRY_RUN = False          # True=只取数不调 LLM，先验证取数
+STATS_ONLY = False       # True=只统计各批输入 LLM 的字符总数，不调 LLM、不写 CSV
 LIST_PROJECTS = False    # True=只列出可用 project 后退出
 # ========================================================================
 
@@ -306,6 +308,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--dry-run", action="store_true", default=DRY_RUN,
         help="只抓取 Top URL 并打印，不调用 LLM（用于先验证取数）",
     )
+    parser.add_argument(
+        "--stats-only", action="store_true", default=STATS_ONLY,
+        help="只统计各批输入 LLM 的字符总数，不调用 LLM、不写 CSV",
+    )
     return parser.parse_args(argv)
 
 
@@ -317,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     print(f"[信息] db={_redact_db_url(args.db)} domain={args.domain} days={args.days} "
-          f"max_urls={args.max_urls} dry_run={args.dry_run}")
+          f"max_urls={args.max_urls} dry_run={args.dry_run} stats_only={args.stats_only}")
 
     engine = create_engine(
         args.db, pool_pre_ping=True, connect_args={"connect_timeout": 8}
@@ -396,6 +402,25 @@ def main(argv: list[str] | None = None) -> int:
             urls=top,
         )
 
+        # 统计每批输入 LLM 的字符总数（复用分类 prompt 拼装逻辑，不额外调用 LLM）
+        system_prompt = build_classification_system_prompt()
+        sys_len = len(system_prompt)
+        total_chars = 0
+        for start in range(0, len(top), args.batch_size):
+            batch = top[start : start + args.batch_size]
+            user_prompt = build_classification_user_prompt(source=group, batch=batch)
+            batch_chars = sys_len + len(user_prompt)
+            total_chars += batch_chars
+            print(
+                f"[字符统计] 第{start // args.batch_size + 1}批（{len(batch)} 条 URL）："
+                f"system={sys_len} + user={len(user_prompt)} = {batch_chars} 字符"
+            )
+        print(f"[字符统计] 全部 {len(top)} 条 URL 输入 LLM 字符总数：{total_chars} 字符")
+
+        if args.stats_only:
+            print("[完成] 仅统计字符，未调用 LLM、未写 CSV")
+            return 0
+
         # 构造 LLM 客户端（实现 generate_parsed；凭证来自脚本配置区的 LLM_* 变量）
         llm_settings = _resolve_llm_settings()
         failure_context = LLMCallContext.new(
@@ -411,20 +436,6 @@ def main(argv: list[str] | None = None) -> int:
             f"[信息] 调用 classify_source_urls：{len(top)} 条 URL，"
             f"batch_size={args.batch_size}"
         )
-        # 统计每批输入 LLM 的字符总数（复用分类 prompt 拼装逻辑，不额外调用 LLM）
-        system_prompt = build_classification_system_prompt()
-        sys_len = len(system_prompt)
-        total_chars = 0
-        for start in range(0, len(top), args.batch_size):
-            batch = top[start : start + args.batch_size]
-            user_prompt = build_classification_user_prompt(source=group, batch=batch)
-            batch_chars = sys_len + len(user_prompt)
-            total_chars += batch_chars
-            print(
-                f"[字符统计] 第{start // args.batch_size + 1}批（{len(batch)} 条 URL）："
-                f"system={sys_len} + user={len(user_prompt)} = {batch_chars} 字符"
-            )
-        print(f"[字符统计] 全部 {len(top)} 条 URL 输入 LLM 字符总数：{total_chars} 字符")
         codes = classify_source_urls(llm, source=group, batch_size=args.batch_size)
 
     # 汇总输出（Session 已关闭，纯内存处理）

@@ -84,7 +84,7 @@ def create_skeleton_run(
             cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000
         ),
         "fetch_max_chars": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000
+            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 20_000
         ),
         "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
         "window_days": window_days,

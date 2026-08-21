@@ -129,13 +129,26 @@ def valid_guide() -> GuideJson:
     )
 
 
-def valid_response_for(codes: list[str]) -> str:
-    """构造分类批次的合法 JSON 响应（classification / classification_execution 用）。"""
+def valid_response_for(
+    codes: list[str], subtypes: list[str | None] | None = None
+) -> str:
+    """构造分类批次的合法 JSON 响应（classification / classification_execution 用）。
+
+    ``subtypes`` 缺省时全部为 null（显式「无法判断」出口，合法）；传显式
+    列表可覆盖为二级 code。
+    """
+    subtype_list = subtypes if subtypes is not None else [None] * len(codes)
     return json.dumps(
         {
             "classifications": [
-                {"index": i, "article_type_code": code}
-                for i, code in enumerate(codes)
+                {
+                    "index": i,
+                    "article_type_code": code,
+                    "article_subtype_code": subtype,
+                }
+                for i, (code, subtype) in enumerate(
+                    zip(codes, subtype_list, strict=True)
+                )
             ]
         },
         ensure_ascii=False,

@@ -1,5 +1,62 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-21 骨架二级分类体系落地（正文抓取缓存 + 叶子类型）
+
+### 变更摘要
+
+在既有 5 类一级分类体系上落地产品两级分类（SPEC：`docs/geo-generate/生成文章工作台/2026-08-20-骨架二级分类/`）：
+
+- 类型常量树形化：一级 5 类下挂 9 个二级 code（攻略 5、榜单 2、资讯 2），`article_types.py` 提供层级解析与叶子遍历。
+- 阶段 B（classification task）改造：逐 URL 查正文缓存（命中免抓并续期）→ 未中真实抓取（复用 combo 抓取设施：UA / 并发 / DNS/SSRF / httpx→playwright 回退）→ 单次 LLM 调用输出 (一级, 二级|null)；分类输入从 url/title/quoted_text 采样升级为 url/title/全量正文。
+- 分类 prompt 升 version 3：两级树清单、层级约束、动态分批（token 预算默认 256000，1 字符 ≈ 1.5 token；单批 URL 数上限为第二道闸门）。
+- 新建正文缓存表 `geo_skeleton_url_content`（project × url_hash 唯一；不做物理/逻辑删除，TTL 默认 7 天仅在读取复用时判定，过期由重抓 upsert 覆盖）。
+- 分类复用与正文缓存绑定（D8）：双命中免抓免分类；仅正文命中用缓存正文重分类；正文未中必抓必分类。
+- combo 建组键改为 (域名, 一级, 二级)，`article_type_name` 取叶子名；无子类一级与二级判不出统一为一级粒度组（`article_subtype_code=''`）。
+- 阶段 C（combo task）不再抓取：按快照 url_hash 读正文缓存合成，正文缺失 URL 不参与合成、全缺 combo failed（新错误码 `combo_content_missing`）；抓取台账改聚合阶段 B 明细行（含 cache 计数）。
+- guide 冗余叶子类型列（article_type_code / article_subtype_code，写入时从 task 推导，与 run_id 冗余同模式）。
+- run 计数器改为 fetch/classified 两段口径：`url_fetch_succeeded` / `url_fetch_failed`（缓存命中计入 succeeded），`url_classified + url_classification_failed <= url_fetch_succeeded`。
+- 发布候选按 guide 叶子类型二元组取最优（契约字段名不变，`article_type_code` 值变细为二级 code）。
+- 文章生成上下文支持用发布候选返回的二级 code 反查 guide，并兼容仅保存一级 code 的历史 guide，避免候选可选但生成阶段报“骨架指南不存在”。
+- 正文抓取最大字符数统一调整为 20000；单 URL 抓取抛出未预期异常时仅将该 URL 标记为 `fetch_failed`，其余 URL 继续抓取和分类。
+- 同一分类任务中抓取成功的正文改为批量 upsert，并将抓取/缓存和内部数据类型从 `classification_execution.py` 拆分，减少主编排模块职责。
+
+### 影响范围
+
+- 代码：`article_types.py`、`services/skeleton/classification*.py`、`combo_execution.py`、`combo_types.py`、`repositories/skeleton.py`、`services/publication_candidates.py`、`geo_generate/models.py`、`core/config.py`、`worker/actors/skeleton_analysis.py`（时间限额默认值下调）。
+- 数据库：Alembic 迁移 `geo_generate_0011`（仅结构变更，不迁移历史数据）：run/明细/task/guide 加列、正文缓存新表、combo 唯一索引四列版。
+- 配置：新增 `GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET`（默认 256000）、`GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS`（默认 7）；`GEO_GENERATE_SKELETON_FETCH_MAX_CHARS` 默认值调整为 20000。
+- 行为变化：分类历史结果仅在与正文缓存双命中且 version 3 时复用（正文重抓必重分类）；combo 建组粒度变细，同一信源按二级出多份骨架；combo 执行不再触网抓取；单 URL 抓取异常不再导致整个 classification task 失败。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate`：1096 passed（无基线失败）。
+- `pytest -q backend/tests/geo_monitoring`（排除环境相关 `test_report_volume_permissions`）：1965 passed。
+- Alembic：`APP_TIMEZONE=UTC alembic heads` 单头（geo_generate_0011），`upgrade head --sql` 人工核查。
+- prompt 文案不加断言测试（既定规则），二级准确率由 `skeleton_combo_probe.py` 真实域名实证人工核对（SPEC §13 开放项回填）。
+- 修复专项：`test_skeleton_classification_execution.py` 20 passed；`test_skeleton_config.py` 与 `test_tiered_fetch_tool.py` 11 passed；文章生成叶子类型反查、正文批量 upsert 均有对应回归测试。
+
+## 2026-08-20 信源 URL 分类提示词结构化优化
+
+### 变更摘要
+
+骨架 Stage B 分类的 system / user / 纠错三段提示词重写：
+
+- system 由四句平铺改为「任务 / 输入字段 / 判定规则 / 输出约束 / 类型清单」五节；补充 `quoted_text` 的业务语义（AI 回答引用该页的原文片段）与证据冲突取舍规则（`quoted_text` > `title` > `url`），并明确跨类内容按正文主体主要意图归类。
+- user 标注本批 index 覆盖范围（0 到 N），与 system 的覆盖约束呼应。
+- 纠错 prompt 由一句笼统的「未通过业务校验」改为两项自查清单（条目数与 index 覆盖、code 白名单），并显式给出期望条目数。
+- 类型清单渲染由 `code | name | description` 竖线分隔改为 `code（name）：description`；URL 块空引用标注由 `(none)` 改为「（无）」。
+
+5 类类型体系、code 白名单、业务校验与重试策略不变；`CLASSIFICATION_PROMPT_VERSION` 保持 2（类型体系未变，历史分类结果语义仍有效，继续复用，不触发全量重分类）。
+
+### 影响范围
+
+- 代码：`services/skeleton/classification.py` 三个模板与对应拼装函数（清单渲染格式、user 增传 `last_index`、纠错增传 `expected_n`）。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate`：1065 passed（含既有基线，本次无新增失败）；三段提示词拼装结果人工核对无占位符残留。
+
 ## 2026-08-20 信源 URL 分类体系切换为产品一级分类（5 类）
 
 ### 变更摘要
