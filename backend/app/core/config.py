@@ -459,8 +459,12 @@ class Settings(BaseSettings):
     HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES: int = 1048576
     HTTP_REQUEST_LOG_SENSITIVE_FIELDS: str = ""
 
-    # 分析可靠性：running 卡死的 stale 判定与自动重试上限
-    ANALYSIS_STALE_SECONDS: int = 900
+    # 分析可靠性：running 卡死的 stale 判定与自动重试上限。
+    # 必须 >= analyze_run actor 的 time_limit（3600000ms）：低于 time_limit 时，
+    # 仍在正常运行（未超时被杀）的分析会被误判 stale 重复入队，同一 Run 并发
+    # 分析在引用回写阶段曾触发 PostgreSQL 死锁（见
+    # docs/change-notes/analysis-stage-citation-backfill-deadlock.md）。
+    ANALYSIS_STALE_SECONDS: int = 3600
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
     # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
     # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
