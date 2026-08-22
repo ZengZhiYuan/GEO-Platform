@@ -1,7 +1,7 @@
 """geo_monitoring: 二期竞争周期报告（模板元数据 / 投影 / 行动项 / 订阅）。
 
-Revision ID: geo_monitoring_0047
-Revises: geo_monitoring_0046
+Revision ID: geo_monitoring_0048
+Revises: geo_monitoring_0047
 Create Date: 2026-08-21
 
 本迁移合并了二期报告实施过程中的全部结构变更（原 0047-0050 四个版本，
@@ -27,8 +27,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision = "geo_monitoring_0047"
-down_revision = "geo_monitoring_0046"
+revision = "geo_monitoring_0048"
+down_revision = "geo_monitoring_0047"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

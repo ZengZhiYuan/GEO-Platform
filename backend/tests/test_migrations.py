@@ -955,10 +955,10 @@ def test_work_citation_projection_concurrency_declares_work_state_constraints():
     ):
         assert name in migration
 
-# ---------- 二期竞争周期报告合并迁移：geo_monitoring_0047 ----------
+# ---------- 二期竞争周期报告合并迁移：geo_monitoring_0048 ----------
 
 COMPETITIVE_REPORT_V2_NAME = (
-    "20260821_0047-geo_monitoring_0047_competitive_report_v2.py"
+    "20260821_0048-geo_monitoring_0048_competitive_report_v2.py"
 )
 
 
@@ -969,8 +969,8 @@ def _competitive_report_v2_migration_text() -> str:
 def test_competitive_report_v2_revision_extends_current_head():
     migration = _competitive_report_v2_migration_text()
 
-    assert 'revision = "geo_monitoring_0047"' in migration
-    assert 'down_revision = "geo_monitoring_0046"' in migration
+    assert 'revision = "geo_monitoring_0048"' in migration
+    assert 'down_revision = "geo_monitoring_0047"' in migration
 
 
 def test_competitive_report_v2_adds_report_template_metadata():
@@ -1026,11 +1026,11 @@ def test_competitive_report_v2_downgrade_restores_old_constraint():
 
 
 def test_competitive_report_v2_upgrade_sql_renders_all_objects():
-    sql = _run_alembic_sql("upgrade", "geo_monitoring_0046:geo_monitoring_0047")
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0047:geo_monitoring_0048")
 
     assert "template_code" in sql
     assert "CREATE TABLE geo_report_generation_projection" in sql
     assert "CREATE TABLE geo_report_operational_action" in sql
     assert "CREATE TABLE geo_report_template_subscription" in sql
     assert "prompt_ids" in sql
-    assert "version_num='geo_monitoring_0047'" in sql
+    assert "version_num='geo_monitoring_0048'" in sql
