@@ -1189,3 +1189,165 @@ class WorkCitationProjectProjectionState(TimestamptzBaseModel):
     reconcile_watermark_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class GeoReportGenerationProjection(TimestamptzBaseModel):
+    """GEO 生成域 → 监测域报告只读投影。
+
+    生成域（优化分析 / 文章生成）在结果成功落库后，以独立短事务调用监测域
+    ``upsert_generation_report_projection`` 写入脱敏快照；二期竞争周期报告只读
+    本表与监测事实，禁止监测域反向导入生成域 ORM / 服务 / API。
+
+    ``snapshot_json`` 仅保存报告所需、已脱敏字段（分析时间窗、问题/优先级/平台/
+    优化理由、文章标题/状态/目标来源/文章类型/关联问题）；不保存完整提示词、
+    LLM trace、知识库正文或密钥。
+    """
+
+    __tablename__ = "geo_report_generation_projection"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "source_type",
+            "source_id",
+            name="uq_geo_report_generation_projection_source",
+        ),
+        CheckConstraint(
+            "source_type IN ('optimization_analysis', 'article')",
+            name="ck_geo_report_generation_projection_source_type",
+        ),
+        Index(
+            "ix_geo_report_generation_projection_project_type",
+            "project_id",
+            "source_type",
+        ),
+        Index("ix_geo_report_generation_projection_tenant", "tenant_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # optimization_analysis / article
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 生成域源记录 ID（OptimizationAnalysis.id / GenerateArticle.id）
+    source_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 源记录状态快照（succeeded / completed / failed …），供报告判断可用性
+    source_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 源记录完成时间（投影有效时间点）
+    effective_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    snapshot_json: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+
+
+class GeoReportOperationalAction(BaseModel):
+    """运营行动项台账：可复盘的优化行动（人工维护，独立于监测事实）。
+
+    ``expected_metrics`` 必须带 ``kind='target'``（人工运营目标）；实际结果只能
+    来自同范围重算或 ``actual_metric_snapshot``，二者在报告中间隔展示。
+    ``optimization_issue_id`` / ``article_id`` / ``tracked_work_id`` 只保存外部
+    ID，不建立跨域数据库外键；关联可见性由服务层校验。
+    """
+
+    __tablename__ = "geo_report_operational_action"
+    __table_args__ = (
+        CheckConstraint(
+            "priority IN ('P0', 'P1', 'P2')",
+            name="ck_geo_report_action_priority",
+        ),
+        CheckConstraint(
+            "action_type IN ('source', 'content', 'publication', 'other')",
+            name="ck_geo_report_action_type",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'planned', 'in_progress', 'completed', 'cancelled')",
+            name="ck_geo_report_action_status",
+        ),
+        Index("ix_geo_report_action_project_period", "project_id", "period_start", "period_end"),
+        Index("ix_geo_report_action_tenant", "tenant_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    period_start: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    period_end: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    priority: Mapped[str] = mapped_column(String(8), nullable=False)
+    action_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    linked_source_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    optimization_issue_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    article_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tracked_work_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_prompt_ids: Mapped[list | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    target_platform_codes: Mapped[list | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    expected_metrics: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    owner: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(20), default="draft", server_default="draft", nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actual_metric_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+
+
+class GeoReportTemplateSubscription(BaseModel):
+    """二期模板订阅：项目级自动生成配置（默认全量，订阅用于停用与范围配置）。
+
+    唯一键 (project_id, template_code, report_type)；二期仅允许
+    ``competitive_periodic_v2 + weekly/monthly/quarterly``（服务与检查约束双重校验）。
+    ``prompt_ids`` 可空：为空表示该报告类型使用项目全部活跃 Prompt（默认全量）；
+    非空时二期报告仅统计勾选的问题。停用（enabled=false）项目不生成，
+    不删除历史 PDF；一期全项目周期任务不受本表影响。
+    """
+
+    __tablename__ = "geo_report_template_subscription"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "template_code",
+            "report_type",
+            name="uq_geo_report_template_subscription",
+        ),
+        CheckConstraint(
+            "template_code = 'competitive_periodic_v2'",
+            name="ck_geo_report_subscription_template",
+        ),
+        CheckConstraint(
+            "report_type IN ('weekly', 'monthly', 'quarterly')",
+            name="ck_geo_report_subscription_type",
+        ),
+        Index(
+            "ix_geo_report_subscription_enabled",
+            "template_code",
+            "report_type",
+            "enabled",
+        ),
+        Index("ix_geo_report_subscription_tenant", "tenant_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    template_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    report_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    # 勾选的 Prompt ID 列表；空/None 表示默认全量（所有活跃 Prompt）
+    prompt_ids: Mapped[list | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    location_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    display_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    display_subtitle: Mapped[str | None] = mapped_column(String(255), nullable=True)

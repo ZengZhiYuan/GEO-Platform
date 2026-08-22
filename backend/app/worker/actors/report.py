@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import dramatiq
@@ -93,7 +94,10 @@ def _dispatch_report(report_id: int) -> None:
 # 幂等建档并投递单报告 Actor。不渲染 PDF、不调用 OSS。
 @dramatiq.actor(queue_name="report", max_retries=0)
 def run_periodic_report_batch(
-    report_type: str, period_start_iso: str, period_end_iso: str
+    report_type: str,
+    period_start_iso: str,
+    period_end_iso: str,
+    template_code: str = "structured",
 ) -> dict:
     from datetime import datetime
 
@@ -107,6 +111,7 @@ def run_periodic_report_batch(
         period_start=datetime.fromisoformat(period_start_iso),
         period_end=datetime.fromisoformat(period_end_iso),
         enqueue=True,
+        template_code=template_code,
     )
     db = _open_session()
     try:
@@ -114,6 +119,99 @@ def run_periodic_report_batch(
             db, request, dispatch_report=_dispatch_report
         ).as_dict()
         logger.info("periodic batch report_type=%s counts=%s", report_type, counts)
+        return counts
+    finally:
+        db.close()
+
+
+# 二期模板订阅批次 Actor：默认对全部 active 项目生成二期报告；
+# 订阅记录 enabled=false 的项目跳过（订阅作为停用与范围配置手段）。
+# 复用既有幂等触发服务；不等待或触发 LLM；优化投影未就绪时由 context 生成 partial 报告。
+@dramatiq.actor(queue_name="report", max_retries=0)
+def run_competitive_subscription_batch(
+    report_type: str, period_start_iso: str, period_end_iso: str
+) -> dict:
+    from datetime import datetime
+
+    from app.geo_monitoring.models import MonitorProject
+    from app.geo_monitoring.reports.periodic_service import (
+        PeriodicReportTriggerRequest,
+        trigger_periodic_report_for_project,
+    )
+    from app.geo_monitoring.reports.template_registry import (
+        COMPETITIVE_PERIODIC_V2,
+    )
+    from app.geo_monitoring.services.report_operations import (
+        get_template_subscription,
+    )
+
+    request = PeriodicReportTriggerRequest(
+        report_type=report_type,
+        period_start=datetime.fromisoformat(period_start_iso),
+        period_end=datetime.fromisoformat(period_end_iso),
+        enqueue=True,
+        template_code=COMPETITIVE_PERIODIC_V2,
+    )
+    db = _open_session()
+    try:
+        projects = list(
+            db.execute(
+                select(MonitorProject).where(
+                    MonitorProject.status == "active",
+                    MonitorProject.is_deleted.is_(False),
+                )
+            ).scalars().all()
+        )
+        counts: dict[str, int] = {"scanned": 0, "created": 0, "reused": 0,
+                                  "no_data": 0, "completed": 0, "deleted": 0,
+                                  "disabled": 0, "enqueue_failed": 0}
+        for project in projects:
+            counts["scanned"] += 1
+            subscription = get_template_subscription(
+                db,
+                project.id,
+                template_code=COMPETITIVE_PERIODIC_V2,
+                report_type=report_type,
+            )
+            if subscription is not None and not subscription.enabled:
+                # 订阅作为停用开关：enabled=false 的项目跳过（不删除历史 PDF）
+                counts["disabled"] += 1
+                continue
+            request_with_scope = PeriodicReportTriggerRequest(
+                report_type=request.report_type,
+                period_start=request.period_start,
+                period_end=request.period_end,
+                enqueue=True,
+                template_code=COMPETITIVE_PERIODIC_V2,
+                prompt_ids=(
+                    tuple(subscription.prompt_ids)
+                    if subscription is not None and subscription.prompt_ids
+                    else None
+                ),
+            )
+            item = trigger_periodic_report_for_project(
+                db,
+                project.id,
+                request_with_scope,
+                dispatch_report=_dispatch_report,
+            )
+            if item.action == "created":
+                counts["created"] += 1
+            elif item.action == "reused":
+                counts["reused"] += 1
+            elif item.action == "completed":
+                counts["completed"] += 1
+            elif item.action == "no_data":
+                counts["no_data"] += 1
+            elif item.action == "deleted":
+                counts["deleted"] += 1
+            if item.enqueue_failed:
+                counts["enqueue_failed"] += 1
+        logger.info(
+            "competitive subscription batch report_type=%s counts=%s",
+            report_type,
+            counts,
+        )
         return counts
     finally:
         db.close()

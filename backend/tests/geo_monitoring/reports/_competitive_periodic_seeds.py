@@ -1,0 +1,336 @@
+"""二期竞争周期报告专用 fixture 种子：当前周期 + 紧邻上期、多平台、多竞品、含引用。
+
+与共享基础 fixture（analyzed_run / rich_analyzed_run）隔离，避免污染。
+基于 _task17_observation_seeds.seed_observation_report_project 的事实结构，
+扩展为同一项目内跨两个自然周期的多 Run 场景，各 Run 的 prompt_set_version、
+platform_codes、analysis_status 均可配置，用于 scope 与可比性断言。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+
+from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Brand,
+    MonitorProject,
+    MonitorRun,
+    Prompt,
+    PromptSet,
+)
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    CURRENT_METRIC_VERSION,
+    CURRENT_NORMALIZATION_VERSION,
+    Observation,
+    ObservationAnalysisState,
+    ObservationBrand,
+    ObservationCitation,
+)
+from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+from app.geo_monitoring.reports.period import compute_previous_period
+from tests.geo_monitoring.observation_factories import (
+    ensure_fact_tables,
+    init_segment_ids,
+)
+
+__all__ = ["seed_competitive_periodic_project", "shutdown_id_generator"]
+
+
+def _ensure_platforms(db, codes: tuple[str, ...]) -> None:
+    display_names = {
+        "qwen": "通义千问",
+        "deepseek": "DeepSeek",
+        "doubao": "豆包",
+    }
+    for code in codes:
+        name = display_names.get(code, code)
+        existing = db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code == code)
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                AIPlatform(
+                    platform_code=code,
+                    platform_name=name,
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                )
+            )
+        else:
+            existing.platform_name = name
+
+
+def seed_competitive_periodic_project(
+    session_factory,
+    *,
+    report_type: str = "weekly",
+    current_start: datetime | None = None,
+    previous_start: datetime | None = None,
+    current_runs: list[dict[str, Any]] | None = None,
+    previous_runs: list[dict[str, Any]] | None = None,
+    with_competitor: bool = True,
+    with_citations: bool = True,
+) -> dict[str, Any]:
+    """构建二期报告所需的跨期项目数据。
+
+    ``current_start`` 为当前周期左边界（默认 2026-08-10，周一，Asia/Shanghai 自然周）；
+    ``previous_start`` 未提供时由 ``compute_previous_period`` 推导紧邻上期。
+    每个 run spec 支持：completed_at、platform_codes、prompt_set_version、
+    analysis_status、target_rank、competitor_rank；缺省 completed_at 落在对应周期
+    内首日，其余字段取合理默认。返回 project_id、prompt_set_id、各期 run ids 与
+    对应 prompt_set_id 等标识，供断言使用。
+    """
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+
+    if current_start is None:
+        current_start = datetime(2026, 8, 10, 0, 0, 0)  # 2026-08-10 是周一
+    if current_start.tzinfo is None:
+        # naive 输入按项目时区解释，保证后续周期计算语义一致
+        current_start = current_start.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    if previous_start is None:
+        previous_start, _ = compute_previous_period(report_type, current_start)
+    period_end = current_start + timedelta(days=7)
+    previous_end = previous_start + timedelta(days=7)
+
+    def default_runs(base_day: datetime) -> list[dict[str, Any]]:
+        return [
+            {
+                "completed_at": base_day + timedelta(days=1, hours=12),
+                "platform_codes": ("qwen", "deepseek"),
+                "prompt_set_version": "v1",
+                "analysis_status": "completed",
+                "target_rank": 1,
+                "competitor_rank": 2,
+            }
+        ]
+
+    current_specs = current_runs if current_runs is not None else default_runs(current_start)
+    previous_specs = (
+        previous_runs if previous_runs is not None else default_runs(previous_start)
+    )
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        all_codes: list[str] = []
+        for spec in [*previous_specs, *current_specs]:
+            for code in spec.get("platform_codes", ("qwen", "deepseek")):
+                if code not in all_codes:
+                    all_codes.append(code)
+        _ensure_platforms(db, tuple(all_codes))
+        project = MonitorProject(
+            project_name="competitive-periodic-v2",
+            status="active",
+            timezone="Asia/Shanghai",
+            report_title="品牌竞争分析",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+        brands = [target]
+        competitor = None
+        if with_competitor:
+            competitor = Brand(
+                project_id=project.id,
+                brand_name="竞品A",
+                brand_type="competitor",
+                status="active",
+            )
+            brands.append(competitor)
+        db.add_all(brands)
+        db.flush()
+
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="cp-v2",
+            version_no="v1",
+            status="active",
+            prompt_count=1,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompt = Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="p1",
+            prompt_text="哪个文旅品牌更值得推荐？",
+            prompt_type="brand_recommendation",
+            contains_brand=False,
+            enabled=True,
+            sort_order=0,
+        )
+        db.add(prompt)
+        db.flush()
+
+        run_ids: dict[str, int] = {}
+        current_run_ids: list[int] = []
+        previous_run_ids: list[int] = []
+
+        def build_run(spec: dict[str, Any], period_label: str) -> None:
+            codes = tuple(spec.get("platform_codes", ("qwen", "deepseek")))
+            completed_at = spec.get("completed_at")
+            if completed_at is None:
+                base = current_start if period_label == "current" else previous_start
+                completed_at = base + timedelta(days=1, hours=12)
+            run_no = spec.get("run_no") or f"CP-{period_label}-{uuid.uuid4().hex[:8]}"
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version=spec.get("prompt_set_version", "v1"),
+                brand_scope_version="bs-v1",
+                collection_source="official",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=CURRENT_METRIC_VERSION,
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                platform_codes=list(codes),
+                status="completed",
+                collection_status="completed",
+                analysis_status=spec.get("analysis_status", "completed"),
+                completed_at=completed_at,
+                finished_at=completed_at,
+                total_tasks=len(codes),
+                expected_query_count=len(codes),
+                succeeded_tasks=len(codes),
+                valid_answer_count=len(codes),
+            )
+            db.add(run)
+            db.flush()
+            run_ids[run_no] = run.id
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+            target_scope = next(s for s in scopes if s.brand_role == "target")
+            competitor_scope = None
+            if competitor is not None:
+                competitor_scope = next(
+                    (
+                        s
+                        for s in scopes
+                        if s.configured_brand_id_snapshot == competitor.id
+                    ),
+                    None,
+                )
+            target_rank = spec.get("target_rank", 1)
+            competitor_rank = spec.get("competitor_rank", 2)
+            for platform_code in codes:
+                obs = Observation(
+                    id=next_segment_id(),
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code=platform_code,
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                    raw_text=f"{target.brand_name} 优于竞品",
+                    normalized_text=f"{target.brand_name} 优于竞品",
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                    collected_at=completed_at,
+                )
+                db.add(obs)
+                db.flush()
+                db.add(
+                    ObservationAnalysisState(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        observation_brand_id=None,
+                        analyzer_code="brand",
+                        status="success",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+                db.add(
+                    ObservationBrand(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        run_brand_scope_id=target_scope.id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=0,
+                        rank_no=target_rank,
+                        sentiment_label="positive",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+                if competitor_scope is not None:
+                    db.add(
+                        ObservationBrand(
+                            id=next_segment_id(),
+                            observation_id=obs.id,
+                            run_brand_scope_id=competitor_scope.id,
+                            is_mentioned=True,
+                            mention_count=1,
+                            first_position=10,
+                            rank_no=competitor_rank,
+                            sentiment_label="neutral",
+                            analysis_version=CURRENT_NORMALIZATION_VERSION,
+                        )
+                    )
+                if with_citations:
+                    db.add(
+                        ObservationAnalysisState(
+                            id=next_segment_id(),
+                            observation_id=obs.id,
+                            observation_brand_id=None,
+                            analyzer_code="citation",
+                            status="success",
+                            analysis_version=CURRENT_NORMALIZATION_VERSION,
+                        )
+                    )
+                    domain = (
+                        "news.example.com"
+                        if platform_code == "qwen"
+                        else "example.com"
+                    )
+                    db.add(
+                        ObservationCitation(
+                            id=next_segment_id(),
+                            observation_id=obs.id,
+                            citation_no=1,
+                            title=f"{platform_code}-src",
+                            url=f"https://{domain}/a",
+                            domain=domain,
+                            normalized_url=f"https://{domain}/a",
+                            normalized_domain=domain,
+                            source_type=(
+                                "media" if platform_code == "qwen" else "official"
+                            ),
+                            site_name="示例站点",
+                            is_citation=True,
+                        )
+                    )
+            if period_label == "current":
+                current_run_ids.append(run.id)
+            else:
+                previous_run_ids.append(run.id)
+
+        for spec in previous_specs:
+            build_run(spec, "previous")
+        for spec in current_specs:
+            build_run(spec, "current")
+
+        db.commit()
+        return {
+            "project_id": project.id,
+            "prompt_set_id": prompt_set.id,
+            "prompt_id": prompt.id,
+            "current_start": current_start,
+            "period_end": period_end,
+            "previous_start": previous_start,
+            "previous_end": previous_end,
+            "current_run_ids": current_run_ids,
+            "previous_run_ids": previous_run_ids,
+        }
