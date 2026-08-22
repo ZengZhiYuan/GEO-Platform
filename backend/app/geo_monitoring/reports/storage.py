@@ -28,7 +28,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import from_store, now_store
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.models import JSON_VALUE, MonitorRun
 from app.geo_monitoring.reports.renderer import (
     PeriodicReportNoData,
     build_periodic_report_context,
@@ -36,7 +36,18 @@ from app.geo_monitoring.reports.renderer import (
     render_html,
     render_markdown,
 )
+from app.geo_monitoring.reports.competitive_periodic_context import (
+    build_competitive_periodic_context,
+)
+from app.geo_monitoring.reports.competitive_periodic_renderer import (
+    render_competitive_html,
+    render_competitive_periodic_pdf,
+)
 from app.geo_monitoring.reports.pdf_renderer import render_pdf
+from app.geo_monitoring.reports.template_registry import (
+    COMPETITIVE_PERIODIC_V2,
+    validate_template_for_report,
+)
 from app.geo_monitoring.services.runs import get_run
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
@@ -85,12 +96,15 @@ class GeoReport(BaseModel):
         ),
         # 周期唯一键：single_run 周期字段为 NULL，在 PG/SQLite 中均不参与唯一
         # （NULL 不冲突），故该约束只对周期报告生效；软删除行仍占用此键（不排除 is_deleted）。
+        # template_code 参与唯一：同一自然周期可并存一期 structured 与二期
+        # competitive_periodic_v2 报告，相同模板重复触发仍被拦截。
         UniqueConstraint(
             "project_id",
             "report_type",
             "period_start",
             "period_end",
             "format",
+            "template_code",
             name="uq_geo_report_period",
         ),
         Index("uq_geo_report_relative_storage_path", "relative_storage_path", unique=True),
@@ -113,6 +127,10 @@ class GeoReport(BaseModel):
     report_type: Mapped[str] = mapped_column(
         String(20), default="single_run", server_default="single_run", nullable=False
     )
+    # 报告模板代码：structured（一期默认）/ competitive_periodic_v2（二期）
+    template_code: Mapped[str] = mapped_column(
+        String(64), default="structured", server_default="structured", nullable=False
+    )
     # 周期边界（左闭右开，UTC aware 时间）；仅周期报告填写
     period_start: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -120,6 +138,13 @@ class GeoReport(BaseModel):
     period_end: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # 二期报告生成时保存的轻量数据范围快照（ID、时间边界、完整度、选择规则）；
+    # 不保存完整原始回答、URL 查询参数、token 或密钥。
+    data_scope_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    # 数据完整度：complete / partial / unavailable；供报告中心与 PDF 提示。
+    data_completeness: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # OSS 上传返回的 ossId；上传成功后立即落库
     oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(
@@ -298,8 +323,44 @@ def _content_type_for(fmt: str) -> str:
     }.get(fmt, "application/octet-stream")
 
 
+# 二期模板专用渲染：确定性 context -> HTML -> Chromium-only PDF。
+# 快照与完整度在渲染时落 ORM 字段，随 oss_id 同一短事务提交；
+# Chromium 失败异常上抛（进入既有失败/重试），绝不调用 ReportLab 兜底。
+def _render_competitive_periodic_content(db: Session, report: GeoReport) -> bytes:
+    if report.period_start is None or report.period_end is None:
+        raise BusinessException(message="周期报告缺少周期边界", code=40060)
+    validate_template_for_report(report.template_code, report.report_type, report.format)
+    options: dict = {}
+    snapshot = report.data_scope_snapshot or {}
+    if snapshot.get("prompt_ids"):
+        options["prompt_ids"] = tuple(int(pid) for pid in snapshot["prompt_ids"])
+    # 封面配置来自建档时刻快照（不查可变订阅表），保证同一报告重跑结果稳定
+    if snapshot.get("subscription"):
+        options["subscription"] = snapshot["subscription"]
+    context = build_competitive_periodic_context(
+        db,
+        report.project_id,
+        report.report_type,
+        report.period_start,
+        report.period_end,
+        options=options,
+    )
+    # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。
+    # （prompt_ids 已由 build_data_scope_snapshot 保留；subscription 需在此合并）
+    new_snapshot = dict(context["data_scope"])
+    creation_subscription = (report.data_scope_snapshot or {}).get("subscription")
+    if creation_subscription:
+        new_snapshot["subscription"] = creation_subscription
+    report.data_scope_snapshot = new_snapshot
+    report.data_completeness = context["data_scope"].get("data_completeness")
+    html = render_competitive_html(context)
+    return render_competitive_periodic_pdf(html, context)
+
+
 # 按报告类型与格式渲染报告内容字节（不写本地文件、不调用 OSS）。
 def _render_report_content(db: Session, report: GeoReport) -> bytes:
+    if report.template_code == COMPETITIVE_PERIODIC_V2:
+        return _render_competitive_periodic_content(db, report)
     if report.report_type == "single_run":
         if report.run_id is None:
             raise BusinessException(message="报告缺少 run_id", code=40060)
@@ -568,6 +629,7 @@ def list_project_reports(
     page: int = 1,
     page_size: int = 20,
     report_type: str | None = None,
+    template_code: str | None = None,
     status: str | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
@@ -579,6 +641,8 @@ def list_project_reports(
     ]
     if report_type:
         conditions.append(GeoReport.report_type == report_type)
+    if template_code:
+        conditions.append(GeoReport.template_code == template_code)
     if status:
         conditions.append(GeoReport.status == status)
     if keyword and keyword.strip():

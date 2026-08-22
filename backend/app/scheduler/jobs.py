@@ -16,6 +16,7 @@ from app.geo_monitoring.models import MonitorSchedule, TrackedWork
 from app.geo_monitoring.reports.period import (
     PERIODIC_REPORT_JOB_SPECS,
     PERIODIC_REPORT_TIMEZONE,
+    PeriodicJobSpec,
     compute_previous_period,
 )
 from app.geo_monitoring.services import schedules as schedule_service
@@ -644,3 +645,64 @@ def register_work_citation_maintenance_job(
         coalesce=True,
         misfire_grace_time=3600,
     )
+
+
+# ---------- 二期模板订阅周期任务（仅显式订阅项目） ----------
+
+COMPETITIVE_SUBSCRIPTION_JOB_SPECS: tuple[PeriodicJobSpec, ...] = (
+    PeriodicJobSpec(
+        "weekly",
+        "competitive_subscription:weekly",
+        hour=7,
+        minute=0,
+        day_of_week="mon",
+    ),
+    PeriodicJobSpec(
+        "monthly", "competitive_subscription:monthly", hour=7, minute=15, day=1
+    ),
+    PeriodicJobSpec(
+        "quarterly",
+        "competitive_subscription:quarterly",
+        hour=7,
+        minute=30,
+        day=1,
+        month="1,4,7,10",
+    ),
+)
+
+
+def competitive_subscription_fire_callback(
+    report_type: str, *, now_func=now_store
+) -> None:
+    """二期订阅批次触发：计算上一自然周期并投递订阅批次 Actor（Asia/Shanghai）。"""
+    from app.worker.actors.report import run_competitive_subscription_batch
+
+    moment = now_func()
+    period_start, period_end = compute_previous_period(report_type, moment)
+    run_competitive_subscription_batch.send(
+        report_type, period_start.isoformat(), period_end.isoformat()
+    )
+
+
+# 注册三类二期订阅 Cron（周一 07:00 / 每月 1 日 07:15 / 每季度首月 1 日 07:30）。
+def register_competitive_subscription_jobs(scheduler: BaseScheduler) -> None:
+    timezone = PERIODIC_REPORT_TIMEZONE
+    for spec in COMPETITIVE_SUBSCRIPTION_JOB_SPECS:
+        trigger = CronTrigger(
+            day_of_week=spec.day_of_week,
+            day=spec.day,
+            month=spec.month,
+            hour=spec.hour,
+            minute=spec.minute,
+            timezone=timezone,
+        )
+        scheduler.add_job(
+            competitive_subscription_fire_callback,
+            trigger=trigger,
+            args=[spec.report_type],
+            id=spec.job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600,
+        )

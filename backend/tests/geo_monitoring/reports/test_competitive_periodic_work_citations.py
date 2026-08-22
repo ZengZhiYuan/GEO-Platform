@@ -1,0 +1,402 @@
+"""二期竞争周期报告第 3 章：作品引用追踪 context 测试。
+
+覆盖：发布窗口过滤（published_at ∈ 报告周期）、引用窗口（business_at 左闭右开）、
+来源统计、作品明细、有效引用样例、query_scope 传播（complete / unavailable）、
+未配置作品状态；partial 不显示为零。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+SH = ZoneInfo("Asia/Shanghai")
+
+from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
+from app.geo_monitoring.reports.competitive_periodic_work_citations import (
+    _trend_from_day_counts,
+    build_work_citation_section,
+)
+from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    seed_competitive_periodic_project,
+)
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+WEEK_START = datetime(2026, 8, 10, 0, 0, 0, tzinfo=SHANGHAI)
+WEEK_END = datetime(2026, 8, 17, 0, 0, 0, tzinfo=SHANGHAI)
+
+
+def _set_projection_read(monkeypatch, enabled: bool) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_READ_ENABLED", str(enabled).lower()
+    )
+    # 读投影需要投影功能开启（配置校验约束）
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_ENABLED", str(enabled).lower()
+    )
+    get_settings.cache_clear()
+
+
+def _seed_works_and_events(session_factory, project_id: int) -> dict:
+    """两篇作品：一篇本期发布（含 2 条引用），一篇上期发布（含 1 条引用）。"""
+    with session_factory() as db:
+        in_work = TrackedWork(
+            project_id=project_id,
+            title="本期发布作品",
+            source_url="https://example.com/in-period",
+            normalized_url="https://example.com/in-period",
+            url_match_version=1,
+            url_match_hash="hash-in",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        out_work = TrackedWork(
+            project_id=project_id,
+            title="上期发布作品",
+            source_url="https://example.com/out-period",
+            normalized_url="https://example.com/out-period",
+            url_match_version=1,
+            url_match_hash="hash-out",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 3, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        db.add_all([in_work, out_work])
+        db.flush()
+        in_id, out_id = in_work.id, out_work.id
+
+        def event(work_id: int, platform_code: str, prompt_id: int, when: datetime) -> None:
+            db.add(
+                WorkCitationEvent(
+                    project_id=project_id,
+                    work_id=work_id,
+                    observation_id=work_id * 1000 + prompt_id,
+                    run_id=1,
+                    prompt_id=prompt_id,
+                    platform_code=platform_code,
+                    business_at=when,
+                    stat_date=when.date(),
+                    matched_citation_count=1,
+                    projection_version=1,
+                    source_fact_schema_version=1,
+                )
+            )
+
+        event(in_id, "qwen", 1, datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI))
+        event(in_id, "deepseek", 2, datetime(2026, 8, 14, 9, 0, 0, tzinfo=SHANGHAI))
+        event(out_id, "qwen", 1, datetime(2026, 8, 5, 9, 0, 0, tzinfo=SHANGHAI))
+        db.commit()
+        return {"in_work_id": in_id, "out_work_id": out_id}
+
+
+def test_work_citation_section_counts_published_works(
+    session_factory, monkeypatch
+):
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_and_events(session_factory, seed["project_id"])
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["status"]["status"] == "complete"
+    overview = section["overview"]
+    assert overview["work_count"] == 1  # 只有本期发布的作品
+    assert overview["citation_count"] == 2  # 该作品 2 条引用
+    assert overview["query_scope"]["status"] == "complete"
+    assert len(section["works"]) == 1
+    work = section["works"][0]
+    assert work["title"] == "本期发布作品"
+    assert work["citation_count"] == 2
+    assert "通义千问" in work["platforms"]
+    assert "DeepSeek" in work["platforms"]
+    # 发布来源统计
+    assert len(section["source_stats"]) == 1
+    source = section["source_stats"][0]
+    assert source["work_count"] == 1
+    assert source["cited_work_count"] == 1
+    assert source["citation_count"] == 2
+    # 有效引用样例
+    assert len(section["samples"]) == 2
+    sample = section["samples"][0]
+    assert sample["url"] == "https://example.com/in-period"
+    assert sample["work_title"] == "本期发布作品"
+    assert sample["query_scope"] == "complete"
+
+
+def _fake_scope(status: str, *, through=None):
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        ResolvedCitationQueryScope,
+    )
+
+    unavailable = status == "unavailable"
+    return ResolvedCitationQueryScope(
+        requested_start=WEEK_START,
+        requested_end=WEEK_END,
+        calculated_start=None if unavailable else WEEK_START,
+        calculated_end=None if unavailable else (through or WEEK_END),
+        status=status,
+        reason="projection_unavailable" if unavailable else "projection_range_incomplete",
+        calculated_through=through,
+    )
+
+
+def test_work_citation_section_projection_unavailable(session_factory, monkeypatch):
+    """投影范围不可用：章节 unavailable，不显示为零。"""
+    _set_projection_read(monkeypatch, True)
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.competitive_periodic_work_citations.resolve_citation_query_scope",
+        lambda *a, **k: _fake_scope("unavailable"),
+    )
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_and_events(session_factory, seed["project_id"])
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["status"]["status"] == "unavailable"
+    assert section["status"]["reason_code"] == "projection_unavailable"
+    assert section["overview"] is None
+    assert section["source_stats"] == []
+    assert section["query_scope"]["status"] == "unavailable"
+
+
+def test_work_citation_section_partial_scope_keeps_status(session_factory, monkeypatch):
+    """投影范围部分可用：章节 partial，统计仅覆盖已计算前缀。"""
+    _set_projection_read(monkeypatch, True)
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.competitive_periodic_work_citations.resolve_citation_query_scope",
+        lambda *a, **k: _fake_scope("partial", through=datetime(2026, 8, 13, 18, 0, 0, tzinfo=SHANGHAI)),
+    )
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_and_events(session_factory, seed["project_id"])
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["status"]["status"] == "partial"
+    assert section["overview"]["query_scope"]["status"] == "partial"
+    assert section["works"][0]["citation_count"] == 1  # 仅 8-13 的一条引用
+
+
+def test_work_citation_section_no_works_not_configured(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["status"]["status"] == "not_configured"
+    assert section["status"]["reason_code"] == "no_works_configured"
+    assert section["overview"] is None
+
+
+def test_work_citation_section_works_outside_period_zero_fact(session_factory, monkeypatch):
+    """有作品但无本期发布：work_count=0 是事实，章节仍 complete。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        db.add(
+            TrackedWork(
+                project_id=seed["project_id"],
+                title="上期作品",
+                source_url="https://example.com/old",
+                normalized_url="https://example.com/old",
+                url_match_version=1,
+                url_match_hash="hash-old",
+                normalized_domain="example.com",
+                source_name="示例站点",
+                source_type="news_media",
+                published_at=datetime(2026, 8, 3, 10, 0, 0, tzinfo=SHANGHAI),
+                published_at_source="article_record",
+                link_status="normal",
+            )
+        )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["status"]["status"] == "complete"
+    assert section["overview"]["work_count"] == 0
+    assert section["overview"]["citation_count"] == 0
+
+
+def test_work_citation_event_range_is_half_open(session_factory, monkeypatch):
+    """business_at == period_end 的事件不计入（左闭右开）。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        work = TrackedWork(
+            project_id=seed["project_id"],
+            title="边界作品",
+            source_url="https://example.com/boundary",
+            normalized_url="https://example.com/boundary",
+            url_match_version=1,
+            url_match_hash="hash-boundary",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        db.add(work)
+        db.flush()
+        db.add(
+            WorkCitationEvent(
+                project_id=seed["project_id"],
+                work_id=work.id,
+                observation_id=999001,
+                run_id=1,
+                prompt_id=1,
+                platform_code="qwen",
+                business_at=WEEK_END,  # 恰好在期末，不计入
+                stat_date=WEEK_END.date(),
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=1,
+            )
+        )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["overview"]["work_count"] == 1
+    assert section["overview"]["citation_count"] == 0
+
+
+# ---------- 3.4 作品引用总结与行动建议（自动计算） ----------
+
+
+def test_summary_section_auto_generated_from_citation_data(session_factory, monkeypatch):
+    """3.4 总结与建议全部来自引用计算数据，非人工录入。"""
+    _set_projection_read(monkeypatch, False)
+    from app.geo_monitoring.reports.competitive_periodic_work_citations import (
+        build_work_citation_summary_section,
+    )
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_and_events(session_factory, seed["project_id"])
+    with session_factory() as db:
+        section = build_work_citation_summary_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["status"]["status"] == "complete"
+    assert any("发布作品 1 篇" in s and "被引用 2 次" in s for s in section["summary"])
+    assert section["basis"] == "作品引用追踪计算数据（summary / 趋势），非人工录入"
+    # 引用率 = 1/1 = 100% → 不触发低引用率建议；趋势无（单日数据点不足 → flat）
+    assert section["trend"]["direction"] in ("flat", "up", "down")
+    # 建议必须存在且可追溯到事实
+    assert section["suggestions"]
+
+
+def test_summary_section_zero_citations_suggestion(session_factory, monkeypatch):
+    """引用为零：给出“均未被引用，建议核查收录”的规则化建议。"""
+    _set_projection_read(monkeypatch, False)
+    from app.geo_monitoring.reports.competitive_periodic_work_citations import (
+        build_work_citation_summary_section,
+    )
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        db.add(
+            TrackedWork(
+                project_id=seed["project_id"],
+                title="未被引用作品",
+                source_url="https://example.com/uncited",
+                normalized_url="https://example.com/uncited",
+                url_match_version=1,
+                url_match_hash="hash-uncited",
+                normalized_domain="example.com",
+                source_name="示例站点",
+                source_type="news_media",
+                published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+                published_at_source="article_record",
+                link_status="normal",
+            )
+        )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_summary_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert any("均未被引用" in s and "核查作品收录状态" in s for s in section["suggestions"])
+    assert any("被引用 0 次" in s for s in section["summary"])
+
+
+def test_summary_section_trend_up(session_factory, monkeypatch):
+    """引用趋势：前半 1 次 → 后半 3 次 → 上升。"""
+    _set_projection_read(monkeypatch, False)
+    from app.geo_monitoring.reports.competitive_periodic_work_citations import (
+        build_work_citation_summary_section,
+    )
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        work = TrackedWork(
+            project_id=seed["project_id"],
+            title="趋势作品",
+            source_url="https://example.com/trend",
+            normalized_url="https://example.com/trend",
+            url_match_version=1,
+            url_match_hash="hash-trend",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 11, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        db.add(work)
+        db.flush()
+        # 前半 8-11 一条，后半 8-14/8-15 两条
+        for day, count in ((11, 1), (14, 1), (15, 2)):
+            for _ in range(count):
+                db.add(
+                    WorkCitationEvent(
+                        project_id=seed["project_id"],
+                        work_id=work.id,
+                        observation_id=work.id * 100 + day + _,
+                        run_id=1,
+                        prompt_id=1,
+                        platform_code="qwen",
+                        business_at=datetime(2026, 8, day, 10, 0, 0, tzinfo=SHANGHAI),
+                        stat_date=datetime(2026, 8, day).date(),
+                        matched_citation_count=1,
+                        projection_version=1,
+                        source_fact_schema_version=1,
+                    )
+                )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_summary_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert section["trend"]["direction"] == "up"
+    assert any("趋势上升" in s for s in section["summary"])
+    assert any("上升趋势" in s and "维持当前投放节奏" in s for s in section["suggestions"])
+
+def test_p14_trend_counts_full_window_with_zero_days():
+    """引用趋势按完整窗口切半：前半全为零 → 判为上升而非持平（P1-4 修复验证）。"""
+    start = datetime(2026, 8, 10, 0, 0, tzinfo=SH)
+    end = datetime(2026, 8, 17, 0, 0, tzinfo=SH)
+    # 仅后半有引用（8-14/8-15），前半（8-10~8-13）为零
+    day_counts = [
+        (datetime(2026, 8, 14).date(), 1),
+        (datetime(2026, 8, 15).date(), 2),
+    ]
+    trend = _trend_from_day_counts(day_counts, window_start=start, window_end=end)
+    assert trend["direction"] == "up"
+    assert trend["first_half"] == 0
+    assert trend["second_half"] == 3
+    assert trend["window_days"] == 7

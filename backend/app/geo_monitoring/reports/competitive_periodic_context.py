@@ -1,0 +1,986 @@
+"""二期竞争周期报告：确定性 context 构建器（不调用 LLM / Agent）。
+
+构建流程严格复用现有确定性服务：
+- scope：``build_competitive_scope_snapshot`` -> ``resolve_observation_scope``（end_exclusive）；
+- 指标：``build_overview_metrics_payload`` / ``aggregate_brand_metrics_by_day`` /
+  ``get_competitor_analysis``（Top10 等全部来自统一指标层，本模块不复制公式）；
+- 周期：``compute_previous_period`` / ``PERIODIC_REPORT_TIMEZONE``。
+
+叙述组装器只根据已计算 KPI、可比状态、数据缺口与章节状态输出固定可审计句式，
+绝不调用 LLM，也不把 ``optimization_reason`` / ``PlatformInsight`` 当作确定性结论。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.geo_monitoring.models import MonitorProject, MonitorRun
+from app.geo_monitoring.reports.competitive_periodic_model import (
+    NO_DATA_STATUS,
+    NOT_CONFIGURED_STATUS,
+    SECTION_STATUS_COMPLETE,
+    SECTION_STATUS_PARTIAL,
+    SectionStatus,
+    section_status,
+)
+from app.geo_monitoring.reports.competitive_periodic_scope import (
+    CompetitiveScopeSnapshot,
+    build_competitive_scope_snapshot,
+)
+from app.geo_monitoring.reports.period import PERIODIC_REPORT_TIMEZONE
+from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
+from app.geo_monitoring.services.metric_engine import (
+    MetricAggregate,
+    aggregate_brand_metrics_by_day,
+)
+from app.geo_monitoring.services.observation_readers import (
+    build_overview_metrics_payload,
+)
+from app.geo_monitoring.services.observation_scope import (
+    ObservationScopeRequest,
+    resolve_observation_scope,
+)
+
+_RATE_QUANT = Decimal("0.0001")
+_PERCENT_QUANT = Decimal("0.01")
+
+# 首屏四 KPI：提及率 / 首位提及率 / Top3 / Top10（均为确定性指标）
+_OVERVIEW_KPI_KEYS = (
+    ("brand_mention_rate", "提及率", "rate"),
+    ("brand_top1_mention_rate", "首位提及率", "rate"),
+    ("brand_top3_mention_rate", "Top3 提及率", "rate"),
+    ("brand_top10_mention_rate", "Top10 提及率", "rate"),
+)
+# 核心指标环比表：在四 KPI 基础上增加 SOV / 综合排名 / 平均排名
+_COMPARISON_KPI_KEYS = _OVERVIEW_KPI_KEYS + (
+    ("share_of_voice", "声量占比 SOV", "rate"),
+    ("average_rank", "平均排名", "rank"),
+    ("comprehensive_rank", "综合排名", "rank"),
+)
+
+
+@dataclass(frozen=True)
+class _KpiRow:
+    key: str
+    label: str
+    current: str | None
+    previous: str | None
+    change: str | None
+    comparable: bool
+    reason: str | None
+
+
+def _project_timezone(db: Session, project_id: int) -> str:
+    project = db.get(MonitorProject, project_id)
+    return (project.timezone if project and project.timezone else PERIODIC_REPORT_TIMEZONE)
+
+
+def _parse_decimal(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    try:
+        return Decimal(str(value))
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _fmt_percent(value: Decimal | None) -> str | None:
+    """比率小数 -> '12.34%'；None 保持 None（无分母不是 0）。"""
+    if value is None:
+        return None
+    percent = value * 100
+    text = percent.quantize(_PERCENT_QUANT).normalize()
+    return f"{text}%"
+
+
+def _fmt_rank(value: Decimal | None, *, precision: int = 2) -> str | None:
+    if value is None:
+        return None
+    quant = Decimal("1").scaleb(-precision)
+    return str(value.quantize(quant).normalize())
+
+
+def _change_text(
+    current: Decimal | None,
+    previous: Decimal | None,
+    kind: str,
+) -> str | None:
+    """环比变化文本；任一缺失或不可比时返回 None。"""
+    if current is None or previous is None:
+        return None
+    if kind == "rate":
+        diff = (current - previous) * 100
+        quant = Decimal("0.01")
+        rounded = diff.quantize(quant)
+        if rounded == 0:
+            return "持平"
+        return f"{'+' if rounded > 0 else ''}{rounded} 个百分点"
+    if kind == "rank":
+        diff = current - previous
+        if diff == 0:
+            return "持平"
+        direction = "提升" if diff < 0 else "下降"
+        return f"{direction} {abs(int(diff))} 位"
+    return None
+
+
+def _kpi_row(
+    key: str,
+    label: str,
+    kind: str,
+    current: Any,
+    previous: Any,
+    comparable: bool,
+    reason: str | None,
+) -> dict[str, Any]:
+    cur = _parse_decimal(current)
+    prev = _parse_decimal(previous)
+    if kind == "rate":
+        cur_text = _fmt_percent(cur)
+        prev_text = _fmt_percent(prev)
+    else:
+        cur_text = _fmt_rank(cur)
+        prev_text = _fmt_rank(prev)
+    change = _change_text(cur, prev, kind) if comparable else None
+    return {
+        "key": key,
+        "label": label,
+        "current": cur_text,
+        "previous": prev_text if comparable else None,
+        "change": change,
+        "comparable": comparable,
+        "reason": reason,
+    }
+
+
+def _overview_section(
+    current_payload: dict[str, Any] | None,
+    previous_payload: dict[str, Any] | None,
+    snapshot: CompetitiveScopeSnapshot,
+    *,
+    completeness: str,
+) -> dict[str, Any]:
+    comparable = snapshot.comparison.comparable
+    reason = snapshot.comparison.reason_text
+    current = current_payload or {}
+    previous = previous_payload or {}
+    kpis = [
+        _kpi_row(
+            key,
+            label,
+            kind,
+            current.get(key),
+            previous.get(key) if comparable else None,
+            comparable,
+            reason,
+        )
+        for key, label, kind in _OVERVIEW_KPI_KEYS
+    ]
+    status = (
+        SECTION_STATUS_COMPLETE
+        if completeness == "complete"
+        else SECTION_STATUS_PARTIAL
+    )
+    status_obj = section_status(
+        status,
+        "complete" if status == SECTION_STATUS_COMPLETE else "partial_data",
+        "监测数据完整" if status == SECTION_STATUS_COMPLETE else "监测数据部分可用",
+    )
+    return {
+        "status": status_obj.to_dict(),
+        "kpis": kpis,
+        "summary": _assemble_narration(kpis, snapshot, completeness),
+    }
+
+
+def _comparison_section(
+    current_payload: dict[str, Any] | None,
+    previous_payload: dict[str, Any] | None,
+    snapshot: CompetitiveScopeSnapshot,
+) -> dict[str, Any]:
+    comparable = snapshot.comparison.comparable
+    reason = snapshot.comparison.reason_text
+    current = current_payload or {}
+    previous = previous_payload or {}
+    rows = [
+        _kpi_row(
+            key,
+            label,
+            kind,
+            current.get(key),
+            previous.get(key) if comparable else None,
+            comparable,
+            reason,
+        )
+        for key, label, kind in _COMPARISON_KPI_KEYS
+    ]
+    if comparable:
+        status = section_status(
+            SECTION_STATUS_COMPLETE, "comparable", "两期口径一致，环比有效"
+        )
+    else:
+        status = section_status(
+            SECTION_STATUS_PARTIAL, "not_comparable", reason or "两期口径不一致，无法环比"
+        )
+    return {
+        "status": status.to_dict(),
+        "comparable": comparable,
+        "reason_code": snapshot.comparison.reason_code,
+        "reason": reason,
+        "rows": rows,
+    }
+
+
+def _bucket_key(day: date, report_type: str) -> tuple[tuple[Any, ...], str]:
+    """桶 key（排序键, 标签）：周报=日、月报=ISO 周、季报=自然月。"""
+    if report_type == "weekly":
+        return (day.isoformat(),), day.isoformat()
+    if report_type == "monthly":
+        iso_year, iso_week, _ = day.isocalendar()
+        return (iso_year, iso_week), f"{iso_year}-W{iso_week:02d}"
+    return (day.year, day.month), f"{day.year}-{day.month:02d}"
+
+
+def _reaggregate(aggs: list[MetricAggregate | None]) -> Decimal | None:
+    """对归并桶重算比率：分子分母求和后重算，空分母返回 None（不补零）。"""
+    numerator = sum(
+        (a.numerator for a in aggs if a is not None and a.numerator is not None),
+        Decimal("0"),
+    )
+    denominator = sum(
+        (a.denominator for a in aggs if a is not None and a.denominator is not None),
+        Decimal("0"),
+    )
+    if denominator == 0:
+        return None
+    return numerator / denominator
+
+
+def _trend_points(
+    by_day: dict[date, dict[str, MetricAggregate]],
+    snapshot: CompetitiveScopeSnapshot,
+    report_type: str,
+    timezone: str,
+) -> list[dict[str, Any]]:
+    """生成趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
+
+    缺失时点保留为空点（gap），不补零；``by_day`` 的 key 为项目本地日期。
+    """
+    zone = ZoneInfo(timezone)
+    start_date = snapshot.previous_start.astimezone(zone).date()
+    end_date = snapshot.period_end.astimezone(zone).date()
+    current_start_local = snapshot.period_start.astimezone(zone).date()
+
+    daily: list[tuple[date, MetricAggregate | None]] = []
+    day = start_date
+    while day < end_date:
+        aggs = by_day.get(day)
+        daily.append((day, aggs.get("target") if aggs else None))
+        day += timedelta(days=1)
+
+    buckets: dict[tuple[Any, ...], list[MetricAggregate | None]] = {}
+    bucket_days: dict[tuple[Any, ...], date] = {}
+    bucket_labels: dict[tuple[Any, ...], str] = {}
+    for d, agg in daily:
+        key, label = _bucket_key(d, report_type)
+        buckets.setdefault(key, []).append(agg)
+        bucket_days.setdefault(key, d)
+        bucket_labels[key] = label
+
+    points: list[dict[str, Any]] = []
+    for key in buckets:
+        value = _reaggregate(buckets[key])
+        anchor_day = bucket_days[key]
+        points.append(
+            {
+                "label": bucket_labels[key],
+                "value": value,
+                "period": (
+                    "current" if anchor_day >= current_start_local else "previous"
+                ),
+                "gap": value is None,
+            }
+        )
+    points.sort(key=lambda p: p["label"])
+    return points
+
+
+def _build_trend_svg(points: list[dict[str, Any]]) -> str | None:
+    """从已计算趋势点生成内联 SVG 路径（纯函数，不访问数据库）。
+
+    空点（gap）断线；无任何可绘制点时返回 None，由模板渲染空状态。
+    """
+    drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
+    if len(drawable) < 2:
+        return None
+    width, height = 560.0, 140.0
+    pad = 8.0
+    values = [float(p["value"]) for _, p in drawable]
+    vmin, vmax = min(values), max(values)
+    span = (vmax - vmin) or 1.0
+    coords: list[tuple[float, float]] = []
+    for index, point in drawable:
+        x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
+        y = height - pad - ((float(point["value"]) - vmin) / span) * (height - 2 * pad)
+        coords.append((x, y))
+    # 缺口断线：按连续可绘制段拆分，每段一条 polyline，避免跨缺口连线
+    segments: list[list[tuple[float, float]]] = []
+    for index, coord in enumerate(coords):
+        if index == 0 or drawable[index - 1][0] + 1 != drawable[index][0]:
+            segments.append([])
+        segments[-1].append(coord)
+    polylines = "".join(
+        f'<polyline fill="none" stroke="currentColor" stroke-width="1.6" '
+        f'points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in seg)}"/>'
+        for seg in segments
+    )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
+        f'role="img" aria-label="趋势图">'
+        f"{polylines}"
+        f"</svg>"
+    )
+
+
+def _trend_section(
+    db: Session,
+    snapshot: CompetitiveScopeSnapshot,
+    report_type: str,
+    project_id: int,
+    prompt_ids: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    # 趋势窗口 = 当前周期 + 紧邻上期（同一版本兼容 cohort）
+    combined_scope = resolve_observation_scope(
+        db,
+        ObservationScopeRequest(
+            project_id=project_id,
+            start_at=snapshot.previous_start,
+            end_at=snapshot.period_end,
+            end_exclusive=True,
+            prompt_ids=(
+                tuple(int(pid) for pid in prompt_ids)
+                if prompt_ids
+                else None
+            ),
+        ),
+    )
+    if not combined_scope.eligible.run_ids:
+        return {
+            "status": NO_DATA_STATUS.to_dict(),
+            "granularity": report_type,
+            "points": [],
+            "svg": None,
+            "gaps": 0,
+            "metric_label": "提及率",
+        }
+    by_day = aggregate_brand_metrics_by_day(
+        db, combined_scope, ["mention_rate"]
+    )
+    timezone = _project_timezone(db, project_id)
+    points = _trend_points(by_day, snapshot, report_type, timezone)
+    gaps = sum(1 for p in points if p["gap"])
+    status = (
+        section_status(SECTION_STATUS_COMPLETE, "complete", "趋势数据完整")
+        if not gaps
+        else section_status(SECTION_STATUS_PARTIAL, "partial_gaps", f"趋势存在 {gaps} 处数据缺口")
+    )
+    return {
+        "status": status.to_dict(),
+        "granularity": report_type,
+        "points": points,
+        "svg": _build_trend_svg(points),
+        "gaps": gaps,
+        "metric_label": "提及率",
+    }
+
+
+def _platform_section(
+    current_platforms: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    platforms = current_platforms or []
+    if not platforms:
+        return {
+            "status": NO_DATA_STATUS.to_dict(),
+            "platforms": [],
+        }
+    return {
+        "status": section_status(
+            SECTION_STATUS_COMPLETE, "complete", "平台快照数据完整"
+        ).to_dict(),
+        "platforms": [
+            {
+                "platform_code": item["platform_code"],
+                "platform_name": item["platform_name"],
+                "analysis": item.get("analysis") or {},
+            }
+            for item in platforms
+        ],
+    }
+
+
+def _competitor_section(
+    db: Session,
+    snapshot: CompetitiveScopeSnapshot,
+    project_id: int,
+) -> dict[str, Any]:
+    if snapshot.current_scope is None:
+        return {
+            "status": NO_DATA_STATUS.to_dict(),
+            "target": None,
+            "competitors": [],
+            "note": None,
+        }
+    run_ids = tuple(snapshot.current.run_ids) if snapshot.current else ()
+    payload = get_competitor_analysis(
+        db,
+        project_id,
+        run_id=snapshot.current_scope.eligible.anchor_run_id,
+        run_ids=run_ids if len(run_ids) > 1 else None,
+        brand_scope="top5",
+    )
+    boards = payload.get("boards") or {}
+    mention_board = boards.get("mention_rate") or []
+    competitors = [row for row in mention_board if not row.get("is_target")]
+    target_row = next((row for row in mention_board if row.get("is_target")), None)
+    if target_row is None:
+        return {
+            "status": NO_DATA_STATUS.to_dict(),
+            "target": None,
+            "competitors": [],
+            "note": None,
+        }
+    if not competitors:
+        status = section_status(
+            SECTION_STATUS_PARTIAL,
+            "no_competitors",
+            "未配置关注竞品，仅展示目标品牌",
+        )
+    else:
+        status = section_status(
+            SECTION_STATUS_COMPLETE, "complete", "竞品榜单数据完整"
+        )
+    return {
+        "status": status.to_dict(),
+        "target": target_row,
+        "competitors": competitors,
+        "note": None if competitors else "未配置关注竞品",
+        "rank_source": payload.get("rank_source"),
+        "comprehensive_rank_scope": payload.get("comprehensive_rank_scope"),
+    }
+
+
+def _citation_source_count(
+    db: Session, project_id: int, period_start: datetime, period_end: datetime
+) -> int | None:
+    """信源域名数：复用现有信源分析（同一监测窗口）。"""
+    try:
+        from app.geo_monitoring.services.source_analysis import get_source_analysis
+
+        payload = get_source_analysis(
+            db,
+            project_id,
+            run_id=None,
+            start_at=period_start,
+            end_at=period_end,
+            page=1,
+            page_size=1,
+        )
+        kpi = payload.get("kpi") or {}
+        count = kpi.get("site_count")
+        return int(count) if count is not None else None
+    except Exception:  # noqa: BLE001 - 信源统计失败不影响其余章节
+        return None
+
+
+def _sample_section(
+    db: Session,
+    project_id: int,
+    snapshot: CompetitiveScopeSnapshot,
+    current_payload: dict[str, Any] | None,
+    current_scope,
+    period_start: datetime,
+    period_end: datetime,
+) -> dict[str, Any]:
+    current = snapshot.current
+    if current is None or current_scope is None:
+        return {"status": NO_DATA_STATUS.to_dict()}
+    exclusions = current_scope.eligible.exclusions
+    kpis = current_payload or {}
+    current_day_count = (
+        snapshot.period_end - snapshot.period_start
+    ).days
+    days_with_data = sum(
+        1
+        for _run_id, run_date in current_scope.eligible.run_dates
+        if snapshot.period_start.date() <= run_date < snapshot.period_end.date()
+    )
+    return {
+        "status": section_status(
+            SECTION_STATUS_COMPLETE, "complete", "样本口径与监测窗口一致"
+        ).to_dict(),
+        "run_count": len(current.run_ids),
+        "anchor_run_id": current_scope.eligible.anchor_run_id,
+        "platform_count": len(current.platform_codes),
+        "prompt_set_count": len(current.prompt_set_ids),
+        "days_with_data": days_with_data,
+        "days_without_data": max(current_day_count - days_with_data, 0),
+        "valid_answer_count": kpis.get("valid_answer_count"),
+        "brand_metric_answer_count": kpis.get("brand_metric_answer_count"),
+        "excluded_brand_answer_count": kpis.get("excluded_brand_answer_count"),
+        "exclusions": {
+            "in_progress": exclusions.in_progress,
+            "incompatible": exclusions.incompatible,
+            "integrity_failed": exclusions.integrity_failed,
+        },
+        "citation_source_count": _citation_source_count(
+            db, project_id, period_start, period_end
+        ),
+    }
+
+
+def _assemble_narration(
+    kpis: list[dict[str, Any]],
+    snapshot: CompetitiveScopeSnapshot,
+    completeness: str,
+) -> list[str]:
+    """确定性叙述组装：固定可审计句式，不调用 LLM。"""
+    sentences: list[str] = []
+    mention = next((k for k in kpis if k["key"] == "brand_mention_rate"), None)
+    if mention is not None:
+        if mention["comparable"]:
+            sentences.append(
+                f"本期目标品牌提及率为 {mention['current']}，上期为 "
+                f"{mention['previous']}，环比{mention['change']}。"
+            )
+        else:
+            sentences.append(
+                f"本期目标品牌提及率为 {mention['current']}；"
+                f"与上期环比：{mention['reason']}。"
+            )
+    if completeness == SECTION_STATUS_PARTIAL:
+        sentences.append("本期监测数据部分可用，报告标记为部分完整。")
+    return sentences
+
+
+def build_data_scope_snapshot(
+    db: Session,
+    project_id: int,
+    report_type: str,
+    period_start: datetime,
+    period_end: datetime,
+    snapshot: CompetitiveScopeSnapshot,
+    *,
+    completeness: str,
+    prompt_ids: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """二期 data_scope_snapshot：仅保存 ID、时间边界、完整度与选择规则。
+
+    不得写入完整回答、URL 查询参数、token 或密钥。
+    """
+    timezone = _project_timezone(db, project_id)
+    current = snapshot.current
+    return {
+        "template_code": "competitive_periodic_v2",
+        "report_type": report_type,
+        "timezone": timezone,
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "previous_period_start": snapshot.previous_start.isoformat(),
+        "previous_period_end": snapshot.previous_end.isoformat(),
+        "run_ids": list(current.run_ids) if current else [],
+        "prompt_set_ids": sorted(current.prompt_set_ids) if current else [],
+        "platform_codes": sorted(current.platform_codes) if current else [],
+        "prompt_ids": sorted(prompt_ids) if prompt_ids else None,
+        "comparison": {
+            "comparable": snapshot.comparison.comparable,
+            "reason_code": snapshot.comparison.reason_code,
+        },
+        "data_completeness": completeness,
+        "selection_rule": "time-window compatible cohort via resolve_observation_scope(end_exclusive=True)",
+    }
+
+
+def build_competitive_periodic_context(
+    db: Session,
+    project_id: int,
+    report_type: str,
+    period_start: datetime,
+    period_end: datetime,
+    *,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构建二期竞争周期报告 context（第 1 章 + 章节占位）。
+
+    当前周期无有效观测数据时抛出 PeriodicReportNoData（维持一期
+    “无周期数据不创建空 PDF”规则）；上期无数据时生成 partial 报告并说明缺口。
+    """
+    from app.geo_monitoring.reports.renderer import PeriodicReportNoData
+
+    prompt_ids = None
+    if options and options.get("prompt_ids"):
+        prompt_ids = tuple(int(pid) for pid in options["prompt_ids"])
+    snapshot = build_competitive_scope_snapshot(
+        db,
+        project_id,
+        report_type,
+        period_start,
+        period_end,
+        prompt_ids=prompt_ids,
+    )
+    if snapshot.current is None:
+        raise PeriodicReportNoData(
+            f"project_id={project_id} no eligible runs in current period"
+        )
+    current_scope = snapshot.current_scope
+
+    current_payload = None
+    current_platforms: list[dict[str, Any]] | None = None
+    if current_scope is not None:
+        current_payload, current_platforms = build_overview_metrics_payload(
+            db, current_scope
+        )
+    previous_payload = None
+    if snapshot.previous_scope is not None:
+        previous_payload = build_overview_metrics_payload(db, snapshot.previous_scope)[0]
+
+    analysis_complete = (
+        snapshot.current.analysis_complete if snapshot.current is not None else False
+    )
+    completeness = "complete" if analysis_complete else "partial"
+
+    # 完整度纳入可比性判定（设计 §5.2 条件 4）
+    from app.geo_monitoring.reports.competitive_periodic_scope import (
+        evaluate_scope_comparability,
+    )
+
+    refined = evaluate_scope_comparability(
+        snapshot.current,
+        snapshot.previous,
+        current_data_status=completeness,
+        previous_data_status=(
+            "complete"
+            if snapshot.previous and snapshot.previous.analysis_complete
+            else (
+                "partial"
+                if snapshot.previous
+                else None
+            )
+        ),
+    )
+    snapshot = CompetitiveScopeSnapshot(
+        report_type=snapshot.report_type,
+        period_start=snapshot.period_start,
+        period_end=snapshot.period_end,
+        previous_start=snapshot.previous_start,
+        previous_end=snapshot.previous_end,
+        current=snapshot.current,
+        previous=snapshot.previous,
+        current_scope=snapshot.current_scope,
+        previous_scope=snapshot.previous_scope,
+        comparison=refined,
+    )
+
+    timezone = _project_timezone(db, project_id)
+    report_meta = _build_report_meta(report_type, period_start, period_end, timezone)
+    subscription = (options or {}).get("subscription") or {}
+    if subscription.get("display_title"):
+        report_meta["title"] = subscription["display_title"]
+    report_meta["location_label"] = subscription.get("location_label")
+    if subscription.get("display_subtitle"):
+        report_meta["subtitle"] = subscription["display_subtitle"]
+    section_statuses = _build_section_statuses()
+
+    context: dict[str, Any] = {
+        "report_meta": report_meta,
+        "data_scope": build_data_scope_snapshot(
+            db,
+            project_id,
+            report_type,
+            period_start,
+            period_end,
+            snapshot,
+            completeness=completeness,
+            prompt_ids=prompt_ids,
+        ),
+        "overview": _overview_section(
+            current_payload, previous_payload, snapshot, completeness=completeness
+        ),
+        "periodic_comparison": _comparison_section(
+            current_payload, previous_payload, snapshot
+        ),
+        "trend_series": _trend_section(db, snapshot, report_type, project_id, prompt_ids),
+        "platform_snapshots": _platform_section(current_platforms),
+        "platform_insights": _platform_insights_section(db, snapshot),
+        "competitor_board": _competitor_section(db, snapshot, project_id),
+        "sample_coverage": _sample_section(
+            db,
+            project_id,
+            snapshot,
+            current_payload,
+            current_scope,
+            period_start,
+            period_end,
+        ),
+        # 阶段 B/C：信源优化、作品引用追踪与 3.4 自动总结（只读监测域事实）
+        "source_optimization": _source_optimization_section(db, project_id, period_start, period_end),
+        "work_citation_tracking": _work_citation_section(
+            db, project_id, period_start, period_end
+        ),
+        "work_citation_summary": _work_citation_summary_section(
+            db, project_id, period_start, period_end
+        ),
+        "section_statuses": section_statuses,
+    }
+    context["section_statuses"] = {
+        "overview": context["overview"]["status"],
+        "periodic_comparison": context["periodic_comparison"]["status"],
+        "trend_series": context["trend_series"]["status"],
+        "platform_snapshots": context["platform_snapshots"]["status"],
+        "platform_insights": context["platform_insights"]["status"],
+        "competitor_board": context["competitor_board"]["status"],
+        "sample_coverage": context["sample_coverage"]["status"],
+        "source_optimization": context["source_optimization"]["status"],
+        "work_citation_tracking": context["work_citation_tracking"]["status"],
+        "work_citation_summary": context["work_citation_summary"]["status"],
+    }
+    return context
+
+
+
+def _work_citation_summary_section(
+    db: Session,
+    project_id: int,
+    period_start: datetime,
+    period_end: datetime,
+) -> dict[str, Any]:
+    """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据（非人工录入）。"""
+    from app.geo_monitoring.reports.competitive_periodic_work_citations import (
+        build_work_citation_summary_section,
+    )
+
+    return build_work_citation_summary_section(
+        db, project_id, period_start, period_end
+    )
+
+
+
+def _platform_insights_section(
+    db: Session,
+    snapshot: CompetitiveScopeSnapshot,
+) -> dict[str, Any]:
+    """锚点 Run 平台洞察（assess_risk / generate_insights 已落库结果）。
+
+    仅作“非确定性平台洞察”展示：必须标明锚点 Run 与生成时间（AgentExecution
+    finished_at，回退 Run completed_at），不纳入总览结论，不影响任何确定性 KPI。
+    """
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from app.geo_monitoring.services.analysis import AgentExecution
+
+    scope = snapshot.current_scope
+    if scope is None or scope.eligible.anchor_run_id is None:
+        return {
+            "status": NOT_CONFIGURED_STATUS.to_dict(),
+            "anchor_run_id": None,
+            "generated_at": None,
+            "insight_items": [],
+        }
+    run_id = scope.eligible.anchor_run_id
+    rows = list(
+        db.execute(
+            select(PlatformInsight).where(PlatformInsight.run_id == run_id)
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return {
+            "status": NOT_CONFIGURED_STATUS.to_dict(),
+            "anchor_run_id": run_id,
+            "generated_at": None,
+            "insight_items": [],
+        }
+    # 生成时间：AgentExecution.finished_at 逐平台最大值；缺失回退 Run completed_at
+    execution_times: dict[str, datetime] = {}
+    for platform_code, finished_at in db.execute(
+        select(
+            AgentExecution.platform_code,
+            func.max(AgentExecution.finished_at),
+        )
+        .where(
+            AgentExecution.run_id == run_id,
+            AgentExecution.agent_code.in_({"assess_risk", "generate_insights"}),
+            AgentExecution.platform_code.is_not(None),
+        )
+        .group_by(AgentExecution.platform_code)
+    ).all():
+        if finished_at is not None:
+            execution_times[str(platform_code)] = finished_at
+    run = db.get(MonitorRun, run_id)
+    fallback_time = run.completed_at if run is not None else None
+
+    platform_name_map = _load_platform_name_map_for_insights(db)
+    items: list[dict[str, Any]] = []
+    for row in sorted(rows, key=lambda r: (r.platform_code or "", r.analysis_version)):
+        content = row.content_json or {}
+        insights = content.get("insights") or {}
+        generated = execution_times.get(str(row.platform_code)) or fallback_time
+        suggestions = insights.get("suggestions") or content.get("suggestions") or []
+        items.append(
+            {
+                "platform_code": row.platform_code,
+                "platform_name": platform_name_map.get(
+                    str(row.platform_code), str(row.platform_code)
+                ),
+                "risk": content.get("risk") or (
+                    insights.get("risk") if isinstance(insights, dict) else None
+                ),
+                "summary": (
+                    insights.get("summary")
+                    if isinstance(insights, dict)
+                    else content.get("summary")
+                ),
+                "suggestions": [
+                    {
+                        "title": s.get("title") if isinstance(s, dict) else s,
+                        "detail": s.get("detail") if isinstance(s, dict) else "",
+                    }
+                    for s in suggestions
+                ],
+                "generated_at": generated.isoformat() if generated else None,
+                "analysis_version": row.analysis_version,
+            }
+        )
+    generated_at = next(
+        (i["generated_at"] for i in items if i["generated_at"]), None
+    )
+    return {
+        "status": section_status(
+            SECTION_STATUS_COMPLETE,
+            "complete",
+            "锚点 Run 平台洞察（非确定性分析）",
+        ).to_dict(),
+        "anchor_run_id": run_id,
+        "generated_at": generated_at,
+        "insight_items": items,
+    }
+
+
+def _load_platform_name_map_for_insights(db: Session) -> dict[str, str]:
+    from app.geo_monitoring.models import AIPlatform
+
+    rows = db.execute(select(AIPlatform)).scalars().all()
+    return {row.platform_code: row.platform_name for row in rows}
+
+
+def _source_optimization_section(
+    db: Session,
+    project_id: int,
+    period_start: datetime,
+    period_end: datetime,
+) -> dict[str, Any]:
+    from app.geo_monitoring.reports.competitive_periodic_sources import (
+        build_source_optimization_section,
+    )
+
+    return build_source_optimization_section(db, project_id, period_start, period_end)
+
+
+def _work_citation_section(
+    db: Session,
+    project_id: int,
+    period_start: datetime,
+    period_end: datetime,
+) -> dict[str, Any]:
+    from app.geo_monitoring.reports.competitive_periodic_work_citations import (
+        build_work_citation_section,
+    )
+
+    return build_work_citation_section(db, project_id, period_start, period_end)
+
+
+def _build_report_meta(
+    report_type: str,
+    period_start: datetime,
+    period_end: datetime,
+    timezone: str,
+) -> dict[str, Any]:
+    zone = ZoneInfo(timezone)
+    local_start = (
+        period_start.astimezone(zone) if period_start.tzinfo else period_start
+    )
+    local_end = period_end.astimezone(zone) if period_end.tzinfo else period_end
+    if report_type == "weekly":
+        iso_year, iso_week, _ = local_start.isocalendar()
+        period_label = f"{iso_year} 年第 {iso_week} 周"
+        title = "GEO 品牌竞争分析周报"
+        type_label = "周报"
+    elif report_type == "monthly":
+        period_label = f"{local_start.year} 年 {local_start.month} 月"
+        title = "GEO 品牌竞争分析月报"
+        type_label = "月报"
+    elif report_type == "quarterly":
+        quarter = (local_start.month - 1) // 3 + 1
+        period_label = f"{local_start.year} 年 第 {quarter} 季度"
+        title = "GEO 品牌竞争分析季报"
+        type_label = "季报"
+    else:
+        period_label = ""
+        title = "GEO 品牌竞争分析报告"
+        type_label = report_type
+    # 左闭右开周期展示：结束日显示为 (end - 1 秒) 所在日期
+    end_display = local_end - timedelta(seconds=1)
+    previous_start = (
+        period_start - timedelta(weeks=1)
+        if report_type == "weekly"
+        else (
+            period_start - timedelta(days=1)
+        )
+    )
+    previous_display = f"上一{type_label}"
+    if report_type == "weekly":
+        prev_iso = previous_start.isocalendar()
+        previous_display = f"{prev_iso[0]} 年第 {prev_iso[1]} 周"
+    elif report_type == "monthly":
+        previous_display = f"{previous_start.year} 年 {previous_start.month} 月"
+    elif report_type == "quarterly":
+        prev_quarter = (previous_start.month - 1) // 3 + 1
+        previous_display = f"{previous_start.year} 年 第 {prev_quarter} 季度"
+    return {
+        "template_code": "competitive_periodic_v2",
+        "report_type": report_type,
+        "report_type_label": type_label,
+        "title": title,
+        "period_label": period_label,
+        "previous_period_label": previous_display,
+        "current_period_label": (
+            f"本期 {local_start.strftime('%Y.%m.%d')} 至 {end_display.strftime('%Y.%m.%d')}"
+        ),
+        "period_start": local_start.isoformat(),
+        "period_end": local_end.isoformat(),
+        "timezone": timezone,
+        "generated_at": datetime.now(ZoneInfo(timezone)).isoformat(),
+    }
+
+
+def _build_section_statuses() -> dict[str, dict[str, str]]:
+    return {
+        code: NOT_CONFIGURED_STATUS.to_dict()
+        for code in (
+            "overview",
+            "periodic_comparison",
+            "trend_series",
+            "platform_snapshots",
+            "competitor_board",
+            "sample_coverage",
+            "source_optimization",
+            "work_citation_tracking",
+            "work_citation_summary",
+        )
+    }

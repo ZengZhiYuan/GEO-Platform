@@ -1,0 +1,378 @@
+"""二期竞争周期报告 context 构建测试（第 1 章 + 章节状态 + 叙述组装）。
+
+覆盖：周/月/季 context 顶层结构、KPI 复用统一口径（空分母 null）、可比性传播、
+趋势粒度（周=日、月=周、季=月）、竞品只含 target+启用竞品、样本量、无 LLM 调用、
+无上期数据时 partial 报告、无竞品状态、上期空缺 reason code。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from sqlalchemy import select
+
+from app.geo_monitoring.reports.competitive_periodic_context import (
+    _build_trend_svg,
+    build_competitive_periodic_context,
+)
+from app.geo_monitoring.reports.competitive_periodic_renderer import (
+    render_competitive_html,
+)
+from app.geo_monitoring.reports.renderer import PeriodicReportNoData
+from app.geo_monitoring.services.report_operations import upsert_template_subscription
+from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    seed_competitive_periodic_project,
+)
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+WEEK_START = datetime(2026, 8, 10, 0, 0, 0, tzinfo=SHANGHAI)
+WEEK_END = datetime(2026, 8, 17, 0, 0, 0, tzinfo=SHANGHAI)
+MONTH_START = datetime(2026, 8, 1, 0, 0, 0, tzinfo=SHANGHAI)
+MONTH_END = datetime(2026, 9, 1, 0, 0, 0, tzinfo=SHANGHAI)
+QUARTER_START = datetime(2026, 7, 1, 0, 0, 0, tzinfo=SHANGHAI)
+QUARTER_END = datetime(2026, 10, 1, 0, 0, 0, tzinfo=SHANGHAI)
+
+
+def _weekly_context(session_factory, **kwargs):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly", **kwargs)
+    with session_factory() as db:
+        return seed, build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+
+
+def test_weekly_context_top_level_structure(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    for section in (
+        "report_meta",
+        "data_scope",
+        "overview",
+        "periodic_comparison",
+        "trend_series",
+        "platform_snapshots",
+        "competitor_board",
+        "sample_coverage",
+        "source_optimization",
+        "work_citation_tracking",
+        "work_citation_summary",
+        "section_statuses",
+    ):
+        assert section in context
+    assert context["report_meta"]["title"] == "GEO 品牌竞争分析周报"
+    assert "2026 年第 33 周" in context["report_meta"]["period_label"]
+    assert context["report_meta"]["report_type"] == "weekly"
+
+
+def test_weekly_overview_kpis_and_comparison(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    overview = context["overview"]
+    assert overview["status"]["status"] == "complete"
+    keys = [k["key"] for k in overview["kpis"]]
+    assert keys == [
+        "brand_mention_rate",
+        "brand_top1_mention_rate",
+        "brand_top3_mention_rate",
+        "brand_top10_mention_rate",
+    ]
+    mention = overview["kpis"][0]
+    assert mention["current"] is not None
+    assert mention["previous"] is not None
+    assert mention["comparable"] is True
+    assert mention["change"] is not None
+    # 确定性叙述：提及率句式
+    assert any("提及率" in s and "环比" in s for s in overview["summary"])
+
+    comparison = context["periodic_comparison"]
+    assert comparison["comparable"] is True
+    assert comparison["reason_code"] is None
+    comparison_keys = [r["key"] for r in comparison["rows"]]
+    assert "share_of_voice" in comparison_keys
+    assert "average_rank" in comparison_keys
+    assert "comprehensive_rank" in comparison_keys
+
+
+def test_weekly_trend_has_day_granularity_points(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    trend = context["trend_series"]
+    assert trend["granularity"] == "weekly"
+    labels = [p["label"] for p in trend["points"]]
+    # 日粒度 label 为 ISO 日期，覆盖完整 14 日窗口
+    assert all("-" in label for label in labels)
+    assert len(trend["points"]) == 14
+    assert any(p["period"] == "current" for p in trend["points"])
+    assert any(p["period"] == "previous" for p in trend["points"])
+    # 默认种子只有两天有数据 → 其余为空点（gap），不补零
+    assert trend["gaps"] == 12
+    assert all(p["gap"] is (p["value"] is None) for p in trend["points"])
+    assert trend["svg"] is not None
+    assert trend["svg"].startswith("<svg")
+
+
+def test_monthly_trend_weekly_buckets(session_factory):
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="monthly", current_start=MONTH_START
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "monthly", MONTH_START, MONTH_END
+        )
+    trend = context["trend_series"]
+    assert trend["granularity"] == "monthly"
+    labels = [p["label"] for p in trend["points"]]
+    assert all("W" in label for label in labels)  # 周粒度标签
+    assert any(p["period"] == "previous" for p in trend["points"])
+
+
+def test_quarterly_trend_monthly_buckets(session_factory):
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="quarterly", current_start=QUARTER_START
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "quarterly", QUARTER_START, QUARTER_END
+        )
+    trend = context["trend_series"]
+    assert trend["granularity"] == "quarterly"
+    labels = [p["label"] for p in trend["points"]]
+    assert all("-" in label and "W" not in label for label in labels)  # 月粒度标签
+
+
+def test_platform_snapshots_and_competitor_board(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    platforms = context["platform_snapshots"]["platforms"]
+    assert len(platforms) == 2  # qwen + deepseek
+    assert {p["platform_code"] for p in platforms} == {"qwen", "deepseek"}
+
+    board = context["competitor_board"]
+    assert board["target"]["brand_name"] == "目标品牌"
+    assert board["target"]["is_target"] is True
+    competitor_names = [c["brand_name"] for c in board["competitors"]]
+    assert competitor_names == ["竞品A"]
+    assert board["status"]["status"] == "complete"
+
+
+def test_no_competitor_marks_partial_status(session_factory):
+    _seed, context = _weekly_context(session_factory, with_competitor=False)
+    board = context["competitor_board"]
+    assert board["competitors"] == []
+    assert board["status"]["status"] == "partial"
+    assert board["status"]["reason_code"] == "no_competitors"
+
+
+def test_previous_period_missing_gives_not_comparable_partial(session_factory):
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", previous_runs=[]
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    comparison = context["periodic_comparison"]
+    assert comparison["comparable"] is False
+    assert comparison["reason_code"] == "no_previous_data"
+    assert comparison["reason"] is not None
+    assert context["overview"]["kpis"][0]["previous"] is None
+    assert context["overview"]["kpis"][0]["change"] is None
+    # 上期缺失 → 报告整体 partial
+    assert context["section_statuses"]["periodic_comparison"]["status"] == "partial"
+
+
+def test_no_current_data_raises_periodic_report_no_data(session_factory):
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", current_runs=[]
+    )
+    with session_factory() as db:
+        with pytest.raises(PeriodicReportNoData):
+            build_competitive_periodic_context(
+                db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+            )
+
+
+def test_not_configured_sections_present(session_factory):
+    """默认 fixture：信源/作品章节以 not_configured 占位并带原因。"""
+    _seed, context = _weekly_context(session_factory)
+    for section in ("source_optimization", "work_citation_tracking", "work_citation_summary"):
+        assert context[section]["status"]["status"] == "not_configured"
+        assert context[section]["status"]["reason"]
+    # 2.3 内容发布排期已从报告移除（本期不上线）
+    assert "content_plan" not in context
+    assert "action_closure" not in context
+
+
+def test_data_scope_snapshot_contract(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    scope = context["data_scope"]
+    assert scope["template_code"] == "competitive_periodic_v2"
+    assert scope["report_type"] == "weekly"
+    assert scope["timezone"] == "Asia/Shanghai"
+    assert isinstance(scope["run_ids"], list)
+    assert scope["comparison"]["comparable"] is True
+    assert scope["data_completeness"] in {"complete", "partial"}
+    assert "selection_rule" in scope
+
+
+def test_context_build_does_not_call_llm_or_agents(session_factory, monkeypatch):
+    """构建 context 不得触发 Agent / LLM：任何 run_analysis 或 LLM 客户端创建即失败。"""
+    import app.geo_monitoring.services.analysis as analysis_service
+    import app.geo_monitoring.agents.llm as llm_module
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("context 构建不得调用 Agent LLM")
+
+    monkeypatch.setattr(analysis_service, "run_analysis", _forbid)
+    monkeypatch.setattr(llm_module, "AgentLLMClient", _forbid)
+    monkeypatch.setattr(llm_module, "UnconfiguredAgentLLMClient", _forbid)
+    _seed, context = _weekly_context(session_factory)
+    assert context["overview"]["kpis"][0]["current"] is not None
+
+
+def test_trend_gap_when_day_missing(session_factory):
+    """趋势缺失时点保留为 gap（不补零），SVG 断线。"""
+    from datetime import timedelta
+
+    from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+        seed_competitive_periodic_project,
+    )
+
+    # 当前周期只有一天有数据：第二个 Run 缺失 → 其余天为 gap
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        current_runs=[
+            {
+                "completed_at": datetime(2026, 8, 10, 12, 0, 0, tzinfo=SHANGHAI),
+                "platform_codes": ("qwen",),
+            }
+        ],
+        previous_runs=[
+            {
+                "completed_at": datetime(2026, 8, 3, 12, 0, 0, tzinfo=SHANGHAI),
+                "platform_codes": ("qwen",),
+            }
+        ],
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    trend = context["trend_series"]
+    assert trend["status"]["status"] == "partial"
+    assert trend["gaps"] > 0
+
+
+def test_platform_insights_anchored_with_generation_time(session_factory):
+    """平台洞察：锚点 Run + 生成时间（AgentExecution.finished_at 推导）+ 非确定性标签。"""
+    from datetime import timedelta
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.models import MonitorRun
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from app.geo_monitoring.services.analysis import AgentExecution
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        run = db.get(MonitorRun, seed["current_run_ids"][0])
+        insight = PlatformInsight(
+            id=next_segment_id(),
+            run_id=run.id,
+            platform_code="qwen",
+            insight_code="platform_summary",
+            analysis_version=1,
+            status="success",
+            content_json={
+                "risk": "medium",
+                "insights": {
+                    "summary": "洞察文案：平台场景覆盖不足",
+                    "mention_rate": "0.99",  # 故意错误数值，不得成为 KPI
+                    "suggestions": [
+                        {"title": "补齐场景内容", "detail": "围绕低分场景补充权威问答"}
+                    ],
+                },
+            },
+        )
+        db.add(insight)
+        db.add(
+            AgentExecution(
+                run_id=run.id,
+                platform_code="qwen",
+                agent_code="generate_insights",
+                status="success",
+                schema_version="1.0",
+                input_snapshot={},
+                output_json={},
+                started_at=datetime(2026, 8, 11, 8, 0, 0, tzinfo=SHANGHAI),
+                finished_at=datetime(2026, 8, 11, 8, 1, 0, tzinfo=SHANGHAI),
+            )
+        )
+        db.commit()
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+        section = context["platform_insights"]
+    assert section["status"]["status"] == "complete"
+    assert section["anchor_run_id"] == run.id
+    assert len(section["insight_items"]) == 1
+    item = section["insight_items"][0]
+    assert item["platform_code"] == "qwen"
+    assert item["risk"] == "medium"
+    assert "平台场景覆盖不足" in item["summary"]
+    assert item["suggestions"][0]["title"] == "补齐场景内容"
+    assert item["generated_at"] is not None
+    # 洞察不进入确定性 KPI / 叙述
+    overview_summary = " ".join(context["overview"]["summary"])
+    assert "平台场景覆盖不足" not in overview_summary
+    assert context["overview"]["kpis"][0]["current"] != "99.00%"
+
+
+def test_platform_insights_not_configured_without_data(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    section = context["platform_insights"]
+    assert section["status"]["status"] == "not_configured"
+    assert section["insight_items"] == []
+    assert context["section_statuses"]["platform_insights"]["status"] == "not_configured"
+
+def test_p13_subscription_cover_config_reaches_context(session_factory):
+    """订阅封面配置（标题/地点）进入报告 context 与 HTML（P1-3 修复验证）。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        upsert_template_subscription(
+            db, seed["project_id"], template_code="competitive_periodic_v2",
+            report_type="weekly", enabled=True,
+            location_label="杭州", display_title="宋城竞争分析周报", display_subtitle="运营复盘版",
+        )
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"],
+            options={"subscription": {
+                "location_label": "杭州", "display_title": "宋城竞争分析周报",
+                "display_subtitle": "运营复盘版"}},
+        )
+        html = render_competitive_html(context)
+    assert context["report_meta"]["title"] == "宋城竞争分析周报"
+    assert context["report_meta"]["location_label"] == "杭州"
+    assert context["report_meta"]["subtitle"] == "运营复盘版"
+    assert "宋城竞争分析周报" in html
+    assert "杭州" in html
+
+
+def test_p14_svg_breaks_at_gaps():
+    """缺口断线：gap 两侧必须拆分为多条 polyline（P1-4 修复验证）。"""
+    points = [
+        {"label": "a", "value": 0.1, "gap": False},
+        {"label": "b", "value": 0.2, "gap": True},   # 缺口
+        {"label": "c", "value": 0.3, "gap": False},
+        {"label": "d", "value": 0.4, "gap": False},
+    ]
+    svg = _build_trend_svg(points)
+    assert svg is not None
+    assert svg.count("<polyline") == 2  # 两段，不跨缺口连线
+    # 全部连续 → 单条 polyline
+    contiguous = [{"label": "a", "value": 0.1, "gap": False},
+                  {"label": "b", "value": 0.2, "gap": False}]
+    assert _build_trend_svg(contiguous).count("<polyline") == 1

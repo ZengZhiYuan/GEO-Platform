@@ -1,0 +1,77 @@
+"""二期竞争周期报告渲染：HTML（预览 / 渲染源）与 Chromium-only PDF。
+
+二期 PDF 必须复用一期默认链路 ``Jinja HTML -> html_to_pdf.render_pdf_from_html()``，
+共用 REPORT_PDF_ENGINE / REPORT_PDF_RENDER_TIMEOUT_MS / REPORT_CHROMIUM_EXECUTABLE_PATH。
+在二期尚无章节等价的 ReportLab 模板前，Chromium 失败时异常向上抛（进入既有失败 /
+重试流程），绝不调用 ``pdf_renderer.render_pdf()`` 触发非等价的 ReportLab 兜底。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+from app.core.config import get_settings
+from app.geo_monitoring.reports.html_to_pdf import render_pdf_from_html
+
+_TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates" / "report"
+_COMPETITIVE_JINJA_ENV = Environment(
+    loader=FileSystemLoader(str(_TEMPLATE_DIR)),
+    autoescape=select_autoescape(enabled_extensions=("html", "j2")),
+)
+
+TEMPLATE_NAME = "competitive_periodic_v2.html.j2"
+
+# 页眉/页脚占用边距与模板 @media screen 内边距一致（16mm / 13mm）
+_PDF_MARGIN = {
+    "top": "16mm",
+    "right": "13mm",
+    "bottom": "16mm",
+    "left": "13mm",
+}
+
+
+def render_competitive_html(context: dict[str, Any]) -> str:
+    """渲染二期 HTML（预览与 PDF 共用同一渲染源）。"""
+    template = _COMPETITIVE_JINJA_ENV.get_template(TEMPLATE_NAME)
+    return template.render(**context)
+
+
+def build_competitive_footer_template(context: dict[str, Any]) -> str:
+    """Chromium 打印页脚：数据窗口、生成时间与页码（Playwright footer template）。"""
+    data_scope = context.get("data_scope") or {}
+    report_meta = context.get("report_meta") or {}
+    windows = [
+        f"监测窗口 {data_scope.get('period_start', '—')} ~ {data_scope.get('period_end', '—')}",
+        f"对比窗口 {data_scope.get('previous_period_start', '—')} ~ {data_scope.get('previous_period_end', '—')}",
+    ]
+    generated = report_meta.get("generated_at", "—")
+    escaped = " · ".join(windows) + f" · 生成时间 {generated}"
+    return (
+        '<div style="font-size:7.5px; color:#5a6478; width:100%; '
+        'padding:0 13mm; text-align:center; font-family: sans-serif;">'
+        f"{escaped}"
+        '&nbsp;&nbsp;第 <span class="pageNumber"></span> 页 / 共 <span class="totalPages"></span> 页'
+        "</div>"
+    )
+
+
+def render_competitive_periodic_pdf(html: str, context: dict[str, Any]) -> bytes:
+    """二期 PDF：直接调用一期默认 Chromium 渲染函数（带页脚页码）。
+
+    Chromium 失败（HtmlToPdfError / 超时 / 启动失败）时异常向上抛，由
+    ``process_report_generation`` 标记 failed 并进入既有失败/重试流程；
+    本函数绝不回退 ReportLab。
+    """
+    settings = get_settings()
+    return render_pdf_from_html(
+        html,
+        timeout_ms=settings.REPORT_PDF_RENDER_TIMEOUT_MS,
+        executable_path=settings.REPORT_CHROMIUM_EXECUTABLE_PATH or None,
+        display_header_footer=True,
+        header_template="<span></span>",
+        footer_template=build_competitive_footer_template(context),
+        margin=_PDF_MARGIN,
+    )
