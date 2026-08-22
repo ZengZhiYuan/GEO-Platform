@@ -22,8 +22,9 @@
 
 ## 2. 非目标
 
-- 不改变公开 API、数据模型、迁移、订阅与调度行为。
+- 不改变公开 API、数据模型、迁移、订阅与调度行为（**唯一例外**：删除 `geo_report_operational_action` 行动项台账，见 §10）。
 - 不新增内容排期（2.3）与人工闭环台账（参考样稿 3.5）模块；3.4 总结与建议继续由作品引用计算数据自动生成。
+- 报告**不存在人工填写环节**：所有内容由监测观测、指标、信源、优化投影与作品引用三类表（`geo_tracked_work` / `geo_work_citation_daily` / `geo_work_citation_event`）等既有事实数据推导；参考样稿中的「运营心得/人工备注」不进入报告。
 - 不引入外部 JS、字体、图片或网络资源；图表保持服务端内联 SVG。
 - 不新增 LLM 调用；所有叙述文本继续使用确定性固定句式。
 
@@ -98,7 +99,7 @@ source_optimization / work_citation_tracking / work_citation_summary / section_s
 | 3.1 概览 | `work_citation_tracking.overview` + 新增 `cited_work_count/citation_rate` | 指标\|数值\|说明 |
 | 3.2 来源 | `source_stats` | 信源 / 作品数 / 被引作品 / 引用次数 |
 | 3.3 明细 | `works` | 作品 / 来源 / 时间 / 引用次数 / 平台 / Prompt |
-| 3.4 样例 | `samples` | 卡片：标题/来源·日期·URL/平台·Prompt/运营心得（人工备注）|
+| 3.4 样例 | `samples` + 新增 auto insight 字段 | 卡片：标题/来源·日期·URL/覆盖平台·Prompt/**数据推导结论**（引用问题数、覆盖平台、引用时间窗、趋势方向——由 `geo_work_citation_event` 与 `geo_work_citation_daily` 事件事实规则化生成，无人工备注）|
 | 3.5 总结建议 | `work_citation_summary` | 「非人工录入」标注 |
 | footer | `report_meta` + 窗口字段 | 报告名 · 品牌（地点）· 数据概览窗口 · 作品窗口 · 来源 · 模板说明 |
 
@@ -114,6 +115,11 @@ source_optimization / work_citation_tracking / work_citation_summary / section_s
    `_competitor_section` 新增 `summary`（目标 vs 领先竞品差距；无对手提示）。固定句式、可测试。
 3. **作品概览扩展**（`competitive_periodic_work_citations.py`）：overview 增加 `cited_work_count`、
    `citation_rate`（按本周期 works 计算；零样本为 `null`，不显示为零）。
+4. **样例数据推导结论**（同上文件）：移除恒为 `None` 的 `operational_note` 占位，新增由引用事件事实
+   （`geo_work_citation_event` / `geo_work_citation_daily`）规则化生成的样例结论：引用问题数、覆盖平台、
+   引用时间窗、相对上期的新增/趋势方向；与样例 URL/来源/平台/Prompt 同一只读事实源，无人工备注。
+5. **删除行动项台账实体**：移除 `GeoReportOperationalAction` 模型、`report-actions` 四端点、
+   schema/service、API 注册与专项测试，并从本分支未发布的迁移合并版本中移除建表；详见表 §10。
 
 ## 7. 明确不移植项
 
@@ -137,4 +143,24 @@ source_optimization / work_citation_tracking / work_citation_summary / section_s
 | 表格圆角在 Chromium 打印丢失 | 使用 `overflow: hidden` + 独立 border + 顶部/底部单元格圆角作为兜底；PDF 视觉检查确认 |
 | 标题背景底导致分页处难看 | h2 `break-before: page` 后正常起页；人工检查双页边缘 |
 | 3 序列趋势误读 | 图例 + 序列色固定 + 「缺口不补零」说明保留 |
-| 叙述句被当作统计结论 | 沿用「基于监测证据的优化分析」「非人工录入」等固定标注 |
+| 叙述句被当作统计结论 | 沿用「基于监测证据的优化分析」「自动计算」等固定标注 |
+
+## 10. 精简运营台账（2026-08-22 用户确认）
+
+报告全部内容由既有事实数据（观测、指标、信源、优化投影、`geo_tracked_work` /
+`geo_work_citation_daily` / `geo_work_citation_event`）推导，不存在人工填写环节；
+行动项台账没有报告引用、没有管理界面消费，保留将违反最小化与单一事实来源原则。
+
+**结论：删除行动项台账。** 具体影响与同步：
+
+| 对象 | 动作 |
+| --- | --- |
+| `GeoReportOperationalAction` 模型 / `report_operations_schemas.py` / `services/report_operations.py` / `api/report_operations.py` 及 `api/__init__.py` 注册 | 删除 |
+| `test_report_operations_api.py` 等专项测试 | 删除；`test_migrations.py` 对应断言同步调整 |
+| Alembic 迁移（本分支未发布的合并版本） | 移除 `geo_report_operational_action` 建表；不新增独立 drop 迁移 |
+| 上游设计文档 §7.1 / §8.2 与实施计划任务 8 | 加「变更（2026-08-22）」注记：行动项台账移除；2.3 排期维持不上线；3.4 自动总结保留 |
+| change-note `competitive-periodic-report-v2.md` | 删除行动项端点契约（含 API 增量草稿中的 report-actions）；增补「视觉改版 + 台账移除」段落 |
+| 模板 | 3.4 卡片不再渲染「（人工运营备注，未维护）」占位；「预期指标/暂无运营目标」「自动计算，非人工录入」标注维持（如实说明无人工目标与自动来源）|
+
+「预期指标」列在无行动实体后仍显示「暂无运营目标」+ 运营目标标注：这是如实状态（不存在人工目标），
+不视为伪数据；若后续引入运营目标能力，再按独立实体设计接入。
