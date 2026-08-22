@@ -954,3 +954,83 @@ def test_work_citation_projection_concurrency_declares_work_state_constraints():
         "ix_geo_work_citation_work_projection_state_project_status",
     ):
         assert name in migration
+
+# ---------- 二期竞争周期报告合并迁移：geo_monitoring_0048 ----------
+
+COMPETITIVE_REPORT_V2_NAME = (
+    "20260821_0048-geo_monitoring_0048_competitive_report_v2.py"
+)
+
+
+def _competitive_report_v2_migration_text() -> str:
+    return (VERSIONS_DIR / COMPETITIVE_REPORT_V2_NAME).read_text(encoding="utf-8")
+
+
+def test_competitive_report_v2_revision_extends_current_head():
+    migration = _competitive_report_v2_migration_text()
+
+    assert 'revision = "geo_monitoring_0048"' in migration
+    assert 'down_revision = "geo_monitoring_0047"' in migration
+
+
+def test_competitive_report_v2_adds_report_template_metadata():
+    migration = _competitive_report_v2_migration_text()
+
+    assert 'sa.Column("template_code", sa.String(length=64)' in migration
+    assert 'server_default="structured"' in migration
+    assert '"data_scope_snapshot"' in migration
+    assert 'sa.Column("data_completeness", sa.String(length=16)' in migration
+    assert (
+        "UPDATE geo_report SET template_code = 'structured'"
+        " WHERE template_code IS NULL" in migration
+    )
+    assert 'op.drop_constraint("uq_geo_report_period"' in migration
+    assert (
+        '["project_id", "report_type", "period_start", "period_end", "format", '
+        '"template_code"]' in migration
+    )
+
+
+def test_competitive_report_v2_creates_projection_action_subscription_tables():
+    migration = _competitive_report_v2_migration_text()
+
+    assert 'op.create_table(' in migration
+    assert '"geo_report_generation_projection"' in migration
+    assert '"geo_report_operational_action"' in migration
+    assert '"geo_report_template_subscription"' in migration
+    # 本期不建排期表与返稿台账表
+    assert '"geo_content_publication_plan"' not in migration
+    assert '"geo_work_delivery_ledger"' not in migration
+    for name in (
+        "uq_geo_report_generation_projection_source",
+        "ck_geo_report_generation_projection_source_type",
+        "ck_geo_report_action_priority",
+        "uq_geo_report_template_subscription",
+        "ck_geo_report_subscription_template",
+        "ck_geo_report_subscription_type",
+        "prompt_ids",
+    ):
+        assert name in migration
+
+
+def test_competitive_report_v2_downgrade_restores_old_constraint():
+    migration = _competitive_report_v2_migration_text()
+
+    downgrade_section = migration.split("def downgrade", maxsplit=1)[1]
+    assert 'op.drop_constraint("uq_geo_report_period"' in downgrade_section
+    assert '"project_id", "report_type", "period_start", "period_end", "format"' in downgrade_section
+    assert 'op.drop_column("geo_report", "template_code")' in downgrade_section
+    assert 'op.drop_table("geo_report_template_subscription")' in downgrade_section
+    assert 'op.drop_table("geo_report_operational_action")' in downgrade_section
+    assert 'op.drop_table("geo_report_generation_projection")' in downgrade_section
+
+
+def test_competitive_report_v2_upgrade_sql_renders_all_objects():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0047:geo_monitoring_0048")
+
+    assert "template_code" in sql
+    assert "CREATE TABLE geo_report_generation_projection" in sql
+    assert "CREATE TABLE geo_report_operational_action" in sql
+    assert "CREATE TABLE geo_report_template_subscription" in sql
+    assert "prompt_ids" in sql
+    assert "version_num='geo_monitoring_0048'" in sql

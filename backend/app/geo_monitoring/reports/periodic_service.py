@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -18,6 +18,11 @@ from app.geo_monitoring.reports.period import (
     is_natural_period,
 )
 from app.geo_monitoring.reports.storage import GeoReport, is_stale_generating_report
+from app.geo_monitoring.reports.template_registry import (
+    COMPETITIVE_PERIODIC_V2,
+    STRUCTURED,
+    validate_template_for_report,
+)
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
 
@@ -36,6 +41,9 @@ class PeriodicReportTriggerRequest:
     period_start: datetime
     period_end: datetime
     enqueue: bool = True
+    template_code: str = STRUCTURED
+    # 勾选的 Prompt ID 列表（None = 默认全量）；随报告行快照保存，渲染时透传
+    prompt_ids: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -63,40 +71,54 @@ def _ensure_pdf_extension(file_name: str) -> str:
     return f"{file_name[: PERIODIC_FILE_NAME_MAX_LEN - len(_PDF_EXTENSION)]}{_PDF_EXTENSION}"
 
 
+def _period_suffix(
+    report_type: str,
+    local_start: datetime,
+    *,
+    suffix_text: str,
+) -> str:
+    """按周期类型生成统一周期后缀（“第 N 周 / M 月 / 第 Q 季度”）。"""
+    if report_type == "weekly":
+        iso_year, iso_week, _ = local_start.isocalendar()
+        return f" {iso_year} 年第 {iso_week} 周{suffix_text}"
+    if report_type == "monthly":
+        return f" {local_start.year} 年 {local_start.month} 月{suffix_text}"
+    if report_type == "quarterly":
+        quarter = (local_start.month - 1) // 3 + 1
+        return f" {local_start.year} 年{_QUARTER_LABELS[quarter]}季度{suffix_text}"
+    if report_type == "yearly":
+        return f" {local_start.year} 年全年{suffix_text}"
+    raise BusinessException(message=f"非法周期类型: {report_type}", code=40060)
+
+
 def periodic_file_name(
     report_type: str,
     period_start: datetime,
     period_end: datetime,
     *,
     brand_name: str,
+    template_code: str = STRUCTURED,
 ) -> str:
-    """按周期类型生成报告展示名（写入 ``GeoReport.file_name``）。"""
+    """按周期类型与模板生成报告展示名（写入 ``GeoReport.file_name``）。
+
+    一期 ``structured`` 维持“综合监测分析报告”命名；二期
+    ``competitive_periodic_v2`` 使用“品牌竞争分析报告”命名，互不覆盖。
+    """
     brand = (brand_name or "").strip() or "未命名品牌"
     local_start = (
         period_start.astimezone(ZoneInfo(PERIODIC_REPORT_TIMEZONE))
         if period_start.tzinfo
         else period_start
     )
-    if report_type == "weekly":
-        iso_year, iso_week, _ = local_start.isocalendar()
-        return _fit_file_name(
-            brand, f" {iso_year} 年第 {iso_week} 周综合监测分析报告.pdf"
-        )
-    if report_type == "monthly":
-        return _fit_file_name(
-            brand, f" {local_start.year} 年 {local_start.month} 月综合监测分析报告.pdf"
-        )
-    if report_type == "quarterly":
-        quarter = (local_start.month - 1) // 3 + 1
+    if template_code == COMPETITIVE_PERIODIC_V2:
         return _fit_file_name(
             brand,
-            f" {local_start.year} 年{_QUARTER_LABELS[quarter]}季度综合监测分析报告.pdf",
+            _period_suffix(report_type, local_start, suffix_text="品牌竞争分析报告.pdf"),
         )
-    if report_type == "yearly":
-        return _fit_file_name(
-            brand, f" {local_start.year} 年全年综合监测分析报告.pdf"
-        )
-    raise BusinessException(message=f"非法周期类型: {report_type}", code=40060)
+    return _fit_file_name(
+        brand,
+        _period_suffix(report_type, local_start, suffix_text="综合监测分析报告.pdf"),
+    )
 
 
 def _repair_existing_periodic_pdf_file_name(db: Session, report: GeoReport) -> None:
@@ -129,11 +151,67 @@ def _resolve_target_brand_name(db: Session, project_id: int) -> str:
     return "未命名品牌"
 
 
+def _has_valid_observations_for_prompts(
+    db: Session,
+    project_id: int,
+    run_ids: tuple[int, ...],
+    prompt_ids: tuple[int, ...],
+) -> bool:
+    """指定 Run 集合中、选中 Prompt 下的有效观测是否存在。"""
+    from app.geo_monitoring.observation_models import Observation
+
+    count = db.execute(
+        select(func.count())
+        .select_from(Observation)
+        .where(
+            Observation.project_id == project_id,
+            Observation.run_id.in_(run_ids),
+            Observation.prompt_id.in_(prompt_ids),
+            Observation.is_valid.is_(True),
+        )
+    ).scalar()
+    return (count or 0) > 0
+
+
+def _build_creation_snapshot(
+    db: Session,
+    project_id: int,
+    request: PeriodicReportTriggerRequest,
+) -> dict | None:
+    """建档时刻的数据范围快照：prompt_ids + 订阅封面配置。
+
+    封面配置在渲染时只读本快照，不查可变订阅表，保证同一报告重跑结果稳定。
+    """
+    snapshot: dict = {}
+    if request.prompt_ids:
+        snapshot["prompt_ids"] = sorted(request.prompt_ids)
+    if request.template_code == COMPETITIVE_PERIODIC_V2:
+        from app.geo_monitoring.models import GeoReportTemplateSubscription
+
+        subscription = db.execute(
+            select(GeoReportTemplateSubscription).where(
+                GeoReportTemplateSubscription.project_id == project_id,
+                GeoReportTemplateSubscription.template_code == request.template_code,
+                GeoReportTemplateSubscription.report_type == request.report_type,
+                GeoReportTemplateSubscription.is_deleted.is_(False),
+            )
+        ).scalars().first()
+        if subscription is not None:
+            snapshot["subscription"] = {
+                "location_label": subscription.location_label,
+                "display_title": subscription.display_title,
+                "display_subtitle": subscription.display_subtitle,
+            }
+    return snapshot or None
+
+
 def _validate_period_request(request: PeriodicReportTriggerRequest) -> None:
     if request.report_type not in PERIODIC_REPORT_TYPES:
         raise BusinessException(message=f"非法周期类型: {request.report_type}", code=40060)
     if not is_natural_period(request.report_type, request.period_start, request.period_end):
         raise BusinessException(message="非法自然周期边界", code=40060)
+    # 模板 × 类型/格式组合校验（二期拒绝 yearly / 非 PDF）
+    validate_template_for_report(request.template_code, request.report_type, "pdf")
 
 
 def _find_existing_report(
@@ -149,6 +227,7 @@ def _find_existing_report(
             GeoReport.period_start == request.period_start,
             GeoReport.period_end == request.period_end,
             GeoReport.format == "pdf",
+            GeoReport.template_code == request.template_code,
         )
     ).scalars().first()
 
@@ -214,6 +293,12 @@ def trigger_periodic_report_for_project(
     )
     if not scope.run_ids or scope.anchor_run_id is None:
         return PeriodicReportTriggerResult(project_id, "no_data", None)
+    # 预检与渲染同口径：勾选的 Prompt 范围内无有效观测 → no_data 跳过，不建档投递。
+    # scope 层 prompt_ids 只参与指纹、不裁剪 run 集合，必须按观测表额外校验。
+    if request.prompt_ids and not _has_valid_observations_for_prompts(
+        db, project_id, scope.run_ids, request.prompt_ids
+    ):
+        return PeriodicReportTriggerResult(project_id, "no_data", None)
 
     report = GeoReport(
         project_id=project_id,
@@ -225,11 +310,15 @@ def trigger_periodic_report_for_project(
             request.period_start,
             request.period_end,
             brand_name=_resolve_target_brand_name(db, project_id),
+            template_code=request.template_code,
         ),
         relative_storage_path=None,
         report_type=request.report_type,
+        template_code=request.template_code,
         period_start=request.period_start,
         period_end=request.period_end,
+        # 建档时快照：勾选 Prompt 范围 + 订阅封面配置（排队/重试期间订阅变更不影响本报告）
+        data_scope_snapshot=_build_creation_snapshot(db, project_id, request),
     )
     stamp_tenant_fields(report)
     db.add(report)

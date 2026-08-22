@@ -53,6 +53,8 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     scheduler_jobs.register_periodic_report_jobs(scheduler)
     # 每周一 06:00 Asia/Shanghai 优化分析批次
     scheduler_jobs.register_optimization_analysis_job(scheduler)
+    # 二期模板订阅批次（仅显式订阅项目）：周一 07:00 / 每月 1 日 07:15 / 季度首月 1 日 07:30
+    scheduler_jobs.register_competitive_subscription_jobs(scheduler)
     # 每日 03:00 Asia/Shanghai 骨架分析扫描，以及 60 秒 reconciliation
     scheduler_jobs.register_skeleton_analysis_job(scheduler)
     # 事实完整性周期巡检：最近 24 小时 passed Run 复查

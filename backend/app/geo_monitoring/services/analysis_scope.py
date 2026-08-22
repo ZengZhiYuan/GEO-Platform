@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import date, datetime
+from collections.abc import Collection
+
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -79,6 +81,7 @@ def resolve_metric_scope(
     start_at: datetime | None,
     end_at: datetime | None,
     end_exclusive: bool = False,
+    prompt_ids: Collection[int] | None = None,
 ) -> AnalysisScope:
     project = require_active_project(db, project_id)
     _ensure_bounds_order(project, start_at, end_at)
@@ -93,6 +96,7 @@ def resolve_metric_scope(
             start_at=start_at,
             end_at=end_at,
             end_exclusive=end_exclusive,
+            prompt_ids=prompt_ids,
             latest_snapshot=latest_snapshot,
         ),
     )

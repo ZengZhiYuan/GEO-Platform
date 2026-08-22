@@ -14,6 +14,12 @@ from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import paginate, success
 from app.core.timezone import format_utc_datetime, require_utc_datetime
+from app.geo_monitoring.reports.competitive_periodic_context import (
+    build_competitive_periodic_context,
+)
+from app.geo_monitoring.reports.competitive_periodic_renderer import (
+    render_competitive_html,
+)
 from app.geo_monitoring.reports.html_renderer import render_structured_html
 from app.geo_monitoring.reports.periodic_service import (
     PeriodicReportTriggerRequest as PeriodicReportServiceRequest,
@@ -31,6 +37,11 @@ from app.geo_monitoring.reports.storage import (
     read_report_bytes,
 )
 from app.geo_monitoring.reports.template_builder import build_structured_report
+from app.geo_monitoring.reports.template_registry import (
+    COMPETITIVE_PERIODIC_V2,
+    STRUCTURED,
+    validate_template_for_report,
+)
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.services.runs import get_run
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
@@ -54,6 +65,22 @@ class PeriodicReportCreateRequest(BaseModel):
     period_start: datetime
     period_end: datetime
     enqueue: bool = True
+    template_code: str = STRUCTURED
+    prompt_ids: list[int] | None = None
+
+    @field_validator("period_start", "period_end")
+    @classmethod
+    def _validate_utc_period_boundary(cls, value: datetime) -> datetime:
+        return require_utc_datetime(value)
+
+
+class PeriodicReportPreviewRequest(BaseModel):
+    """二期周期报告预览：无副作用（不建记录、不投递、不上传 OSS、不调用 LLM）。"""
+
+    report_type: str
+    period_start: datetime
+    period_end: datetime
+    template_code: str = STRUCTURED
 
     @field_validator("period_start", "period_end")
     @classmethod
@@ -68,6 +95,9 @@ def _report_payload(report: GeoReport) -> dict:
         "project_id": report.project_id,
         "run_id": report.run_id,
         "report_type": report.report_type,
+        "template_code": report.template_code,
+        "data_completeness": report.data_completeness,
+        "data_scope_snapshot": report.data_scope_snapshot,
         "period_start": format_utc_datetime(report.period_start) if report.period_start else None,
         "period_end": format_utc_datetime(report.period_end) if report.period_end else None,
         "oss_id": report.oss_id,
@@ -192,6 +222,10 @@ def create_periodic_report_for_project(
             period_start=payload.period_start,
             period_end=payload.period_end,
             enqueue=payload.enqueue,
+            template_code=payload.template_code,
+            prompt_ids=(
+                tuple(payload.prompt_ids) if payload.prompt_ids else None
+            ),
         ),
         dispatch_report=generate_report_task.send,
     )
@@ -207,13 +241,14 @@ def create_periodic_report_for_project(
 
 
 @router.get("/projects/{project_id}/reports", summary="分页查询项目报告中心")
-# 项目级报告中心：支持 report_type/status/周期相交/报告名称模糊筛选与租户隔离。
+# 项目级报告中心：支持 report_type/template_code/status/周期相交/报告名称模糊筛选与租户隔离。
 # status 默认 completed，避免报告中心混入 pending/generating/failed。
 def list_reports_for_project(
     project_id: int = Path(..., ge=1),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     report_type: str | None = Query(None),
+    template_code: str | None = Query(None, description="报告模板代码筛选"),
     status: str = Query("completed", description="报告状态；默认 completed"),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
@@ -227,6 +262,7 @@ def list_reports_for_project(
         page=page,
         page_size=page_size,
         report_type=report_type,
+        template_code=template_code,
         status=status,
         start_at=start_at,
         end_at=end_at,
@@ -234,6 +270,47 @@ def list_reports_for_project(
     )
     data = [_report_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)
+
+
+@router.post(
+    "/projects/{project_id}/reports/periodic/preview",
+    summary="预览二期竞争周期报告 HTML（无副作用）",
+)
+# 预览周期报告：只构建 context 并渲染 HTML，不创建 GeoReport、不投递 Worker、
+# 不上传 OSS、不调用 LLM。现有单 Run preview 端点保持不变。
+def preview_periodic_report_for_project(
+    payload: PeriodicReportPreviewRequest,
+    project_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> HTMLResponse:
+    settings = get_settings()
+    if not settings.REPORT_PREVIEW_ENABLED:
+        raise BusinessException(message="报告预览已关闭", code=40320, status_code=403)
+    ensure_project_tenant_access(db, project_id)
+    validate_template_for_report(payload.template_code, payload.report_type, "pdf")
+    if payload.template_code != COMPETITIVE_PERIODIC_V2:
+        # 一期周期预览暂不提供：单 Run 预览保持 template=structured 既有行为
+        raise BusinessException(
+            message="周期预览当前仅支持 competitive_periodic_v2 模板",
+            code=40060,
+            status_code=400,
+        )
+    # 与创建接口一致的校验：预览也必须为对应类型的自然周/月/季边界
+    from app.geo_monitoring.reports.period import is_natural_period
+
+    if not is_natural_period(
+        payload.report_type, payload.period_start, payload.period_end
+    ):
+        raise BusinessException(message="非法自然周期边界", code=40060, status_code=400)
+    context = build_competitive_periodic_context(
+        db,
+        project_id,
+        payload.report_type,
+        payload.period_start,
+        payload.period_end,
+    )
+    html = render_competitive_html(context)
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/reports/{report_id}", summary="获取报告状态与元数据")
