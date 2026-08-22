@@ -46,3 +46,9 @@ def test_work_and_citation_models_expose_dispatch_and_match_indexes():
     assert "url_match_version IS NULL" in str(
         legacy_index.dialect_options["postgresql"]["where"]
     )
+
+
+def test_tracked_work_has_author_column():
+    table = Base.metadata.tables["geo_tracked_work"]
+    assert "author" in table.c
+    assert table.c.author.nullable is True

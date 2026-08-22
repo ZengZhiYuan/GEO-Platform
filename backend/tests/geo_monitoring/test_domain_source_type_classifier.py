@@ -1376,6 +1376,72 @@ def test_resolve_source_types_brand_official_domain(db) -> None:
     assert result["brand-2.example.com"] == ("enterprise_official", None)
 
 
+def test_classifier_backfill_emits_single_update(session_factory):
+    """分类回写必须合并为单条 UPDATE（CASE 表达式）。
+
+    死锁回归（psycopg2 DeadlockDetected, e3q8）：分析阶段同一 Run 可能被并发
+    执行（stale 自动重入队 / 补录 force 重算），两个分类进程 LLM 结果不同会
+    产生不同分批；分批多条 UPDATE 的加锁顺序随分桶顺序变化，并发时循环等待
+    同一批引用行导致死锁。单条 UPDATE 全量行按一致顺序加锁，并发只能排队。
+    """
+    from sqlalchemy import event as sa_event
+
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("brand.example.com", "https://brand.example.com/a"),
+                _CitationSpec("news.cn", "https://news.cn/a"),
+                _CitationSpec("gov.cn", "https://gov.cn/a"),
+            ],
+        )
+        db.add_all(
+            [
+                DomainSourceType(
+                    domain="news.cn",
+                    source_type="news_media",
+                    classification_source="llm",
+                    classifier_version=CLASSIFIER_VERSION,
+                    model_name="test-model",
+                    classified_at=datetime.now(timezone.utc),
+                ),
+                DomainSourceType(
+                    domain="gov.cn",
+                    source_type="government_official",
+                    classification_source="llm",
+                    classifier_version=CLASSIFIER_VERSION,
+                    model_name="test-model",
+                    classified_at=datetime.now(timezone.utc),
+                ),
+            ]
+        )
+        db.commit()
+        engine = db.get_bind()
+
+    captured: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        sql = str(statement).lstrip()
+        if sql.startswith("UPDATE geo_observation_citation"):
+            captured.append(sql)
+
+    sa_event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        with session_factory() as db:
+            classify_run_source_types(db, seeded["run_id"], llm_client=None)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", _capture)
+
+    updates = [sql for sql in captured if "SET source_type" in sql]
+    assert len(updates) == 1, f"期望单条 UPDATE 合并回写，实际 {len(updates)} 条"
+    assert "CASE" in updates[0]
+    with session_factory() as db:
+        types = _source_types_by_domain(db, seeded["run_id"])
+        assert types["brand.example.com"] == "enterprise_official"
+        assert types["news.cn"] == "news_media"
+        assert types["gov.cn"] == "government_official"
+
+
 def test_resolve_source_types_ignores_soft_deleted_cache(db) -> None:
     from app.geo_monitoring.services.domain_source_types import (
         resolve_source_types_for_domains,

@@ -1009,3 +1009,43 @@ def test_first_transient_failure_keeps_checking_and_lease_prevents_duplicate_fet
         assert work.consecutive_failures == 1
         assert work.next_check_at is not None
     assert calls == 1
+
+
+def test_article_record_published_at_not_overwritten_by_json_ld(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """导入的发稿时间（article_record，优先级最高）不被链接检查的 json_ld 降级覆盖。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        work.published_at = datetime.fromisoformat("2026-08-10T02:00:00+00:00").replace(
+            tzinfo=None
+        )
+        work.published_at_source = "article_record"
+        db.commit()
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=200,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+            metadata=WorkPageMetadata(
+                published_at=datetime.fromisoformat("2026-08-11T09:30:00+08:00"),
+                published_at_source="json_ld",
+            ),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.published_at_source == "article_record"
+        assert work.published_at == datetime(2026, 8, 10, 2, 0)

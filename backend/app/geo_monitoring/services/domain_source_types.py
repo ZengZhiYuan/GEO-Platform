@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -841,7 +841,13 @@ def _backfill_current_run(
     run_id: int,
     classifications: dict[str, str],
 ) -> None:
-    """将分类结果回写当前 Run 的 ObservationCitation.source_type（读取回退单一化）。"""
+    """将分类结果回写当前 Run 的 ObservationCitation.source_type（读取回退单一化）。
+
+    全部引用行合并为单条 UPDATE（CASE 表达式），按一致顺序一次性加锁：同一 Run
+    被并发分析（stale 自动重入队 / 补录 force 重算）时，分批多条 UPDATE 的加锁
+    顺序随分桶变化，两个进程会循环等待同一批引用行触发 PostgreSQL 死锁
+    （psycopg2 DeadlockDetected, e3q8）。单条语句只能串行排队，不再死锁。
+    """
     if not classifications:
         return
     rows = db.execute(
@@ -853,17 +859,24 @@ def _backfill_current_run(
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .where(Observation.run_id == run_id)
     ).all()
-    ids_by_source_type: dict[str, list[int]] = defaultdict(list)
+    id_to_source_type: dict[int, str] = {}
     for citation_id, domain, url in rows:
         resolved = domain_from_citation(domain, url)
         if resolved and resolved in classifications:
-            ids_by_source_type[classifications[resolved]].append(citation_id)
-    for source_type, citation_ids in ids_by_source_type.items():
-        db.execute(
-            update(ObservationCitation)
-            .where(ObservationCitation.id.in_(citation_ids))
-            .values(source_type=source_type)
+            id_to_source_type[citation_id] = classifications[resolved]
+    if not id_to_source_type:
+        return
+    db.execute(
+        update(ObservationCitation)
+        .where(ObservationCitation.id.in_(id_to_source_type))
+        .values(
+            source_type=case(
+                id_to_source_type,
+                value=ObservationCitation.id,
+                else_=ObservationCitation.source_type,
+            )
         )
+    )
 
 
 def _build_classifier_error_message(summary: DomainSourceTypeSummary) -> str | None:

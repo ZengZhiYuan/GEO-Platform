@@ -26,6 +26,7 @@ from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkBatchCreate,
     TrackedWorkCreateInput,
     TrackedWorkImportRow,
+    parse_published_at_text,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -312,7 +313,17 @@ def create_works(
         and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
     )
     try:
-        for title, url, key, domain in prepared:
+        for index, (title, url, key, domain) in enumerate(prepared, start=1):
+            item = items[index - 1]
+            published_at = (
+                item.published_at_utc
+                if item.published_at_utc is not None
+                else (
+                    parse_published_at_text(item.published_at)
+                    if item.published_at
+                    else None
+                )
+            )
             resolved_type, classifier_version = source_types_by_domain[domain]
             work = TrackedWork(
                 project_id=project_id,
@@ -325,6 +336,10 @@ def create_works(
                 source_name=domain,
                 source_type=resolved_type,
                 source_classifier_version=classifier_version,
+                author=item.author,
+                published_at=published_at,
+                # 导入/手工提供发稿时间时来源为文章记录，链接检查不降级覆盖
+                published_at_source="article_record" if published_at else None,
                 # 手动新增与批量导入统一默认 normal；链接检查器后续按检查结果改写
                 link_status="normal",
             )
@@ -571,7 +586,12 @@ def create_import_works(
             continue
         first_row_by_key[dedupe_key] = row.row_no
         try:
-            item = TrackedWorkCreateInput(title=row.title, url=row.url)
+            item = TrackedWorkCreateInput(
+                title=row.title,
+                url=row.url,
+                author=row.author,
+                published_at_utc=row.published_at,
+            )
         except Exception:
             raise _import_validation_error(
                 row.row_no,
@@ -846,6 +866,7 @@ def _serialize_work_base(work: TrackedWork) -> dict:
         "normalized_url": work.normalized_url,
         "normalized_domain": work.normalized_domain,
         "source_name": work.source_name or work.normalized_domain,
+        "author": work.author,
         "source_type": source_type,
         "source_type_label": source_type_label,
         "source": source,
