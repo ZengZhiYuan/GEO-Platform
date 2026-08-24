@@ -14,14 +14,12 @@ from sqlalchemy import and_, or_, select, update
 from app.core.timezone import from_store, now_store
 from app.geo_monitoring.models import MonitorSchedule, TrackedWork
 from app.geo_monitoring.reports.period import (
-    PERIODIC_REPORT_JOB_SPECS,
     PERIODIC_REPORT_TIMEZONE,
     PeriodicJobSpec,
     compute_previous_period,
 )
 from app.geo_monitoring.services import schedules as schedule_service
 from app.worker.actors.optimization_analysis import run_optimization_analysis_batch
-from app.worker.actors.report import run_periodic_report_batch
 from app.worker.actors.skeleton_analysis import (
     reconcile_skeleton_tasks,
     run_skeleton_analysis_batch,
@@ -34,7 +32,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 JOB_ID_PREFIX = "monitor_schedule:"
-PERIODIC_REPORT_JOB_PREFIX = "periodic_report:"
 OPTIMIZATION_ANALYSIS_JOB_ID = "optimization_analysis:weekly"
 OPTIMIZATION_ANALYSIS_TIMEZONE = "Asia/Shanghai"
 SKELETON_ANALYSIS_JOB_ID = "skeleton_analysis:daily_scan"
@@ -141,40 +138,6 @@ def _build_fire_callable(
         )
 
     return _fire
-
-
-# 周期报告 Cron 触发回调：只计算上一个自然周期并投递批次 Actor，
-# 不查询报告数据、不渲染 PDF、不调用 OSS。
-def periodic_report_fire_callback(report_type: str, *, now_func=now_store) -> None:
-    moment = now_func()
-    period_start, period_end = compute_previous_period(report_type, moment)
-    run_periodic_report_batch.send(
-        report_type, period_start.isoformat(), period_end.isoformat()
-    )
-
-
-# 注册四个固定系统周期报告 Cron（不写入 geo_monitor_schedule）。
-def register_periodic_report_jobs(scheduler: BaseScheduler) -> None:
-    timezone = PERIODIC_REPORT_TIMEZONE
-    for spec in PERIODIC_REPORT_JOB_SPECS:
-        trigger = CronTrigger(
-            day_of_week=spec.day_of_week,
-            day=spec.day,
-            month=spec.month,
-            hour=spec.hour,
-            minute=spec.minute,
-            timezone=timezone,
-        )
-        scheduler.add_job(
-            periodic_report_fire_callback,
-            trigger=trigger,
-            args=[spec.report_type],
-            id=spec.job_id,
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=3600,
-        )
 
 
 # 优化分析周 Cron：只投递批次 Actor，不建批次、不读监测事实。
