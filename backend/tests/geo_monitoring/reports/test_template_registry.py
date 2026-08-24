@@ -1,7 +1,7 @@
 """报告模板注册表测试：模板代码与报告类型/格式组合校验。
 
 一期 ``structured`` 保持现有全部行为；二期 ``competitive_periodic_v2``
-仅允许 weekly / monthly / quarterly + pdf，拒绝 yearly 与非 PDF。
+仅允许 weekly + pdf，拒绝 monthly / quarterly / yearly / single_run 与非 PDF。
 """
 
 from __future__ import annotations
@@ -27,9 +27,15 @@ def test_structured_allows_all_existing_report_types_and_formats():
             validate_template_for_report(STRUCTURED, report_type, fmt)
 
 
-def test_competitive_v2_allows_weekly_monthly_quarterly_pdf():
-    for report_type in ("weekly", "monthly", "quarterly"):
-        validate_template_for_report(COMPETITIVE_PERIODIC_V2, report_type, "pdf")
+def test_competitive_v2_allows_weekly_pdf():
+    validate_template_for_report(COMPETITIVE_PERIODIC_V2, "weekly", "pdf")
+
+
+def test_competitive_v2_rejects_monthly_quarterly():
+    for report_type in ("monthly", "quarterly"):
+        with pytest.raises(BusinessException) as excinfo:
+            validate_template_for_report(COMPETITIVE_PERIODIC_V2, report_type, "pdf")
+        assert excinfo.value.code == 40060
 
 
 def test_competitive_v2_rejects_yearly():

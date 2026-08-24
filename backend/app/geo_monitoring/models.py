@@ -1244,7 +1244,7 @@ class GeoReportTemplateSubscription(BaseModel):
     """二期模板订阅：项目级自动生成配置（默认全量，订阅用于停用与范围配置）。
 
     唯一键 (project_id, template_code, report_type)；二期仅允许
-    ``competitive_periodic_v2 + weekly/monthly/quarterly``（服务与检查约束双重校验）。
+    ``competitive_periodic_v2 + weekly``（服务与检查约束双重校验）。
     ``prompt_ids`` 可空：为空表示该报告类型使用项目全部活跃 Prompt（默认全量）；
     非空时二期报告仅统计勾选的问题。停用（enabled=false）项目不生成，
     不删除历史 PDF；一期全项目周期任务不受本表影响。
@@ -1263,7 +1263,7 @@ class GeoReportTemplateSubscription(BaseModel):
             name="ck_geo_report_subscription_template",
         ),
         CheckConstraint(
-            "report_type IN ('weekly', 'monthly', 'quarterly')",
+            "report_type IN ('weekly')",
             name="ck_geo_report_subscription_type",
         ),
         Index(
