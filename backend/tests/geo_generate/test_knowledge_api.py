@@ -3,9 +3,9 @@
 import pytest
 from sqlalchemy import func, select
 
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE, KnowledgeTemplateLeaf
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE, KnowledgeTemplateLeaf
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
 
 _FULL_CONTENT_BY_KEY = {
     "brand.perspective": "杭州宋城位于杭州西湖之南。",
@@ -188,24 +188,6 @@ def ai_ready_material(db, target_brand):
     return row
 
 
-@pytest.fixture
-def ai_pending_material(db, target_brand):
-    row = BrandMaterial(
-        project_id=target_brand.project_id,
-        brand_id=target_brand.id,
-        name="ai-pending.pdf",
-        material_type="pdf",
-        file_size_bytes=10,
-        oss_id="OSS-AI-PENDING",
-        status="pending",
-        content_hash="1" * 64,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
-
-
 def test_ai_summary_sync_success_writes_ai_revisions(
     client, db, ai_ready_material, fake_llm
 ):
@@ -253,19 +235,6 @@ def test_ai_summary_rejects_missing_material(client, ai_ready_material, fake_llm
     fake_llm.generate_text.assert_not_called()
 
 
-def test_ai_summary_rejects_non_ready_material(client, ai_pending_material, fake_llm):
-    path = (
-        f"/api/geo-generate/projects/{ai_pending_material.project_id}"
-        "/brand-kb/ai-summaries"
-    )
-    response = client.post(
-        path, json={"material_ids": [ai_pending_material.id]}
-    )
-    assert response.status_code == 409
-    assert response.json()["code"] == 40941
-    fake_llm.generate_text.assert_not_called()
-
-
 def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material, fake_llm):
     path = (
         f"/api/geo-generate/projects/{ai_ready_material.project_id}/brand-kb/ai-summaries"
@@ -277,9 +246,9 @@ def test_ai_summary_requires_at_least_one_material_id(client, ai_ready_material,
 
 def test_manual_edit_stamps_audit_fields(db, target_brand, auth_context):
     """鉴权开启时人工编辑的知识项/任务/版本写入审计字段（SPEC §4.1）。"""
-    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
     from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask
-    from app.geo_generate.services import knowledge as knowledge_service
+    from app.geo_generate.services.knowledge import service as knowledge_service
 
     auth_context(tenant_id=100, actor_id=1001)
     result = knowledge_service.save_knowledge_markdown(

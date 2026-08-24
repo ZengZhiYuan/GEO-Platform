@@ -15,7 +15,7 @@ from app.core.response import success
 from app.geo_generate.api.deps import get_generate_llm_factory
 from app.geo_generate.schemas.knowledge import KnowledgeMarkdownUpdate
 from app.geo_generate.schemas.tasks import AiSummaryAccepted, AiSummaryCreate
-from app.geo_generate.services import knowledge as knowledge_service
+from app.geo_generate.services.knowledge import service as knowledge_service
 
 router = APIRouter()
 

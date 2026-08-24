@@ -90,7 +90,7 @@ def test_analyze_actor_empty_batch_succeeds(db, session_factory, monkeypatch):
     )
     db.commit()
 
-    import app.geo_generate.services.optimization_analysis as opt_mod
+    import app.geo_generate.services.optimization.analysis as opt_mod
 
     def boom():
         raise AssertionError("default reason generator must not be built for empty batch")
@@ -138,7 +138,7 @@ def test_analyze_actor_nonempty_builds_default_reason_generator(
     )
     db.commit()
 
-    import app.geo_generate.services.optimization_analysis as opt_mod
+    import app.geo_generate.services.optimization.analysis as opt_mod
 
     class FakeReasonGenerator:
         def generate(self, issue_context: dict) -> tuple[str, dict, str]:

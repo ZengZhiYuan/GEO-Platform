@@ -43,6 +43,7 @@ TAG_DEFS: list[tuple[str, str]] = [
     ("知识库/处理任务", "统一处理任务列表与详情查询"),
     ("生成工作台/待优化问题", "创作向导第一步：当前成功分析批次的完整待优化问题"),
     ("生成工作台/优化分析", "人工触发优化分析（异步投递）"),
+    ("生成工作台/骨架分析", "人工触发骨架分析（同步 Stage A 初始化，分类与组合异步执行）；进行中冲突 40948"),
     ("生成工作台/文章管理", "文章分页列表、详情回显、completed 保存、软删"),
     ("生成工作台/文章生成", "发布配置候选与批量生成文章（异步）"),
 ]
@@ -69,6 +70,8 @@ def tag_for_path(path: str) -> str:
         return "生成工作台/待优化问题"
     if "/optimization-analysis-runs" in path:
         return "生成工作台/优化分析"
+    if "/skeleton-analysis-runs" in path:
+        return "生成工作台/骨架分析"
     if "/article-config-candidates" in path or "/generate-articles" in path:
         return "生成工作台/文章生成"
     if "/articles" in path:
@@ -156,7 +159,130 @@ def filter_geo_generate(doc: dict[str, Any]) -> dict[str, Any]:
         "paths": paths_sorted,
         "components": components,
     }
+    enrich_skeleton_analysis_post(out)
     return to_openapi_30(out)
+
+
+SKELETON_RUN_RESPONSE_SCHEMA: dict[str, Any] = {
+    "title": "SkeletonAnalysisRunResponse",
+    "type": "object",
+    "required": [
+        "id",
+        "status",
+        "window_start",
+        "window_end",
+        "source_count",
+        "url_total",
+        "combo_total",
+        "combo_succeeded",
+        "combo_skipped",
+        "combo_failed",
+        "initialization_elapsed_ms",
+    ],
+    "properties": {
+        "id": {"type": "integer", "description": "新建骨架 run ID"},
+        "status": {
+            "type": "string",
+            "description": (
+                "同步 Stage A 完成后的父状态："
+                "running（分类清单已提交）/ succeeded（窗口内无信源）/ failed（Stage A 受控失败）"
+            ),
+        },
+        "window_start": {"type": "string", "format": "date-time"},
+        "window_end": {"type": "string", "format": "date-time"},
+        "source_count": {
+            "type": "integer",
+            "description": "已冻结的 Top N 信源数（= 分类 task 数）",
+        },
+        "url_total": {
+            "type": "integer",
+            "description": "这些信源的去重 URL 总数",
+        },
+        "combo_total": {
+            "type": "integer",
+            "description": "组合 task 数；初始化为 0，随分类成功递增",
+        },
+        "combo_succeeded": {"type": "integer"},
+        "combo_skipped": {
+            "type": "integer",
+            "description": "组合业务跳过数（guide skipped，对应 task succeeded）",
+        },
+        "combo_failed": {
+            "type": "integer",
+            "description": "组合执行失败数（lease 耗尽或未捕获基础设施失败）",
+        },
+        "initialization_elapsed_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "本请求内 Stage A 初始化耗时（毫秒）",
+        },
+        "error_message": {
+            "type": "string",
+            "nullable": True,
+            "description": "Stage A 失败时的脱敏 error_summary.message；成功为 null",
+        },
+    },
+}
+
+SKELETON_SUCCESS_ENVELOPE: dict[str, Any] = {
+    "type": "object",
+    "required": ["code", "message", "data"],
+    "properties": {
+        "code": {"type": "integer", "example": 0},
+        "message": {"type": "string", "example": "success"},
+        "data": {"$ref": "#/components/schemas/SkeletonAnalysisRunResponse"},
+    },
+}
+
+
+def enrich_skeleton_analysis_post(doc: dict[str, Any]) -> None:
+    """FastAPI 该接口返回 dict，补上人工 POST 计数/耗时/错误字段 schema。"""
+    path = "/api/geo-generate/projects/{project_id}/skeleton-analysis-runs"
+    path_item = doc.get("paths", {}).get(path)
+    if not isinstance(path_item, dict):
+        return
+    operation = path_item.get("post")
+    if not isinstance(operation, dict):
+        return
+
+    schemas = doc.setdefault("components", {}).setdefault("schemas", {})
+    schemas["SkeletonAnalysisRunResponse"] = deepcopy(SKELETON_RUN_RESPONSE_SCHEMA)
+
+    responses = operation.setdefault("responses", {})
+    responses["200"] = {
+        "description": (
+            "Successful Response；data 含 id/status/window_* 以及 "
+            "source_count/url_total/combo_total/combo_succeeded/combo_skipped/"
+            "combo_failed/initialization_elapsed_ms/error_message"
+        ),
+        "content": {
+            "application/json": {
+                "schema": deepcopy(SKELETON_SUCCESS_ENVELOPE),
+            }
+        },
+    }
+    responses.setdefault(
+        "409",
+        {
+            "description": "骨架分析任务执行中（code=40948）",
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object", "additionalProperties": True}
+                }
+            },
+        },
+    )
+    responses.setdefault(
+        "503",
+        {"description": "生成分发器不可用（code=50343）"},
+    )
+    operation.setdefault(
+        "description",
+        "请求内同步完成 Stage A（冻结窗口、分类清单、首轮分发）；"
+        "分类 LLM 与组合 Agent 异步执行。绕过间隔天数幂等。"
+        "同项目 pending/running 时返回 HTTP 409 / code 40948。"
+        "broker 预检失败 50343 且不创建 run。建议客户端 timeout ≥ 60 秒。",
+    )
 
 
 def to_openapi_30(node: Any) -> Any:

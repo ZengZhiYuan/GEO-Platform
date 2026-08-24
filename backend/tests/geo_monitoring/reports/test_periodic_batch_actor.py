@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -10,8 +10,8 @@ from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.storage import GeoReport
 from app.worker.actors import report as report_actor
 
-WEEKLY_START = datetime(2026, 7, 20, 0, 0, 0)
-WEEKLY_END = datetime(2026, 7, 27, 0, 0, 0)
+WEEKLY_START = datetime(2026, 7, 19, 16, 0, 0, tzinfo=timezone.utc)
+WEEKLY_END = datetime(2026, 7, 26, 16, 0, 0, tzinfo=timezone.utc)
 
 
 def _put_run_in_period(db, run_id, when):
@@ -206,8 +206,8 @@ def test_manual_periodic_trigger_creates_weekly_report_and_dispatches(
     sent_report_ids: list[int] = []
     request = PeriodicReportTriggerRequest(
         report_type="weekly",
-        period_start=datetime(2026, 7, 20, 0, 0, 0),
-        period_end=datetime(2026, 7, 27, 0, 0, 0),
+        period_start=WEEKLY_START,
+        period_end=WEEKLY_END,
         enqueue=True,
     )
 
@@ -228,8 +228,9 @@ def test_manual_periodic_trigger_creates_weekly_report_and_dispatches(
     assert row.status == "pending"
     assert row.format == "pdf"
     assert row.relative_storage_path is None
-    assert row.period_start == datetime(2026, 7, 20, 0, 0, 0)
-    assert row.period_end == datetime(2026, 7, 27, 0, 0, 0)
+    # SQLite 不保留 tzinfo；PostgreSQL 映射为 timestamptz。
+    assert row.period_start == WEEKLY_START.replace(tzinfo=None)
+    assert row.period_end == WEEKLY_END.replace(tzinfo=None)
     assert row.file_name == "目标品牌 2026 年第 30 周综合监测分析报告.pdf"
 
 
@@ -239,26 +240,26 @@ def test_periodic_file_name_formats_by_report_type():
     brand = "宋城千古情"
     assert periodic_file_name(
         "weekly",
-        datetime(2026, 7, 13, 0, 0, 0),
-        datetime(2026, 7, 20, 0, 0, 0),
+        datetime(2026, 7, 12, 16, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 7, 19, 16, 0, 0, tzinfo=timezone.utc),
         brand_name=brand,
     ) == "宋城千古情 2026 年第 29 周综合监测分析报告.pdf"
     assert periodic_file_name(
         "monthly",
-        datetime(2026, 6, 1, 0, 0, 0),
-        datetime(2026, 7, 1, 0, 0, 0),
+        datetime(2026, 5, 31, 16, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 6, 30, 16, 0, 0, tzinfo=timezone.utc),
         brand_name=brand,
     ) == "宋城千古情 2026 年 6 月综合监测分析报告.pdf"
     assert periodic_file_name(
         "quarterly",
-        datetime(2026, 4, 1, 0, 0, 0),
-        datetime(2026, 7, 1, 0, 0, 0),
+        datetime(2026, 3, 31, 16, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 6, 30, 16, 0, 0, tzinfo=timezone.utc),
         brand_name=brand,
     ) == "宋城千古情 2026 年第二季度综合监测分析报告.pdf"
     assert periodic_file_name(
         "yearly",
-        datetime(2026, 1, 1, 0, 0, 0),
-        datetime(2027, 1, 1, 0, 0, 0),
+        datetime(2025, 12, 31, 16, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 31, 16, 0, 0, tzinfo=timezone.utc),
         brand_name=brand,
     ) == "宋城千古情 2026 年全年综合监测分析报告.pdf"
 
@@ -291,8 +292,8 @@ def test_manual_periodic_trigger_reuses_pending_report(db, analyzed_run):
     sent_report_ids: list[int] = []
     request = PeriodicReportTriggerRequest(
         report_type="weekly",
-        period_start=datetime(2026, 7, 20, 0, 0, 0),
-        period_end=datetime(2026, 7, 27, 0, 0, 0),
+        period_start=WEEKLY_START,
+        period_end=WEEKLY_END,
     )
     first = trigger_periodic_report_for_project(
         db, analyzed_run["project_id"], request, dispatch_report=lambda _id: None
@@ -356,8 +357,8 @@ def test_manual_periodic_trigger_rejects_non_natural_week(db, analyzed_run):
 
     request = PeriodicReportTriggerRequest(
         report_type="weekly",
-        period_start=datetime(2026, 7, 21, 0, 0, 0),
-        period_end=datetime(2026, 7, 28, 0, 0, 0),
+        period_start=datetime(2026, 7, 20, 16, 0, 0, tzinfo=timezone.utc),
+        period_end=datetime(2026, 7, 27, 16, 0, 0, tzinfo=timezone.utc),
     )
 
     with pytest.raises(BusinessException) as exc:
@@ -381,8 +382,8 @@ def test_periodic_batch_service_returns_existing_count_shape(db, analyzed_run):
     _put_run_in_period(db, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0))
     request = PeriodicReportTriggerRequest(
         report_type="weekly",
-        period_start=datetime(2026, 7, 20, 0, 0, 0),
-        period_end=datetime(2026, 7, 27, 0, 0, 0),
+        period_start=WEEKLY_START,
+        period_end=WEEKLY_END,
     )
 
     result = run_periodic_report_batch_for_all_projects(

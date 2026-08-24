@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 import app.geo_monitoring.reports.storage  # noqa: F401
 from app.geo_monitoring.reports.storage import GeoReport
 from tests.geo_monitoring.reports.conftest import _insert_report
 
-WEEKLY_START = datetime(2026, 7, 20, 0, 0, 0)
-WEEKLY_END = datetime(2026, 7, 27, 0, 0, 0)
-MONTHLY_START = datetime(2026, 7, 1, 0, 0, 0)
-MONTHLY_END = datetime(2026, 8, 1, 0, 0, 0)
+WEEKLY_START = datetime(2026, 7, 19, 16, 0, 0, tzinfo=timezone.utc)
+WEEKLY_END = datetime(2026, 7, 26, 16, 0, 0, tzinfo=timezone.utc)
+MONTHLY_START = datetime(2026, 6, 30, 16, 0, 0, tzinfo=timezone.utc)
+MONTHLY_END = datetime(2026, 7, 31, 16, 0, 0, tzinfo=timezone.utc)
 
 
 def _seed_reports(session_factory, project_id, run_id):
@@ -33,8 +33,8 @@ def _seed_reports(session_factory, project_id, run_id):
         _insert_report(
             db, project_id=project_id, run_id=None, report_id=103, fmt="pdf",
             status="pending", report_type="yearly",
-            period_start=datetime(2026, 1, 1, 0, 0, 0),
-            period_end=datetime(2027, 1, 1, 0, 0, 0),
+            period_start=datetime(2025, 12, 31, 16, 0, 0, tzinfo=timezone.utc),
+            period_end=datetime(2026, 12, 31, 16, 0, 0, tzinfo=timezone.utc),
         )
 
 
@@ -53,8 +53,8 @@ def test_list_project_reports_defaults_to_completed_only(
     assert set(by_type) == {"single_run", "weekly", "monthly"}
     weekly = by_type["weekly"]
     assert weekly["run_id"] is None
-    assert weekly["period_start"] == WEEKLY_START.isoformat()
-    assert weekly["period_end"] == WEEKLY_END.isoformat()
+    assert weekly["period_start"] == "2026-07-19T16:00:00Z"
+    assert weekly["period_end"] == "2026-07-26T16:00:00Z"
     assert weekly["oss_id"] == "OSS-W"
     assert weekly["relative_storage_path"] is None
 
@@ -183,7 +183,7 @@ def test_time_filter_returns_only_periodic_with_overlap(client, session_factory,
     # 时间边界 → 只返回周期报告；single_run 不参与
     resp = client.get(
         f"/api/geo-monitoring/projects/{project_id}/reports",
-        params={"start_at": "2026-07-25T00:00:00", "end_at": "2026-07-26T00:00:00"},
+        params={"start_at": "2026-07-25T00:00:00Z", "end_at": "2026-07-26T00:00:00Z"},
     )
     items = resp.json()["data"]["items"]
     types = {item["report_type"] for item in items}
@@ -197,7 +197,7 @@ def test_time_filter_excludes_non_overlapping_period(client, session_factory, pr
     # weekly 周期结束于 7-27，start_at=7-28 与之不相交
     resp = client.get(
         f"/api/geo-monitoring/projects/{project_id}/reports",
-        params={"start_at": "2026-07-28T00:00:00", "end_at": "2026-07-29T00:00:00"},
+        params={"start_at": "2026-07-28T00:00:00Z", "end_at": "2026-07-29T00:00:00Z"},
     )
     items = resp.json()["data"]["items"]
     types = {item["report_type"] for item in items}

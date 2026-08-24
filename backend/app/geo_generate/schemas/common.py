@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BeforeValidator
 
-from app.geo_generate.services.error_summary import project_error_summary_message
 from app.geo_generate.task_types import TASK_TYPES
+
+
+def project_error_summary_message(value: Any) -> str | None:
+    """对外只投影 message 字符串；兼容未迁完的纯文本。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        message = value.get("message")
+        if isinstance(message, str):
+            return message
+        return None
+    return None
+
 
 # 三表 error_summary（库内 JSON）→ API 响应 str|None 的唯一投影类型。
 # 凡对外暴露失败摘要字段，必须使用本类型，禁止直接塞入原始 dict。

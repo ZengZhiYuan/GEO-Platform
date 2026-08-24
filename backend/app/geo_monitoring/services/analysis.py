@@ -129,10 +129,10 @@ class AgentExecution(BaseModel):
     completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
 
 

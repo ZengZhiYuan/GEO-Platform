@@ -11,17 +11,14 @@ import pytest
 
 from app.core.exceptions import BusinessException
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     ReasonBrandEvidence,
     ReasonCitationEvidence,
     ReasonObservationEvidence,
 )
-from app.geo_generate.services.optimization_reason_prompt import (
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
+from app.geo_generate.services.optimization.reason_prompt import (
     ReasonModelOutput,
-    ReasonValidationError,
     build_reason_prompts,
-    build_reason_retry_user_prompt,
 )
 
 
@@ -219,7 +216,7 @@ def _assert_sanitized(exc: BusinessException, *, forbidden: list[str]) -> None:
 
 
 def test_generator_first_success_returns_reason_prompt_and_model():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -241,8 +238,8 @@ def test_generator_first_success_returns_reason_prompt_and_model():
     assert model == "fake-model"
     assert len(fake_llm.calls) == 1
     assert fake_llm.calls[0]["temperature"] == 0
-    assert fake_llm.calls[0]["max_tokens"] == OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS
-    assert fake_llm.calls[0]["max_tokens"] == 1200
+    # 输出 token 数不再由业务侧限定（推理模型思考与输出共用预算，截断会导致空返回）
+    assert fake_llm.calls[0]["max_tokens"] is None
     assert sleeps == []
 
 
@@ -250,7 +247,7 @@ def test_generator_first_success_returns_reason_prompt_and_model():
 
 
 def test_generator_retries_same_prompt_after_transient_error():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -282,7 +279,7 @@ def test_generator_retries_same_prompt_after_transient_error():
     assert sleeps == [1.0]
 
 
-# --- Step 3: 无效输出修正重试 ---
+# --- Step 3: 无效输出不纠错重试（3bf19ba 临时跳过输出契约校验）---
 
 
 @pytest.mark.parametrize(
@@ -293,18 +290,19 @@ def test_generator_retries_same_prompt_after_transient_error():
     ],
     ids=["unknown_evidence", "reason_121_chars"],
 )
-def test_generator_correction_retry_includes_full_first_output(invalid_first: str):
-    from app.geo_generate.services.optimization_reason import (
+def test_generator_returns_first_output_without_correction_retry(invalid_first: str):
+    """校验被跳过：含未知证据/超长理由的首输出原样返回，不纠错重试。"""
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
     ctx = _base_issue_context()
     first_prompt = build_reason_prompts(ctx)
-    expected_reason = "各待优化平台的回答主要推荐其他品牌。"
+    first_model = ReasonModelOutput.model_validate(json.loads(invalid_first))
     fake_llm = FakeGenerateLlm(
         [
             invalid_first,
-            _succeeded_raw(optimization_reason=expected_reason),
+            _succeeded_raw(),  # 若被调用说明走了纠错重试（不应发生）
         ]
     )
     sleeps: list[float] = []
@@ -316,22 +314,17 @@ def test_generator_correction_retry_includes_full_first_output(invalid_first: st
     )
     reason, prompt, model = generator.generate(ctx)
 
-    assert reason == expected_reason
+    assert reason == first_model.optimization_reason
     assert model == "fake-model"
-    assert len(fake_llm.calls) == 2
+    assert len(fake_llm.calls) == 1  # 不纠错重试
     assert sleeps == []
-    # 修正重试携带首次结构化输出的 JSON 文本
-    assert "candidate_causes" in fake_llm.calls[1]["user_prompt"]
-    assert fake_llm.calls[1]["system_prompt"] == first_prompt.system
-    assert prompt["system"] == first_prompt.system
-    assert prompt["user"] == fake_llm.calls[1]["user_prompt"]
-    assert prompt["user"] != first_prompt.user
-    assert "【上一次无效输出】" in prompt["user"]
+    assert prompt == {"system": first_prompt.system, "user": first_prompt.user}
+    assert len(fake_llm._outputs) == 1  # 第二个输出从未消费
     assert fake_llm.calls[0]["response_format"] is ReasonModelOutput
 
 
 def test_generator_parse_error_does_not_use_correction_retry():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -352,12 +345,12 @@ def test_generator_parse_error_does_not_use_correction_retry():
 
 
 def test_generator_never_calls_more_than_twice():
-    from app.geo_generate.services.optimization_reason import (
+    """瞬时错误重试一次后，第二次返回即收口；最多两次调用，不抛异常。"""
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
     ctx = _base_issue_context()
-    answer_a = ctx["observations"][0].answer_text
     second_bad = _succeeded_raw(evidence_observation_ids=[99999, 90002])
     fake_llm = FakeGenerateLlm(
         [
@@ -373,24 +366,24 @@ def test_generator_never_calls_more_than_twice():
         sleep=sleeps.append,
         retry_delay_seconds=0,
     )
-    with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+    reason, prompt, model = generator.generate(ctx)
 
     assert len(fake_llm.calls) == 2
     assert len(fake_llm._outputs) == 1  # 第三次从未消费
-    _assert_sanitized(
-        exc_info.value,
-        forbidden=[answer_a, "99999", "https://", "sk-fake"],
-    )
+    # 第二次输出（second_bad）的理由原样返回（校验被跳过）
+    second_model = ReasonModelOutput.model_validate(json.loads(second_bad))
+    assert reason == second_model.optimization_reason
+    assert model == "fake-model"
+    assert sleeps == [0]
 
 
 def test_insufficient_evidence_does_not_retry():
-    from app.geo_generate.services.optimization_reason import (
+    """证据不足时返回固定兜底句，不重试、不抛异常（3bf19ba 跳过校验）。"""
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
     ctx = _base_issue_context()
-    answer_a = ctx["observations"][0].answer_text
     insufficient = json.dumps(
         {
             "analysis_status": "insufficient_evidence",
@@ -409,19 +402,18 @@ def test_insufficient_evidence_does_not_retry():
         sleep=sleeps.append,
         retry_delay_seconds=0,
     )
-    with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+    reason, prompt, model = generator.generate(ctx)
 
-    assert len(fake_llm.calls) == 1
+    # optimization_reason 为空 -> 固定兜底句
+    assert reason == "待优化平台的回答证据不足，暂无法归纳具体优化原因。"
+    assert len(fake_llm.calls) == 1  # 不重试
     assert sleeps == []
-    _assert_sanitized(
-        exc_info.value,
-        forbidden=[answer_a, insufficient, "https://example.com"],
-    )
+    assert len(fake_llm._outputs) == 1  # 第二个输出从未消费
+    assert model == "fake-model"
 
 
 def test_non_retryable_llm_error_does_not_retry():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
@@ -456,18 +448,14 @@ def test_non_retryable_llm_error_does_not_retry():
     )
 
 
-def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
-    from app.geo_generate.services import prompts as prompt_mod
-    from app.geo_generate.services.optimization_reason import (
+def test_generator_returns_large_invalid_output_without_retry():
+    """校验被跳过：含巨大 cause 字段的无效输出原样返回理由，不纠错重试。"""
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
-    limit = 5_000
-    monkeypatch.setattr(prompt_mod, "OPTIMIZATION_REASON_MAX_INPUT_CHARS", limit)
-
     ctx = _base_issue_context()
     first_prompt = build_reason_prompts(ctx)
-    # 业务校验失败后的修正 Prompt 因巨大 cause 字段必然超限
     invalid_first = json.dumps(
         {
             "analysis_status": "succeeded",
@@ -485,54 +473,33 @@ def test_retry_prompt_over_limit_does_not_call_second_time(monkeypatch):
         },
         ensure_ascii=False,
     )
-    invalid_dump = ReasonModelOutput.model_validate(
-        json.loads(invalid_first)
-    ).model_dump_json(ensure_ascii=False)
-    assert (
-        len(first_prompt.system)
-        + len(
-            build_reason_retry_user_prompt(
-                base_user_prompt=first_prompt.user,
-                invalid_output=invalid_dump,
-                errors=(
-                    ReasonValidationError(
-                        code="unknown_observation",
-                        message="未知回答证据编号：99999",
-                    ),
-                ),
-            )
-        )
-        > limit
-    )
-
     fake_llm = FakeGenerateLlm([invalid_first, _succeeded_raw()])
     sleeps: list[float] = []
+
     generator = LlmOptimizationReasonGenerator(
         fake_llm,
         sleep=sleeps.append,
         retry_delay_seconds=0,
     )
-    with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+    reason, prompt, model = generator.generate(ctx)
 
-    assert len(fake_llm.calls) == 1
+    assert reason == "各待优化平台的回答主要推荐其他品牌。"
+    assert model == "fake-model"
+    assert len(fake_llm.calls) == 1  # 不纠错重试
     assert sleeps == []
-    _assert_sanitized(
-        exc_info.value,
-        forbidden=["X" * 50, ctx["observations"][0].answer_text],
-    )
+    assert prompt == {"system": first_prompt.system, "user": first_prompt.user}
+    assert len(fake_llm._outputs) == 1  # 第二个输出从未消费
 
 
-def test_two_failures_raise_sanitized_business_error():
-    from app.geo_generate.services.optimization_reason import (
+def test_generator_returns_first_output_without_retry_on_two_invalid():
+    """两次无效输出：首输出理由原样返回，不纠错重试、不抛异常（3bf19ba 跳过校验）。"""
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
     )
 
     secret_answer = "SECRET_ANSWER_BODY_DO_NOT_LEAK"
     first_bad = _succeeded_raw(evidence_observation_ids=[99991, 90002])
     second_bad = _succeeded_raw(evidence_observation_ids=[99992, 90002])
-    fake_url = "https://evil.example/path"
-    fake_key = "sk-fake-leak-key"
 
     ctx = _base_issue_context(answer_a=secret_answer)
     fake_llm = FakeGenerateLlm([first_bad, second_bad])
@@ -543,18 +510,21 @@ def test_two_failures_raise_sanitized_business_error():
         sleep=sleeps.append,
         retry_delay_seconds=0,
     )
-    with pytest.raises(BusinessException) as exc_info:
-        generator.generate(ctx)
+    reason, prompt, model = generator.generate(ctx)
 
-    assert len(fake_llm.calls) == 2
-    _assert_sanitized(
-        exc_info.value,
-        forbidden=[secret_answer, "99991", "99992", fake_url, fake_key],
-    )
+    # 首输出（first_bad）的理由原样返回；第二个输出从未消费
+    first_model = ReasonModelOutput.model_validate(json.loads(first_bad))
+    assert reason == first_model.optimization_reason
+    assert model == "fake-model"
+    assert len(fake_llm.calls) == 1
+    assert sleeps == []
+    assert len(fake_llm._outputs) == 1
+    # 返回值不含观测正文等敏感数据
+    assert secret_answer not in reason
 
 
 def test_factory_disabled_returns_unconfigured():
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization.reason import (
         UnconfiguredOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
     )
@@ -571,8 +541,8 @@ def test_factory_disabled_returns_unconfigured():
 
 
 def test_factory_enabled_returns_llm_generator(monkeypatch):
-    from app.geo_generate.services import optimization_reason as reason_mod
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization import reason as reason_mod
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
     )
@@ -604,8 +574,8 @@ def test_factory_enabled_returns_llm_generator(monkeypatch):
 
 def test_factory_enabled_passes_failure_context(monkeypatch):
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.services import optimization_reason as reason_mod
-    from app.geo_generate.services.optimization_reason import (
+    from app.geo_generate.services.optimization import reason as reason_mod
+    from app.geo_generate.services.optimization.reason import (
         LlmOptimizationReasonGenerator,
         build_default_optimization_reason_generator,
     )

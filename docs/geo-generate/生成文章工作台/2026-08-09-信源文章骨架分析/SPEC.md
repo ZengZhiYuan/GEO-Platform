@@ -9,6 +9,8 @@
 > - 监测域并发执行器：`backend/app/geo_monitoring/agents/concurrency.py`（`gather_bounded`）
 > - 生成域 LLM 封装：`backend/app/geo_generate/services/llm.py`（`GenerateLlm`）
 > - 工作台上游流程：[生成文章工作台需求说明书](../生成文章工作台需求说明书.md)、[创作闭环 API SPEC](../2026-08-08-生成文章工作台创作闭环API/SPEC.md)
+>
+> **当前行为（2026-08-13 起）**：下文「单长 Actor 串行 Stage A/B/C」「进程内 `gather_bounded` 组合并发」「Playwright 绑定单次 run」已被 [骨架分析逐任务化与同步初始化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md) 覆盖。父 run 只做快照与计数；人工 POST 同步 Stage A；分类/组合为 `geo_skeleton_task`。历史决策背景保留，已被覆盖条款已标注。
 
 ## 1. 文档目标
 
@@ -28,14 +30,14 @@
 
 | 项 | 说明 |
 | --- | --- |
-| 引用聚合 | 按 project 与时间窗口加载 `is_citation=true` 引用，按 `normalized_domain` 聚合取 Top N 信源 |
+| 引用聚合 | 按 project 与时间窗口使用监测域 `source-urls` 同一事实口径加载有效引用 URL，按规范化域名聚合取 Top N 信源 |
 | URL 文章类型分类 | LLM 依据 url / title / quoted_text / site_name 将去重后的 URL 分入 12 类；分批调用、严格 JSON、失败重试一次 |
 | 骨架 Agent | 每个「信源 × 类型」组合一次 LangGraph ReAct Agent 运行；`ChatOpenAI` 适配 OpenAI-compatible 模型；组合级受控并发 |
 | 两级抓取 | 每个 URL 必须被尝试；主路径为 httpx 原始 HTML + Trafilatura，失败时回退 Playwright/Chromium + `page.content()` + Trafilatura；两级失败只跳过该 URL |
 | 抓取台账 | 服务端记录每个白名单 URL 的尝试、成功方式与失败原因；Agent 提前结束时携带未尝试清单继续执行 |
 | 系统提示词 | 编码 GEO 目的、全 URL 尝试要求、抓取失败跳过规则、网页内容不可信边界、分析维度与 Markdown 终稿约定 |
 | 数据落库 | 三张新表：分析任务运行表、URL 分类明细表、骨架产出表；提供 Alembic migration |
-| 任务入口 | service 入口 + Dramatiq actor（队列 `skeleton_analysis`）+ 可实际消费该队列的 Worker 部署；定时/API/手动触发明确排除在本主题之外 |
+| 任务入口 | service 入口 + Dramatiq actor（队列 `skeleton_analysis`）+ 可实际消费该队列的 Worker 部署；定时/API/手动触发明确排除在本主题之外。~~当时按单长 Actor 覆盖全 run~~ **已被覆盖（2026-08-13）**：长 Actor 已删除；`skeleton_analysis` 只承载批次扫描、短 Planner 与 reconciliation；分类/组合走 `skeleton_task`。见 [逐任务化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md) |
 | 配置 | `GEO_GENERATE_SKELETON_*` 系列配置项，Top N、窗口天数、并发数、批大小、抓取超时等均可配置 |
 | 验证 | SQLite + Fake LLM + mock HTTP 的自动化测试；不连真实平台 |
 
@@ -43,7 +45,7 @@
 
 - 不实现任务触发（scheduler 注册 / API 触发 / CLI 手动触发）；本主题只保证 actor、service 入口和队列消费进程可用，触发方式须由后续独立主题定义。
 - 不新增查询/管理 API；生成阶段消费骨架数据的接口属后续主题。
-- 不修改监测域代码、表或统计口径；只读监测域数据。
+- 不修改监测域对外 API、表或统计口径；允许复用其内部只读 URL 引用事实能力。
 - 不做「域名 → 工作台发布平台（publication_source）」映射；骨架按 `normalized_domain` 存放，映射属生成消费侧后续主题。
 - 不设 90% 或其他抓取成功率门槛；但服务端必须确定性校验「全部 URL 均已尝试」。
 - 不存储抓取到的网页正文全文；正文只在 Agent 会话内使用。
@@ -56,12 +58,12 @@
 | # | 决策 |
 | --- | --- |
 | D1 | 分析按 project 各跑各的，数据按 `project_id` 隔离，与现有租户边界一致 |
-| D2 | 「信源平台」口径 = `ObservationCitation.normalized_domain`（缺失回退 `domain`）；展示名用 `site_name` |
-| D3 | 时间窗口 = 任务运行时刻往前 `GEO_GENERATE_SKELETON_WINDOW_DAYS`（默认 30）天；用 `MonitorRun.completed_at` 的半开区间 `[window_start, window_end)` 圈定未软删除 Run 集合（引用表无时间列） |
+| D2 | 「信源平台」口径与监测域 `source-urls` 一致：优先规范化域名、回退原始域名，仍缺失时从有效 URL host 推导；展示名用 `site_name` |
+| D3 | 时间窗口由 run 的 `window_start/window_end` 冻结；通过监测域 `ObservationScope` 在该窗口选取合格 Run，再加载有效引用 URL（与项目级 `source-urls` 同口径） |
 | D4 | Top N 信源可配置（`GEO_GENERATE_SKELETON_TOP_SOURCES`，默认 20），排序键为信源引用总次数 |
 | D5 | 12 类文章类型清单由用户提供，固化为 `backend/app/geo_generate/article_types.py` 常量；code 一经使用不得改名（是骨架表键的一部分） |
 | D6 | 不设组合阈值：Top N 信源下每个出现的「信源 × 类型」组合都跑一次 Agent；规模上限由组合并发、Agent 总步数和 Playwright 并发共同约束 |
-| D7 | Agent 组合级并发执行，复用监测域 `gather_bounded`（asyncio 信号量），并发数可配置 |
+| D7 | ~~Agent 组合级并发执行，复用监测域 `gather_bounded`（asyncio 信号量），并发数可配置~~ **已被覆盖（2026-08-13）**：组合改为 `skeleton_task` Worker 进程级并发；删除 `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY`。见逐任务化 SPEC D10 / D20 |
 | D8 | Agent 必须尝试组合内全部 URL；服务端以抓取台账为事实源校验完整性。Agent 提前输出时，携带未尝试 URL 继续运行；超出整个组合的总步数后仍有未尝试 URL，该组合跳过 |
 | D9 | 单 URL 主路径先从原始 HTML 用 Trafilatura 抽取；主路径任一抓取/解析失败后，回退 Playwright/Chromium 渲染、`page.content()` 取完整 HTML、再用 Trafilatura 抽取。两级都失败时只跳过该 URL；至少一个 URL 成功则继续生成骨架，全部失败才跳过组合 |
 | D10 | 组合有成功也有跳过时任务状态为 `partial_success`；全部成功 `succeeded`；无任何成功 `failed` |
@@ -70,7 +72,7 @@
 | D13 | 触发方式明确排除：不注册 scheduler，不提供触发 API/CLI；本主题仅交付可被后续触发器调用的 service/actor |
 | D14 | 每月一跑产生新 run，历史骨架按 run 保留版本，不覆盖旧数据 |
 | D15 | `fetch_url` 只接受当前组合白名单内的 URL；httpx 重定向和 Playwright 所有网络请求均必须经过协议、主机、IP 网段校验，禁止回环、私网、链路本地、保留地址与云元数据地址 |
-| D16 | 同一组合内重复调用同一 URL 使用 single-flight + 台账缓存，并发重复调用等待首个请求并共享结果，不重复触网；Playwright 在单 run 内复用一个 Chromium 进程，每次抓取使用独立非持久化 BrowserContext，并受单独信号量限制 |
+| D16 | 同一组合内重复调用同一 URL 使用 single-flight + 台账缓存，并发重复调用等待首个请求并共享结果，不重复触网；~~Playwright 在单 run 内复用一个 Chromium 进程~~ **已被覆盖（2026-08-13）**：Chromium 改为 Worker 进程级单例，每次 render 用当前组合白名单；每次抓取仍使用独立非持久化 BrowserContext，并受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` 限制。见逐任务化 SPEC D10 |
 | D17 | run 执行使用 `pending → running` 条件更新抢占执行权；重复消息不重复调用 LLM/抓取或写入明细。阶段性提交后失败的 run 不在原 run 上盲目重放，后续重跑新建 run 并保留旧 run 审计 |
 | D18 | Agent 产出是基于被引正样本的「候选骨架假设」，不声称已证明骨架与引用率存在因果关系；后续发布效果必须在同一 Prompt 集版本下通过对照监测验证 |
 | D19 | Stage B 在 LLM 分类前，按同 project + 当前 `classification_prompt_version` 复用历史成功分类；细节见 [骨架 URL 分类复用 SPEC](../2026-08-10-骨架URL分类复用/SPEC.md) |
@@ -82,14 +84,15 @@
 触发（本主题不实现，后续独立主题接入）
   → 创建 SkeletonAnalysisRun(pending) 并投递 actor
   → Stage A 引用聚合：
-      MonitorRun(project, completed_at ∈ 窗口)
+      source-urls ObservationScope（窗口内合格 Run）
         → Observation(status=success ∧ is_valid=true)
-        → ObservationCitation(is_citation=true)
+        → ObservationCitation(is_citation=true 且可规范化为有效 URL)
+        → 域名字段回退 / URL host 回退与 URL 规范化
         → 按 normalized_domain 聚合 → Top N 信源
-        → 每信源内按 normalized_url 去重，聚合 citation_count、AI 平台分布、quoted_text 样本
+        → 每信源内按规范化 URL 去重，聚合 citation_count、AI 平台分布、quoted_text 样本
   → Stage B URL 分类（LLM，事务外）：
       短会话预取同 project 可复用成功分类 → 仅未命中 URL 分批送 LLM → 写 geo_skeleton_url_classification
-  → Stage C 骨架 Agent（事务外，gather_bounded 并发）：
+  → Stage C 骨架 Agent（事务外，~~gather_bounded 并发~~ **已被覆盖（2026-08-13）**：按组合独立 `geo_skeleton_task`，不再进程内 asyncio 并发）：
       每「信源 × 类型」组合 → LangGraph ReAct Agent + 受控 fetch_url 工具
         → Agent 逐条调用工具，服务端台账记录 attempted/succeeded/skipped
         → httpx HTML + Trafilatura
@@ -148,7 +151,7 @@ ObservationCitation.is_citation = true
 ### 6.2 LLM 调用
 
 - 客户端：复用 `GenerateLlm.from_settings()`（同步）；
-- 按信源分批，每批最多 `GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE`（默认 20）个 URL；
+- 按信源分批，每批最多 `GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE`（默认 200）个 URL；
 - System Prompt：给出 12 类完整清单（code / 名称 / 描述）、判定依据（url 路径特征、title、quoted_text）、必须从 12 个 code 中选择、输出严格 JSON；
 - User Prompt：编号列出每个 URL 的 `url`、`title`、最多 2 条 `quoted_text` 样本；
 - 输出：`{"classifications": [{"index": <int>, "article_type_code": "<code>"}, ...]}`；
@@ -164,7 +167,7 @@ ObservationCitation.is_citation = true
 ### 7.1 运行模型
 
 - 每个「信源 × 类型」组合运行一次 Agent；组合集合 = 分类表中 `article_type_code IS NOT NULL` 的 `(normalized_domain, article_type_code)` 去重；
-- 并发：`gather_bounded(combos, worker, limit=GEO_GENERATE_SKELETON_AGENT_CONCURRENCY)`（默认 5）；
+- 并发：~~`gather_bounded(combos, worker, limit=GEO_GENERATE_SKELETON_AGENT_CONCURRENCY)`（默认 5）~~ **已被覆盖（2026-08-13）**：组合并发由 `worker-skeleton-task` 的 processes 控制，默认 `--processes 2 --threads 1`；
 - Agent：使用 `langgraph.prebuilt.create_react_agent`，工具使用 LangChain `@tool` 契约；**不传** `response_format`；终稿为 messages 中最后一条非空助手 Markdown 文本；不自实现 OpenAI SDK 工具循环；
 - LLM：使用 `langchain_openai.ChatOpenAI`，`base_url` / `api_key` 复用 `GEO_GENERATE_LLM_*`，模型取 `GEO_GENERATE_SKELETON_LLM_MODEL`（为空回退 `GEO_GENERATE_LLM_MODEL`）；
 - 完整性续跑：每次 Agent 返回后检查服务端抓取台账。若仍有未尝试 URL，在原 LangGraph messages 后追加未尝试清单并继续运行；
@@ -188,8 +191,8 @@ ObservationCitation.is_citation = true
 - 白名单：参数 `url` 必须与当前组合的原始 URL 精确匹配；非白名单 URL 返回 `not_allowed`，不计入任何合法 URL 的 attempted；
 - 重复调用：同一 URL 首次合法调用即标记 attempted 并执行两级抓取；后续调用直接返回台账缓存，不重复发起网络请求；
 - 主路径：httpx `AsyncClient` 获取原始 HTML，再通过 `asyncio.to_thread` 调用 Trafilatura 抽取正文；HTTP 失败、超时、非 HTML、响应超限或抽取为空均进入 Playwright 回退；
-- Playwright 回退：复用当前 run 的 Chromium 进程，在独立非持久化 BrowserContext 中打开 URL，完成页面渲染后调用 `page.content()` 得到完整渲染后 HTML，再通过 `asyncio.to_thread` 用 Trafilatura 抽取正文；
-- Playwright 资源边界：并发受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`（默认 3）限制；每次调用必须在 `finally` 关闭 BrowserContext，run 结束时关闭 browser 与 Playwright runtime；
+- Playwright 回退：~~复用当前 run 的 Chromium 进程~~ **已被覆盖（2026-08-13）**：复用 Worker 进程级 Chromium 单例，每次 render 使用当前组合白名单；在独立非持久化 BrowserContext 中打开 URL，完成页面渲染后调用 `page.content()` 得到完整渲染后 HTML，再通过 `asyncio.to_thread` 用 Trafilatura 抽取正文；
+- Playwright 资源边界：并发受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY`（默认 3）限制；每次调用必须在 `finally` 关闭 BrowserContext；~~run 结束时关闭 browser 与 Playwright runtime~~ **已被覆盖（2026-08-13）**：runtime 属 Worker 进程，不随单个 run 关闭；
 - 响应边界：原始 HTML 与渲染后 HTML 都受 `GEO_GENERATE_SKELETON_FETCH_MAX_BYTES`（默认 2,000,000）限制；正文截断至 `GEO_GENERATE_SKELETON_FETCH_MAX_CHARS`（默认 8000）字符；
 - SSRF 边界：仅允许 HTTP/HTTPS；httpx 每次重定向与 Playwright 主文档/子资源请求都必须拒绝回环、私网、链路本地、保留网段和云元数据地址；生产运行环境同时使用出站网络策略阻断内网网段；
 - 工具返回 JSON：`{"url", "attempted", "ok", "method", "title", "text", "primary_error", "fallback_error"}`；`method` 为 `trafilatura` / `playwright` / `null`；两级失败时 `ok=false`、`method=null`，并返回受控错误码，不返回异常堆栈或上游响应正文。
@@ -263,7 +266,7 @@ AI 助手（如 DeepSeek、豆包、Kimi 等）回答用户问题时，会调用
 | `params` | JSON NULL | 参数快照（并发数、批大小、模型、窗口天数等） |
 | `source_count` | INT NOT NULL DEFAULT 0 | 实际纳入的信源数 |
 | `url_total` / `url_classified` / `url_classification_failed` | INT NOT NULL DEFAULT 0 | URL 分类阶段统计 |
-| `combo_total` / `combo_succeeded` / `combo_skipped` | INT NOT NULL DEFAULT 0 | 组合统计 |
+| `combo_total` / `combo_succeeded` / `combo_skipped` / **`combo_failed`（2026-08-13 新增，默认 0）** | INT NOT NULL DEFAULT 0 | 组合统计；`combo_failed` 为执行失败，与业务 `combo_skipped` 分列。见 [逐任务化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md) §6.1 |
 | `error_message` | TEXT NULL | run 级失败原因 |
 | `started_at` / `completed_at` | DATETIME NULL | 执行时间 |
 
@@ -323,7 +326,7 @@ run 终态按以下确定性规则汇总：
 
 - Stage A 确实无引用：`succeeded`（真实空结果）；
 - 有 URL 但全部分类失败：`failed`，不得伪装为空结果；
-- 部分 URL 分类失败，或部分组合 `skipped`：只要至少一个组合成功则 `partial_success`；
+- 部分 URL 分类失败，或部分组合 `skipped` / **`combo_failed`（2026-08-13）**：只要至少一个组合成功则 `partial_success`；
 - 全部组合成功且无分类失败：`succeeded`；
 - 存在组合但无任何组合成功：`failed`。
 
@@ -335,11 +338,11 @@ run 终态按以下确定性规则汇总：
 | --- | --- | --- |
 | `GEO_GENERATE_SKELETON_TOP_SOURCES` | 20 | Top N 信源 |
 | `GEO_GENERATE_SKELETON_WINDOW_DAYS` | 30 | 时间窗口天数 |
-| `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY` | 5 | 组合级 Agent 并发数 |
-| `GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE` | 20 | 分类每批 URL 数 |
+| `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY` | 5 | ~~组合级 Agent 并发数~~ **已被覆盖（2026-08-13）**：配置项已删除；组合并发改由 `skeleton_task` Worker processes 控制 |
+| `GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE` | 200 | 分类每批 URL 数 |
 | `GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS` | 20 | httpx 主路径超时 |
 | `GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS` | 30 | Playwright 回退单 URL 超时 |
-| `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` | 3 | 单 run 内 Chromium BrowserContext 并发上限 |
+| `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` | 3 | ~~单 run 内~~ Worker 进程内 Chromium BrowserContext 并发上限 |
 | `GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH` | "" | 留空时使用 Playwright 配置的 Chromium |
 | `GEO_GENERATE_SKELETON_FETCH_MAX_BYTES` | 2000000 | 原始/渲染后 HTML 最大字节数 |
 | `GEO_GENERATE_SKELETON_FETCH_MAX_CHARS` | 8000 | 正文截断长度 |
@@ -360,7 +363,7 @@ run 终态按以下确定性规则汇总：
 | `backend/app/geo_generate/services/skeleton_pipeline.py` | run 编排、状态机、并发调度（Create） |
 | `backend/app/geo_generate/agents/__init__.py` | 生成域 Agent 包（Create） |
 | `backend/app/geo_generate/agents/fetch_security.py` | URL 白名单、协议/DNS/IP/重定向与 Playwright 请求安全校验（Create） |
-| `backend/app/geo_generate/agents/playwright_runtime.py` | 单 run Chromium 生命周期、独立 BrowserContext 和并发限制（Create） |
+| `backend/app/geo_generate/agents/playwright_runtime.py` | ~~单 run Chromium 生命周期~~ **已被覆盖（2026-08-13）**：进程级 Chromium 单例（Create） |
 | `backend/app/geo_generate/agents/fetch_tool.py` | 两级 fetch_url 工具、Trafilatura 抽取和服务端抓取台账（Create） |
 | `backend/app/geo_generate/agents/skeleton_prompts.py` | 系统/用户提示词构造（Create；v2 为 Markdown 终稿） |
 | `backend/app/geo_generate/agents/skeleton_agent.py` | `ChatOpenAI` + LangGraph ReAct Agent 组装、全 URL 完整性续跑与 Markdown 抽取（Create） |
@@ -371,7 +374,7 @@ run 终态按以下确定性规则汇总：
 | `backend/alembic/versions/<rev>_add_skeleton_analysis_tables.py` | 迁移（Create） |
 | `backend/tests/geo_generate/skeleton/…` | 各模块测试（Create） |
 
-依赖：`geo_generate` → `geo_monitoring`（只读模型与 `gather_bounded`），方向合规；新增 `trafilatura>=1.9,<3`（正文提取）与 `langchain-openai>=1,<2`（LangGraph Agent 的 OpenAI-compatible chat model 适配）。仓库已有 `langgraph>=0.2,<1`、`playwright==1.61.0` 与 Chromium 基础镜像，不在运行时下载浏览器。
+依赖：`geo_generate` → `geo_monitoring`（只读模型；~~与 `gather_bounded`~~ **组合并发已不再复用 `gather_bounded`（2026-08-13）**），方向合规；新增 `trafilatura>=1.9,<3`（正文提取）与 `langchain-openai>=1,<2`（LangGraph Agent 的 OpenAI-compatible chat model 适配）。仓库已有 `langgraph>=0.2,<1`、`playwright==1.61.0` 与 Chromium 基础镜像，不在运行时下载浏览器。
 
 ## 11. 测试与验证
 

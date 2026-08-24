@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
+from app.geo_generate.schemas.common import project_error_summary_message
 from app.geo_generate.services.error_summary import (
     ERROR_SUMMARY_DETAIL_MAX,
     ERROR_SUMMARY_MESSAGE_MAX,
     ERROR_SUMMARY_STAGES,
     build_error_summary,
     legacy_text_to_error_summary,
-    project_error_summary_message,
 )
 
 # 与 backend/tests/test_logging.py 一致的可识别密钥样例

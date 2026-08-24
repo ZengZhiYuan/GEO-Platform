@@ -1,0 +1,830 @@
+"""按信源分类 Worker：认领、复用、落库、增量 combo、fencing；默认 LLM 工厂。"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import timedelta
+from types import SimpleNamespace
+
+from sqlalchemy import select
+
+from app.core.llm_failure_log import LLMFailureSource
+from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
+from app.geo_generate.models import (
+    SkeletonAnalysisRun,
+    SkeletonTask,
+    SkeletonUrlClassification,
+)
+from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.services.skeleton.classification import CLASSIFICATION_PROMPT_VERSION
+from app.geo_generate.services.skeleton.classification_execution import (
+    _build_default_skeleton_classify_llm,
+    _resolve_classify_llm,
+    execute_classification_task,
+)
+from app.geo_monitoring.models import MonitorProject
+from tests.geo_generate.skeleton.conftest import (
+    CODE_A,
+    CODE_B,
+    NOW,
+    WINDOW_END,
+    WINDOW_START,
+    FakeLlm,
+    _create_project,
+    _seed_run,
+    valid_response_for,
+)
+
+CODE_FAQ = SKELETON_ARTICLE_TYPES[6].code
+FROZEN_MODEL = "frozen-classify"
+HISTORICAL_MODEL = "historical-model"
+
+
+def _url_hash(normalized_url: str) -> str:
+    return hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
+
+
+def _snapshot_url(url: str) -> dict:
+    return {
+        "url": url,
+        "normalized_url": url,
+        "title": f"title-{url}",
+        "citation_count": 1,
+        "ai_platform_counts": {"deepseek": 1},
+        "quoted_texts": [f"quote-{url}"],
+    }
+
+
+def _classification_task_row(
+    run: SkeletonAnalysisRun, domain: str, urls: list[str], **overrides
+) -> dict:
+    row = {
+        "run_id": run.id,
+        "tenant_id": run.tenant_id,
+        "kind": "classification",
+        "normalized_domain": domain,
+        "site_name": f"站点-{domain}",
+        "input_snapshot": {
+            "urls": [_snapshot_url(url) for url in urls],
+        },
+        "status": "pending",
+    }
+    row.update(overrides)
+    return row
+
+
+def _seed_classification_task(
+    db,
+    urls: list[str],
+    *,
+    domain: str = "a.example",
+    project: MonitorProject | None = None,
+    extra_domains: list[tuple[str, list[str]]] | None = None,
+    run_overrides: dict | None = None,
+    task_overrides: dict | None = None,
+) -> tuple[SkeletonAnalysisRun, SkeletonTask]:
+    project = project or _create_project(db)
+    extra = extra_domains or []
+    url_total = len(urls) + sum(len(item[1]) for item in extra)
+    run = _seed_run(
+        db,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+        status="running",
+        params={
+            "classify_model": FROZEN_MODEL,
+            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+            "classify_batch_size": 20,
+        },
+        source_count=1 + len(extra),
+        url_total=url_total,
+        **(run_overrides or {}),
+    )
+    created = tasks_repo.create_classification_tasks(
+        db,
+        [_classification_task_row(run, domain, urls, **(task_overrides or {}))],
+    )
+    for extra_domain, extra_urls in extra:
+        tasks_repo.create_classification_tasks(
+            db, [_classification_task_row(run, extra_domain, extra_urls)]
+        )
+    db.commit()
+    db.refresh(run)
+    db.refresh(created[0])
+    return run, created[0]
+
+
+def _combos(db, run_id: int) -> list[SkeletonTask]:
+    db.expire_all()
+    return list(
+        db.execute(
+            select(SkeletonTask)
+            .where(
+                SkeletonTask.run_id == run_id,
+                SkeletonTask.kind == "combo",
+                SkeletonTask.is_deleted.is_(False),
+            )
+            .order_by(SkeletonTask.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _classifications(db, run_id: int) -> list[SkeletonUrlClassification]:
+    db.expire_all()
+    return list(
+        db.execute(
+            select(SkeletonUrlClassification)
+            .where(
+                SkeletonUrlClassification.run_id == run_id,
+                SkeletonUrlClassification.is_deleted.is_(False),
+            )
+            .order_by(SkeletonUrlClassification.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _refresh_task(db, task_id: int) -> SkeletonTask:
+    db.expire_all()
+    row = db.get(SkeletonTask, task_id)
+    assert row is not None
+    return row
+
+
+def _dispatch_after_commit(session_factory, bucket: list[int]):
+    def _dispatch(ids) -> None:
+        probe = session_factory()
+        try:
+            for task_id in ids:
+                row = probe.get(SkeletonTask, task_id)
+                assert row is not None
+                assert row.kind == "combo"
+                assert row.status == "pending"
+        finally:
+            probe.close()
+        bucket.extend(ids)
+
+    return _dispatch
+
+
+def test_execute_classification_task_success_creates_combo_tasks(db, session_factory):
+    run, task = _seed_classification_task(
+        db,
+        urls=["https://a.example/1", "https://a.example/2"],
+    )
+    fake_llm = FakeLlm([valid_response_for([CODE_A, CODE_FAQ])])
+    dispatched: list[int] = []
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=_dispatch_after_commit(session_factory, dispatched),
+    )
+
+    assert outcome == "succeeded"
+    combos = _combos(db, run.id)
+    assert {c.article_type_code for c in combos} == {CODE_A, CODE_FAQ}
+    assert all(c.status == "pending" for c in combos)
+    assert all(c.next_dispatch_at is not None for c in combos)
+    assert all(set(c.input_snapshot) == {"urls"} for c in combos)
+    assert all(c.input_snapshot["urls"] for c in combos)
+    assert all(c.normalized_domain == "a.example" for c in combos)
+    assert all(c.site_name == "站点-a.example" for c in combos)
+    assert {c.article_type_code: c.article_type_name for c in combos} == {
+        SKELETON_ARTICLE_TYPES[0].code: SKELETON_ARTICLE_TYPES[0].name,
+        CODE_FAQ: SKELETON_ARTICLE_TYPES[6].name,
+    }
+    rows = _classifications(db, run.id)
+    assert {row.url: row.article_type_code for row in rows} == {
+        "https://a.example/1": CODE_A,
+        "https://a.example/2": CODE_FAQ,
+    }
+    assert all(row.model_name == FROZEN_MODEL for row in rows)
+    refreshed_task = _refresh_task(db, task.id)
+    assert refreshed_task.status == "succeeded"
+    assert refreshed_task.lease_expires_at is None
+    assert refreshed_task.error_summary is None
+    assert refreshed_task.completed_at is not None
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classified == 2
+    assert refreshed.url_classification_failed == 0
+    assert refreshed.combo_total == 2
+    assert refreshed.status == "running"
+    assert dispatched == [c.id for c in sorted(combos, key=lambda item: item.id)]
+    assert len(fake_llm.calls) == 1
+
+
+def test_execute_classification_task_zero_valid_types_succeeds_without_combos(
+    db, session_factory
+):
+    run, task = _seed_classification_task(db, urls=["https://a.example/none"])
+    fake_llm = FakeLlm([GenerateLlmError("no-type", retryable=False)])
+    dispatched: list[int] = []
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=dispatched.extend,
+    )
+
+    assert outcome == "succeeded"
+    assert _combos(db, run.id) == []
+    rows = _classifications(db, run.id)
+    assert len(rows) == 1
+    assert rows[0].article_type_code is None
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classified == 0
+    assert refreshed.url_classification_failed == 1
+    assert refreshed.combo_total == 0
+    assert refreshed.status == "failed"
+    assert _refresh_task(db, task.id).status == "succeeded"
+    assert dispatched == []
+
+
+def test_execute_classification_task_reuses_historical_classification(
+    db, session_factory
+):
+    project = _create_project(db, name="skel-reuse")
+    reuse_url = "https://a.example/reuse"
+    miss_url = "https://a.example/miss"
+    prior = _seed_run(
+        db,
+        project_id=project.id,
+        tenant_id=project.tenant_id,
+        status="succeeded",
+        params={
+            "classify_model": FROZEN_MODEL,
+            "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+            "classify_batch_size": 20,
+        },
+    )
+    skeleton_repo.bulk_insert_classifications(
+        db,
+        [
+            {
+                "run_id": prior.id,
+                "project_id": project.id,
+                "tenant_id": project.tenant_id,
+                "normalized_domain": "a.example",
+                "site_name": "站点-a.example",
+                "url": reuse_url,
+                "normalized_url": reuse_url,
+                "url_hash": _url_hash(reuse_url),
+                "title": "old-title",
+                "article_type_code": CODE_B,
+                "citation_count": 3,
+                "model_name": HISTORICAL_MODEL,
+                "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
+            }
+        ],
+    )
+    db.commit()
+    run, task = _seed_classification_task(
+        db,
+        urls=[reuse_url, miss_url],
+        project=project,
+    )
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "succeeded"
+    assert len(fake_llm.calls) == 1
+    assert miss_url in fake_llm.calls[0]["user_prompt"]
+    assert reuse_url not in fake_llm.calls[0]["user_prompt"]
+    by_url = {row.url: row for row in _classifications(db, run.id)}
+    assert by_url[reuse_url].article_type_code == CODE_B
+    assert by_url[reuse_url].model_name == HISTORICAL_MODEL
+    assert by_url[miss_url].article_type_code == CODE_A
+    assert by_url[miss_url].model_name == FROZEN_MODEL
+
+
+def test_execute_classification_task_infra_failure_writes_null_rows(
+    db, session_factory
+):
+    run, task = _seed_classification_task(
+        db,
+        urls=["https://a.example/1", "https://a.example/2"],
+        extra_domains=[("b.example", ["https://b.example/1"])],
+    )
+    sibling = db.execute(
+        select(SkeletonTask).where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.normalized_domain == "b.example",
+        )
+    ).scalar_one()
+    fake_llm = FakeLlm([RuntimeError("infra-down")])
+    dispatched: list[int] = []
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=dispatched.extend,
+    )
+
+    assert outcome == "failed"
+    assert dispatched == []
+    assert _combos(db, run.id) == []
+    rows = _classifications(db, run.id)
+    assert {row.url: row.article_type_code for row in rows} == {
+        "https://a.example/1": None,
+        "https://a.example/2": None,
+    }
+    failed_task = _refresh_task(db, task.id)
+    assert failed_task.status == "failed"
+    assert failed_task.error_summary is not None
+    assert failed_task.error_summary["message"]
+    assert failed_task.error_summary["exc_type"] == "RuntimeError"
+    assert "infra-down" in (failed_task.error_summary.get("detail") or "")
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classified == 0
+    assert refreshed.url_classification_failed == 2
+    assert refreshed.combo_total == 0
+    assert refreshed.status == "running"
+    assert _refresh_task(db, sibling.id).status == "pending"
+
+
+def test_execute_classification_task_duplicate_terminal_soft_deleted_skipped(
+    db, session_factory
+):
+    run, pending = _seed_classification_task(
+        db,
+        urls=["https://a.example/1"],
+        extra_domains=[
+            ("done.example", ["https://done.example/1"]),
+            ("gone.example", ["https://gone.example/1"]),
+        ],
+    )
+    terminal = db.execute(
+        select(SkeletonTask).where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.normalized_domain == "done.example",
+        )
+    ).scalar_one()
+    terminal.status = "succeeded"
+    deleted = db.execute(
+        select(SkeletonTask).where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.normalized_domain == "gone.example",
+        )
+    ).scalar_one()
+    deleted.is_deleted = True
+    db.commit()
+
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+    first = execute_classification_task(
+        session_factory,
+        pending.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+    second = execute_classification_task(
+        session_factory,
+        pending.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+    terminal_outcome = execute_classification_task(
+        session_factory,
+        terminal.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+    deleted_outcome = execute_classification_task(
+        session_factory,
+        deleted.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert first == "succeeded"
+    assert second == "skipped"
+    assert terminal_outcome == "skipped"
+    assert deleted_outcome == "skipped"
+    assert len(fake_llm.calls) == 1
+
+
+def test_late_attempt_1_fenced_after_attempt_2(db, session_factory):
+    run, task = _seed_classification_task(db, urls=["https://a.example/1"])
+    dispatched: list[int] = []
+    attempt2_llm = FakeLlm([valid_response_for([CODE_A])])
+    nested_outcome: list[str] = []
+
+    class LateAttemptLlm:
+        def __init__(self) -> None:
+            self.inner = FakeLlm([valid_response_for([CODE_A])])
+            self.nested = False
+
+        def generate_parsed(self, **kwargs):
+            if not self.nested:
+                self.nested = True
+                write = session_factory()
+                try:
+                    live = write.get(SkeletonTask, task.id)
+                    assert live is not None and live.lease_expires_at is not None
+                    expired_now = live.lease_expires_at + timedelta(seconds=1)
+                    tasks_repo.reset_expired_to_pending(
+                        write, task.id, now=expired_now
+                    )
+                    write.commit()
+                finally:
+                    write.close()
+                nested_outcome.append(
+                    execute_classification_task(
+                        session_factory,
+                        task.id,
+                        classify_llm_factory=lambda *_: attempt2_llm,
+                        dispatch_combos=dispatched.extend,
+                    )
+                )
+            return self.inner.generate_parsed(**kwargs)
+
+    late_llm = LateAttemptLlm()
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: late_llm,
+        dispatch_combos=dispatched.extend,
+    )
+
+    assert nested_outcome == ["succeeded"]
+    assert outcome == "skipped"
+    assert len(_classifications(db, run.id)) == 1
+    combos = _combos(db, run.id)
+    assert len(combos) == 1
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classified == 1
+    assert refreshed.combo_total == 1
+    assert dispatched == [combos[0].id]
+    assert _refresh_task(db, task.id).attempt_count == 2
+
+
+def test_last_classification_finalizes_when_existing_combos_terminal(
+    db, session_factory
+):
+    run, task = _seed_classification_task(
+        db,
+        urls=["https://a.example/none"],
+        extra_domains=[("done.example", ["https://done.example/1"])],
+        run_overrides={
+            "url_classified": 1,
+            "combo_total": 1,
+            "combo_succeeded": 1,
+        },
+    )
+    sibling = db.execute(
+        select(SkeletonTask).where(
+            SkeletonTask.run_id == run.id,
+            SkeletonTask.normalized_domain == "done.example",
+        )
+    ).scalar_one()
+    sibling.status = "succeeded"
+    tasks_repo.insert_combo_tasks(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "tenant_id": run.tenant_id,
+                "kind": "combo",
+                "normalized_domain": "done.example",
+                "article_type_code": CODE_A,
+                "article_type_name": CODE_A,
+                "input_snapshot": {"urls": []},
+                "status": "succeeded",
+            }
+        ],
+    )
+    db.commit()
+    fake_llm = FakeLlm([GenerateLlmError("no-type", retryable=False)])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "succeeded"
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    db.refresh(refreshed)
+    assert refreshed.status == "partial_success"
+    assert refreshed.combo_total == 1
+    assert refreshed.url_classification_failed == 1
+    assert _combos(db, run.id)  # 既有 combo，无新增
+
+
+def test_success_with_pending_sibling_does_not_finalize(db, session_factory):
+    run, task = _seed_classification_task(
+        db,
+        urls=["https://a.example/1"],
+        extra_domains=[("b.example", ["https://b.example/1"])],
+    )
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "succeeded"
+    db.expire_all()
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.status == "running"
+    assert refreshed.combo_total == 1
+
+
+def test_reuse_lookup_failure_after_claim_persists_failed(
+    db, session_factory, monkeypatch
+):
+    run, task = _seed_classification_task(
+        db,
+        urls=["https://a.example/1"],
+        extra_domains=[("b.example", ["https://b.example/1"])],
+    )
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("reuse-infra")
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.classification_execution._lookup_reuse",
+        _boom,
+    )
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "failed"
+    assert len(fake_llm.calls) == 0
+    failed_task = _refresh_task(db, task.id)
+    assert failed_task.status == "failed"
+    assert failed_task.error_summary is not None
+    assert failed_task.error_summary["exc_type"] == "RuntimeError"
+    rows = _classifications(db, run.id)
+    assert {row.url: row.article_type_code for row in rows} == {
+        "https://a.example/1": None
+    }
+    db.expire_all()
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classified == 0
+    assert refreshed.url_classification_failed == 1
+    assert refreshed.combo_total == 0
+    assert refreshed.status == "running"
+    assert _combos(db, run.id) == []
+
+
+def test_context_gone_after_claim_fails_when_task_row_still_exists(
+    db, session_factory, monkeypatch
+):
+    run, task = _seed_classification_task(
+        db,
+        urls=["https://a.example/1"],
+        extra_domains=[("b.example", ["https://b.example/1"])],
+    )
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.classification_execution._load_context",
+        lambda *_args, **_kwargs: None,
+    )
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: FakeLlm([valid_response_for([CODE_A])]),
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "failed"
+    failed_task = _refresh_task(db, task.id)
+    assert failed_task.status == "failed"
+    assert failed_task.error_summary is not None
+    assert failed_task.error_summary["message"]
+    rows = _classifications(db, run.id)
+    assert {row.url: row.article_type_code for row in rows} == {
+        "https://a.example/1": None
+    }
+    db.expire_all()
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classification_failed == 1
+    assert refreshed.combo_total == 0
+    assert refreshed.status == "running"
+
+
+def test_worker_ignores_stale_snapshot_identity_fields(db, session_factory):
+    """snapshot 根级历史身份字段即使存在也与 task 顶层冲突，Worker 必须忽略。"""
+    run, task = _seed_classification_task(db, urls=["https://a.example/1"])
+    task.normalized_domain = "task.example"
+    task.site_name = "Task Site"
+    task.input_snapshot = {
+        "normalized_domain": "stale.example",
+        "site_name": "Stale Site",
+        "citation_count": 999,
+        "urls": [_snapshot_url("https://a.example/1")],
+    }
+    db.commit()
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=lambda _ids: None,
+    )
+
+    assert outcome == "succeeded"
+    assert len(fake_llm.calls) == 1
+    assert "task.example" in fake_llm.calls[0]["user_prompt"]
+    assert "Task Site" in fake_llm.calls[0]["user_prompt"]
+    assert "stale.example" not in fake_llm.calls[0]["user_prompt"]
+    combos = _combos(db, run.id)
+    assert len(combos) == 1
+    assert combos[0].normalized_domain == "task.example"
+    assert combos[0].site_name == "Task Site"
+    assert set(combos[0].input_snapshot) == {"urls"}
+    assert combos[0].input_snapshot["urls"]
+
+
+def test_missing_project_fails_with_redacted_summary(db, session_factory):
+
+    run, task = _seed_classification_task(db, urls=["https://a.example/1"])
+    project = db.get(MonitorProject, run.project_id)
+    assert project is not None
+    project.is_deleted = True
+    db.commit()
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+    dispatched: list[int] = []
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        dispatch_combos=dispatched.extend,
+    )
+
+    assert outcome == "failed"
+    assert len(fake_llm.calls) == 0
+    assert dispatched == []
+    failed_task = _refresh_task(db, task.id)
+    assert failed_task.status == "failed"
+    summary = failed_task.error_summary
+    assert summary is not None
+    assert set(summary) == {"message", "detail", "stage", "exc_type"}
+    assert summary["message"]
+    assert "sk-" not in str(summary).lower()
+    rows = _classifications(db, run.id)
+    assert {row.article_type_code for row in rows} == {None}
+    refreshed = db.get(SkeletonAnalysisRun, run.id)
+    assert refreshed.url_classification_failed == 1
+    assert refreshed.combo_total == 0
+    assert _combos(db, run.id) == []
+
+
+# ---------------------------------------------------------------------------
+# 默认分类 LLM 工厂：failure_context 与冻结模型覆盖
+# （并入自 test_skeleton_classify_llm_factory）
+# ---------------------------------------------------------------------------
+
+
+def test_build_default_skeleton_classify_llm_passes_failure_context(monkeypatch):
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "skeleton-classify"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["failure_context"] = failure_context
+        captured["failure_sink"] = failure_sink
+        captured["settings"] = settings
+        return _StubLlm()
+
+    monkeypatch.setattr(GenerateLlm, "from_settings", classmethod(_from_settings))
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "skeleton-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="skeleton-classify",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    llm = _build_default_skeleton_classify_llm(
+        settings,
+        run_id=9,
+        project_id=3,
+        tenant_id=7,
+    )
+    assert llm.model == "skeleton-classify"
+    ctx = captured["failure_context"]
+    assert ctx.source is LLMFailureSource.GEO_GENERATE_SKELETON_CLASSIFY
+    assert ctx.operation == "classify_skeleton_urls"
+    assert ctx.biz_type == "skeleton_analysis_run"
+    assert ctx.biz_id == "9"
+    assert ctx.project_id == 3
+    assert ctx.run_id == 9
+    assert ctx.tenant_id == 7
+    assert captured["failure_sink"] == "skeleton-sink"
+    assert captured["settings"].GEO_GENERATE_LLM_MODEL == "skeleton-classify"
+
+
+def test_build_default_skeleton_classify_llm_overlays_frozen_classify_model(
+    monkeypatch,
+):
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "frozen-classify"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["settings"] = settings
+        return _StubLlm()
+
+    monkeypatch.setattr(GenerateLlm, "from_settings", classmethod(_from_settings))
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "skeleton-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="runtime-classify",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    llm = _build_default_skeleton_classify_llm(
+        settings,
+        run_id=9,
+        project_id=3,
+        tenant_id=7,
+        classify_model="frozen-classify",
+    )
+    received = captured["settings"]
+    assert llm.model == "frozen-classify"
+    assert received.GEO_GENERATE_LLM_MODEL == "frozen-classify"
+    assert received.GEO_GENERATE_LLM_BASE_URL == "https://llm.example/v1"
+    assert received.GEO_GENERATE_LLM_API_KEY == "sk-fake"
+    assert received.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 30
+
+
+def test_resolve_classify_llm_default_path_overlays_frozen_classify_model(monkeypatch):
+    captured: dict = {}
+
+    class _StubLlm:
+        model = "frozen-classify"
+
+    def _from_settings(cls, settings=None, *, failure_context, failure_sink=None):
+        captured["settings"] = settings
+        return _StubLlm()
+
+    monkeypatch.setattr(GenerateLlm, "from_settings", classmethod(_from_settings))
+    import app.core.llm_failure_log as failure_log
+
+    monkeypatch.setattr(
+        failure_log,
+        "build_llm_failure_sink",
+        lambda settings=None: "skeleton-sink",
+    )
+
+    settings = SimpleNamespace(
+        GEO_GENERATE_LLM_BASE_URL="https://llm.example/v1",
+        GEO_GENERATE_LLM_API_KEY="sk-fake",
+        GEO_GENERATE_LLM_MODEL="runtime-classify",
+        GEO_GENERATE_LLM_TIMEOUT_SECONDS=30,
+    )
+    llm = _resolve_classify_llm(
+        None,
+        settings=settings,
+        run_id=9,
+        project_id=3,
+        tenant_id=7,
+        classify_model="frozen-classify",
+    )
+    received = captured["settings"]
+    assert llm.model == "frozen-classify"
+    assert received.GEO_GENERATE_LLM_MODEL == "frozen-classify"

@@ -11,13 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
-from app.core.timezone import now_store
+from app.core.timezone import from_store, now_store
 from app.geo_generate.models import BrandMaterial
 from app.geo_generate.repositories import materials as material_repo
 from app.geo_generate.schemas.materials import MaterialCreate
 # 临时停用删除联动品牌知识重建；恢复时打开此 import
-# from app.geo_generate.services import knowledge as knowledge_service
-from app.geo_generate.services.knowledge_base import (
+# from app.geo_generate.services.knowledge import service as knowledge_service
+from app.geo_generate.services.knowledge.client import (
     KnowledgeBaseClient,
     KnowledgeBaseError,
 )
@@ -138,7 +138,7 @@ def _assert_can_enter_parse(
                 status_code=409,
             )
         stale_seconds = get_settings().GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS
-        age = now_store() - material.updated_at
+        age = now_store() - from_store(material.updated_at)
         if age < timedelta(seconds=stale_seconds):
             raise BusinessException(
                 message="素材正在解析中",

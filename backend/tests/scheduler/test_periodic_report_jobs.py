@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -100,11 +100,11 @@ def test_fire_callback_only_dispatches_batch_actor(monkeypatch):
         lambda *args, **kwargs: sent.append((args, kwargs)),
     )
     scheduler_jobs.periodic_report_fire_callback(
-        "weekly", now_func=lambda: datetime(2026, 7, 27, 2, 0, 0)
+        "weekly", now_func=lambda: datetime(2026, 7, 26, 18, 0, tzinfo=timezone.utc)
     )
     assert len(sent) == 1
     args = sent[0][0]
     assert args[0] == "weekly"
-    # 投递的是上一个自然周期 [2026-07-20, 2026-07-27)
-    assert args[1] == datetime(2026, 7, 20, 0, 0, 0).isoformat()
-    assert args[2] == datetime(2026, 7, 27, 0, 0, 0).isoformat()
+    # 投递的是上海自然周期 [2026-07-20, 2026-07-27) 的 UTC 边界。
+    assert args[1] == datetime(2026, 7, 19, 16, 0, tzinfo=timezone.utc).isoformat()
+    assert args[2] == datetime(2026, 7, 26, 16, 0, tzinfo=timezone.utc).isoformat()

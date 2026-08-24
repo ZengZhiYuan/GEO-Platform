@@ -8,7 +8,10 @@ from app.geo_monitoring.analysis.comprehensive_rankings import (
     assign_competition_ranks,
     metric_sort_key,
 )
-from app.geo_monitoring.services.brand_ranking_engine import build_comprehensive_ranking
+from app.geo_monitoring.services.brand_ranking_engine import (
+    build_comprehensive_ranking,
+    ranking_scope_for_collection_source,
+)
 from tests.geo_monitoring.test_metric_engine import golden_scope  # noqa: F401
 
 
@@ -68,3 +71,13 @@ def test_quality_scope_sov_ranking_uses_organic_denominator(golden_scope):
     )
     # Quality scope organic_brand count = 4 (valid and not contains_brand)
     assert rows[0].rank_denominator == 4
+
+
+def test_ranking_scope_for_collection_source_molizhishu_is_all():
+    assert ranking_scope_for_collection_source("molizhishu") == "all"
+
+
+def test_ranking_scope_for_collection_source_official_and_empty_are_configured():
+    assert ranking_scope_for_collection_source("official") == "configured"
+    assert ranking_scope_for_collection_source(None) == "configured"
+    assert ranking_scope_for_collection_source("") == "configured"

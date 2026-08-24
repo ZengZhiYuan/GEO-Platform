@@ -7,17 +7,12 @@ from unittest.mock import Mock
 
 import httpx
 
-from app.geo_generate.services.knowledge import execute_ai_summary
-from app.geo_generate.services.knowledge_base import HttpKnowledgeBaseClient
+from app.geo_generate.services.knowledge.service import execute_ai_summary
+from app.geo_generate.services.knowledge.client import HttpKnowledgeBaseClient
 from app.geo_generate.services.vectorize import execute_material_vectorize
-from tests.geo_generate.test_ai_summary_api import _ai_md, ready_material  # noqa: F401
-from tests.geo_generate.test_knowledge_base_client import (
-    API_KEY,
-    BASE_URL,
-    TENANT_ID,
-    _sample_doc,
-)
-from tests.geo_generate.test_vectorize import _FailIngestClient, _ready_material
+from tests.geo_generate.conftest import _ai_md, ready_material  # noqa: F401
+from tests.geo_generate.conftest import API_KEY, BASE_URL, _sample_doc
+from tests.geo_generate.conftest import _FailIngestClient, _ready_material
 
 
 def test_execute_ai_summary_logs_milestones(db, ready_material, caplog):
@@ -52,7 +47,6 @@ def test_http_kb_ingest_logs_chinese_success(caplog):
 
     client = HttpKnowledgeBaseClient(
         base_url=BASE_URL,
-        tenant_id=TENANT_ID,
         api_key=API_KEY,
         timeout_seconds=5.0,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),

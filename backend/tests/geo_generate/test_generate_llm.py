@@ -17,7 +17,7 @@ from app.geo_generate.services.llm import (
     GenerateLlmError,
     GenerateLlmNotConfiguredError,
 )
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.knowledge.prompts import (
     AI_SUMMARIZE_MAX_USER_PROMPT_CHARS,
     AI_SUMMARIZE_SYSTEM_PROMPT,
     build_ai_summarize_user_prompt,
@@ -199,6 +199,10 @@ def test_generate_parsed_invalid_json_raises_non_retryable(
         )
     assert exc_info.value.retryable is False
     assert exc_info.value.code == "parse_error"
+    # detail 保留可读摘要供调用方做 JSON 修正重试，且不含完整原文
+    assert exc_info.value.detail is not None
+    assert "not-json" not in exc_info.value.detail
+    assert "Invalid JSON" in exc_info.value.detail
 
 
 def test_generate_parsed_schema_mismatch_raises_non_retryable(
@@ -224,6 +228,17 @@ def test_generate_parsed_schema_mismatch_raises_non_retryable(
         )
     assert exc_info.value.retryable is False
     assert exc_info.value.code == "parse_error"
+    # detail 含字段路径与错误类型，供 JSON 修正 prompt 使用
+    assert exc_info.value.detail is not None
+    assert "value" in exc_info.value.detail
+    assert "Field required" in exc_info.value.detail
+
+
+def test_generate_error_detail_defaults_none() -> None:
+    err = GenerateLlmError("boom")
+    assert err.detail is None
+    err = GenerateLlmError("boom", retryable=True, code="timeout")
+    assert err.detail is None
 
 
 class _FakeStatusError(Exception):

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.response import success
 from app.geo_generate.schemas.articles import OptimizationAnalysisRunResponse
-from app.geo_generate.services.optimization_analysis import trigger_manual_run
+from app.geo_generate.services.optimization.analysis import trigger_manual_run
 
 router = APIRouter()
 

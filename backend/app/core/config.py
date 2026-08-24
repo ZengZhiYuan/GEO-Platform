@@ -73,6 +73,28 @@ def _validate_nacos_addresses(value: str) -> str:
     return value
 
 
+# 解析逗号分隔的整数列表（投影重试延迟等），空白项忽略
+def _parse_comma_separated_int_list(value: str | list[str] | None) -> list[int]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        items = value
+    else:
+        items = str(value).split(",")
+    parsed: list[int] = []
+    for item in items:
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            parsed.append(int(token))
+        except ValueError as exc:
+            raise ValueError(
+                "must be a comma-separated list of integers"
+            ) from exc
+    return parsed
+
+
 # 解析逗号分隔的 API Key 列表并去重
 def _parse_comma_separated_keys(value: str | list[str] | None) -> list[str]:
     if value is None:
@@ -127,14 +149,19 @@ def _parse_yuanbao_credentials(value: Any) -> list[YuanbaoCredential]:
     return credentials
 
 
-# 确保报告存储目录存在，不存在则递归创建
-def _ensure_report_storage_dir(value: str) -> str:
+# 确保目录存在，不存在则递归创建（报告/运行轨迹等存储目录通用）
+def _ensure_dir(value: str, *, label: str) -> str:
     path = Path(value)
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise ValueError(f"REPORT_STORAGE_DIR is not creatable: {exc}") from exc
+        raise ValueError(f"{label} is not creatable: {exc}") from exc
     return value
+
+
+# 确保报告存储目录存在，不存在则递归创建
+def _ensure_report_storage_dir(value: str) -> str:
+    return _ensure_dir(value, label="REPORT_STORAGE_DIR")
 
 
 # 将空白字符串规范化为 None
@@ -200,7 +227,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "ai-application-monitoring"
     APP_ENV: str = "dev"
     DEBUG: bool = Field(default=False, validation_alias="APP_DEBUG")
-    APP_TIMEZONE: str = "Asia/Shanghai"
+    APP_TIMEZONE: str = "UTC"
 
     # 后端服务
     BACKEND_HOST: str = "0.0.0.0"
@@ -265,6 +292,9 @@ class Settings(BaseSettings):
     WORK_TRACKING_IMPORT_MAX_ROWS: int = Field(default=1000, ge=1, le=1000)
     WORK_TRACKING_EXPORT_MAX_WORKS: int = Field(default=10000, ge=1)
     WORK_TRACKING_EXPORT_MAX_EVENTS: int = Field(default=50000, ge=1)
+    # 新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 域名分类
+    # 并写回 geo_domain_source_type 缓存表；关闭时未命中域名直接落 other
+    WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED: bool = True
     WORK_TRACKING_LINK_CHECK_ENABLED: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
@@ -276,8 +306,76 @@ class Settings(BaseSettings):
     )
     WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY: int = Field(default=4, ge=1, le=64)
     WORK_TRACKING_LINK_CHECK_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
-    WORK_TRACKING_LINK_CHECK_RECHECK_HOURS: int = Field(default=24, ge=1, le=720)
+    # 周期复查以「维护业务日」为间隔；兼容发布期换算由使用方按天计算，不再直接
+    # 计算 checked_at + 24 小时（任务 7 将替换边界逻辑本身）。
+    WORK_TRACKING_LINK_CHECK_RECHECK_DAYS: int = Field(default=1, ge=1, le=30)
     WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
+    WORK_TRACKING_LINK_CHECK_JITTER_SECONDS: int = Field(
+        default=7200, ge=0, le=86400
+    )
+    WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY: int = Field(
+        default=1, ge=1, le=64
+    )
+    # 同域名最小请求间隔（秒）：防止集中导入期间对同一域名突发打满限流
+    WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS: int = Field(
+        default=1, ge=1, le=3600
+    )
+
+    # 作品引用投影（写/读开关分离；回填、对账与容量验收完成前 READ 保持 false）
+    WORK_CITATION_PROJECTION_ENABLED: bool = False
+    WORK_CITATION_WORK_STATE_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_SCHEDULER_ENABLED: bool = False
+    WORK_CITATION_FINE_GRAINED_LOCK_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
+    WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
+    # 全局活动上限与 P0/P1 保留槽位：三者必须满足 P0 + P1 == MAX_IN_FLIGHT
+    WORK_CITATION_PROJECTION_MAX_IN_FLIGHT: int = Field(default=8, ge=1, le=64)
+    WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS: int = Field(default=7, ge=0, le=64)
+    WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS: int = Field(default=1, ge=0, le=64)
+    WORK_CITATION_PROJECTION_SAME_PROJECT_RUN_BARRIER_ENABLED: bool = True
+    # 消息交付租约：Scheduler 认领并把消息交给 Broker 后、Actor 确认开始前的短租约
+    WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS: int = Field(
+        default=120, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS: int = Field(
+        default=360, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS: int = Field(
+        default=360, ge=1, le=86400
+    )
+    WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS: int = Field(
+        default=120, ge=1, le=86400
+    )
+    WORK_CITATION_RUN_MAX_AFFECTED_WORKS: int = Field(default=2000, ge=1)
+    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）
+    WORK_CITATION_MAINTENANCE_ENABLED: bool = True
+    WORK_CITATION_MAINTENANCE_HOUR: int = Field(default=4, ge=0, le=23)
+    WORK_CITATION_MAINTENANCE_MINUTE: int = Field(default=0, ge=0, le=59)
+    WORK_CITATION_MAINTENANCE_TIMEZONE: str = "Asia/Shanghai"
+    WORK_CITATION_MAINTENANCE_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
+    WORK_CITATION_MAINTENANCE_MAX_CANDIDATES: int = Field(default=5000, ge=1)
+    WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=4, ge=1, le=20)
+    WORK_CITATION_PROJECTION_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=300, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_STATEMENT_TIMEOUT_SECONDS: int = Field(
+        default=120, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_LOCK_TIMEOUT_SECONDS: int = Field(
+        default=5, ge=1, le=3600
+    )
+    WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS: str = "30,120,300"
+    # Run 缺失状态补偿回看窗口（与作品回看 WORK_CITATION_WORK_BACKFILL_DAYS 解耦）
+    WORK_CITATION_PROJECTION_BACKFILL_DAYS: int = Field(default=180, ge=1, le=3660)
+    WORK_CITATION_WORK_BACKFILL_DAYS: int = Field(default=30, ge=1, le=3660)
+    WORK_CITATION_RECONCILE_INCREMENTAL_LOOKBACK_HOURS: int = Field(
+        default=48, ge=1, le=8760
+    )
+    WORK_CITATION_RECONCILE_DAILY_SAMPLE_PERCENT: int = Field(
+        default=1, ge=0, le=100
+    )
+    WORK_CITATION_RECONCILE_WEEKLY_FULL_DRY_RUN_ENABLED: bool = False
 
     # 平台适配器
     DOUBAO_ENABLED: bool = False
@@ -361,8 +459,12 @@ class Settings(BaseSettings):
     HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES: int = 1048576
     HTTP_REQUEST_LOG_SENSITIVE_FIELDS: str = ""
 
-    # 分析可靠性：running 卡死的 stale 判定与自动重试上限
-    ANALYSIS_STALE_SECONDS: int = 900
+    # 分析可靠性：running 卡死的 stale 判定与自动重试上限。
+    # 必须 >= analyze_run actor 的 time_limit（3600000ms）：低于 time_limit 时，
+    # 仍在正常运行（未超时被杀）的分析会被误判 stale 重复入队，同一 Run 并发
+    # 分析在引用回写阶段曾触发 PostgreSQL 死锁（见
+    # docs/change-notes/analysis-stage-citation-backfill-deadlock.md）。
+    ANALYSIS_STALE_SECONDS: int = 3600
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
     # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
     # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
@@ -432,6 +534,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_LLM_API_KEY: str = ""
     GEO_GENERATE_LLM_MODEL: str = ""
     GEO_GENERATE_LLM_TIMEOUT_SECONDS: int = Field(default=300, gt=0)
+    # 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数
+    GEO_GENERATE_LLM_MAX_ATTEMPTS: int = Field(default=3, ge=1)
     GEO_GENERATE_OPTIMIZATION_REASON_ENABLED: bool = True
     # 单批次内优化理由 LLM 并发度（受控并行；与 Dramatiq worker 并发正交）
     GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY: int = Field(default=4, gt=0)
@@ -444,15 +548,12 @@ class Settings(BaseSettings):
 
     # 生成域知识库向量服务（素材/竞品向量化；独立于 GEO_GENERATE_LLM_*）
     GEO_GENERATE_KB_BASE_URL: str = ""
-    GEO_GENERATE_KB_TENANT_ID: str = ""
     GEO_GENERATE_KB_API_KEY: str = ""
     GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
-    # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
+    # 生成域信源文章骨架分析（确定性管线；凭证复用 GEO_GENERATE_LLM_*）
     GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
-    GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
-    GEO_GENERATE_SKELETON_AGENT_CONCURRENCY: int = Field(default=5, gt=0)
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
@@ -460,12 +561,34 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
     GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
-    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=100, gt=0)
-    GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
+    # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
+    GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
     # 骨架分析定时批次的项目级触发间隔（天）
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
-    # 单 run 骨架分析 Dramatiq actor 墙钟时限（秒）；传给 time_limit 时 ×1000
-    GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
+    # 分类/组合 task Actor 墙钟与 lease；lease 必须严格大于对应 Actor 时限
+    GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=900, gt=0
+    )
+    GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS: int = Field(default=1200, gt=0)
+    # 组合最坏预算：抓取（30 URL / 并发 3 ≈ 500s）+ 两阶段 LLM 6 次 × 300s
+    # 超时 = 1800s，合计 ≈ 2300s；2400s 留有余量，lease 严格大于 Actor 时限。
+    GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS: int = Field(
+        default=2400, gt=0
+    )
+    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2700, gt=0)
+    GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
+    GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
+    GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
+    GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
+
+    # 生成文章工作台（LangGraph agentic RAG；凭证复用 GEO_GENERATE_LLM_*）
+    # agent 循环预算（映射 recursion_limit）；Actor 墙钟为兜底，两者职责不混用
+    GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS: int = Field(default=25, ge=1)
+    GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
+    # agent 运行轨迹日志：默认开启，每篇文章写一个纯文本轨迹文件；目录不可用时
+    # 仅告警（轨迹丢失不影响生成业务与服务启动），生产应急可关闭
+    GEO_GENERATE_AGENT_TRACE_ENABLED: bool = True
+    GEO_GENERATE_AGENT_TRACE_DIR: str = "/app/logs/geo-generate/article_agent_trace"
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -480,6 +603,12 @@ class Settings(BaseSettings):
     # 解析逗号分隔的 API Key 原始配置
     def parsed_api_keys(self, raw_value: str) -> list[str]:
         return _parse_comma_separated_keys(raw_value)
+
+    # 解析投影重试延迟秒数列表（升序，例如 "30,120,300"）
+    def parsed_work_citation_projection_retry_delays(self) -> list[int]:
+        return _parse_comma_separated_int_list(
+            self.WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS
+        )
 
     # 解析元宝平台 JSON 凭证配置
     def parsed_yuanbao_credentials(self) -> list[YuanbaoCredential]:
@@ -624,6 +753,21 @@ class Settings(BaseSettings):
     def validate_report_storage_dir(cls, value: str) -> str:
         return _ensure_report_storage_dir(value)
 
+    @field_validator("GEO_GENERATE_AGENT_TRACE_DIR")
+    @classmethod
+    def validate_agent_trace_dir(cls, value: str) -> str:
+        # 轨迹目录是辅助诊断日志：不可创建/不可写只告警，不阻止服务启动与生成
+        try:
+            Path(value).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.warning(
+                "GEO_GENERATE_AGENT_TRACE_DIR is not creatable: %s; "
+                "agent trace will not be persisted",
+                value,
+                exc_info=True,
+            )
+        return value
+
     @field_validator(
         "COLLECTION_REQUEST_TIMEOUT_SECONDS",
         "COLLECTION_MAX_ATTEMPTS",
@@ -641,22 +785,30 @@ class Settings(BaseSettings):
         "HTTP_REQUEST_LOG_MAX_BODY_CHARS",
         "HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_LLM_MAX_ATTEMPTS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
-        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
-        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
-        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
+        "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
-        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "ANALYSIS_STALE_SECONDS",
@@ -734,6 +886,31 @@ class Settings(BaseSettings):
         if self.NACOS_ENABLED and not self.NACOS_SERVER_ADDRESSES:
             raise ValueError("NACOS_SERVER_ADDRESSES is required when NACOS_ENABLED=true")
 
+        if self.WORK_CITATION_PROJECTION_READ_ENABLED and not self.WORK_CITATION_PROJECTION_ENABLED:
+            raise ValueError(
+                "WORK_CITATION_PROJECTION_ENABLED=true is required when "
+                "WORK_CITATION_PROJECTION_READ_ENABLED=true"
+            )
+
+        if (
+            self.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS
+            <= self.WORK_CITATION_PROJECTION_ACTOR_TIME_LIMIT_SECONDS
+        ):
+            raise ValueError(
+                "projection execution lease must exceed actor time limit"
+            )
+        if (
+            self.WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS
+            < self.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS
+        ):
+            raise ValueError("run barrier lease must cover execution lease")
+        if (
+            self.WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS
+            + self.WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS
+            != self.WORK_CITATION_PROJECTION_MAX_IN_FLIGHT
+        ):
+            raise ValueError("P0/P1 reserved slots must equal max in flight")
+
         api_key_platforms = (
             ("DOUBAO", self.DOUBAO_ENABLED, self.DOUBAO_MODEL, self.DOUBAO_API_KEYS),
             ("QWEN", self.QWEN_ENABLED, self.QWEN_MODEL, self.QWEN_API_KEYS),
@@ -777,6 +954,23 @@ class Settings(BaseSettings):
                 "GEO_GENERATE_LLM_TIMEOUT_SECONDS"
             )
 
+        if (
+            self.GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS
+            <= self.GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS
+        ):
+            raise ValueError(
+                "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS must be greater than "
+                "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS"
+            )
+        if (
+            self.GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS
+            <= self.GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS
+        ):
+            raise ValueError(
+                "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS must be greater than "
+                "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS"
+            )
+
         if self.ANALYTICS_CACHE_ENABLED:
             host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
             if not host:
@@ -817,10 +1011,6 @@ class Settings(BaseSettings):
             if not self.GEO_GENERATE_KB_BASE_URL.strip():
                 raise ValueError(
                     "GEO_GENERATE_KB_BASE_URL is required when APP_ENV=prod"
-                )
-            if not self.GEO_GENERATE_KB_TENANT_ID.strip():
-                raise ValueError(
-                    "GEO_GENERATE_KB_TENANT_ID is required when APP_ENV=prod"
                 )
             if self.MOLIZHISHU_ENABLED:
                 for env_name in _PRODUCTION_MOLIZHISHU_EXPLICIT_ENV_VARS:

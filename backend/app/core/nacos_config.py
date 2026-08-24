@@ -26,6 +26,8 @@ _NACOS_BOOTSTRAP_KEYS = (
     "NACOS_PASSWORD",
     "NACOS_ACCESS_TOKEN",
 )
+# 业务键可经 Nacos 注入的范围 = Settings.model_fields 减去上表 bootstrap。
+# Compose 专用 Worker 进程/线程变量不得进入 Settings，因此也不会被 Nacos 热更新。
 
 
 def _truthy(value: str | None) -> bool:

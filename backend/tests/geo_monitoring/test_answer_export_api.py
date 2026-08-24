@@ -235,15 +235,18 @@ def test_format_export_rate_percent():
 def test_format_export_datetime():
     from app.geo_monitoring.services.exports import format_export_datetime
 
+    # UTC 时刻按上海时区（UTC+8）导出，粒度到秒（无毫秒）
     assert (
         format_export_datetime("2026-07-16T14:49:07.801996+00:00")
-        == "2026-07-16 14:49:07"
+        == "2026-07-16 22:49:07"
     )
-    assert format_export_datetime("2026-07-01T17:16:02Z") == "2026-07-01 17:16:02"
+    assert format_export_datetime("2026-07-01T17:16:02Z") == "2026-07-02 01:16:02"
     assert (
         format_export_datetime(datetime(2026, 7, 1, 17, 16, 2, tzinfo=timezone.utc))
-        == "2026-07-01 17:16:02"
+        == "2026-07-02 01:16:02"
     )
+    # SQLite 测试库的 naive 值视为已按 UTC 存储，同样转上海时区
+    assert format_export_datetime(datetime(2026, 7, 16, 10, 0, 0)) == "2026-07-16 18:00:00"
     assert format_export_datetime(None) == ""
     assert format_export_datetime("") == ""
 

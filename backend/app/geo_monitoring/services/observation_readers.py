@@ -16,7 +16,10 @@ from app.geo_monitoring.analysis.public_metrics import (
 )
 from app.geo_monitoring.models import AIPlatform, Brand, MonitorProject, MonitorRun
 from app.geo_monitoring.observation_models import PlatformInsight
-from app.geo_monitoring.services.brand_ranking_engine import build_comprehensive_ranking
+from app.geo_monitoring.services.brand_ranking_engine import (
+    build_comprehensive_ranking,
+    ranking_scope_for_collection_source,
+)
 from app.geo_monitoring.services.metric_engine import (
     MetricAggregate,
     aggregate_brand_metrics,
@@ -238,7 +241,11 @@ def _kpis_from_brand_metrics(
 def _resolve_target_rank(db: Session, scope: ObservationScope) -> int | None:
     if not scope.eligible.run_ids:
         return None
-    ranks = build_comprehensive_ranking(db, scope, ranking_scope="configured")
+    ranking_scope = "configured"
+    if scope.eligible.anchor_run_id is not None:
+        run = get_run(db, scope.eligible.anchor_run_id)
+        ranking_scope = ranking_scope_for_collection_source(run.collection_source)
+    ranks = build_comprehensive_ranking(db, scope, ranking_scope=ranking_scope)
     for row in ranks:
         if row.is_target and row.comprehensive_rank is not None:
             return int(row.comprehensive_rank)

@@ -56,6 +56,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_IMPORT_MAX_ROWS",
         "WORK_TRACKING_EXPORT_MAX_WORKS",
         "WORK_TRACKING_EXPORT_MAX_EVENTS",
+        "WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED",
         "WORK_TRACKING_LINK_CHECK_ENABLED",
         "WORK_TRACKING_LINK_CHECK_PROXY_URL",
         "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
@@ -65,8 +66,43 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES",
         "WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY",
         "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
-        "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS",
+        "WORK_TRACKING_LINK_CHECK_RECHECK_DAYS",
         "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
+        "WORK_TRACKING_LINK_CHECK_JITTER_SECONDS",
+        "WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY",
+        "WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS",
+        "WORK_CITATION_PROJECTION_ENABLED",
+        "WORK_CITATION_WORK_STATE_ENABLED",
+        "WORK_CITATION_PROJECTION_SCHEDULER_ENABLED",
+        "WORK_CITATION_FINE_GRAINED_LOCK_ENABLED",
+        "WORK_CITATION_PROJECTION_READ_ENABLED",
+        "WORK_CITATION_PROJECTION_BATCH_SIZE",
+        "WORK_CITATION_PROJECTION_SCAN_SECONDS",
+        "WORK_CITATION_PROJECTION_MAX_IN_FLIGHT",
+        "WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS",
+        "WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS",
+        "WORK_CITATION_PROJECTION_SAME_PROJECT_RUN_BARRIER_ENABLED",
+        "WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS",
+        "WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS",
+        "WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS",
+        "WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS",
+        "WORK_CITATION_RUN_MAX_AFFECTED_WORKS",
+        "WORK_CITATION_MAINTENANCE_ENABLED",
+        "WORK_CITATION_MAINTENANCE_HOUR",
+        "WORK_CITATION_MAINTENANCE_MINUTE",
+        "WORK_CITATION_MAINTENANCE_TIMEZONE",
+        "WORK_CITATION_MAINTENANCE_BATCH_SIZE",
+        "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES",
+        "WORK_CITATION_PROJECTION_MAX_ATTEMPTS",
+        "WORK_CITATION_PROJECTION_ACTOR_TIME_LIMIT_SECONDS",
+        "WORK_CITATION_PROJECTION_STATEMENT_TIMEOUT_SECONDS",
+        "WORK_CITATION_PROJECTION_LOCK_TIMEOUT_SECONDS",
+        "WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS",
+        "WORK_CITATION_PROJECTION_BACKFILL_DAYS",
+        "WORK_CITATION_WORK_BACKFILL_DAYS",
+        "WORK_CITATION_RECONCILE_INCREMENTAL_LOOKBACK_HOURS",
+        "WORK_CITATION_RECONCILE_DAILY_SAMPLE_PERCENT",
+        "WORK_CITATION_RECONCILE_WEEKLY_FULL_DRY_RUN_ENABLED",
         "ANALYSIS_STALE_SECONDS",
         "ANALYSIS_MAX_AUTO_RETRIES",
         "ANALYSIS_LLM_MAX_CONCURRENCY",
@@ -167,18 +203,16 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_LLM_API_KEY",
         "GEO_GENERATE_LLM_MODEL",
         "GEO_GENERATE_LLM_TIMEOUT_SECONDS",
+        "GEO_GENERATE_LLM_MAX_ATTEMPTS",
         "GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS",
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_ENABLED",
         "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "GEO_GENERATE_KB_BASE_URL",
-        "GEO_GENERATE_KB_TENANT_ID",
         "GEO_GENERATE_KB_API_KEY",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
-        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
-        "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
@@ -186,10 +220,20 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH",
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
-        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
-        "GEO_GENERATE_SKELETON_LLM_MODEL",
+        "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
-        "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_AGENT_TRACE_ENABLED",
+        "GEO_GENERATE_AGENT_TRACE_DIR",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "COLLECTION_WORKER_PROCESSES",
         "COLLECTION_WORKER_THREADS",
@@ -212,6 +256,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "COLLECTION_WORKER_THREADS",
         "WORK_TRACKING_WORKER_PROCESSES",
         "WORK_TRACKING_WORKER_THREADS",
+        "WORK_LINK_CHECK_WORKER_PROCESSES",
+        "WORK_LINK_CHECK_WORKER_THREADS",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
@@ -220,6 +266,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "ANALYTICS_CACHE_WORKER_THREADS",
         "GEO_GENERATE_WORKER_PROCESSES",
         "GEO_GENERATE_WORKER_THREADS",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS",
     }
 )
 
@@ -339,6 +387,112 @@ def test_settings_no_longer_expose_fact_write_switch():
     assert not hasattr(make_settings(), "GEO_FACT_WRITE_ENABLED")
 
 
+def test_work_citation_projection_config_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.WORK_CITATION_PROJECTION_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_BATCH_SIZE == 100
+    assert settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS == 120
+    assert settings.WORK_CITATION_PROJECTION_SCAN_SECONDS == 60
+    assert settings.WORK_CITATION_PROJECTION_MAX_ATTEMPTS == 4
+    assert settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS == 180
+
+
+def test_projection_concurrency_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.WORK_CITATION_PROJECTION_MAX_IN_FLIGHT == 8
+    assert settings.WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS == 7
+    assert settings.WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS == 1
+    assert settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS == 120
+    assert settings.WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS == 360
+    assert settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS == 180
+
+
+def test_work_tracking_llm_source_classify_enabled_defaults_true(tmp_path, monkeypatch):
+    # 测试环境 conftest 默认写入 false；默认值断言需移除该进程环境变量
+    monkeypatch.delenv("WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED", raising=False)
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED is True
+    assert settings.WORK_CITATION_WORK_BACKFILL_DAYS == 30
+    assert settings.WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS == "30,120,300"
+
+
+def test_projection_concurrency_removed_single_lease_key():
+    assert "WORK_CITATION_PROJECTION_LEASE_SECONDS" not in Settings.model_fields
+    assert "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS" not in Settings.model_fields
+
+
+def test_projection_retry_delays_parsed_as_ascending_seconds(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.parsed_work_citation_projection_retry_delays() == [30, 120, 300]
+
+
+def test_projection_execution_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(ValidationError, match="execution lease must exceed actor time"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_PROJECTION_ACTOR_TIME_LIMIT_SECONDS=360,
+            WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS=360,
+        )
+
+
+def test_projection_run_barrier_lease_must_cover_execution_lease(tmp_path):
+    with pytest.raises(ValidationError, match="run barrier lease must cover"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_PROJECTION_EXECUTION_LEASE_SECONDS=400,
+            WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS=399,
+        )
+
+
+def test_projection_p0_p1_reserved_slots_must_equal_max_in_flight(tmp_path):
+    with pytest.raises(ValidationError, match="reserved slots must equal max in flight"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_PROJECTION_MAX_IN_FLIGHT=8,
+            WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS=6,
+            WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("WORK_CITATION_PROJECTION_BATCH_SIZE", 0),
+        ("WORK_CITATION_PROJECTION_BATCH_SIZE", 1001),
+        ("WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS", 0),
+        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 29),
+        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 3601),
+        ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 0),
+        ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 21),
+        ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 0),
+        ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 3661),
+    ],
+)
+def test_work_citation_projection_config_rejects_out_of_bounds(tmp_path, field, value):
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field: value})
+
+
+def test_work_citation_projection_read_requires_write_enabled(tmp_path):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_PROJECTION_READ_ENABLED=True,
+            WORK_CITATION_PROJECTION_ENABLED=False,
+        )
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        WORK_CITATION_PROJECTION_READ_ENABLED=True,
+        WORK_CITATION_PROJECTION_ENABLED=True,
+    )
+    assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is True
+
+
 def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):
     """配置模块初始化不得因 OSS 公钥校验触发报告包的循环导入。"""
     env = os.environ.copy()
@@ -378,7 +532,6 @@ def _prod_required_overrides() -> dict[str, object]:
         "GEO_GENERATE_LLM_API_KEY": "geo-generate-key",
         "GEO_GENERATE_LLM_MODEL": "geo-generate-model",
         "GEO_GENERATE_KB_BASE_URL": "https://kb.example.test",
-        "GEO_GENERATE_KB_TENANT_ID": "00000000-0000-4000-8000-000000000001",
         "API_AUTH_ENABLED": True,
         "API_AUTH_TOKEN_MAP_JSON": (
             '[{"token":"prod-token","tenant_id":1,"actor_id":1}]'
@@ -518,7 +671,6 @@ def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch
         GEO_GENERATE_LLM_API_KEY="geo-generate-key",
         GEO_GENERATE_LLM_MODEL="geo-generate-model",
         GEO_GENERATE_KB_BASE_URL="https://kb.example.test",
-        GEO_GENERATE_KB_TENANT_ID="00000000-0000-4000-8000-000000000001",
         API_AUTH_ENABLED=True,
         API_AUTH_BEARER_TOKENS="prod-bearer-token",
         API_AUTH_TOKEN_MAP_JSON="[]",
@@ -630,8 +782,18 @@ def test_geo_generate_llm_settings_defaults():
     assert settings.GEO_GENERATE_LLM_API_KEY == ""
     assert settings.GEO_GENERATE_LLM_MODEL == ""
     assert settings.GEO_GENERATE_LLM_TIMEOUT_SECONDS == 300
+    assert settings.GEO_GENERATE_LLM_MAX_ATTEMPTS == 3
     assert settings.GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS == 300
     assert settings.GEO_GENERATE_AI_SUMMARY_STALE_SECONDS == 600
+
+
+def test_geo_generate_llm_max_attempts_default_and_ge_one_boundary():
+    """GEO_GENERATE_LLM_MAX_ATTEMPTS 默认 3；ge=1 允许 1、拒绝 0。"""
+    assert make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=1).GEO_GENERATE_LLM_MAX_ATTEMPTS == 1
+    with pytest.raises(ValidationError, match="GEO_GENERATE_LLM_MAX_ATTEMPTS"):
+        make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=0)
+    with pytest.raises(ValidationError, match="GEO_GENERATE_LLM_MAX_ATTEMPTS"):
+        make_settings(GEO_GENERATE_LLM_MAX_ATTEMPTS=-1)
 
 
 def test_optimization_reason_llm_enabled_by_default():
@@ -659,6 +821,7 @@ def test_prod_requires_geo_generate_llm_configuration(tmp_path, field_name, monk
     ("field_name", "value"),
     [
         ("GEO_GENERATE_LLM_TIMEOUT_SECONDS", 0),
+        ("GEO_GENERATE_LLM_MAX_ATTEMPTS", 0),
         ("GEO_GENERATE_MATERIAL_PARSE_STALE_SECONDS", 0),
         ("GEO_GENERATE_AI_SUMMARY_STALE_SECONDS", 0),
         ("ANALYSIS_LLM_MAX_CONCURRENCY", 0),
@@ -683,24 +846,17 @@ def test_geo_generate_ai_summary_stale_must_exceed_llm_timeout(tmp_path):
 def test_geo_generate_kb_settings_defaults():
     settings = make_settings()
     assert settings.GEO_GENERATE_KB_BASE_URL == ""
-    assert settings.GEO_GENERATE_KB_TENANT_ID == ""
+    assert "GEO_GENERATE_KB_TENANT_ID" not in type(settings).model_fields
     assert settings.GEO_GENERATE_KB_API_KEY == ""
     assert settings.GEO_GENERATE_KB_TIMEOUT_SECONDS == 60
     assert settings.GEO_GENERATE_VECTORIZE_STALE_SECONDS == 300
 
 
-@pytest.mark.parametrize(
-    "field_name",
-    [
-        "GEO_GENERATE_KB_BASE_URL",
-        "GEO_GENERATE_KB_TENANT_ID",
-    ],
-)
-def test_prod_requires_geo_generate_kb_configuration(tmp_path, field_name, monkeypatch):
+def test_prod_requires_geo_generate_kb_base_url(tmp_path, monkeypatch):
     _apply_prod_baseline_env(monkeypatch)
     overrides = _prod_required_overrides()
-    overrides[field_name] = ""
-    with pytest.raises(ValidationError, match=field_name):
+    overrides["GEO_GENERATE_KB_BASE_URL"] = ""
+    with pytest.raises(ValidationError, match="GEO_GENERATE_KB_BASE_URL"):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
 
 
@@ -716,6 +872,53 @@ def test_geo_generate_kb_positive_int_settings_reject_non_positive(
 ):
     with pytest.raises(ValidationError, match=field_name):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: value})
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+    ],
+)
+def test_skeleton_task_positive_int_settings_reject_non_positive(tmp_path, field_name):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: 0})
+
+
+def test_skeleton_classify_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(
+        ValidationError, match="GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900,
+            GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=900,
+        )
+
+
+def test_skeleton_combo_lease_must_exceed_actor_time_limit(tmp_path):
+    with pytest.raises(
+        ValidationError, match="GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=1800,
+            GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=1800,
+        )
+
+
+def test_removed_skeleton_settings_are_not_on_model():
+    assert "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES" not in Settings.model_fields
+    assert "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS" not in Settings.model_fields
 
 
 def test_oss_settings_defaults_optional():
@@ -1273,7 +1476,7 @@ def test_domain_classifier_json_mode_switch_defaults_off_and_summary(tmp_path):
 def test_app_timezone_defaults_to_asia_shanghai(tmp_path):
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
 
-    assert settings.APP_TIMEZONE == "Asia/Shanghai"
+    assert settings.APP_TIMEZONE == "UTC"
 
 
 def test_app_timezone_rejects_invalid_value(tmp_path):
@@ -1281,9 +1484,11 @@ def test_app_timezone_rejects_invalid_value(tmp_path):
         make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Invalid/Zone")
 
 
-def test_app_timezone_rejects_non_shanghai_value(tmp_path):
-    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'Asia/Shanghai'"):
-        make_settings(REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="UTC")
+def test_app_timezone_rejects_non_utc_value(tmp_path):
+    with pytest.raises(ValidationError, match="APP_TIMEZONE must be 'UTC'"):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path), APP_TIMEZONE="Asia/Shanghai"
+        )
 
 
 def test_configure_process_timezone_sets_env_and_returns_zoneinfo():
@@ -1307,7 +1512,7 @@ def test_env_example_uses_placeholders_without_real_connection_values():
     assert "sk-" not in text
     assert "AGENT_LLM_PROVIDER=openai_compatible" in text
     assert "AGENT_LLM_DOMAIN_CLASSIFIER_JSON_MODE_ENABLED=false" in text
-    assert "APP_TIMEZONE=Asia/Shanghai" in text
+    assert "APP_TIMEZONE=UTC" in text
     assert "MOLIZHISHU_ENABLED=false" in text
     assert "MOLIZHISHU_BASE_URL=" in text
     assert "MOLIZHISHU_API_TOKEN=" in text
@@ -1429,3 +1634,73 @@ def test_runtime_summary_exposes_rank_decay_factor_as_string(tmp_path):
     analysis = settings.runtime_summary()["analysis"]
     assert analysis["rank_competitiveness_decay_factor"] == "0.65"
     assert isinstance(analysis["rank_competitiveness_decay_factor"], str)
+
+
+# ---------------------------------------------------------------------------
+# 生成文章工作台 agentic RAG：agent 循环预算与 Actor 墙钟兜底（职责不混用）
+# ---------------------------------------------------------------------------
+
+
+def test_article_generation_agent_settings_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS == 25
+    assert settings.GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS == 1800
+
+
+def test_article_generation_agent_trace_settings_defaults(tmp_path):
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        GEO_GENERATE_AGENT_TRACE_DIR=str(tmp_path / "trace"),
+    )
+    assert settings.GEO_GENERATE_AGENT_TRACE_ENABLED is True
+    assert settings.GEO_GENERATE_AGENT_TRACE_DIR == str(tmp_path / "trace")
+
+
+def test_article_generation_agent_trace_dir_created_and_tolerates_blocked(tmp_path):
+    created = tmp_path / "trace_created"
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        GEO_GENERATE_AGENT_TRACE_DIR=str(created),
+    )
+    assert created.is_dir()
+    # 轨迹目录是辅助诊断日志：不可创建仅告警，不阻止服务启动（与 REPORT_STORAGE_DIR 的 fail-fast 不同）
+    blocked = tmp_path / "blocked"
+    blocked.write_text("x", encoding="utf-8")
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        GEO_GENERATE_AGENT_TRACE_DIR=str(blocked / "sub"),
+    )
+    assert settings.GEO_GENERATE_AGENT_TRACE_DIR == str(blocked / "sub")
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
+    ],
+)
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_article_generation_agent_settings_reject_non_positive(
+    field_name, invalid, tmp_path
+):
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: invalid})
+
+
+def test_analysis_stale_seconds_covers_analyze_run_actor_time_limit(tmp_path):
+    """死锁回归：stale 阈值必须 >= analyze_run actor 的 time_limit。
+
+    stale 阈值低于 actor time_limit 时，仍在正常运行（未超时被杀）的分析会被
+    误判 stale 重复入队；同一 Run 并发分析在引用回写阶段会因分批 UPDATE 锁序
+    不同触发 PostgreSQL 死锁（见
+    docs/change-notes/analysis-stage-citation-backfill-deadlock.md）。
+    """
+    from app.worker.actors.analysis import analyze_run
+
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    assert (
+        settings.ANALYSIS_STALE_SECONDS * 1000
+        >= analyze_run.options["time_limit"]
+    )

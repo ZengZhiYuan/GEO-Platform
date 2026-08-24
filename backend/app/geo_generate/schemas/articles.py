@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.geo_generate.schemas.common import ErrorSummaryApi
+
 
 class ArticleStatus(StrEnum):
     PENDING = "pending"
@@ -70,6 +72,21 @@ class SkeletonAnalysisRunResponse(BaseModel):
     status: str
     window_start: datetime
     window_end: datetime
+    source_count: int
+    url_total: int
+    combo_total: int
+    combo_succeeded: int
+    combo_skipped: int
+    combo_failed: int
+    initialization_elapsed_ms: int
+    error_message: ErrorSummaryApi = None
+
+
+class ArticleTypeRef(BaseModel):
+    """文章类型引用：name=中文展示名，type=稳定业务编码。"""
+
+    name: str
+    type: str
 
 
 class ArticleListItem(BaseModel):
@@ -81,8 +98,32 @@ class ArticleListItem(BaseModel):
     # 快照 JSON 原样透传，内部结构由候选接口 TODO 确定
     publication_source: dict[str, Any]
     adapted_platform: list[dict[str, Any]]
+    # 文章类型（体裁）：ORM 存为 {article_type_code, article_type_name}，对外归一为 {name, type}
+    article_type: ArticleTypeRef | None = None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("article_type", mode="before")
+    @classmethod
+    def _map_article_type(cls, value: object) -> object:
+        if isinstance(value, dict):
+            # 生产结构：{article_type_code, article_type_name} -> {name, type}
+            if "article_type_code" in value or "article_type_name" in value:
+                return {
+                    "name": value.get("article_type_name"),
+                    "type": value.get("article_type_code"),
+                }
+            # 兼容旧/测试结构：{code, name} -> {name, type}
+            if "code" in value or "name" in value:
+                return {
+                    "name": value.get("name"),
+                    "type": value.get("code"),
+                }
+            # 已经是目标结构（name/type）或未知空结构，原样或省略
+            if "name" in value or "type" in value:
+                return value
+            return None
+        return value
 
 
 class ArticleDetail(BaseModel):
