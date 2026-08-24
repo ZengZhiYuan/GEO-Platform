@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -20,7 +21,7 @@ from app.geo_monitoring.reports.competitive_periodic_context import (
     _build_trend_svg,
     _competitor_summary,
     _fmt_percent,
-    _platform_summary,
+    _platform_section,
     build_competitive_periodic_context,
 )
 from app.geo_monitoring.reports.competitive_periodic_renderer import (
@@ -168,6 +169,8 @@ def test_no_competitor_marks_partial_status(session_factory):
     assert board["competitors"] == []
     assert board["status"]["status"] == "partial"
     assert board["status"]["reason_code"] == "no_competitors"
+    # P2-1：无竞品数据时 summary 显式为 None（与无 scope / 无 target 分支一致）
+    assert board.get("summary") is None
 
 
 def test_previous_period_missing_gives_not_comparable_partial(session_factory):
@@ -391,7 +394,26 @@ def test_svg_renders_three_series_and_split():
     assert svg.count("<polyline") == 3
     assert "#14508C" in svg and "#4777E6" in svg and "#B7791F" in svg
     assert 'stroke-dasharray="4 4"' in svg
+    # P2-6：上周/本周分隔虚线只输出一条（以 mention_rate 首个 current 点计算）
+    assert svg.count("stroke-dasharray") == 1
     assert "上周" in svg and "本周" in svg
+
+
+def test_svg_flat_series_centered_not_bottom_aligned():
+    """P2-3：全部同值点（span==0）时折线画在绘图区垂直中点，不贴底边。
+
+    绘图区垂直中点 y = height - pad - 0.5 * (height - 2*pad) = 220-40-70 = 110.0；
+    旧实现把同值线画在 y = height - pad = 180.0（底边）且与四条网格线混淆。
+    """
+    full = _svg_points("previous", [0.5, 0.5]) + _svg_points("current", [0.5, 0.5])
+    svg = _build_trend_svg({"mention_rate": full})
+    assert svg is not None
+    match = re.search(r'<polyline[^>]*points="([^"]+)"', svg)
+    assert match is not None, "同值点也应画出折线"
+    y_vals = [float(pair.split(",")[1]) for pair in match.group(1).split()]
+    assert y_vals and all(abs(y - 110.0) < 1e-9 for y in y_vals), y_vals
+    # 网格线标签按该常数输出（四线同值 50%，不再与底边混淆）
+    assert svg.count("50%") == 4
 
 
 def test_svg_returns_none_when_all_gaps():
@@ -463,18 +485,20 @@ def test_fmt_percent_full_round():
 
 def test_platform_summary_tied_rate_qualifier():
     """最强与最弱提及率并列时，最弱句附加「与最强并列」限定，避免误导。"""
-    summary = _platform_summary(
+    section = _platform_section(
         [_platform_row("qwen", "1.0000"), _platform_row("deepseek", "1.0000")]
     )
+    summary = section["summary"]
     assert "最强" in summary and "最弱" in summary
     assert "与最强并列" in summary
 
 
 def test_platform_summary_distinct_rates_no_qualifier():
     """提及率不同时，最强/最弱句按实际差距输出，不附加并列限定。"""
-    summary = _platform_summary(
+    section = _platform_section(
         [_platform_row("qwen", "0.9000"), _platform_row("deepseek", "0.8000")]
     )
+    summary = section["summary"]
     assert "最强：qwen（提及率 90%）" in summary
     assert "最弱：deepseek（提及率 80%）" in summary
     assert "与最强并列" not in summary
@@ -482,9 +506,12 @@ def test_platform_summary_distinct_rates_no_qualifier():
 
 def test_platform_summary_single_platform_keeps_similar_note():
     """仅一个有效平台：输出「各平台表现相近」，不标最弱。"""
-    summary = _platform_summary([_platform_row("qwen", "1.0000")])
+    section = _platform_section([_platform_row("qwen", "1.0000")])
+    summary = section["summary"]
     assert "各平台表现相近" in summary
     assert "最弱" not in summary
+    assert section["platforms"][0]["best"] is True
+    assert section["platforms"][0]["weak"] is False
 
 
 def test_competitor_summary_leading_gap_is_delta():
@@ -495,3 +522,13 @@ def test_competitor_summary_leading_gap_is_delta():
     )
     assert "本品牌提及率 90%" in summary
     assert "领先竞品「竞品A」10.0 个百分点" in summary
+
+
+def test_competitor_summary_tie_outputs_flat_sentence():
+    """P1-3：本品牌与最强竞品提及率相同（target==leader）：输出持平句，不再输出「落后 0.0 个百分点」。"""
+    summary = _competitor_summary(
+        {"brand_name": "目标品牌", "mention_rate": "0.8000"},
+        [{"brand_name": "竞品A", "mention_rate": "0.8000"}],
+    )
+    assert "本品牌与竞品「竞品A」提及率持平（80%）" in summary
+    assert "落后" not in summary

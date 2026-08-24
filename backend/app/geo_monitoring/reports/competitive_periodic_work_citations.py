@@ -83,8 +83,9 @@ def _load_sample_facts(
 ) -> dict[int, dict[str, Any]]:
     """样例作品的引用事实聚合：事件数 / 关联 Prompt 数 / 平台名 / 首末引用时间。
 
-    事件口径与样例一致（business_at 计算窗口内）；平台名取作品全部历史
-    引用平台（采样前 work_ids 一次性查询，转平台名）。
+    事件口径与样例一致（business_at 计算窗口内）；平台名同样限定
+    business_at 计算窗口（采样前 work_ids 一次性查询，转平台名），
+    保证「覆盖平台」与 event_count 同口径。
     """
     if not scope.has_calculated_period or not work_ids:
         return {}
@@ -118,6 +119,8 @@ def _load_sample_facts(
             select(func.distinct(WorkCitationEvent.platform_code)).where(
                 WorkCitationEvent.project_id == project_id,
                 WorkCitationEvent.work_id.in_(work_ids),
+                WorkCitationEvent.business_at >= scope.calculated_start,
+                WorkCitationEvent.business_at < scope.calculated_end,
             )
         ).scalars().all()
         if code is not None
@@ -128,6 +131,8 @@ def _load_sample_facts(
         .where(
             WorkCitationEvent.project_id == project_id,
             WorkCitationEvent.work_id.in_(work_ids),
+            WorkCitationEvent.business_at >= scope.calculated_start,
+            WorkCitationEvent.business_at < scope.calculated_end,
         )
         .distinct()
     ).all():

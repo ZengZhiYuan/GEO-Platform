@@ -331,14 +331,20 @@ _SERIES_SPECS = [
 ]
 
 
-def _build_trend_svg(series: dict[str, list[dict[str, Any]]]) -> str | None:
-    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；缺口断线；上周/本周虚线分隔。"""
+def _build_trend_svg(
+    series: dict[str, list[dict[str, Any]]], report_type: str = "weekly"
+) -> str | None:
+    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；缺口断线；上下期虚线分隔。
+
+    平坦序列（span==0）：折线画在绘图区垂直中点，网格标签按该常数输出，
+    不再让同值线贴底边并与四条网格线混淆。底部周期词随报告类型输出
+    （周报上周/本周、月报上月/本月、季报上季/本季）。
+    """
     width, height = 1000.0, 220.0
     pad = 40.0  # 左 y 轴刻度与底 x 轴说明预留
     drawable_any = [
         (code, [(i, p) for i, p in enumerate(points) if not p["gap"]])
         for code, points in series.items()
-        if len(points) >= 2
     ]
     if not any(len(d) >= 2 for _, d in drawable_any):
         return None
@@ -351,17 +357,23 @@ def _build_trend_svg(series: dict[str, list[dict[str, Any]]]) -> str | None:
     if not all_values:
         return None
     vmin, vmax = min(all_values), max(all_values)
+    flat = vmax == vmin
     span = (vmax - vmin) or 1.0
-    def y_of(value: float) -> float:
-        return height - pad - ((value - vmin) / span) * (height - 2 * pad)
+    if flat:
+        mid_y = height - pad - 0.5 * (height - 2 * pad)
+        def y_of(value: float) -> float:
+            return mid_y
+    else:
+        def y_of(value: float) -> float:
+            return height - pad - ((value - vmin) / span) * (height - 2 * pad)
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(width)} {int(height)}" '
         f'role="img" aria-label="趋势图">',
         f'<rect x="0" y="0" width="{int(width)}" height="{int(height)}" fill="#ffffff"/>',
     ]
-    for frac, offset in ((0.25, 2.0), (0.5, 1.0), (0.75, 0.0), (1.0, -1.0)):
+    for frac in (0.25, 0.5, 0.75, 1.0):
         gy = height - pad - frac * (height - 2 * pad)
-        label_val = vmin + frac * (vmax - vmin) if span != 1.0 or (vmax - vmin) != 0 else vmax
+        label_val = vmax if flat else vmin + frac * span
         parts.append(
             f'<line x1="{pad}" y1="{gy:.1f}" x2="{width - pad}" y2="{gy:.1f}" stroke="#E4E9E6"/>'
         )
@@ -369,16 +381,16 @@ def _build_trend_svg(series: dict[str, list[dict[str, Any]]]) -> str | None:
             f'<text x="{pad - 6.0}" y="{gy + 3.5:.1f}" font-size="11" text-anchor="end" '
             f'fill="#5E6B7A">{label_val * 100:.0f}%</text>'
         )
-    # 上周/本周分界线：取第一个 current 点索引
-    for code, points in series.items():
-        for i, p in enumerate(points):
-            if p["period"] == "current":
-                parts.append(
-                    f'<line x1="{pad + i * (width - 2 * pad) / max(len(points) - 1, 1):.1f}" '
-                    f'y1="{pad}" x2="{pad + i * (width - 2 * pad) / max(len(points) - 1, 1):.1f}" '
-                    f'y2="{height - pad}" stroke="#CFD8D3" stroke-dasharray="4 4"/>'
-                )
-                break
+    # 上下期分界线：取 mention_rate 序列首个 current 点索引（只输出一条）
+    mention_points = series.get("mention_rate") or []
+    for i, p in enumerate(mention_points):
+        if p["period"] == "current":
+            split_x = pad + i * (width - 2 * pad) / max(len(mention_points) - 1, 1)
+            parts.append(
+                f'<line x1="{split_x:.1f}" y1="{pad}" x2="{split_x:.1f}" '
+                f'y2="{height - pad}" stroke="#CFD8D3" stroke-dasharray="4 4"/>'
+            )
+            break
     for code, label, color, sw in _SERIES_SPECS:
         points = series.get(code) or []
         drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
@@ -402,15 +414,21 @@ def _build_trend_svg(series: dict[str, list[dict[str, Any]]]) -> str | None:
             )
     prev_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "previous"]
     cur_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "current"]
+    if report_type == "weekly":
+        prev_word, cur_word = "上周", "本周"
+    elif report_type == "monthly":
+        prev_word, cur_word = "上月", "本月"
+    else:
+        prev_word, cur_word = "上季", "本季"
     if prev_labels:
         parts.append(
             f'<text x="{pad + (width - 2 * pad) * 0.25}" y="{height - 4.0}" font-size="11" '
-            f'text-anchor="middle" fill="#5E6B7A">上周 {prev_labels[0]}～{prev_labels[-1]}</text>'
+            f'text-anchor="middle" fill="#5E6B7A">{prev_word} {prev_labels[0]}～{prev_labels[-1]}</text>'
         )
     if cur_labels:
         parts.append(
             f'<text x="{pad + (width - 2 * pad) * 0.75}" y="{height - 4.0}" font-size="11" '
-            f'text-anchor="middle" fill="#5E6B7A">本周 {cur_labels[0]}～{cur_labels[-1]}</text>'
+            f'text-anchor="middle" fill="#5E6B7A">{cur_word} {cur_labels[0]}～{cur_labels[-1]}</text>'
         )
     parts.append("</svg>")
     return "".join(parts)
@@ -470,16 +488,21 @@ def _trend_section(
             for code, label, color, _sw in _SERIES_SPECS
         ],
         "points": points_by_code,
-        "svg": _build_trend_svg(points_by_code),
+        "svg": _build_trend_svg(points_by_code, report_type),
         "gaps": gaps,
     }
 
 
-def _platform_summary(platforms: list[dict[str, Any]]) -> str | None:
-    """规则化最强/最弱句：仅使用非空提及率平台（无分母不补零）。
+def _platform_rank_extremes(
+    platforms: list[dict[str, Any]],
+) -> tuple[
+    dict[str, Any] | None, Decimal | None, dict[str, Any] | None, Decimal | None
+]:
+    """单处计算最强/最弱平台（含值）：仅使用非空提及率平台（无分母不补零）。
 
     并列时按平台顺序确定性取位：最强取并列首位、最弱取并列末位，保证
-    多平台并列时两个极端仍可同时给出；仅一个有效平台时输出“各平台表现相近”。
+    多平台并列时两个极端仍可同时给出；仅一个有效平台时最弱为 None
+    （best 标记、weak 不标记）。
     """
     rates = [
         (p, _parse_decimal((p.get("analysis") or {}).get("brand_mention_rate")))
@@ -487,21 +510,43 @@ def _platform_summary(platforms: list[dict[str, Any]]) -> str | None:
     ]
     rates = [(p, r) for p, r in rates if r is not None]
     if not rates:
+        return None, None, None, None
+    best_platform, best_rate = max(rates, key=lambda item: item[1])
+    if len(rates) > 1:
+        worst_platform, worst_rate = min(rates[::-1], key=lambda item: item[1])
+    else:
+        worst_platform, worst_rate = None, None
+    return best_platform, best_rate, worst_platform, worst_rate
+
+
+def _platform_summary(
+    best_platform: dict[str, Any] | None,
+    best_rate: Decimal | None,
+    worst_platform: dict[str, Any] | None,
+    worst_rate: Decimal | None,
+) -> str | None:
+    """规则化最强/最弱句：由 ``_platform_section`` 单次计算结果组句（不再重算）。
+
+    仅一个有效平台时输出“各平台表现相近”；并列最优时最弱句附加
+    「与最强并列」限定，避免误导。
+    """
+    if best_platform is None:
         return None
-    best = max(rates, key=lambda item: item[1])
-    worst = min(rates[::-1], key=lambda item: item[1])
-    text = f"最强：{best[0]['platform_name']}（提及率 {_fmt_percent(best[1])}）；"
-    if worst[0]["platform_name"] != best[0]["platform_name"]:
-        if worst[1] == best[1]:
+    text = f"最强：{best_platform['platform_name']}（提及率 {_fmt_percent(best_rate)}）；"
+    if (
+        worst_platform is not None
+        and worst_platform["platform_name"] != best_platform["platform_name"]
+    ):
+        if worst_rate == best_rate:
             # 并列最优的平台不应被误导性标为「最弱」：附加并列限定
             text += (
-                f"最弱：{worst[0]['platform_name']}（提及率 "
-                f"{_fmt_percent(worst[1])}，与最强并列）。"
+                f"最弱：{worst_platform['platform_name']}（提及率 "
+                f"{_fmt_percent(worst_rate)}，与最强并列）。"
             )
         else:
             text += (
-                f"最弱：{worst[0]['platform_name']}（提及率 "
-                f"{_fmt_percent(worst[1])}）。"
+                f"最弱：{worst_platform['platform_name']}（提及率 "
+                f"{_fmt_percent(worst_rate)}）。"
             )
     else:
         text += "各平台表现相近。"
@@ -518,17 +563,8 @@ def _platform_section(
             "platforms": [],
             "summary": None,
         }
-    rated = [
-        (p, _parse_decimal((p.get("analysis") or {}).get("brand_mention_rate")))
-        for p in platforms
-    ]
-    rated = [(p, r) for p, r in rated if r is not None]
-    best_platform = max(rated, key=lambda item: item[1])[0] if rated else None
-    weak_platform = (
-        # 并列时取末位，与 _platform_summary 的最弱选择保持一致
-        min(rated[::-1], key=lambda item: item[1])[0]
-        if len(rated) > 1
-        else None  # 仅一个非空提及率平台时：best 标记、weak 不标记
+    best_platform, best_rate, worst_platform, worst_rate = _platform_rank_extremes(
+        platforms
     )
     return {
         "status": section_status(
@@ -540,16 +576,22 @@ def _platform_section(
                 "platform_name": item["platform_name"],
                 "analysis": item.get("analysis") or {},
                 "best": best_platform is not None and item is best_platform,
-                "weak": weak_platform is not None and item is weak_platform,
+                "weak": worst_platform is not None and item is worst_platform,
             }
             for item in platforms
         ],
-        "summary": _platform_summary(platforms),
+        "summary": _platform_summary(
+            best_platform, best_rate, worst_platform, worst_rate
+        ),
     }
 
 
 def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
-    """领先/落后差距句：仅使用提及率（确定性，任一缺失返回 None）。"""
+    """领先/落后差距句：仅使用提及率（确定性，任一缺失返回 None）。
+
+    delta == 0（本品牌与最强竞品持平）输出持平句；delta > 0（落后）与
+    delta < 0（领先）维持既有差距措辞。
+    """
     target_rate = _parse_decimal(target.get("mention_rate"))
     if target_rate is None:
         return None
@@ -560,7 +602,9 @@ def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
     leader = max(peers, key=lambda item: item[1])
     leader_rate = leader[1]
     delta = leader_rate - target_rate
-    if delta >= 0:
+    if delta == 0:
+        text = f"本品牌与竞品「{leader[0]['brand_name']}」提及率持平（{_fmt_percent(leader_rate)}）。"
+    elif delta > 0:
         text = f"领先竞品「{leader[0]['brand_name']}」提及率 {_fmt_percent(leader_rate)}，本品牌 {_fmt_percent(target_rate)}，落后 {abs(delta) * 100:.1f} 个百分点。"
     else:
         text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{abs(delta) * 100:.1f} 个百分点。"
@@ -578,6 +622,7 @@ def _competitor_section(
             "target": None,
             "competitors": [],
             "note": None,
+            "summary": None,
         }
     run_ids = tuple(snapshot.current.run_ids) if snapshot.current else ()
     payload = get_competitor_analysis(
@@ -597,6 +642,7 @@ def _competitor_section(
             "target": None,
             "competitors": [],
             "note": None,
+            "summary": None,
         }
     if not competitors:
         status = section_status(
@@ -613,7 +659,10 @@ def _competitor_section(
         "target": target_row,
         "competitors": competitors,
         "note": None if competitors else "未配置关注竞品",
-        "summary": _competitor_summary(target_row, competitors),
+        # 无竞品时 summary 显式为 None（与早退分支一致）
+        "summary": (
+            _competitor_summary(target_row, competitors) if competitors else None
+        ),
         "rank_source": payload.get("rank_source"),
         "comprehensive_rank_scope": payload.get("comprehensive_rank_scope"),
     }

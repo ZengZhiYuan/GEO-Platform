@@ -10,8 +10,8 @@
      正文内边距由 .paper 承担（屏幕 48px/56px，打印 4mm/6mm）。 */
   :root {
     --navy: #16324F; --accent: #14508C; --accent-soft: #E6F0FA;
-    --accent-soft-2: #F2F7FC; --blue-2: #4777E6; --ok: #168A3F; --bad: #C64C4C;
-    --warn: #B7791F; --bg: #F5F7FA; --paper: #ffffff; --muted: #5E6B7A;
+    --accent-soft-2: #F2F7FC; --ok: #168A3F; --bad: #C64C4C;
+    --bg: #F5F7FA; --paper: #ffffff; --muted: #5E6B7A;
     --line: #D9E3EF; --th: #D7E6F6;
   }
   @page { size: A4; }
@@ -64,7 +64,6 @@
   tr:nth-child(even) td { background: #FAFCFE; }
   tr.best td { background: var(--accent-soft); }
   tr.weak td { background: #FDEBEB; }
-  tr.target-row td { background: var(--accent-soft); }
   td.num, th.num { text-align: right; }
   .v-up { color: var(--ok); font-weight: 600; } .v-down { color: var(--bad); font-weight: 600; } .v-flat { color: var(--muted); }
 
@@ -123,7 +122,7 @@
       {% if report_meta.location_label %}<strong>{{ report_meta.location_label }}</strong>{% endif %}
       {% if report_meta.subtitle %}· {{ report_meta.subtitle }}{% endif %}
     </p>
-    <p class="sub">{{ report_meta.period_label }}　·　本周 {{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比{{ report_meta.previous_period_label if report_meta.previous_period_label else '上期' }}</p>
+    <p class="sub">{{ report_meta.period_label }}　·　{{ '本周' if report_meta.report_type == 'weekly' else ('本月' if report_meta.report_type == 'monthly' else '本季') }} {{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比{{ report_meta.previous_period_label if report_meta.previous_period_label else '上期' }}</p>
     <div class="kpi-grid">
       {% for kpi in overview.kpis %}
       <div class="kpi-card">
@@ -208,7 +207,8 @@
     <thead><tr><th style="width:16%">平台</th><th>提及率</th><th>首位</th><th>Top3</th><th>Top10</th><th>SOV</th><th>综合排名</th><th>覆盖样本</th></tr></thead>
     <tbody>
       {% for p in platform_snapshots.platforms %}
-      <tr class="{{ 'best' if p.best }}{{ ' weak' if p.weak }}">
+      {% set pcls = 'best' if p.best else ('weak' if p.weak else '') %}
+      <tr class="{{ pcls }}">
         <td>{{ p.platform_name }}</td>
         <td class="num">{{ p.analysis.brand_mention_rate or '—' }}</td>
         <td class="num">{{ p.analysis.brand_top1_mention_rate or '—' }}</td>
@@ -366,7 +366,7 @@
     <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th>引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
     <tbody>
       {% for w in work_citation_tracking.works %}
-      <tr class="{{ 'best' if w.citation_count else '' }}"><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
+      <tr><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
       {% endfor %}
     </tbody>
   </table>

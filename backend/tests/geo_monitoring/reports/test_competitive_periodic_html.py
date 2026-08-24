@@ -120,9 +120,9 @@ def test_html_handles_monthly_and_quarterly_titles(session_factory):
     from zoneinfo import ZoneInfo
 
     sh = ZoneInfo("Asia/Shanghai")
-    for report_type, start, end, expected in (
-        ("monthly", datetime(2026, 8, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 9, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析月报"),
-        ("quarterly", datetime(2026, 7, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 10, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析季报"),
+    for report_type, start, end, expected, period_word in (
+        ("monthly", datetime(2026, 8, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 9, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析月报", "本月"),
+        ("quarterly", datetime(2026, 7, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 10, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析季报", "本季"),
     ):
         seed = seed_competitive_periodic_project(
             session_factory, report_type=report_type, current_start=start
@@ -133,6 +133,9 @@ def test_html_handles_monthly_and_quarterly_titles(session_factory):
             )
         html = render_competitive_html(context)
         assert expected in html
+        # 封面日期行周期感知：月报「本月」、季报「本季」，不再出现「本周」
+        assert period_word in html
+        assert "本周" not in html
 
 
 def test_html_contains_dynamic_labels_and_values(session_factory):
