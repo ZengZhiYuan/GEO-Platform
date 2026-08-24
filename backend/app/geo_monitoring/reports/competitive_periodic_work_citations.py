@@ -27,6 +27,7 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
     SECTION_STATUS_NOT_CONFIGURED,
     SECTION_STATUS_PARTIAL,
     SECTION_STATUS_UNAVAILABLE,
+    format_local_datetime,
     section_status,
 )
 from app.geo_monitoring.services.work_citation_projection_read import (
@@ -155,6 +156,7 @@ def _build_sample_insight(
     *,
     scope,
     project_id: int,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """样例结论：作品事实聚合 + 单作品趋势方向（固定可审计句式，不调用 LLM）。"""
     insight_facts = dict(facts)
@@ -176,7 +178,7 @@ def _build_sample_insight(
         insight_facts["trend_label"] = "引用数据不足或无引用，暂无趋势"
     platforms = insight_facts.get("platform_names") or []
     last_cited = (
-        str(insight_facts["last_cited_at"])[:10]
+        format_local_datetime(insight_facts["last_cited_at"], timezone)
         if insight_facts.get("last_cited_at")
         else "—"
     )
@@ -195,6 +197,7 @@ def _load_citation_samples(
     *,
     scope,
     project_id: int,
+    timezone: str = "Asia/Shanghai",
     limit: int = _SAMPLE_LIMIT,
 ) -> list[dict[str, Any]]:
     """有效引用样例：作品/来源/引用时间/URL/平台/Prompt 均来自作品与事件事实。
@@ -233,12 +236,13 @@ def _load_citation_samples(
                 facts.get(work_id) or {},
                 scope=scope,
                 project_id=project_id,
+                timezone=timezone,
             )
         samples.append(
             {
                 "work_title": work.title,
                 "source": work.source_name or work.normalized_domain,
-                "cited_at": row.business_at.isoformat(),
+                "cited_at": format_local_datetime(row.business_at, timezone),
                 "url": work.source_url,
                 "platforms": event_platform_map.get(
                     str(row.platform_code), row.platform_code
@@ -257,6 +261,7 @@ def build_work_citation_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """第 3 章 context 构建：发布窗口 + 引用窗口 + query_scope 传播。"""
     if not _project_has_any_work(db, project_id):
@@ -298,7 +303,7 @@ def build_work_citation_section(
             SECTION_STATUS_PARTIAL,
             "projection_range_incomplete",
             f"引用查询范围部分可用（截至 "
-            f"{scope.calculated_through.isoformat() if scope.calculated_through else '—'}），"
+            f"{format_local_datetime(scope.calculated_through, timezone)}），"
             f"统计仅覆盖已计算前缀",
         )
     else:
@@ -326,7 +331,9 @@ def build_work_citation_section(
                 "title": work.title,
                 "source": work.source_name or work.normalized_domain,
                 "published_at": (
-                    work.published_at.isoformat() if work.published_at else None
+                    format_local_datetime(work.published_at, timezone)
+                    if work.published_at
+                    else None
                 ),
                 "citation_count": stat.get("citation_count", 0),
                 "platforms": ", ".join(
@@ -397,7 +404,7 @@ def build_work_citation_section(
         "source_stats": source_stats,
         "works": work_rows,
         "samples": _load_citation_samples(
-            db, works, scope=scope, project_id=project_id
+            db, works, scope=scope, project_id=project_id, timezone=timezone
         ),
         "query_scope": scope.to_payload(),
     }
@@ -576,6 +583,7 @@ def build_work_citation_summary_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据。
 
@@ -583,7 +591,9 @@ def build_work_citation_summary_section(
     引用事件日聚合；建议为规则化固定句式，每条可追溯到对应事实。
     LLM 自由文本总结为可选异步扩展（文档记录），不进入本渲染链路。
     """
-    section = build_work_citation_section(db, project_id, period_start, period_end)
+    section = build_work_citation_section(
+        db, project_id, period_start, period_end, timezone
+    )
     section_status_obj = section["status"]
     if section_status_obj["status"] == SECTION_STATUS_NOT_CONFIGURED:
         return {

@@ -94,6 +94,22 @@ def test_html_not_comparable_renders_reason(session_factory):
     assert "上期无有效观测数据" in html
 
 
+def test_html_dates_are_local_compact(session_factory):
+    """时间显示：上海时区 'YYYY-MM-DD HH:MM:SS'，无 T/时区偏移/毫秒。"""
+    import re
+
+    html = _render_weekly(session_factory)
+    # 封面本期/对比窗口与数据窗口 note 使用上海本地时间
+    assert "2026-08-10 00:00:00" in html
+    assert "2026-08-03 00:00:00" in html
+    # 左闭右开：结束时刻展示为 (end - 1s)
+    assert "2026-08-16 23:59:59" in html
+    # 不允许出现 ISO 带 T 的日期、时区偏移或微秒
+    assert not re.search(r"\d{4}-\d{2}-\d{2}T", html)
+    assert "+00:00" not in html and "+08:00" not in html
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", html)
+
+
 def test_html_escapes_user_content(session_factory):
     # 恶意内容注入：KPI 当前值等必须转义
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")

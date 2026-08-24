@@ -137,8 +137,8 @@
 
   <!-- 数据窗口说明 -->
   <div class="note">
-    <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ data_scope.period_start }} ～ {{ data_scope.period_end }}，对比窗口 {{ data_scope.previous_period_start }} ～ {{ data_scope.previous_period_end }}，时区 {{ data_scope.timezone }}）。
-    第 2 章信源与优化分析来自同一监测窗口与生成域投影。第 3 章作品按发布窗口（{{ data_scope.period_start }} ～ {{ data_scope.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
+    <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}，对比窗口 {{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}，时区 {{ report_meta.timezone }}）。
+    第 2 章信源与优化分析来自同一监测窗口与生成域投影。第 3 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
     生成时间：{{ report_meta.generated_at }}。
   </div>
 
@@ -383,8 +383,8 @@
 
   <footer>
     {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
-    数据概览窗口：{{ data_scope.period_start }} ～ {{ data_scope.period_end }}　·　对比窗口：{{ data_scope.previous_period_start }} ～ {{ data_scope.previous_period_end }}<br />
-    作品发布窗口：{{ data_scope.period_start }} ～ {{ data_scope.period_end }}（引用范围 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）<br />
+    数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
+    作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}（引用范围 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）<br />
     来源：监测数据大盘、信源引用分析、生成域优化投影、作品引用追踪　·　模板：competitive_periodic_v2
   </footer>
 </article>

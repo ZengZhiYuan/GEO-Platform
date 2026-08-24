@@ -84,7 +84,7 @@ source_optimization / work_citation_tracking / work_citation_summary / section_s
 
 | 位置 | 消费字段 | 说明 |
 | --- | --- | --- |
-| 封面 | org 标签 = 「GEO 运营」+ `report_meta.report_type_label`（周报/月报/季报）；`report_meta.title/location_label/subtitle/period_label/period_start/period_end/timezone/previous_period_label`；`overview.kpis`（4 张）| KPI 卡含上期值与变化；不可比时显示原因，不伪装变化 |
+| 封面 | org 标签 = 「GEO 运营」+ `report_meta.report_type_label`（周报/月报/季报）；`report_meta.title/location_label/subtitle/period_label/period_start/period_end/timezone/previous_period_label`；`overview.kpis`（4 张）| KPI 卡含上期值与变化；不可比时显示原因，不伪装变化；**时间统一项目时区 `YYYY-MM-DD HH:MM:SS`（无 T/偏移/毫秒；快照仍持久化 ISO 边界）** |
 | 封面口径行 | `data_scope.platform_codes`、`sample_coverage.platform_count/prompt_set_count` | 平台端点/Prompt 集/选择规则小字 |
 | 数据窗口 note | `data_scope`（当前/对比窗口、时区）、`work_citation_tracking.overview.query_scope`、`report_meta.generated_at` | 逐章窗口口径 + 生成时间 |
 | 目录 | 静态三条（1 数据概览 / 2 指标分析 / 3 文章引用追踪）| — |

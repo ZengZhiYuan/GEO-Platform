@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.reports.competitive_periodic_model import (
+    format_local_datetime,
     NO_DATA_STATUS,
     NOT_CONFIGURED_STATUS,
     SECTION_STATUS_COMPLETE,
@@ -909,7 +910,7 @@ def build_competitive_periodic_context(
         ),
         "trend_series": _trend_section(db, snapshot, report_type, project_id, prompt_ids),
         "platform_snapshots": _platform_section(current_platforms),
-        "platform_insights": _platform_insights_section(db, snapshot),
+        "platform_insights": _platform_insights_section(db, snapshot, timezone),
         "competitor_board": _competitor_section(db, snapshot, project_id),
         "sample_coverage": _sample_section(
             db,
@@ -921,12 +922,14 @@ def build_competitive_periodic_context(
             period_end,
         ),
         # 阶段 B/C：信源优化、作品引用追踪与 3.4 自动总结（只读监测域事实）
-        "source_optimization": _source_optimization_section(db, project_id, period_start, period_end),
+        "source_optimization": _source_optimization_section(
+            db, project_id, period_start, period_end, timezone
+        ),
         "work_citation_tracking": _work_citation_section(
-            db, project_id, period_start, period_end
+            db, project_id, period_start, period_end, timezone
         ),
         "work_citation_summary": _work_citation_summary_section(
-            db, project_id, period_start, period_end
+            db, project_id, period_start, period_end, timezone
         ),
         "section_statuses": section_statuses,
     }
@@ -951,6 +954,7 @@ def _work_citation_summary_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据（非人工录入）。"""
     from app.geo_monitoring.reports.competitive_periodic_work_citations import (
@@ -958,7 +962,7 @@ def _work_citation_summary_section(
     )
 
     return build_work_citation_summary_section(
-        db, project_id, period_start, period_end
+        db, project_id, period_start, period_end, timezone
     )
 
 
@@ -966,6 +970,7 @@ def _work_citation_summary_section(
 def _platform_insights_section(
     db: Session,
     snapshot: CompetitiveScopeSnapshot,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """锚点 Run 平台洞察（assess_risk / generate_insights 已落库结果）。
 
@@ -1045,7 +1050,7 @@ def _platform_insights_section(
                     }
                     for s in suggestions
                 ],
-                "generated_at": generated.isoformat() if generated else None,
+                "generated_at": format_local_datetime(generated, timezone),
                 "analysis_version": row.analysis_version,
             }
         )
@@ -1076,12 +1081,15 @@ def _source_optimization_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     from app.geo_monitoring.reports.competitive_periodic_sources import (
         build_source_optimization_section,
     )
 
-    return build_source_optimization_section(db, project_id, period_start, period_end)
+    return build_source_optimization_section(
+        db, project_id, period_start, period_end, timezone
+    )
 
 
 def _work_citation_section(
@@ -1089,12 +1097,15 @@ def _work_citation_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     from app.geo_monitoring.reports.competitive_periodic_work_citations import (
         build_work_citation_section,
     )
 
-    return build_work_citation_section(db, project_id, period_start, period_end)
+    return build_work_citation_section(
+        db, project_id, period_start, period_end, timezone
+    )
 
 
 def _build_report_meta(
@@ -1154,10 +1165,21 @@ def _build_report_meta(
         "current_period_label": (
             f"本期 {local_start.strftime('%Y.%m.%d')} 至 {end_display.strftime('%Y.%m.%d')}"
         ),
-        "period_start": local_start.isoformat(),
-        "period_end": local_end.isoformat(),
+        # 时间显示：上海/项目时区 'YYYY-MM-DD HH:MM:SS'（快照仍持久化 ISO 边界）
+        "period_start": local_start.strftime("%Y-%m-%d %H:%M:%S"),
+        "period_end": end_display.strftime("%Y-%m-%d %H:%M:%S"),
+        "previous_period_start": (
+            previous_start.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
+            if previous_start.tzinfo
+            else previous_start.strftime("%Y-%m-%d %H:%M:%S")
+        ),
+        "previous_period_end": (
+            (period_start - timedelta(seconds=1)).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
+            if period_start.tzinfo
+            else (period_start - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+        ),
         "timezone": timezone,
-        "generated_at": datetime.now(ZoneInfo(timezone)).isoformat(),
+        "generated_at": datetime.now(ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 
