@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,9 @@ from sqlalchemy import select
 
 from app.geo_monitoring.reports.competitive_periodic_context import (
     _build_trend_svg,
+    _competitor_summary,
+    _fmt_percent,
+    _platform_summary,
     build_competitive_periodic_context,
 )
 from app.geo_monitoring.reports.competitive_periodic_renderer import (
@@ -440,3 +444,54 @@ def test_competitor_summary_gap(session_factory):
     summary = context["competitor_board"]["summary"]
     assert summary is not None
     assert "竞品A" in summary or "百分点" in summary
+
+
+def _platform_row(code: str, rate: str) -> dict[str, Any]:
+    return {
+        "platform_code": code,
+        "platform_name": code,
+        "analysis": {"brand_mention_rate": rate},
+    }
+
+
+def test_fmt_percent_full_round():
+    """整百比率必须为普通十进制（100%），不得出现科学计数法（1E+2%）。"""
+    assert _fmt_percent(Decimal("1.00")) == "100%"
+    assert _fmt_percent(Decimal("0.1234")) == "12.34%"
+    assert _fmt_percent(None) is None
+
+
+def test_platform_summary_tied_rate_qualifier():
+    """最强与最弱提及率并列时，最弱句附加「与最强并列」限定，避免误导。"""
+    summary = _platform_summary(
+        [_platform_row("qwen", "1.0000"), _platform_row("deepseek", "1.0000")]
+    )
+    assert "最强" in summary and "最弱" in summary
+    assert "与最强并列" in summary
+
+
+def test_platform_summary_distinct_rates_no_qualifier():
+    """提及率不同时，最强/最弱句按实际差距输出，不附加并列限定。"""
+    summary = _platform_summary(
+        [_platform_row("qwen", "0.9000"), _platform_row("deepseek", "0.8000")]
+    )
+    assert "最强：qwen（提及率 90%）" in summary
+    assert "最弱：deepseek（提及率 80%）" in summary
+    assert "与最强并列" not in summary
+
+
+def test_platform_summary_single_platform_keeps_similar_note():
+    """仅一个有效平台：输出「各平台表现相近」，不标最弱。"""
+    summary = _platform_summary([_platform_row("qwen", "1.0000")])
+    assert "各平台表现相近" in summary
+    assert "最弱" not in summary
+
+
+def test_competitor_summary_leading_gap_is_delta():
+    """本品牌领先竞品：领先量为差距百分点（|target-leader|×100），非竞品提及率百分比。"""
+    summary = _competitor_summary(
+        {"brand_name": "目标品牌", "mention_rate": "0.9000"},
+        [{"brand_name": "竞品A", "mention_rate": "0.8000"}],
+    )
+    assert "本品牌提及率 90%" in summary
+    assert "领先竞品「竞品A」10.0 个百分点" in summary

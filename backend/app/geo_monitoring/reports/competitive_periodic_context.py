@@ -92,12 +92,16 @@ def _parse_decimal(value: Any) -> Decimal | None:
 
 
 def _fmt_percent(value: Decimal | None) -> str | None:
-    """比率小数 -> '12.34%'；None 保持 None（无分母不是 0）。"""
+    """比率小数 -> '12.34%'；None 保持 None（无分母不是 0）。
+
+    ``normalize()`` 后整百值会呈现为科学计数（1E+2），固定用 ``'f'`` 格式
+    还原为普通十进制（100%）。
+    """
     if value is None:
         return None
     percent = value * 100
     text = percent.quantize(_PERCENT_QUANT).normalize()
-    return f"{text}%"
+    return f"{format(text, 'f')}%"
 
 
 def _fmt_rank(value: Decimal | None, *, precision: int = 2) -> str | None:
@@ -488,7 +492,17 @@ def _platform_summary(platforms: list[dict[str, Any]]) -> str | None:
     worst = min(rates[::-1], key=lambda item: item[1])
     text = f"最强：{best[0]['platform_name']}（提及率 {_fmt_percent(best[1])}）；"
     if worst[0]["platform_name"] != best[0]["platform_name"]:
-        text += f"最弱：{worst[0]['platform_name']}（提及率 {_fmt_percent(worst[1])}）。"
+        if worst[1] == best[1]:
+            # 并列最优的平台不应被误导性标为「最弱」：附加并列限定
+            text += (
+                f"最弱：{worst[0]['platform_name']}（提及率 "
+                f"{_fmt_percent(worst[1])}，与最强并列）。"
+            )
+        else:
+            text += (
+                f"最弱：{worst[0]['platform_name']}（提及率 "
+                f"{_fmt_percent(worst[1])}）。"
+            )
     else:
         text += "各平台表现相近。"
     return text
@@ -549,7 +563,7 @@ def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
     if delta >= 0:
         text = f"领先竞品「{leader[0]['brand_name']}」提及率 {_fmt_percent(leader_rate)}，本品牌 {_fmt_percent(target_rate)}，落后 {abs(delta) * 100:.1f} 个百分点。"
     else:
-        text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{_fmt_percent(leader_rate)} 个百分点。"
+        text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{abs(delta) * 100:.1f} 个百分点。"
     return text
 
 
