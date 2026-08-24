@@ -349,6 +349,7 @@ async def extract_observation_brand_sentiments_for_run(
     target_brand_id: int | None,
     target_aliases: tuple[str, ...],
     competitor_brand_ids: tuple[int, ...],
+    execution_token: str | None = None,
 ) -> dict[str, Any]:
     """新 schema：按已提及 ObservationBrand 提取情感事实。
 
@@ -356,6 +357,13 @@ async def extract_observation_brand_sentiments_for_run(
     BrandIdentityAlias 各一次）后立即结束事务；LLM 以
     ANALYSIS_LLM_MAX_CONCURRENCY 为上限受控并行，await 期间不持有 DB 事务；
     完成后串行落库，每个品牌短事务 commit。
+
+    ``execution_token`` 为本次分析认领时生成的执行 token：每个 LLM 后的短写
+    事务在 commit 前以 FOR UPDATE 校验仍持有当前 token（与认领行锁互斥，
+    原子），stale 接管发生在 LLM await 期间时旧 worker 的短语/标签/状态写入
+    被 fence（``AnalysisExecutionFenced``），不会删除或覆盖新执行的
+    BrandSentimentPhrase / sentiment_label / AnalysisState。不传则视为
+    legacy/测试直调（run 无 token 时放行）。
     """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
     # 事务 rollback 前物化 Run 上下文值，供 LLM 失败审计闭包使用
@@ -551,6 +559,16 @@ async def extract_observation_brand_sentiments_for_run(
         # 意外未覆盖的键返回哨兵，由仓储兜底查询。
         return existing_states.get((observation_id, brand_id), ANALYSIS_STATE_UNSEEN)
 
+    # 每个 LLM 后短写事务在 commit 前做锁内 token 校验（FOR UPDATE，与认领互斥）。
+    # 注意：此处不复用 persist_analysis_write 的 rollback+expire_all——brand_rows_by_id
+    # / existing_states 是批量预加载的 ORM 对象，逐 job 重查会退化回 N+1。
+    from app.geo_monitoring.services.analysis_guard import (
+        require_execution_token,
+    )
+
+    def _require_current_token() -> None:
+        require_execution_token(db, run_id, execution_token)
+
     extracted_count = 0
     failed_count = 0
 
@@ -560,6 +578,7 @@ async def extract_observation_brand_sentiments_for_run(
             skipped_count += 1
             db.rollback()
             continue
+        _require_current_token()
         persist_observation_brand_sentiment_failure(
             db,
             observation_id=skip.observation_id,
@@ -582,6 +601,7 @@ async def extract_observation_brand_sentiments_for_run(
             continue
 
         if isinstance(outcome, BaseException):
+            _require_current_token()
             persist_observation_brand_sentiment_failure(
                 db,
                 observation_id=job.observation_id,
@@ -597,6 +617,7 @@ async def extract_observation_brand_sentiments_for_run(
             continue
 
         if isinstance(outcome, AgentLLMFailure):
+            _require_current_token()
             persist_observation_brand_sentiment_failure(
                 db,
                 observation_id=job.observation_id,
@@ -630,6 +651,7 @@ async def extract_observation_brand_sentiments_for_run(
             answer_text=job.answer_text,
         )
         if parsed.items and not filtered:
+            _require_current_token()
             persist_observation_brand_sentiment_failure(
                 db,
                 observation_id=job.observation_id,
@@ -644,6 +666,7 @@ async def extract_observation_brand_sentiments_for_run(
             failed_count += 1
             continue
 
+        _require_current_token()
         persist_observation_brand_sentiment_success(
             db,
             observation_id=job.observation_id,
