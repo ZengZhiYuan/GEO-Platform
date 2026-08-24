@@ -4,6 +4,8 @@
 >
 > 设计：[2026-08-20-competitive-weekly-report-v2-design](../superpowers/specs/2026-08-20-competitive-weekly-report-v2-design.md)
 > 计划：[2026-08-21-competitive-weekly-report-v2](../superpowers/plans/2026-08-21-competitive-weekly-report-v2.md)
+> 数据概览调整设计：[2026-08-24-competitive-periodic-v2-overview-fixes-design](../superpowers/specs/2026-08-24-competitive-periodic-v2-overview-fixes-design.md)
+> 数据概览调整计划：[2026-08-24-competitive-periodic-v2-overview-fixes](../superpowers/plans/2026-08-24-competitive-periodic-v2-overview-fixes.md)
 
 ## 变更摘要
 
@@ -13,7 +15,7 @@
 - 二期在尚无章节等价的 ReportLab 模板前，Chromium 失败时报告失败并进入既有失败/重试流程，**绝不**交付缺章 PDF（不调用 `pdf_renderer.render_pdf()`，避免一期 fallback 行为影响二期完整性）。
 - 指标全部复用现有确定性实现（`resolve_observation_scope` + `aggregate_brand_metrics` / `build_overview_metrics_payload` / `get_competitor_analysis` / `aggregate_brand_metrics_by_day`）；Top10 直接复用统一指标层的 `top10_rate`，无分母保持 `null`（不补零）。
 - 环比可比性五条件（双期数据、Prompt 集版本、Prompt 范围、平台端点集合、数据完整度）任一不满足即显示“不可比”+ 稳定 reason code。
-- 报告生成与预览不调用 LLM / Agent：总结由确定性叙述组装器生成；`optimization_reason` 只作为带分析批次锚点的优化分析展示；`PlatformInsight` 仅作锚点 Run 非确定性洞察展示（含生成时间标注）。
+- 报告生成与预览不调用 LLM / Agent：总结由确定性叙述组装器生成；`optimization_reason` 只作为带分析批次锚点的优化分析展示。（2026-08-24 起报告不再展示 `PlatformInsight` 平台洞察模块，落库数据不受影响。）
 - 生成域结果经监测域只读投影表（`geo_report_generation_projection`）提供给报告；`geo_monitoring` 无 `geo_generate` 反向依赖（有导入边界测试）。
 - 二期报告全部由既有事实数据推导：3.4 自动总结、样例分析结论均来自引用事件事实；行动项台账（`geo_report_operational_action`）因无消费者已移除；二期订阅批次默认全项目生成，订阅 `enabled=false` 作为停用开关，不影响一期四类全项目周期任务。
 
@@ -29,6 +31,16 @@
 （2.3 内容发布排期本期不上线：不建 `geo_content_publication_plan` 表、不提供 content-publication-plans API，后续恢复时重新实现）
 
 错误码：非法模板/组合 `40060`；预览关闭 `40320`；周期无数据沿用 `PeriodicReportNoData -> failed`。
+
+## 数据概览模块调整（2026-08-24）
+
+- 周对比标签修正：`previous_period_label` 按项目时区计算 ISO 周/月/季（此前按 UTC 墙钟计算，跨周一/月初边界会错标一周，如第 34 周报告显示「对比第 32 周」，实为第 33 周；对比数据窗口本身不变）。
+- 趋势图 x 轴：逐点输出日期标签（周报 MM-DD / 月报 Wnn / 季报 YYYY-MM），移除「上周/本周 + 起止区间」文本；上下期虚线分隔保留。
+- 竞品对比表：移除「平均排名」「状态」列，新增「首位」（`top1_rate`）列；target + 竞品合并后按提及率全局降序（并列按提及数、brand_id），名次重排。
+- 样本规模表：移除「Prompt 集」「排除批次」「引用来源」3 行；新增每核心词有效对话数（口径 = 有效回答，`{核心词名}总对话数`），未关联核心词的 prompt 归「未分组总对话数」（仅计数 > 0 展示）。
+- 移除「1.6 平台洞察（非确定性分析）」模块（含 context 字段与 `section_statuses` 项；`PlatformInsight` 落库数据不受影响，仅报告不再展示）。
+- API 影响：`GET /competitor-analysis` 的 board 行新增 `top1_rate` 字段（纯新增，无破坏）。
+- 模板：仅 `competitive_periodic_v2`（一期 structured 不受影响）。
 
 ## 数据表与迁移
 

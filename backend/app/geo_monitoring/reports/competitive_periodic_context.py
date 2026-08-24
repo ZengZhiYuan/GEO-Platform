@@ -7,7 +7,7 @@
 - 周期：``compute_previous_period`` / ``PERIODIC_REPORT_TIMEZONE``。
 
 叙述组装器只根据已计算 KPI、可比状态、数据缺口与章节状态输出固定可审计句式，
-绝不调用 LLM，也不把 ``optimization_reason`` / ``PlatformInsight`` 当作确定性结论。
+绝不调用 LLM，也不把 ``optimization_reason`` 当作确定性结论。
 """
 
 from __future__ import annotations
@@ -18,12 +18,11 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorProject, MonitorRun
+from app.geo_monitoring.models import MonitorProject
 from app.geo_monitoring.reports.competitive_periodic_model import (
-    format_local_datetime,
     NO_DATA_STATUS,
     NOT_CONFIGURED_STATUS,
     SECTION_STATUS_COMPLETE,
@@ -332,6 +331,15 @@ _SERIES_SPECS = [
 ]
 
 
+def _axis_label(label: str, report_type: str) -> str:
+    """x 轴日期标签：周报 MM-DD、月报 Wnn、季报 YYYY-MM。"""
+    if report_type == "weekly":
+        return label[5:] if len(label) > 5 else label
+    if report_type == "monthly":
+        return f"W{label.rsplit('W', 1)[-1]}"
+    return label
+
+
 def _build_trend_svg(
     series: dict[str, list[dict[str, Any]]], report_type: str = "weekly"
 ) -> str | None:
@@ -413,23 +421,13 @@ def _build_trend_svg(
                 f'<polyline fill="none" stroke="{color}" stroke-width="{sw}" '
                 f'points="{pts}"/>'
             )
-    prev_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "previous"]
-    cur_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "current"]
-    if report_type == "weekly":
-        prev_word, cur_word = "上周", "本周"
-    elif report_type == "monthly":
-        prev_word, cur_word = "上月", "本月"
-    else:
-        prev_word, cur_word = "上季", "本季"
-    if prev_labels:
+    # 底部 x 轴：逐点输出日期标签（周=日、月=周、季=月）
+    mention_points = series.get("mention_rate") or []
+    for i, p in enumerate(mention_points):
+        x = pad + (i * (width - 2 * pad) / max(len(mention_points) - 1, 1))
         parts.append(
-            f'<text x="{pad + (width - 2 * pad) * 0.25}" y="{height - 4.0}" font-size="11" '
-            f'text-anchor="middle" fill="#5E6B7A">{prev_word} {prev_labels[0]}～{prev_labels[-1]}</text>'
-        )
-    if cur_labels:
-        parts.append(
-            f'<text x="{pad + (width - 2 * pad) * 0.75}" y="{height - 4.0}" font-size="11" '
-            f'text-anchor="middle" fill="#5E6B7A">{cur_word} {cur_labels[0]}～{cur_labels[-1]}</text>'
+            f'<text x="{x:.1f}" y="{height - 4.0}" font-size="10" '
+            f'text-anchor="middle" fill="#5E6B7A">{_axis_label(p["label"], report_type)}</text>'
         )
     parts.append("</svg>")
     return "".join(parts)
@@ -612,6 +610,24 @@ def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
     return text
 
 
+def _competitor_board_rows(
+    target: dict[str, Any] | None,
+    competitors: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """target + 竞品按提及率降序全局排序（并列按提及数降序、brand_id 升序）。"""
+    if target is None:
+        return []
+    rows = [target, *competitors]
+    return sorted(
+        rows,
+        key=lambda r: (
+            -(_parse_decimal(r.get("mention_rate")) or Decimal("0")),
+            -(r.get("mention_count") or 0),
+            r.get("brand_id") or 0,
+        ),
+    )
+
+
 def _competitor_section(
     db: Session,
     snapshot: CompetitiveScopeSnapshot,
@@ -659,6 +675,7 @@ def _competitor_section(
         "status": status.to_dict(),
         "target": target_row,
         "competitors": competitors,
+        "rows": _competitor_board_rows(target_row, competitors),
         "note": None if competitors else "未配置关注竞品",
         # 无竞品时 summary 显式为 None（与早退分支一致）
         "summary": (
@@ -669,42 +686,15 @@ def _competitor_section(
     }
 
 
-def _citation_source_count(
-    db: Session, project_id: int, period_start: datetime, period_end: datetime
-) -> int | None:
-    """信源域名数：复用现有信源分析（同一监测窗口）。"""
-    try:
-        from app.geo_monitoring.services.source_analysis import get_source_analysis
-
-        payload = get_source_analysis(
-            db,
-            project_id,
-            run_id=None,
-            start_at=period_start,
-            end_at=period_end,
-            page=1,
-            page_size=1,
-        )
-        kpi = payload.get("kpi") or {}
-        count = kpi.get("site_count")
-        return int(count) if count is not None else None
-    except Exception:  # noqa: BLE001 - 信源统计失败不影响其余章节
-        return None
-
-
 def _sample_section(
     db: Session,
-    project_id: int,
     snapshot: CompetitiveScopeSnapshot,
     current_payload: dict[str, Any] | None,
     current_scope,
-    period_start: datetime,
-    period_end: datetime,
 ) -> dict[str, Any]:
     current = snapshot.current
     if current is None or current_scope is None:
         return {"status": NO_DATA_STATUS.to_dict()}
-    exclusions = current_scope.eligible.exclusions
     kpis = current_payload or {}
     current_day_count = (
         snapshot.period_end - snapshot.period_start
@@ -727,15 +717,48 @@ def _sample_section(
         "valid_answer_count": kpis.get("valid_answer_count"),
         "brand_metric_answer_count": kpis.get("brand_metric_answer_count"),
         "excluded_brand_answer_count": kpis.get("excluded_brand_answer_count"),
-        "exclusions": {
-            "in_progress": exclusions.in_progress,
-            "incompatible": exclusions.incompatible,
-            "integrity_failed": exclusions.integrity_failed,
-        },
-        "citation_source_count": _citation_source_count(
-            db, project_id, period_start, period_end
-        ),
+        "core_keyword_dialogs": _core_keyword_dialogs(db, current_scope),
     }
+
+
+def _core_keyword_dialogs(db: Session, scope) -> list[dict[str, Any]]:
+    """每核心词有效对话数（口径 = 有效回答）；未关联核心词的 prompt 归「未分组」。"""
+    from app.geo_monitoring.models import CoreKeyword, Prompt
+    from app.geo_monitoring.services.metric_engine import count_valid_answers_by_prompt
+
+    counts = count_valid_answers_by_prompt(db, scope)
+    if not counts:
+        return []
+    prompt_rows = db.execute(
+        select(
+            Prompt.id.label("prompt_id"),
+            Prompt.core_keyword_id.label("core_keyword_id"),
+        ).where(Prompt.id.in_(tuple(counts) or (-1,)))
+    ).all()
+    kw_ids = {
+        row.core_keyword_id for row in prompt_rows if row.core_keyword_id is not None
+    }
+    keywords = (
+        db.execute(
+            select(CoreKeyword).where(CoreKeyword.id.in_(tuple(kw_ids) or (-1,)))
+        )
+        .scalars()
+        .all()
+    )
+    kw_map = {kw.id: kw for kw in keywords}
+    items: list[dict[str, Any]] = []
+    for kw_id in sorted(kw_map, key=lambda i: (kw_map[i].sort_order, i)):
+        total = sum(
+            counts[row.prompt_id] for row in prompt_rows if row.core_keyword_id == kw_id
+        )
+        if total > 0:
+            items.append({"label": f"{kw_map[kw_id].keyword}总对话数", "count": total})
+    ungrouped = sum(
+        counts[row.prompt_id] for row in prompt_rows if row.core_keyword_id is None
+    )
+    if ungrouped > 0:
+        items.append({"label": "未分组总对话数", "count": ungrouped})
+    return items
 
 
 def _assemble_narration(
@@ -910,16 +933,12 @@ def build_competitive_periodic_context(
         ),
         "trend_series": _trend_section(db, snapshot, report_type, project_id, prompt_ids),
         "platform_snapshots": _platform_section(current_platforms),
-        "platform_insights": _platform_insights_section(db, snapshot, timezone),
         "competitor_board": _competitor_section(db, snapshot, project_id),
         "sample_coverage": _sample_section(
             db,
-            project_id,
             snapshot,
             current_payload,
             current_scope,
-            period_start,
-            period_end,
         ),
         # 阶段 B/C：信源优化、作品引用追踪与 3.4 自动总结（只读监测域事实）
         "source_optimization": _source_optimization_section(
@@ -938,7 +957,6 @@ def build_competitive_periodic_context(
         "periodic_comparison": context["periodic_comparison"]["status"],
         "trend_series": context["trend_series"]["status"],
         "platform_snapshots": context["platform_snapshots"]["status"],
-        "platform_insights": context["platform_insights"]["status"],
         "competitor_board": context["competitor_board"]["status"],
         "sample_coverage": context["sample_coverage"]["status"],
         "source_optimization": context["source_optimization"]["status"],
@@ -965,115 +983,6 @@ def _work_citation_summary_section(
         db, project_id, period_start, period_end, timezone
     )
 
-
-
-def _platform_insights_section(
-    db: Session,
-    snapshot: CompetitiveScopeSnapshot,
-    timezone: str = "Asia/Shanghai",
-) -> dict[str, Any]:
-    """锚点 Run 平台洞察（assess_risk / generate_insights 已落库结果）。
-
-    仅作“非确定性平台洞察”展示：必须标明锚点 Run 与生成时间（AgentExecution
-    finished_at，回退 Run completed_at），不纳入总览结论，不影响任何确定性 KPI。
-    """
-    from app.geo_monitoring.observation_models import PlatformInsight
-    from app.geo_monitoring.services.analysis import AgentExecution
-
-    scope = snapshot.current_scope
-    if scope is None or scope.eligible.anchor_run_id is None:
-        return {
-            "status": NOT_CONFIGURED_STATUS.to_dict(),
-            "anchor_run_id": None,
-            "generated_at": None,
-            "insight_items": [],
-        }
-    run_id = scope.eligible.anchor_run_id
-    rows = list(
-        db.execute(
-            select(PlatformInsight).where(PlatformInsight.run_id == run_id)
-        )
-        .scalars()
-        .all()
-    )
-    if not rows:
-        return {
-            "status": NOT_CONFIGURED_STATUS.to_dict(),
-            "anchor_run_id": run_id,
-            "generated_at": None,
-            "insight_items": [],
-        }
-    # 生成时间：AgentExecution.finished_at 逐平台最大值；缺失回退 Run completed_at
-    execution_times: dict[str, datetime] = {}
-    for platform_code, finished_at in db.execute(
-        select(
-            AgentExecution.platform_code,
-            func.max(AgentExecution.finished_at),
-        )
-        .where(
-            AgentExecution.run_id == run_id,
-            AgentExecution.agent_code.in_({"assess_risk", "generate_insights"}),
-            AgentExecution.platform_code.is_not(None),
-        )
-        .group_by(AgentExecution.platform_code)
-    ).all():
-        if finished_at is not None:
-            execution_times[str(platform_code)] = finished_at
-    run = db.get(MonitorRun, run_id)
-    fallback_time = run.completed_at if run is not None else None
-
-    platform_name_map = _load_platform_name_map_for_insights(db)
-    items: list[dict[str, Any]] = []
-    for row in sorted(rows, key=lambda r: (r.platform_code or "", r.analysis_version)):
-        content = row.content_json or {}
-        insights = content.get("insights") or {}
-        generated = execution_times.get(str(row.platform_code)) or fallback_time
-        suggestions = insights.get("suggestions") or content.get("suggestions") or []
-        items.append(
-            {
-                "platform_code": row.platform_code,
-                "platform_name": platform_name_map.get(
-                    str(row.platform_code), str(row.platform_code)
-                ),
-                "risk": content.get("risk") or (
-                    insights.get("risk") if isinstance(insights, dict) else None
-                ),
-                "summary": (
-                    insights.get("summary")
-                    if isinstance(insights, dict)
-                    else content.get("summary")
-                ),
-                "suggestions": [
-                    {
-                        "title": s.get("title") if isinstance(s, dict) else s,
-                        "detail": s.get("detail") if isinstance(s, dict) else "",
-                    }
-                    for s in suggestions
-                ],
-                "generated_at": format_local_datetime(generated, timezone),
-                "analysis_version": row.analysis_version,
-            }
-        )
-    generated_at = next(
-        (i["generated_at"] for i in items if i["generated_at"]), None
-    )
-    return {
-        "status": section_status(
-            SECTION_STATUS_COMPLETE,
-            "complete",
-            "锚点 Run 平台洞察（非确定性分析）",
-        ).to_dict(),
-        "anchor_run_id": run_id,
-        "generated_at": generated_at,
-        "insight_items": items,
-    }
-
-
-def _load_platform_name_map_for_insights(db: Session) -> dict[str, str]:
-    from app.geo_monitoring.models import AIPlatform
-
-    rows = db.execute(select(AIPlatform)).scalars().all()
-    return {row.platform_code: row.platform_name for row in rows}
 
 
 def _source_optimization_section(
@@ -1146,15 +1055,19 @@ def _build_report_meta(
             period_start - timedelta(days=1)
         )
     )
+    # 显示标签必须按项目时区计算（UTC 墙钟可能在周一/月初边界跨期）
+    previous_local = (
+        previous_start.astimezone(zone) if previous_start.tzinfo else previous_start
+    )
     previous_display = f"上一{type_label}"
     if report_type == "weekly":
-        prev_iso = previous_start.isocalendar()
+        prev_iso = previous_local.isocalendar()
         previous_display = f"{prev_iso[0]} 年第 {prev_iso[1]} 周"
     elif report_type == "monthly":
-        previous_display = f"{previous_start.year} 年 {previous_start.month} 月"
+        previous_display = f"{previous_local.year} 年 {previous_local.month} 月"
     elif report_type == "quarterly":
-        prev_quarter = (previous_start.month - 1) // 3 + 1
-        previous_display = f"{previous_start.year} 年 第 {prev_quarter} 季度"
+        prev_quarter = (previous_local.month - 1) // 3 + 1
+        previous_display = f"{previous_local.year} 年 第 {prev_quarter} 季度"
     return {
         "template_code": "competitive_periodic_v2",
         "report_type": report_type,

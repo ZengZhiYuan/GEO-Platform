@@ -56,10 +56,10 @@
   h3 { font-size: 16px; font-weight: 700; color: #1D4F86; background: var(--accent-soft-2); border-left: 3px solid #6FA5D8; border-radius: 6px; padding: 7px 12px; margin: 20px 0 10px; }
   body { font-size: 14px; }
 
-  /* 表格：圆角 + 浅蓝表头 */
-  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-  th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; }
-  th { background: var(--th); color: var(--navy); font-weight: 600; }
+  /* 表格：圆角 + 浅蓝表头（th/td 统一字体族与行距，避免表头粗体行盒变高导致文字垂直错位） */
+  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", sans-serif; }
+  th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; line-height: 1.5; }
+  th { background: var(--th); color: var(--navy); }
   tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
   tr:nth-child(even) td { background: #FAFCFE; }
   tr.best td { background: var(--accent-soft); }
@@ -215,19 +215,16 @@
   {% if competitor_board.status.status != 'complete' %}<p class="sec-note">{{ competitor_board.status.reason }}</p>{% endif %}
   {% if competitor_board.target %}
   <table>
-    <thead><tr><th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th>提及率</th><th>综合排名</th><th>平均排名</th><th>状态</th></tr></thead>
+    <thead><tr><th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th>提及率</th><th>首位</th><th>综合排名</th></tr></thead>
     <tbody>
-      {% set ns = namespace(i=0) %}
-      {% for row in [competitor_board.target] + competitor_board.competitors %}
-      {% set ns.i = ns.i + 1 %}
+      {% for row in competitor_board.rows %}
       <tr class="{{ 'best' if row.is_target }}">
-        <td class="num">{{ ns.i }}</td>
+        <td class="num">{{ loop.index }}</td>
         <td>{{ row.brand_name }}</td>
         <td>{% if row.is_target %}<span class="tag tag-target">目标品牌</span>{% else %}<span class="tag tag-competitor">关注竞品</span>{% endif %}</td>
         <td class="num">{{ row.mention_rate or '—' }}</td>
+        <td class="num">{{ row.top1_rate or '—' }}</td>
         <td class="num">{{ row.comprehensive_rank if row.comprehensive_rank is not none else '—' }}</td>
-        <td class="num">{{ row.average_rank or '—' }}</td>
-        <td>{{ '数据可用' if row.rank_score is not none else '无排名分母' }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -243,24 +240,12 @@
       <tr><td>有数据日 / 无数据日</td><td class="num">{{ sample_coverage.days_with_data }} / {{ sample_coverage.days_without_data }}</td></tr>
       <tr><td>有效监测批次</td><td class="num">{{ sample_coverage.run_count }}</td></tr>
       <tr><td>平台端点</td><td class="num">{{ sample_coverage.platform_count }}</td></tr>
-      <tr><td>Prompt 集</td><td class="num">{{ sample_coverage.prompt_set_count }}</td></tr>
-      <tr><td>排除批次（进行中 / 不兼容）</td><td class="num">{{ sample_coverage.exclusions.in_progress }} / {{ sample_coverage.exclusions.incompatible }}</td></tr>
-      <tr><td>引用来源</td><td class="num">{{ sample_coverage.citation_source_count if sample_coverage.citation_source_count is not none else '—' }}</td></tr>
+      {% for item in sample_coverage.core_keyword_dialogs %}
+      <tr><td>{{ item.label }}</td><td class="num">{{ item.count }}</td></tr>
+      {% endfor %}
     </tbody>
   </table>
   <p class="sec-note">样本口径与监测窗口一致；无数据不显示为零。</p>
-
-  {% if platform_insights.insight_items %}
-  <h3>1.6 平台洞察（非确定性分析）</h3>
-  <p class="src">锚点 Run #{{ platform_insights.anchor_run_id }} · 生成时间 {{ platform_insights.generated_at or '—' }}</p>
-  {% for item in platform_insights.insight_items %}
-  <div class="sec-note"><b>{{ item.platform_name }}</b>{% if item.risk %} · 风险等级：{{ item.risk }}{% endif %}
-  {% if item.generated_at %} · 生成时间：{{ item.generated_at }}{% endif %}
-  {% if item.summary %}<br>{{ item.summary }}{% endif %}
-  {% for s in item.suggestions %}<br>· {{ s.title }}{% if s.detail %}：{{ s.detail }}{% endif %}{% endfor %}</div>
-  {% endfor %}
-  <p class="sec-note">平台洞察由分析 Agent 生成，属非确定性分析，仅作锚点 Run 参考；不影响确定性指标。</p>
-  {% endif %}
 
   <!-- 2 指标分析 -->
   <h2 id="s2">2 指标分析（优化哪个信源）</h2>

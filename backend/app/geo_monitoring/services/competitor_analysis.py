@@ -258,6 +258,7 @@ class _AggBrandRow:
     rank_denominator: int = 0
     rank_metric_available: bool = False
     rank_decay_factor: Decimal | None = None
+    top1_rate: Decimal | None = None
 
 
 def _decimal_str(value: Decimal | None, *, quant: Decimal = _RATE_QUANT) -> str | None:
@@ -413,6 +414,7 @@ def _board_payload(
         "rank_observation_count": bucket.rank_observation_count,
         "rank_coverage_rate": rank_coverage_rate,
         "comprehensive_rank": comprehensive_rank,
+        "top1_rate": _decimal_str(bucket.top1_rate),
     }
 
 
@@ -754,6 +756,13 @@ def get_competitor_analysis(
             target_brand_id=target_brand.id,
             brand_key_hint=hint,
         )
+        top1 = _pick_brand_metric(
+            brand_aggs,
+            "top1_rate",
+            brand=brand,
+            target_brand_id=target_brand.id,
+            brand_key_hint=hint,
+        )
         avg_val = average.metric_value if average is not None else None
         avg_n = int(average.numerator) if average and average.numerator is not None else 0
         score_val = score.metric_value if score is not None else None
@@ -783,6 +792,7 @@ def get_competitor_analysis(
             else 0,
             rank_denominator=score_d,
             rank_metric_available=score_val is not None,
+            top1_rate=top1.metric_value if top1 is not None else None,
         )
 
     boards = _build_boards(
