@@ -25,6 +25,7 @@
 | `POST /api/geo-monitoring/projects/{project_id}/reports/periodic/preview` | 新增无副作用二期预览：不创建 `GeoReport`、不投递 Worker、不上传 OSS、不调用 LLM；受 `REPORT_PREVIEW_ENABLED` 控制。 |
 | `GET /api/geo-monitoring/projects/{project_id}/reports` | 新增 `template_code` 筛选；响应新增 `template_code` / `data_completeness` / `data_scope_snapshot`（脱敏，仅 ID/边界/完整度/选择规则）。 |
 | `GET/PUT /projects/{project_id}/report-template-subscriptions/competitive_periodic_v2` | 管理二期自动周/月/季报订阅（`report_type` 枚举 weekly/monthly/quarterly）；唯一键 `project_id + template_code + report_type`。 |
+
 （2.3 内容发布排期本期不上线：不建 `geo_content_publication_plan` 表、不提供 content-publication-plans API，后续恢复时重新实现）
 
 错误码：非法模板/组合 `40060`；预览关闭 `40320`；周期无数据沿用 `PeriodicReportNoData -> failed`。
