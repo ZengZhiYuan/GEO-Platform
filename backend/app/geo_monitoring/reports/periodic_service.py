@@ -1,4 +1,4 @@
-"""Shared periodic report creation service for scheduler and manual API."""
+"""Shared periodic report creation service for subscription batch and manual API."""
 
 from __future__ import annotations
 
@@ -361,61 +361,3 @@ def trigger_periodic_report_for_project(
     )
 
 
-@dataclass
-class PeriodicReportBatchResult:
-    scanned: int = 0
-    no_data: int = 0
-    created: int = 0
-    reused: int = 0
-    completed: int = 0
-    deleted: int = 0
-    enqueue_failed: int = 0
-
-    def as_dict(self) -> dict[str, int]:
-        return {
-            "scanned": self.scanned,
-            "no_data": self.no_data,
-            "created": self.created,
-            "reused": self.reused,
-            "completed": self.completed,
-            "deleted": self.deleted,
-            "enqueue_failed": self.enqueue_failed,
-        }
-
-
-def run_periodic_report_batch_for_all_projects(
-    db: Session,
-    request: PeriodicReportTriggerRequest,
-    *,
-    dispatch_report: Callable[[int], None],
-) -> PeriodicReportBatchResult:
-    from app.geo_monitoring.models import MonitorProject
-
-    _validate_period_request(request)
-    result = PeriodicReportBatchResult()
-    projects = list(
-        db.execute(
-            select(MonitorProject).where(
-                MonitorProject.status == "active",
-                MonitorProject.is_deleted.is_(False),
-            )
-        ).scalars().all()
-    )
-    for project in projects:
-        result.scanned += 1
-        item = trigger_periodic_report_for_project(
-            db, project.id, request, dispatch_report=dispatch_report
-        )
-        if item.action == "no_data":
-            result.no_data += 1
-        elif item.action == "created":
-            result.created += 1
-        elif item.action == "reused":
-            result.reused += 1
-        elif item.action == "completed":
-            result.completed += 1
-        elif item.action == "deleted":
-            result.deleted += 1
-        if item.enqueue_failed:
-            result.enqueue_failed += 1
-    return result
