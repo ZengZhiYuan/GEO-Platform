@@ -263,90 +263,153 @@ def _reaggregate(aggs: list[MetricAggregate | None]) -> Decimal | None:
     return numerator / denominator
 
 
+_TREND_METRIC_CODES = ("mention_rate", "top1_rate", "share_of_voice")
+
+
 def _trend_points(
     by_day: dict[date, dict[str, MetricAggregate]],
     snapshot: CompetitiveScopeSnapshot,
     report_type: str,
     timezone: str,
-) -> list[dict[str, Any]]:
-    """生成趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
+) -> dict[str, list[dict[str, Any]]]:
+    """生成三序列趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
 
     缺失时点保留为空点（gap），不补零；``by_day`` 的 key 为项目本地日期。
+    多指标调用下内层 key 为 ``{metric_code}:target``（目标品牌 cohort 固定
+    key "target"），各序列独立归并聚合。
     """
     zone = ZoneInfo(timezone)
     start_date = snapshot.previous_start.astimezone(zone).date()
     end_date = snapshot.period_end.astimezone(zone).date()
     current_start_local = snapshot.period_start.astimezone(zone).date()
 
-    daily: list[tuple[date, MetricAggregate | None]] = []
+    days: list[date] = []
     day = start_date
     while day < end_date:
-        aggs = by_day.get(day)
-        daily.append((day, aggs.get("target") if aggs else None))
+        days.append(day)
         day += timedelta(days=1)
 
-    buckets: dict[tuple[Any, ...], list[MetricAggregate | None]] = {}
+    buckets: dict[tuple[Any, ...], list[date]] = {}
     bucket_days: dict[tuple[Any, ...], date] = {}
     bucket_labels: dict[tuple[Any, ...], str] = {}
-    for d, agg in daily:
+    for d in days:
         key, label = _bucket_key(d, report_type)
-        buckets.setdefault(key, []).append(agg)
+        buckets.setdefault(key, []).append(d)
         bucket_days.setdefault(key, d)
         bucket_labels[key] = label
 
-    points: list[dict[str, Any]] = []
-    for key in buckets:
-        value = _reaggregate(buckets[key])
-        anchor_day = bucket_days[key]
-        points.append(
-            {
-                "label": bucket_labels[key],
-                "value": value,
-                "period": (
-                    "current" if anchor_day >= current_start_local else "previous"
-                ),
-                "gap": value is None,
-            }
-        )
-    points.sort(key=lambda p: p["label"])
-    return points
+    series: dict[str, list[dict[str, Any]]] = {}
+    for code in _TREND_METRIC_CODES:
+        points: list[dict[str, Any]] = []
+        for key in buckets:
+            aggs = [by_day.get(d, {}).get(f"{code}:target") for d in buckets[key]]
+            value = _reaggregate(aggs)
+            anchor_day = bucket_days[key]
+            points.append(
+                {
+                    "label": bucket_labels[key],
+                    "value": value,
+                    "period": (
+                        "current" if anchor_day >= current_start_local else "previous"
+                    ),
+                    "gap": value is None,
+                }
+            )
+        points.sort(key=lambda p: p["label"])
+        series[code] = points
+    return series
 
 
-def _build_trend_svg(points: list[dict[str, Any]]) -> str | None:
-    """从已计算趋势点生成内联 SVG 路径（纯函数，不访问数据库）。
+_SERIES_SPECS = [
+    ("mention_rate", "提及率", "#14508C", 3.0),
+    ("top1_rate", "首位提及率", "#4777E6", 2.0),
+    ("share_of_voice", "SOV", "#B7791F", 2.0),
+]
 
-    空点（gap）断线；无任何可绘制点时返回 None，由模板渲染空状态。
-    """
-    drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
-    if len(drawable) < 2:
+
+def _build_trend_svg(series: dict[str, list[dict[str, Any]]]) -> str | None:
+    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；缺口断线；上周/本周虚线分隔。"""
+    width, height = 1000.0, 220.0
+    pad = 40.0  # 左 y 轴刻度与底 x 轴说明预留
+    drawable_any = [
+        (code, [(i, p) for i, p in enumerate(points) if not p["gap"]])
+        for code, points in series.items()
+        if len(points) >= 2
+    ]
+    if not any(len(d) >= 2 for _, d in drawable_any):
         return None
-    width, height = 560.0, 140.0
-    pad = 8.0
-    values = [float(p["value"]) for _, p in drawable]
-    vmin, vmax = min(values), max(values)
+    all_values = [
+        float(p["value"])
+        for _, drawable in drawable_any
+        for _, p in drawable
+        if p["value"] is not None
+    ]
+    if not all_values:
+        return None
+    vmin, vmax = min(all_values), max(all_values)
     span = (vmax - vmin) or 1.0
-    coords: list[tuple[float, float]] = []
-    for index, point in drawable:
-        x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
-        y = height - pad - ((float(point["value"]) - vmin) / span) * (height - 2 * pad)
-        coords.append((x, y))
-    # 缺口断线：按连续可绘制段拆分，每段一条 polyline，避免跨缺口连线
-    segments: list[list[tuple[float, float]]] = []
-    for index, coord in enumerate(coords):
-        if index == 0 or drawable[index - 1][0] + 1 != drawable[index][0]:
-            segments.append([])
-        segments[-1].append(coord)
-    polylines = "".join(
-        f'<polyline fill="none" stroke="currentColor" stroke-width="1.6" '
-        f'points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in seg)}"/>'
-        for seg in segments
-    )
-    return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="趋势图">'
-        f"{polylines}"
-        f"</svg>"
-    )
+    def y_of(value: float) -> float:
+        return height - pad - ((value - vmin) / span) * (height - 2 * pad)
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(width)} {int(height)}" '
+        f'role="img" aria-label="趋势图">',
+        f'<rect x="0" y="0" width="{int(width)}" height="{int(height)}" fill="#ffffff"/>',
+    ]
+    for frac, offset in ((0.25, 2.0), (0.5, 1.0), (0.75, 0.0), (1.0, -1.0)):
+        gy = height - pad - frac * (height - 2 * pad)
+        label_val = vmin + frac * (vmax - vmin) if span != 1.0 or (vmax - vmin) != 0 else vmax
+        parts.append(
+            f'<line x1="{pad}" y1="{gy:.1f}" x2="{width - pad}" y2="{gy:.1f}" stroke="#E4E9E6"/>'
+        )
+        parts.append(
+            f'<text x="{pad - 6.0}" y="{gy + 3.5:.1f}" font-size="11" text-anchor="end" '
+            f'fill="#5E6B7A">{label_val * 100:.0f}%</text>'
+        )
+    # 上周/本周分界线：取第一个 current 点索引
+    for code, points in series.items():
+        for i, p in enumerate(points):
+            if p["period"] == "current":
+                parts.append(
+                    f'<line x1="{pad + i * (width - 2 * pad) / max(len(points) - 1, 1):.1f}" '
+                    f'y1="{pad}" x2="{pad + i * (width - 2 * pad) / max(len(points) - 1, 1):.1f}" '
+                    f'y2="{height - pad}" stroke="#CFD8D3" stroke-dasharray="4 4"/>'
+                )
+                break
+    for code, label, color, sw in _SERIES_SPECS:
+        points = series.get(code) or []
+        drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
+        if len(drawable) < 2:
+            continue
+        coords: list[tuple[float, float]] = []
+        for index, point in drawable:
+            x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
+            y = y_of(float(point["value"]))
+            coords.append((x, y))
+        segments: list[list[tuple[float, float]]] = []
+        for index, coord in enumerate(coords):
+            if index == 0 or drawable[index - 1][0] + 1 != drawable[index][0]:
+                segments.append([])
+            segments[-1].append(coord)
+        for seg in segments:
+            pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="{color}" stroke-width="{sw}" '
+                f'points="{pts}"/>'
+            )
+    prev_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "previous"]
+    cur_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "current"]
+    if prev_labels:
+        parts.append(
+            f'<text x="{pad + (width - 2 * pad) * 0.25}" y="{height - 4.0}" font-size="11" '
+            f'text-anchor="middle" fill="#5E6B7A">上周 {prev_labels[0]}～{prev_labels[-1]}</text>'
+        )
+    if cur_labels:
+        parts.append(
+            f'<text x="{pad + (width - 2 * pad) * 0.75}" y="{height - 4.0}" font-size="11" '
+            f'text-anchor="middle" fill="#5E6B7A">本周 {cur_labels[0]}～{cur_labels[-1]}</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
 
 
 def _trend_section(
@@ -375,17 +438,21 @@ def _trend_section(
         return {
             "status": NO_DATA_STATUS.to_dict(),
             "granularity": report_type,
-            "points": [],
+            "series": [
+                {"code": code, "label": label, "color": color}
+                for code, label, color, _sw in _SERIES_SPECS
+            ],
+            "points": {code: [] for code, _label, _color, _sw in _SERIES_SPECS},
             "svg": None,
             "gaps": 0,
-            "metric_label": "提及率",
         }
     by_day = aggregate_brand_metrics_by_day(
-        db, combined_scope, ["mention_rate"]
+        db, combined_scope, ["mention_rate", "top1_rate", "share_of_voice"]
     )
     timezone = _project_timezone(db, project_id)
-    points = _trend_points(by_day, snapshot, report_type, timezone)
-    gaps = sum(1 for p in points if p["gap"])
+    points_by_code = _trend_points(by_day, snapshot, report_type, timezone)
+    primary = points_by_code["mention_rate"]
+    gaps = sum(1 for p in primary if p["gap"])
     status = (
         section_status(SECTION_STATUS_COMPLETE, "complete", "趋势数据完整")
         if not gaps
@@ -394,10 +461,13 @@ def _trend_section(
     return {
         "status": status.to_dict(),
         "granularity": report_type,
-        "points": points,
-        "svg": _build_trend_svg(points),
+        "series": [
+            {"code": code, "label": label, "color": color}
+            for code, label, color, _sw in _SERIES_SPECS
+        ],
+        "points": points_by_code,
+        "svg": _build_trend_svg(points_by_code),
         "gaps": gaps,
-        "metric_label": "提及率",
     }
 
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -98,15 +99,16 @@ def test_weekly_trend_has_day_granularity_points(session_factory):
     _seed, context = _weekly_context(session_factory)
     trend = context["trend_series"]
     assert trend["granularity"] == "weekly"
-    labels = [p["label"] for p in trend["points"]]
+    primary = trend["points"]["mention_rate"]
+    labels = [p["label"] for p in primary]
     # 日粒度 label 为 ISO 日期，覆盖完整 14 日窗口
     assert all("-" in label for label in labels)
-    assert len(trend["points"]) == 14
-    assert any(p["period"] == "current" for p in trend["points"])
-    assert any(p["period"] == "previous" for p in trend["points"])
+    assert len(primary) == 14
+    assert any(p["period"] == "current" for p in primary)
+    assert any(p["period"] == "previous" for p in primary)
     # 默认种子只有两天有数据 → 其余为空点（gap），不补零
     assert trend["gaps"] == 12
-    assert all(p["gap"] is (p["value"] is None) for p in trend["points"])
+    assert all(p["gap"] is (p["value"] is None) for p in primary)
     assert trend["svg"] is not None
     assert trend["svg"].startswith("<svg")
 
@@ -121,9 +123,10 @@ def test_monthly_trend_weekly_buckets(session_factory):
         )
     trend = context["trend_series"]
     assert trend["granularity"] == "monthly"
-    labels = [p["label"] for p in trend["points"]]
+    primary = trend["points"]["mention_rate"]
+    labels = [p["label"] for p in primary]
     assert all("W" in label for label in labels)  # 周粒度标签
-    assert any(p["period"] == "previous" for p in trend["points"])
+    assert any(p["period"] == "previous" for p in primary)
 
 
 def test_quarterly_trend_monthly_buckets(session_factory):
@@ -136,7 +139,8 @@ def test_quarterly_trend_monthly_buckets(session_factory):
         )
     trend = context["trend_series"]
     assert trend["granularity"] == "quarterly"
-    labels = [p["label"] for p in trend["points"]]
+    primary = trend["points"]["mention_rate"]
+    labels = [p["label"] for p in primary]
     assert all("-" in label and "W" not in label for label in labels)  # 月粒度标签
 
 
@@ -361,18 +365,44 @@ def test_p13_subscription_cover_config_reaches_context(session_factory):
     assert "杭州" in html
 
 
-def test_p14_svg_breaks_at_gaps():
-    """缺口断线：gap 两侧必须拆分为多条 polyline（P1-4 修复验证）。"""
-    points = [
-        {"label": "a", "value": 0.1, "gap": False},
-        {"label": "b", "value": 0.2, "gap": True},   # 缺口
-        {"label": "c", "value": 0.3, "gap": False},
-        {"label": "d", "value": 0.4, "gap": False},
+def _svg_points(period: str, values: list[float | None]) -> list[dict[str, Any]]:
+    return [
+        {"label": f"2026-08-{10 + i:02d}", "value": v, "period": period, "gap": v is None}
+        for i, v in enumerate(values)
     ]
-    svg = _build_trend_svg(points)
+
+
+def test_p14_svg_breaks_at_gaps():
+    points = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, None, 0.7])
+    svg = _build_trend_svg({"mention_rate": points})
     assert svg is not None
     assert svg.count("<polyline") == 2  # 两段，不跨缺口连线
-    # 全部连续 → 单条 polyline
-    contiguous = [{"label": "a", "value": 0.1, "gap": False},
-                  {"label": "b", "value": 0.2, "gap": False}]
-    assert _build_trend_svg(contiguous).count("<polyline") == 1
+
+
+def test_svg_renders_three_series_and_split():
+    full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
+    svg = _build_trend_svg(
+        {"mention_rate": full, "top1_rate": full, "share_of_voice": full}
+    )
+    assert svg.count("<polyline") == 3
+    assert "#14508C" in svg and "#4777E6" in svg and "#B7791F" in svg
+    assert 'stroke-dasharray="4 4"' in svg
+    assert "上周" in svg and "本周" in svg
+
+
+def test_svg_returns_none_when_all_gaps():
+    assert _build_trend_svg({"mention_rate": []}) is None
+
+
+def test_trend_section_series_contract(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    trend = context["trend_series"]
+    assert [s["code"] for s in trend["series"]] == [
+        "mention_rate", "top1_rate", "share_of_voice"
+    ]
+    assert "svg" in trend and trend["svg"]  # 富数据夹具下应有图
+    assert "metric_label" not in trend
