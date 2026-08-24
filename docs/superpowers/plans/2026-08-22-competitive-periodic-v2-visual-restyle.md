@@ -459,15 +459,21 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 ### Task 3: 删除行动项台账（模型/API/schema/service/注册/测试/迁移/文档）
 
 **Files:**
-- Modify: `backend/app/geo_monitoring/models.py`（删除 `GeoReportOperationalAction`，约 1243 行起）
-- Delete: `backend/app/geo_monitoring/api/report_operations.py`
-- Modify: `backend/app/geo_monitoring/api/__init__.py`（删除 29-30 行 import 与 69 行路由注册）
-- Delete: `backend/app/geo_monitoring/report_operations_schemas.py`
-- Delete: `backend/app/geo_monitoring/services/report_operations.py`
+- Create: `backend/app/geo_monitoring/api/template_subscription.py`（从 report_operations.py 拆出的订阅端点）
+- Create: `backend/app/geo_monitoring/services/template_subscription.py`（拆出的 get/upsert_template_subscription）
+- Modify: `backend/app/worker/actors/report.py`（:144 import 改到新模块）
+- Modify: `backend/app/geo_monitoring/api/__init__.py`（29-30 行 import 与 69 行注册改为 template_subscription）
+- Modify: `backend/app/geo_monitoring/models.py`（删除 `GeoReportOperationalAction`，约 1243 行起；`GeoReportTemplateSubscription` 保留）
+- Delete: `backend/app/geo_monitoring/api/report_operations.py`（订阅已拆走，余下仅行动项）
+- Delete: `backend/app/geo_monitoring/report_operations_schemas.py`（须先确认其无订阅 schema；TemplateSubscriptionPut 在 api 文件内）
+- Delete: `backend/app/geo_monitoring/services/report_operations.py`（订阅已拆走）
+- Modify: `backend/tests/geo_monitoring/reports/test_competitive_periodic_api.py`、`test_competitive_periodic_context.py`、`test_competitive_periodic_subscription.py`（import 改为新模块）
 - Delete: `backend/tests/geo_monitoring/test_report_operations_api.py`
-- Modify: `backend/alembic/versions/20260821_0048-geo_monitoring_0048_competitive_report_v2.py`（删除建表/索引/drop 段）
+- Modify: `backend/alembic/versions/20260821_0048-geo_monitoring_0048_competitive_report_v2.py`（删除行动项建表/索引/drop 段；订阅表保留）
 - Modify: `backend/tests/test_migrations.py`（999/1024/1033 行断言改为「不存在」断言）
 - Modify: `docs/change-notes/competitive-periodic-report-v2.md`、`docs/superpowers/specs/2026-08-20-competitive-weekly-report-v2-design.md`、`docs/superpowers/plans/2026-08-21-competitive-weekly-report-v2.md`
+
+> 变更（2026-08-24 用户确认）：`api/report_operations.py` 与 `services/report_operations.py` 同时承载**模板订阅**活功能（GET/PUT 订阅端点、get/upsert_template_subscription，被 worker/actors/report.py:144 与 3 个测试文件引用）。订阅必须保留：先拆到 `template_subscription.py` 新模块并同步 import，再删除行动项部分。
 
 **Interfaces:**
 - 删除后全仓不得再出现 `GeoReportOperationalAction` / `geo_report_operational_action` / `report_operations`（文档中的历史描述除外）；`api/__init__.py` 不再导入 report_operations。
@@ -509,7 +515,7 @@ assert "geo_report_generation_projection" in migration
 assert "geo_report_template_subscription" in migration
 ```
 （保持对投影/订阅表仍存在的断言。）
-6. 删除 Step 1 新建的冒烟测试文件到 `backend/tests/geo_monitoring/reports/test_operational_actions_removed.py`（保留）。
+6. 保留 Step 1 新建的冒烟测试文件 `backend/tests/geo_monitoring/reports/test_operational_actions_removed.py`（不删除，作为后续回归守卫）。
 
 - [ ] **Step 4: 运行确认通过**
 
