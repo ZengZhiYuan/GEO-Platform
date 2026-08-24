@@ -669,7 +669,13 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=True)
 
     with session_factory() as db:
-        begin_run_analysis(db, seeded["run_id"])
+        run = begin_run_analysis(db, seeded["run_id"])
+        # 新契约：认领后持有 execution token，写阶段以它做 fencing（stale 接管后
+        # 旧 worker 的写会被 AnalysisExecutionFenced 拦截）
+        from app.geo_monitoring.services.analysis import read_analysis_runtime
+
+        execution_token = read_analysis_runtime(run).get("execution_token")
+        assert execution_token
 
     # 记录 begin 写入的真实 started_at
     with session_factory() as db:
@@ -682,7 +688,12 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         begin_started_at = orch_after_begin.started_at
 
     with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=FakeLLMClient())
+        result = run_analysis(
+            db,
+            seeded["run_id"],
+            llm_client=FakeLLMClient(),
+            execution_token=execution_token,
+        )
 
     terminal_status = result["analysis_status"]
     assert terminal_status in {"completed", "partial_success"}
@@ -704,6 +715,137 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         assert orch.finished_at is not None
         # 保留 begin 认领时的真实开始时间
         assert orch.started_at == begin_started_at
+
+def test_analyze_run_superseded_execution_exits_without_overwriting(
+    session_factory, monkeypatch
+):
+    """旧 worker 分析被新执行接管（fenced）时安全退出，不写失败状态。
+
+    stale 自动重入队后旧 worker 仍在执行：其 run_analysis 在写阶段被
+    AnalysisExecutionFenced 拦截。Actor 不得经 record_run_analysis_error 把
+    新执行的 running 状态改写为 failed，也不得残留 analysis_error。
+    """
+    from app.geo_monitoring.services.analysis_guard import AnalysisExecutionFenced
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    def _fenced_run_analysis(db, run_id, **_kwargs):
+        raise AnalysisExecutionFenced("analysis execution superseded")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", _fenced_run_analysis
+    )
+
+    analyze_run.fn(seeded["run_id"])  # 不抛异常：旧 worker 安全退出
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        # begin 认领的 running 保持原状，未被错误改写为 failed
+        assert run.analysis_status == "running"
+        assert run.error_message is None
+        assert (run.result_json or {}).get("analysis_error") is None
+
+
+def test_analyze_run_publish_superseded_skips_integrity_publish(
+    session_factory, monkeypatch
+):
+    """分析结束到完整性发布之间被接管时，旧 worker 不得发布或改写完整性状态。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    published: list[int] = []
+
+    def _fake_run_analysis(db, run_id, **_kwargs):
+        # 模拟接管发生在分析完成之后、发布之前：另一会话轮换 execution token
+        with session_factory() as rotate_db:
+            run = rotate_db.get(MonitorRun, run_id)
+            result_json = dict(run.result_json or {})
+            runtime = dict(result_json.get("analysis_runtime") or {})
+            runtime["execution_token"] = "tok-superseding"
+            result_json["analysis_runtime"] = runtime
+            run.result_json = result_json
+            rotate_db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def _fake_publish(db, run_id: int):
+        published.append(run_id)
+        run = db.get(MonitorRun, run_id)
+        run.fact_integrity_status = "passed"
+        db.commit()
+        return run
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", _fake_run_analysis
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        _fake_publish,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    assert published == []  # 被接管的旧 worker 不发布
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.fact_integrity_status == "pending"  # 完整性状态不被旧 worker 改写
+
+
+def test_analyze_run_publish_failure_superseded_keeps_integrity_pending(
+    session_factory, monkeypatch
+):
+    """发布失败兜底同样受 token 保护：接管后不得把新执行的完整性状态写成 failed。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    def _fake_run_analysis(db, run_id, **_kwargs):
+        with session_factory() as rotate_db:
+            run = rotate_db.get(MonitorRun, run_id)
+            result_json = dict(run.result_json or {})
+            runtime = dict(result_json.get("analysis_runtime") or {})
+            runtime["execution_token"] = "tok-superseding"
+            result_json["analysis_runtime"] = runtime
+            run.result_json = result_json
+            rotate_db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def _boom_publish(db, run_id):
+        raise RuntimeError("integrity publish boom after takeover")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", _fake_run_analysis
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        _boom_publish,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.fact_integrity_status == "pending"  # 未被兜底改写为 failed
+
 
 def _enable_analytics_cache_settings(monkeypatch, tmp_path, **overrides):
     from app.core.config import get_settings

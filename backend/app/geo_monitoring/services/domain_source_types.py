@@ -955,6 +955,7 @@ def classify_run_source_types(
     run_id: int,
     *,
     llm_client: _LLMClientProtocol,
+    execution_token: str | None = None,
     max_batch_domains: int = _DEFAULT_MAX_BATCH_DOMAINS,
     max_batch_chars: int = _DEFAULT_MAX_BATCH_CHARS,
 ) -> DomainSourceTypeSummary:
@@ -1002,6 +1003,15 @@ def classify_run_source_types(
         sample for domain, sample in samples.items() if domain not in classifications
     ]
     if unknown_samples:
+        # LLM 节点入口的前置 token 检查：已被 stale 接管的新执行取代时立即中止，
+        # 不消耗本已沉没的 LLM 调用（写阶段另有锁内校验兜底 takeover 后接管的窗口）
+        from app.geo_monitoring.services.analysis_guard import (
+            require_execution_token,
+        )
+
+        require_execution_token(db, run_id, execution_token)
+        # 前置检查本身会开启读事务；LLM await 期间不得持有 DB 事务，立即关闭
+        db.rollback()
         llm_classified, failed_domains, llm_calls, model_name, batch_diagnostics = asyncio.run(
             _classify_unknown_domains_with_llm(
                 llm_client,
@@ -1058,16 +1068,51 @@ def classify_run_source_types(
         repaired_or_reconciled_count=repaired_or_reconciled_count,
         llm_batch_diagnostics=tuple(batch_diagnostics),
     )
-    _upsert_cache(db, cache_rows, now=finished_at)
-    _backfill_current_run(db, run_id, classifications)
-    _upsert_classifier_execution(
+    persist_classified_run_write(
         db,
+        run_id,
+        execution_token,
         summary,
+        classifications,
+        cache_rows,
         started_at=started_at,
         finished_at=finished_at,
     )
-    db.commit()
     return summary
+
+
+def persist_classified_run_write(
+    db: Session,
+    run_id: int,
+    execution_token: str | None,
+    summary: DomainSourceTypeSummary,
+    classifications: dict[str, str],
+    cache_rows: dict[str, tuple[str, str, str | None]],
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+) -> None:
+    """把已完成的 LLM 分类结果做短事务持久化（缓存 upsert + 引用回写 + 执行记录）。
+
+    与计算阶段（含 LLM）拆开：同一份分类结果可安全重试持久化而不重复调用
+    LLM。写事务在 PostgreSQL advisory lock（按 run_id 命名空间）内串行化同一
+    Run 的并发写，并校验 ``execution_token`` 仍为当前执行；stale 接管后旧
+    worker 被 fence（``AnalysisExecutionFenced``），不写引用/缓存/执行记录。
+    DeadlockDetected（40P01）仅重试本短事务，指数退避、有限次数。
+    """
+    from app.geo_monitoring.services.analysis_guard import persist_analysis_write
+
+    def _write(db: Session) -> None:
+        _upsert_cache(db, cache_rows, now=finished_at)
+        _backfill_current_run(db, run_id, classifications)
+        _upsert_classifier_execution(
+            db,
+            summary,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+    persist_analysis_write(db, run_id, execution_token, _write)
 
 
 def build_classified_observation_citations(
