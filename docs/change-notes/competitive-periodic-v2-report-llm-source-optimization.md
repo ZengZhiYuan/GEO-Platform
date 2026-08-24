@@ -21,6 +21,12 @@
 报告模板的读取依赖已完全移除（`competitive_periodic_sources.py` 已删除）。
 因此投影表与服务**不能删除**，保留决策成立。
 
+> **废止（2026-08-24，`geo_monitoring_0050`）：** 上述“保留决策”仅反映
+> `geo_monitoring_0049` 实施时的消费者调查，现已被 0050 废止。随后确认投影表
+> 没有任何读取消费者，生成域写入端也已随模型、服务与回填脚本一并删除；0050
+> 删除 `geo_report_generation_projection`，并兼容清理历史行动项表残留。当前事实与
+> 升级影响见 [报告投影与历史行动项表清理](report-projection-retirement.md)。
+
 ## 数据来源边界
 
 LLM 输入只来自监测域：

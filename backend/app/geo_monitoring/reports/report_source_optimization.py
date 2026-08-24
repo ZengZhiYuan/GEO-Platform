@@ -3,7 +3,7 @@
 职责边界：
 - 输入只来自监测域确定性事实：调用方传入的脱敏事实包（第 1 章指标 + 第 2 章
   作品引用事实）；不导入、不读取 ``geo_generate``、``OptimizationAnalysis``、
-  ``GenerateArticle`` 或 ``GeoReportGenerationProjection``；
+  ``GenerateArticle`` 或已废弃的生成域报告投影；
 - 调用复用的 Agent LLM 客户端（provider / base URL / 模型 / 密钥仍来自
   ``AGENT_LLM_*``），报告专用开关、超时与重试由 ``Settings`` 提供；
 - 结构化结果必须通过候选边界校验；本模块不持有 ``Session``、不执行数据库写入；

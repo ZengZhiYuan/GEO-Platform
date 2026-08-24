@@ -16,7 +16,7 @@
 - 指标全部复用现有确定性实现（`resolve_observation_scope` + `aggregate_brand_metrics` / `build_overview_metrics_payload` / `get_competitor_analysis` / `aggregate_brand_metrics_by_day`）；Top10 直接复用统一指标层的 `top10_rate`，无分母保持 `null`（不补零）。
 - 环比可比性五条件（双期数据、Prompt 集版本、Prompt 范围、平台端点集合、数据完整度）任一不满足即显示“不可比”+ 稳定 reason code。
 - 报告生成与预览不调用 LLM / Agent：总结由确定性叙述组装器生成；`optimization_reason` 只作为带分析批次锚点的优化分析展示。（2026-08-24 起报告不再展示 `PlatformInsight` 平台洞察模块，落库数据不受影响。）
-- 生成域结果经监测域只读投影表（`geo_report_generation_projection`）提供给报告；`geo_monitoring` 无 `geo_generate` 反向依赖（有导入边界测试）。
+- 报告只读取监测域确定性事实；不读取生成域实体或跨域投影表，`geo_monitoring` 无 `geo_generate` 反向依赖（有导入边界测试）。
 - 二期报告全部由既有事实数据推导：3.4 自动总结、样例分析结论均来自引用事件事实；行动项台账（`geo_report_operational_action`）因无消费者已移除；二期订阅批次默认全项目生成，订阅 `enabled=false` 作为停用开关，不影响一期四类全项目周期任务。
 
 ## API 契约变化
@@ -48,11 +48,12 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 
 | Revision | 内容 |
 | --- | --- |
-| `geo_monitoring_0047` | `geo_report` 新增 `template_code`（默认 `structured`，历史回填）/ `data_scope_snapshot` / `data_completeness`；周期唯一约束加入 `template_code`（同周期双模板可并存）。 |
-| `geo_monitoring_0048` | 新建 `geo_report_generation_projection`：生成域 → 监测域脱敏投影（`(project_id, source_type, source_id)` 唯一；source_type ∈ optimization_analysis/article）。 |
-| `geo_monitoring_0047`（合并） | 二期报告结构变更合并为一个版本：`geo_report` 模板元数据 + 唯一约束；`geo_report_generation_projection` 投影表；`geo_report_template_subscription` 订阅表（含 `prompt_ids`）。行动项台账 `geo_report_operational_action` 因无消费者已移除，不建表；2.3 排期不建表；返稿由作品表提供。 |
+| `geo_monitoring_0047` | `geo_tracked_work` 新增可空 `author` 列（作品上传模板作者字段）。 |
+| `geo_monitoring_0048` | `geo_report` 新增 `template_code`（默认 `structured`，历史回填）/ `data_scope_snapshot` / `data_completeness`，周期唯一约束加入 `template_code`；新建 `geo_report_generation_projection` 与 `geo_report_template_subscription`（含 `prompt_ids`）。行动项台账因无消费者未建表。 |
+| `geo_monitoring_0049` | `geo_report` 新增第 3 章报告 LLM 的输入、输出、模型和生成时间审计列。 |
+| `geo_monitoring_0050` | 删除无消费者的 `geo_report_generation_projection`；以 `DROP TABLE IF EXISTS` 兼容清理历史草稿迁移残留的 `geo_report_operational_action`。 |
 
-- `article_id` / `optimization_issue_id` / `tracked_work_id` 只保存外部 ID，不建立跨域外键；可见性经监测域作品表与投影表校验。
+- `article_id` / `optimization_issue_id` / `tracked_work_id` 仅作为历史设计中的外部 ID；当前报告不建立跨域外键，也不读取生成域投影。
 - 生产升级前按既有规范备份数据库与报告存储；应用回滚不默认 downgrade 数据库。
 
 ## 指标口径与可比性
@@ -89,19 +90,17 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 - 本 change-note「待集成到总文档的清单」API 增量草稿已删除 report-actions 行；「测试」清单已删除 `test_report_operations_api.py`；「实施决策记录」决策 4 已追加「变更（2026-08-22）：行动项台账已移除」。
 - 与设计文档 §7.1 / §8.2 追加注记、实施计划任务 8 注记一致：报告纯数据推导，恢复时按设计文档规则重新实现。
 
-## 生成域 → 监测域投影
+## 生成域 → 监测域投影（已移除，2026-08-24）
 
-- 监测域：`geo_report_generation_projection` 表 + `upsert_generation_report_projection` / `list_generation_report_projections`（幂等，`(project_id, source_type, source_id)` 唯一）。
-- 生成域：`backend/app/geo_generate/services/report_projection.py` 发布器，在优化分析 succeeded 与文章 completed 落库后以**独立短事务** best-effort 写入；失败仅记日志，不回滚生成业务。
-- 快照脱敏：只保存分析时间窗、问题/优先级/平台 code/优化理由、文章标题/状态/目标来源/文章类型/关联问题；不保存完整提示词、reason_prompt、LLM trace、知识库正文或密钥。
-- 回填脚本：`backend/scripts/backfill_generation_report_projection.py`（`--dry-run` / `--apply`，可定向 analysis/article）；不在报告任务或启动流程中运行。
-- 依赖边界：`geo_monitoring` 不导入 `geo_generate`（`tests/geo_generate/test_layering_boundaries.py` 守卫继续通过）。
+- `geo_report_generation_projection`、监测域读写服务、生成域 best-effort 发布器和历史回填脚本均已删除；当前报告从不读取该表，继续只基于监测域确定性事实构造第 3 章。
+- `geo_monitoring_0050` 删除投影表；同一迁移以 `DROP TABLE IF EXISTS` 清理早期草稿迁移遗留的 `geo_report_operational_action`。升级会永久删除两表中可能存在的数据，生产升级前须备份数据库与报告存储。
+- 依赖边界保持：`geo_monitoring` 不导入 `geo_generate`。
 
 ## 订阅与调度
 
 - 二期订阅批次默认对全部 active 项目生成；订阅 `enabled=false` 作为停用开关（跳过且不删除历史 PDF）。一期四个全项目周期任务（周一 02:00 / 每月 1 日 03:00 / 季度首月 04:00 / 1 月 1 日 05:00）不变。
 - 二期订阅批次（`Asia/Shanghai`）：周报每周一 07:00、月报每月 1 日 07:15、季报每个自然季度首月 1 日 07:30。
-- 批次不等待或触发 LLM；优化投影未就绪时按章节状态生成 `partial` 报告。
+- 批次不等待或触发 LLM；报告第 3 章在 Worker 中由本期监测事实形成结构化结果。
 - 停用订阅不删除历史 PDF。
 
 ## 部署与配置
@@ -112,7 +111,7 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 
 ## 测试
 
-- 新增专项：`test_template_registry.py`、`test_competitive_periodic_scope.py`、`test_competitive_periodic_context.py`、`test_competitive_periodic_html.py`、`test_competitive_periodic_pdf.py`（含真实 Chromium smoke）、`test_competitive_periodic_api.py`、`test_competitive_periodic_sources.py`、`test_competitive_periodic_work_citations.py`（含 3.4 自动总结：引用率/来源分布/趋势方向/规则化建议）、`test_competitive_periodic_subscription.py`、`test_generation_report_projection.py`（监测侧）、`tests/geo_generate/test_report_projection_publish.py`（生成域侧，15 项）。
+- 新增专项：`test_template_registry.py`、`test_competitive_periodic_scope.py`、`test_competitive_periodic_context.py`、`test_competitive_periodic_html.py`、`test_competitive_periodic_pdf.py`（含真实 Chromium smoke）、`test_competitive_periodic_api.py`、`test_competitive_periodic_sources.py`、`test_competitive_periodic_work_citations.py`（含 3.4 自动总结：引用率/来源分布/趋势方向/规则化建议）、`test_competitive_periodic_subscription.py`。生成投影的监测侧/生成域专项测试已随无消费者的写入链路移除，迁移清理由 `test_migrations.py` 覆盖。
 - 回归：`backend/tests/geo_monitoring` 全量、`backend/tests/geo_generate -k "optimization or article"`、`backend/tests/test_migrations.py` 全部通过；`test_report_volume_permissions.py` 已按入口本意修复（允许仅限文章轨迹日志目录的 mkdir/chown，报告存储零触碰）。
 - PDF 视觉检查（真实 Chromium + pymupdf 栅格化）：周/月/季三份 PDF 均为 A4（595×841.9pt）、MicrosoftYaHei 中文字体嵌入、每页页脚含监测/对比窗口、生成时间与“第 N 页 / 共 N 页”页码、章节标题齐全、动态周期标签正确、不可比提示与原因渲染正确、3.4 自动总结与“非人工录入”标注渲染正确、无外网资源。
 
