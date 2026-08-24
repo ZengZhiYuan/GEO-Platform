@@ -13,6 +13,9 @@ from app.geo_monitoring.agents.llm import AgentLLMClient
 
 class AnalysisState(TypedDict, total=False):
     run_id: int
+    # begin_run_analysis 认领时生成的执行 token；写阶段 fencing 用（见
+    # services/analysis_guard.py），stale 接管后旧 worker 不得覆盖新执行。
+    execution_token: str | None
     project_id: int
     prompt_set_version: str
     platform_codes: list[str]
@@ -57,13 +60,13 @@ def build_analysis_graph(*, db: Session, llm_client: AgentLLMClient):
     def calculate_metrics(state: AnalysisState) -> AnalysisState:
         return nodes.calculate_metrics(state)
 
-    # LLM 回答分类节点
+    # LLM 回答分类节点（注入 db 供 LLM 前 token 检查）
     def classify_answers(state: AnalysisState) -> AnalysisState:
-        return nodes.classify_answers(state, llm_client=llm_client)
+        return nodes.classify_answers(state, llm_client=llm_client, db=db)
 
-    # LLM 洞察生成节点
+    # LLM 洞察生成节点（注入 db 供 LLM 前 token 检查）
     def generate_insights(state: AnalysisState) -> AnalysisState:
-        return nodes.generate_insights(state, llm_client=llm_client)
+        return nodes.generate_insights(state, llm_client=llm_client, db=db)
 
     # 品牌情绪短语提取节点（失败不影响主 run 状态）
     def extract_brand_sentiment(state: AnalysisState) -> AnalysisState:
