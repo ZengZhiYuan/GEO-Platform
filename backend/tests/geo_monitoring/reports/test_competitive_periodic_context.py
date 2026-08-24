@@ -36,6 +36,8 @@ from tests.geo_monitoring.reports._competitive_periodic_seeds import (
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 WEEK_START = datetime(2026, 8, 10, 0, 0, 0, tzinfo=SHANGHAI)
 WEEK_END = datetime(2026, 8, 17, 0, 0, 0, tzinfo=SHANGHAI)
+# 用户真实入参：2026-08-16T16:00Z = 上海 2026-08-17 周一（第 34 周）
+WEEK34_START = datetime(2026, 8, 16, 16, 0, 0, tzinfo=ZoneInfo("UTC"))
 MONTH_START = datetime(2026, 8, 1, 0, 0, 0, tzinfo=SHANGHAI)
 MONTH_END = datetime(2026, 9, 1, 0, 0, 0, tzinfo=SHANGHAI)
 QUARTER_START = datetime(2026, 7, 1, 0, 0, 0, tzinfo=SHANGHAI)
@@ -48,6 +50,100 @@ def _weekly_context(session_factory, **kwargs):
         return seed, build_competitive_periodic_context(
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
         )
+
+
+def test_competitor_board_rows_sorted_by_mention_rate_desc():
+    from app.geo_monitoring.reports.competitive_periodic_context import (
+        _competitor_board_rows,
+    )
+
+    target = {"brand_id": 1, "brand_name": "目标品牌", "mention_rate": "0.5000",
+              "mention_count": 50, "is_target": True, "top1_rate": "0.5000"}
+    comp_a = {"brand_id": 2, "brand_name": "竞品A", "mention_rate": "0.8000",
+              "mention_count": 80, "is_target": False, "top1_rate": "0.4000"}
+    comp_b = {"brand_id": 3, "brand_name": "竞品B", "mention_rate": "0.8000",
+              "mention_count": 90, "is_target": False, "top1_rate": "0.6000"}
+    rows = _competitor_board_rows(target, [comp_a, comp_b])
+    assert [r["brand_name"] for r in rows] == ["竞品B", "竞品A", "目标品牌"]
+
+
+def test_competitor_board_rows_global_order_in_context(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    rows = context["competitor_board"]["rows"]
+    assert [r["brand_name"] for r in rows] == ["目标品牌", "竞品A"]  # 同率按 brand_id 升序
+    # 全表提及率单调不增
+    from decimal import Decimal
+
+    rates = [Decimal(r["mention_rate"] or "0") for r in rows]
+    assert rates == sorted(rates, reverse=True)
+    # 模板：1.4 无平均排名/状态列，含首位列
+    html = render_competitive_html(context)
+    assert "无排名分母" not in html  # 状态列文案已移除
+    assert "<th>提及率</th><th>首位</th><th>综合排名</th>" in html
+
+
+def test_sample_core_keyword_dialogs(session_factory):
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["品牌词", "品类词"],
+        prompt_specs=[
+            {"code": "p-brand-1", "text": "品牌词问题一", "core_keyword": "品牌词"},
+            {"code": "p-brand-2", "text": "品牌词问题二", "core_keyword": "品牌词",
+             "invalid_count": 1},
+            {"code": "p-cat-1", "text": "品类词问题", "core_keyword": "品类词"},
+            {"code": "p-raw", "text": "未分组问题", "core_keyword": None},
+        ],
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    coverage = context["sample_coverage"]
+    assert [(d["label"], d["count"]) for d in coverage["core_keyword_dialogs"]] == [
+        ("品牌词总对话数", 3),   # p-brand-1(2) + p-brand-2(1 条无效)
+        ("品类词总对话数", 2),
+        ("未分组总对话数", 2),
+    ]
+    assert "exclusions" not in coverage
+    assert "citation_source_count" not in coverage
+    assert "prompt_set_count" in coverage  # 封面仍使用
+
+
+def test_competitor_board_rows_carry_top1_rate(session_factory):
+    _seed, context = _weekly_context(session_factory)
+    board = context["competitor_board"]
+    assert board["target"]["top1_rate"] == "1.0000"    # 种子：target 全部 rank_no=1
+    assert board["competitors"][0]["top1_rate"] == "0.0000"  # 竞品 rank_no=2
+
+
+def test_count_valid_answers_by_prompt(session_factory):
+    from app.geo_monitoring.reports.competitive_periodic_scope import (
+        build_competitive_scope_snapshot,
+    )
+    from app.geo_monitoring.services.metric_engine import count_valid_answers_by_prompt
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        snapshot = build_competitive_scope_snapshot(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+        counts = count_valid_answers_by_prompt(db, snapshot.current_scope)
+    assert counts == {seed["prompt_id"]: 2}  # 1 run × 2 平台
+
+
+def test_previous_period_label_uses_project_timezone(session_factory):
+    """第 34 周报告：对比标签应为 2026 年第 33 周（此前按 UTC 墙钟误算为第 32 周）。"""
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", current_start=WEEK34_START
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    meta = context["report_meta"]
+    assert meta["period_label"] == "2026 年第 34 周"
+    assert meta["previous_period_label"] == "2026 年第 33 周"
 
 
 def test_weekly_context_top_level_structure(session_factory):
@@ -70,6 +166,7 @@ def test_weekly_context_top_level_structure(session_factory):
     assert context["report_meta"]["title"] == "GEO 品牌竞争分析周报"
     assert "2026 年第 33 周" in context["report_meta"]["period_label"]
     assert context["report_meta"]["report_type"] == "weekly"
+    assert "platform_insights" not in context  # 1.6 平台洞察模块已移除
 
 
 def test_weekly_overview_kpis_and_comparison(session_factory):
@@ -274,81 +371,6 @@ def test_trend_gap_when_day_missing(session_factory):
     assert trend["gaps"] > 0
 
 
-def test_platform_insights_anchored_with_generation_time(session_factory):
-    """平台洞察：锚点 Run + 生成时间（AgentExecution.finished_at 推导）+ 非确定性标签。"""
-    from datetime import timedelta
-
-    from app.core.id_generator_runtime import next_segment_id
-    from app.geo_monitoring.models import MonitorRun
-    from app.geo_monitoring.observation_models import PlatformInsight
-    from app.geo_monitoring.services.analysis import AgentExecution
-
-    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    with session_factory() as db:
-        run = db.get(MonitorRun, seed["current_run_ids"][0])
-        insight = PlatformInsight(
-            id=next_segment_id(),
-            run_id=run.id,
-            platform_code="qwen",
-            insight_code="platform_summary",
-            analysis_version=1,
-            status="success",
-            content_json={
-                "risk": "medium",
-                "insights": {
-                    "summary": "洞察文案：平台场景覆盖不足",
-                    "mention_rate": "0.99",  # 故意错误数值，不得成为 KPI
-                    "suggestions": [
-                        {"title": "补齐场景内容", "detail": "围绕低分场景补充权威问答"}
-                    ],
-                },
-            },
-        )
-        db.add(insight)
-        db.add(
-            AgentExecution(
-                run_id=run.id,
-                platform_code="qwen",
-                agent_code="generate_insights",
-                status="success",
-                schema_version="1.0",
-                input_snapshot={},
-                output_json={},
-                started_at=datetime(2026, 8, 11, 8, 0, 0, tzinfo=SHANGHAI),
-                finished_at=datetime(2026, 8, 11, 8, 1, 0, tzinfo=SHANGHAI),
-            )
-        )
-        db.commit()
-        context = build_competitive_periodic_context(
-            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
-        )
-        section = context["platform_insights"]
-    assert section["status"]["status"] == "complete"
-    assert section["anchor_run_id"] == run.id
-    assert len(section["insight_items"]) == 1
-    item = section["insight_items"][0]
-    assert item["platform_code"] == "qwen"
-    assert item["risk"] == "medium"
-    assert "平台场景覆盖不足" in item["summary"]
-    assert item["suggestions"][0]["title"] == "补齐场景内容"
-    assert item["generated_at"] is not None
-    # 洞察不进入确定性 KPI / 叙述
-    overview_summary = " ".join(context["overview"]["summary"])
-    assert "平台场景覆盖不足" not in overview_summary
-    assert context["overview"]["kpis"][0]["current"] != "99.00%"
-
-
-def test_platform_insights_not_configured_without_data(session_factory):
-    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    with session_factory() as db:
-        context = build_competitive_periodic_context(
-            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
-        )
-    section = context["platform_insights"]
-    assert section["status"]["status"] == "not_configured"
-    assert section["insight_items"] == []
-    assert context["section_statuses"]["platform_insights"]["status"] == "not_configured"
-
 def test_p13_subscription_cover_config_reaches_context(session_factory):
     """订阅封面配置（标题/地点）进入报告 context 与 HTML（P1-3 修复验证）。"""
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
@@ -396,7 +418,7 @@ def test_svg_renders_three_series_and_split():
     assert 'stroke-dasharray="4 4"' in svg
     # P2-6：上周/本周分隔虚线只输出一条（以 mention_rate 首个 current 点计算）
     assert svg.count("stroke-dasharray") == 1
-    assert "上周" in svg and "本周" in svg
+    # 底部改为逐点日期标签（见 test_svg_axis_labels_by_report_type），不再输出上周/本周区间
 
 
 def test_svg_flat_series_centered_not_bottom_aligned():
@@ -418,6 +440,33 @@ def test_svg_flat_series_centered_not_bottom_aligned():
 
 def test_svg_returns_none_when_all_gaps():
     assert _build_trend_svg({"mention_rate": []}) is None
+
+
+def test_svg_axis_labels_by_report_type():
+    full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
+    weekly = _build_trend_svg({"mention_rate": full}, "weekly")
+    assert weekly is not None
+    assert "08-10" in weekly and "08-11" in weekly   # 逐点 MM-DD 日期（4 个点：08-10/08-11 重复两期）
+    assert "上周" not in weekly and "本周" not in weekly
+    assert "～" not in weekly                          # 不再输出区间文本
+    monthly = _build_trend_svg(
+        {"mention_rate": [
+            {"label": "2026-W32", "value": 0.5, "period": "previous", "gap": False},
+            {"label": "2026-W34", "value": 0.6, "period": "current", "gap": False},
+        ]},
+        "monthly",
+    )
+    assert monthly is not None
+    assert "W32" in monthly and "W34" in monthly
+    quarterly = _build_trend_svg(
+        {"mention_rate": [
+            {"label": "2026-06", "value": 0.5, "period": "previous", "gap": False},
+            {"label": "2026-08", "value": 0.6, "period": "current", "gap": False},
+        ]},
+        "quarterly",
+    )
+    assert quarterly is not None
+    assert "2026-06" in quarterly and "2026-08" in quarterly
 
 
 def test_trend_section_series_contract(session_factory):

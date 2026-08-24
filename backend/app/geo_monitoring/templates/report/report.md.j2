@@ -74,10 +74,6 @@
 - Top1(首位)提及率: {{ platform.brand_top1_mention_rate }}
 - Top3(首屏)提及率: {{ platform.brand_top3_mention_rate }}
 
-{% if platform.summary_json %}
-**洞察摘要:** {{ platform.summary_json.get("platform_summary", "") }}
-{% endif %}
-
 {% endfor %}
 
 {% if prompt_scene_cards %}## 问题场景表现
@@ -152,14 +148,6 @@
 
 {% else %}
 暂无可追踪的高权重来源。
-{% endfor %}
-
-## Agent 洞察
-
-{% for insight in agent_insights %}
-- {{ insight.agent_code }} ({{ insight.platform_name or insight.platform_code or "global" }}): {{ insight.output_json }}
-{% else %}
-- 暂无 Agent 洞察。
 {% endfor %}
 
 ## 优化建议

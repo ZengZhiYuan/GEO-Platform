@@ -30,6 +30,7 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
     format_local_datetime,
     section_status,
 )
+from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.work_citation_projection_read import (
     realtime_complete_scope,
     resolve_citation_query_scope,
@@ -349,29 +350,78 @@ def build_work_citation_section(
             }
         )
 
-    # 发布来源统计：按作品来源分组（发布窗口内）
-    source_groups: dict[str, dict[str, int]] = {}
+    # 发布来源统计：按域名聚合（source_key 固定 = TrackedWork.normalized_domain）。
+    # 同域多作品合并；展示名取首个非空 source_name；类型经 resolve_display_source_type
+    # 归一为展示 code/label。引用计数只在引用范围 complete 时给出；partial/unavailable
+    # 保持 None（不得转换为 0），由第 3 章 LLM 披露范围限制。
+    complete_scope = scope.status == "complete"
+    source_groups: dict[str, dict[str, Any]] = {}
     for work in works:
-        source = work.source_name or work.normalized_domain or "未知来源"
+        domain = work.normalized_domain or "未知来源"
         group = source_groups.setdefault(
-            source, {"work_count": 0, "cited_work_count": 0, "citation_count": 0}
+            domain,
+            {
+                "work_count": 0,
+                "cited_work_count": 0,
+                "citation_count": 0,
+                "citing_prompt_count": 0,
+                "source_name": None,
+                "source_type": None,
+                "source_type_name": None,
+                "platform_codes": [],
+            },
         )
         group["work_count"] += 1
-        stat = analytics.get(work.id) or {}
-        count = int(stat.get("citation_count") or 0)
-        group["citation_count"] += count
-        if count > 0:
-            group["cited_work_count"] += 1
+        if group["source_name"] is None:
+            group["source_name"] = work.source_name
+        display_type, display_type_label = resolve_display_source_type(work.source_type)
+        group["source_type"] = display_type
+        group["source_type_name"] = display_type_label
+        if complete_scope:
+            stat = analytics.get(work.id) or {}
+            count = int(stat.get("citation_count") or 0)
+            group["citation_count"] += count
+            if count > 0:
+                group["cited_work_count"] += 1
+            group["citing_prompt_count"] += int(
+                stat.get("citing_prompt_count") or 0
+            )
+            for platform in stat.get("platforms") or []:
+                code = platform.get("platform_code")
+                if code and code not in group["platform_codes"]:
+                    group["platform_codes"].append(code)
     source_stats = [
         {
-            "source": source,
+            "source_key": domain,
+            "source_name": group["source_name"] or domain,
+            # 向后兼容展示键（模板 3.2 与 3.5 总结仍使用）
+            "source": group["source_name"] or domain,
+            "source_type": group["source_type"],
+            "source_type_name": group["source_type_name"],
             "work_count": group["work_count"],
-            "cited_work_count": group["cited_work_count"],
-            "citation_count": group["citation_count"],
+            "cited_work_count": (
+                group["cited_work_count"] if complete_scope else None
+            ),
+            "citation_count": (
+                group["citation_count"] if complete_scope else None
+            ),
+            "citation_rate": (
+                None
+                if not complete_scope or group["work_count"] == 0
+                else group["cited_work_count"] / group["work_count"]
+            ),
+            "platform_codes": sorted(group["platform_codes"]),
+            "citing_prompt_count": (
+                group["citing_prompt_count"] if complete_scope else None
+            ),
             "data_scope": scope.status,
         }
-        for source, group in sorted(
-            source_groups.items(), key=lambda kv: -kv[1]["citation_count"]
+        for domain, group in sorted(
+            source_groups.items(),
+            key=lambda kv: (
+                -(kv[1]["citation_count"] if complete_scope else 0),
+                kv[0],
+            ),
         )
     ]
 
@@ -530,9 +580,9 @@ def _rule_suggestions(
                 f"仅 {cited_count}/{work_count} 篇作品被引用（引用率 {rate:.0%}），"
                 f"建议聚焦高引用来源与内容方向。"
             )
-        if source_stats:
+        if source_stats and source_stats[0].get("citation_count") is not None:
             top = source_stats[0]
-            share = int(top.get("citation_count") or 0) / citation_count
+            share = int(top["citation_count"]) / citation_count
             if share >= 0.5:
                 suggestions.append(
                     f"引用主要来自「{top['source']}」（占比 {share:.0%}），"
@@ -566,7 +616,7 @@ def _summary_sentences(
     work_count = int(overview.get("work_count") or 0)
     citation_count = int(overview.get("citation_count") or 0)
     sentences.append(f"本报告周期发布作品 {work_count} 篇，共被引用 {citation_count} 次。")
-    if source_stats:
+    if source_stats and source_stats[0].get("citation_count") is not None:
         top = source_stats[0]
         sentences.append(
             f"引用主要来自「{top['source']}」（作品 {top['work_count']} 篇、引用 {top['citation_count']} 次）。"

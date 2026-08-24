@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -25,7 +28,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import from_store, now_store
 from app.geo_monitoring.models import JSON_VALUE, MonitorRun
@@ -44,9 +47,20 @@ from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_periodic_pdf,
 )
 from app.geo_monitoring.reports.pdf_renderer import render_pdf
+from app.geo_monitoring.reports.report_source_optimization import (
+    REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
+    build_report_source_optimization_fact_snapshot,
+    build_report_source_optimization_section,
+    canonical_json_hash,
+    generate_report_source_optimization,
+)
 from app.geo_monitoring.reports.template_registry import (
     COMPETITIVE_PERIODIC_V2,
     validate_template_for_report,
+)
+from app.geo_monitoring.services.analysis import (
+    build_agent_llm_config,
+    resolve_agent_llm_client,
 )
 from app.geo_monitoring.services.runs import get_run
 from app.geo_monitoring.services.tenant_access import (
@@ -160,6 +174,32 @@ class GeoReport(BaseModel):
     checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # 报告 LLM 信源优化分析审计（二期竞争周期报告第 3 章）：
+    # - report_llm_input_snapshot：已脱敏、JSON 可序列化的事实输入（不含完整
+    #   Prompt、原始回答正文、完整作品 URL、密钥或 token）；
+    # - report_llm_input_hash：输入快照的规范 JSON SHA256（重试复用判据）；
+    # - report_llm_schema_version：事实包/输出 Schema 版本；
+    # - report_llm_result_json：经 Pydantic 校验后的结构化结果；
+    # - report_llm_model / report_llm_generated_at：模型与生成时间。
+    # PDF/OSS 重试只复用已保存的输入与结果，不得重复调用 LLM。
+    report_llm_input_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_llm_input_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    report_llm_schema_version: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    report_llm_result_json: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_llm_model: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    report_llm_generated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
@@ -323,6 +363,88 @@ def _content_type_for(fmt: str) -> str:
     }.get(fmt, "application/octet-stream")
 
 
+# 解析报告 LLM 客户端：复用 AGENT_LLM_* 配置，仅用报告专用设置覆盖
+# 本次调用的 timeout_seconds / max_attempts；未配置时返回既有占位客户端
+# （generate 阶段转换为失败，报告进入 failed）。
+def _resolve_report_llm_client(
+    settings: Settings | None = None,
+):
+    from app.core.llm_failure_log import build_llm_failure_sink
+    from app.geo_monitoring.agents.llm import (
+        UnconfiguredAgentLLMClient,
+        create_agent_llm_client,
+    )
+
+    if settings is None:
+        settings = get_settings()
+    client = resolve_agent_llm_client(settings)
+    if isinstance(client, UnconfiguredAgentLLMClient):
+        return client
+    base_config = build_agent_llm_config(settings)
+    report_config = replace(
+        base_config,
+        timeout_seconds=float(settings.REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS),
+        max_attempts=settings.REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS,
+    )
+    return create_agent_llm_client(
+        report_config, failure_sink=build_llm_failure_sink(settings)
+    )
+
+
+# 二期竞争周期报告：冻结 LLM 输入 → 事务外调用 → 短事务持久化校验结果。
+# 幂等可重试：结果已存在直接返回；输入缺失时用传入的 context（或自行构建）构造
+# 脱敏事实包并落库（input/hash/schema）；无候选信源时不调用 LLM
+# （渲染 not_configured 完成语义）。调用方（渲染路径）传入已构建的 context，
+# 保证首次生成只构建一次第 1/2 章事实，不重复聚合。
+# LLM 调用、Chromium 与 OSS 均不得位于数据库长事务内；重试只复用已保存的输入与结果。
+def _ensure_competitive_report_llm_result(
+    db: Session,
+    report: GeoReport,
+    context: dict[str, Any] | None = None,
+) -> None:
+    if report.report_llm_result_json is not None:
+        return
+    if report.report_llm_input_snapshot is None:
+        if context is None:
+            options: dict = {}
+            snapshot = report.data_scope_snapshot or {}
+            if snapshot.get("prompt_ids"):
+                options["prompt_ids"] = tuple(int(pid) for pid in snapshot["prompt_ids"])
+            if snapshot.get("subscription"):
+                options["subscription"] = snapshot["subscription"]
+            context = build_competitive_periodic_context(
+                db,
+                report.project_id,
+                report.report_type,
+                report.period_start,
+                report.period_end,
+                options=options,
+            )
+        fact_snapshot = build_report_source_optimization_fact_snapshot(
+            report=report, context=context
+        )
+        report.report_llm_input_snapshot = fact_snapshot
+        report.report_llm_input_hash = canonical_json_hash(fact_snapshot)
+        report.report_llm_schema_version = REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION
+        db.commit()
+    if not (report.report_llm_input_snapshot or {}).get("source_candidates"):
+        # 无已发布作品引用事实：保留 result=None，渲染「缺少已发布作品引用事实」
+        return
+    llm_client = _resolve_report_llm_client()
+    validated, result = asyncio.run(
+        generate_report_source_optimization(
+            report=report,
+            fact_snapshot=report.report_llm_input_snapshot,
+            llm_client=llm_client,
+        )
+    )
+    # 只持久化经 validate 的 JSON；成功结果与输入快照同存一行，重试不再调用 LLM
+    report.report_llm_result_json = validated
+    report.report_llm_model = result.model
+    report.report_llm_generated_at = now_store()
+    db.commit()
+
+
 # 二期模板专用渲染：确定性 context -> HTML -> Chromium-only PDF。
 # 快照与完整度在渲染时落 ORM 字段，随 oss_id 同一短事务提交；
 # Chromium 失败异常上抛（进入既有失败/重试），绝不调用 ReportLab 兜底。
@@ -337,6 +459,7 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
     # 封面配置来自建档时刻快照（不查可变订阅表），保证同一报告重跑结果稳定
     if snapshot.get("subscription"):
         options["subscription"] = snapshot["subscription"]
+    # 先构建一次第 1/2 章 context，供冻结事实包与渲染共用（避免重复聚合）
     context = build_competitive_periodic_context(
         db,
         report.project_id,
@@ -345,6 +468,14 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
         report.period_end,
         options=options,
     )
+    # 报告 LLM 信源优化分析：冻结输入 → 事务外调用 → 校验结果；失败上抛进入 failed
+    _ensure_competitive_report_llm_result(db, report, context=context)
+    # 第 3 章由已保存的事实包与校验结果渲染（无候选时显示固定提示文案）
+    if report.report_llm_input_snapshot is not None:
+        context["source_optimization"] = build_report_source_optimization_section(
+            fact_snapshot=report.report_llm_input_snapshot,
+            result_json=report.report_llm_result_json,
+        )
     # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。
     # （prompt_ids 已由 build_data_scope_snapshot 保留；subscription 需在此合并）
     new_snapshot = dict(context["data_scope"])

@@ -358,29 +358,6 @@ def _render_prompt_extremes(section: ReportSection, styles) -> list:
     return flow
 
 
-def _render_platform_gap_cards(section: ReportSection, styles) -> list:
-    data = section.data
-    flow = [section_header(section.title, "来自各平台 Agent 洞察与改进建议", styles)]
-    for card in data["cards"]:
-        lines = []
-        if card.get("summary"):
-            lines.append(card["summary"])
-        for gap in card.get("key_gaps") or []:
-            lines.append(f"差距：{gap}")
-        for suggestion in card.get("suggestions") or []:
-            lines.append(f"建议：{suggestion.get('title')} — {suggestion.get('detail')}")
-        flow.append(
-            info_card(
-                f"{card.get('platform_name') or card['platform_code']} 平台洞察",
-                lines or ["暂无平台专属洞察。"],
-                tone="accent",
-                styles=styles,
-            )
-        )
-        flow.append(Spacer(1, 4))
-    return flow
-
-
 def _render_sentiment(section: ReportSection, styles) -> list:
     data = section.data
     flow = [section_header(section.title, "基于各平台正/中/负情感率聚合", styles)]
@@ -516,7 +493,6 @@ _SECTION_HANDLERS = {
     "brand_ranking": _render_brand_ranking,
     "prompt_platform_heatmap": _render_prompt_heatmap,
     "prompt_scene_extremes": _render_prompt_extremes,
-    "platform_gap_cards": _render_platform_gap_cards,
     "sentiment_analysis": _render_sentiment,
     "source_overview": _render_source_overview,
     "platform_source_top10": _render_platform_source_top10,

@@ -575,33 +575,6 @@ def _extreme_row(card: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_platform_gap_cards(platforms: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    cards: list[dict[str, Any]] = []
-    for platform in platforms:
-        improvement = platform.get("improvement_json") or {}
-        summary = improvement.get("platform_summary") or ""
-        key_gaps = improvement.get("key_gaps") or []
-        suggestions = improvement.get("suggestions") or []
-        if not (summary or key_gaps or suggestions):
-            continue
-        cards.append(
-            {
-                "platform_code": platform.get("platform_code"),
-                "platform_name": platform.get("platform_name")
-                or platform.get("platform_code")
-                or _UNKNOWN_PLATFORM_LABEL,
-                "summary": summary,
-                "key_gaps": [gap for gap in key_gaps if gap][:4],
-                "suggestions": [
-                    {"title": item.get("title"), "detail": item.get("detail")}
-                    for item in suggestions
-                    if item.get("title")
-                ][:4],
-            }
-        )
-    return cards
-
-
 # ---- section builders -------------------------------------------------------
 
 
@@ -775,19 +748,6 @@ def _build_prompt_scene_extremes(
         code="prompt_scene_extremes",
         title="高/低表现问题场景",
         data=extremes,
-    )
-
-
-def _build_platform_gap_cards(
-    platforms: list[dict[str, Any]],
-) -> ReportSection | None:
-    cards = _collect_platform_gap_cards(platforms)
-    if not cards:
-        return None
-    return ReportSection(
-        code="platform_gap_cards",
-        title="平台差异与建议",
-        data={"cards": cards},
     )
 
 
@@ -1006,7 +966,6 @@ def build_structured_report(context: dict[str, Any]) -> ReportDocument:
         ),
         _build_prompt_platform_heatmap(prompt_scene_cards),
         _build_prompt_scene_extremes(prompt_scene_cards),
-        _build_platform_gap_cards(platforms),
         _build_sentiment_analysis(_extract_sentiment(platforms)),
         _build_source_overview(context, sources),
         _build_platform_source_top10(sources),

@@ -190,6 +190,107 @@ def test_work_citation_section_partial_scope_keeps_status(session_factory, monke
     assert section["works"][0]["citation_count"] == 1  # 仅 8-13 的一条引用
 
 
+def test_source_stats_group_by_domain_with_stable_key(session_factory, monkeypatch):
+    """同域多作品按 normalized_domain 聚合：source_key 为稳定键，展示名/类型来自作品。
+
+    修复前按可变展示名（source_name）聚合，同域名不同名称会被拆成多行。
+    """
+    from app.geo_monitoring.services.metadata import resolve_display_source_type
+
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        first = TrackedWork(
+            project_id=seed["project_id"], title="旅行站作品一",
+            source_url="https://travel.example/a", normalized_url="https://travel.example/a",
+            url_match_version=1, url_match_hash="h1",
+            normalized_domain="travel.example", source_name="旅行站", source_type="ota_travel",
+            published_at=datetime(2026, 8, 11, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record", link_status="normal",
+        )
+        second = TrackedWork(
+            project_id=seed["project_id"], title="旅行站作品二",
+            source_url="https://travel.example/b", normalized_url="https://travel.example/b",
+            url_match_version=1, url_match_hash="h2",
+            normalized_domain="travel.example", source_name=None, source_type="ota_travel",
+            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record", link_status="normal",
+        )
+        other = TrackedWork(
+            project_id=seed["project_id"], title="资讯站作品",
+            source_url="https://news.example/a", normalized_url="https://news.example/a",
+            url_match_version=1, url_match_hash="h3",
+            normalized_domain="news.example", source_name="资讯站", source_type="news_media",
+            published_at=datetime(2026, 8, 11, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record", link_status="normal",
+        )
+        db.add_all([first, second, other])
+        db.flush()
+        obs_seq = [0]
+
+        def event(work_id: int, platform_code: str, prompt_id: int, when: datetime) -> None:
+            obs_seq[0] += 1
+            db.add(
+                WorkCitationEvent(
+                    project_id=seed["project_id"], work_id=work_id,
+                    observation_id=work_id * 100 + obs_seq[0], run_id=1,
+                    prompt_id=prompt_id, platform_code=platform_code,
+                    business_at=when, stat_date=when.date(), matched_citation_count=1,
+                    projection_version=1, source_fact_schema_version=1,
+                )
+            )
+
+        event(first.id, "qwen", 1, datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI))
+        event(first.id, "deepseek", 2, datetime(2026, 8, 14, 9, 0, 0, tzinfo=SHANGHAI))
+        event(first.id, "qwen", 1, datetime(2026, 8, 15, 9, 0, 0, tzinfo=SHANGHAI))
+        event(other.id, "qwen", 1, datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI))
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    row = next(
+        item for item in section["source_stats"] if item["source_key"] == "travel.example"
+    )
+    assert row["source_name"] == "旅行站"
+    assert row["source_type"] == "ota_travel"
+    assert row["source_type_name"] == resolve_display_source_type("ota_travel")[1]
+    assert row["work_count"] == 2
+    assert row["cited_work_count"] == 1
+    assert row["citation_count"] == 3
+    assert row["platform_codes"] == ["deepseek", "qwen"]
+    assert row["citing_prompt_count"] == 2
+    assert row["data_scope"] == "complete"
+    # 展示名不同域独立成行，且不暴露完整 URL
+    other_row = next(
+        item for item in section["source_stats"] if item["source_key"] == "news.example"
+    )
+    assert other_row["work_count"] == 1
+    assert other_row["citation_count"] == 1
+
+
+def test_source_stats_citation_counts_none_for_partial_scope(session_factory, monkeypatch):
+    """投影范围 partial：source_stats 引用计数保持 None（不转换为 0）。"""
+    _set_projection_read(monkeypatch, True)
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.competitive_periodic_work_citations.resolve_citation_query_scope",
+        lambda *a, **k: _fake_scope("partial", through=datetime(2026, 8, 13, 18, 0, 0, tzinfo=SHANGHAI)),
+    )
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_and_events(session_factory, seed["project_id"])
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    row = section["source_stats"][0]
+    assert row["citation_count"] is None
+    assert row["cited_work_count"] is None
+    assert row["citation_rate"] is None
+    assert row["citing_prompt_count"] is None
+    assert row["work_count"] == 1  # 发布事实不受引用范围影响
+    assert row["data_scope"] == "partial"
+
+
 def test_work_citation_section_no_works_not_configured(session_factory):
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as db:

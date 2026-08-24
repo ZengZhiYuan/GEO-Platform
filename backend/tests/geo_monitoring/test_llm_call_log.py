@@ -18,12 +18,51 @@ from app.core.timezone import now_store
 from app.models.llm_call_log import LLMCallLog
 
 
+def test_report_llm_failure_source_registered_and_round_trip(session_factory):
+    """报告 LLM 失败来源 geo_monitoring.report 已登记，并复用既有失败审计机制落库。"""
+    source = LLMFailureSource.GEO_MONITORING_REPORT
+    assert source.value == "geo_monitoring.report"
+    context = LLMCallContext.new(
+        source=source,
+        operation="report_source_optimization",
+        biz_type="geo_report",
+        biz_id="7",
+        project_id=3,
+        tenant_id=9,
+    )
+    record = LLMCallFailureRecord.from_context(
+        context,
+        failure_stage="parse",
+        error_category="parse",
+        error_code="parse_failed",
+        error_message="报告 LLM 输出校验失败",
+        template_key="report_source_optimization",
+        prompt_version="1.0.0",
+        attempts=1,
+        repair_attempted=False,
+    )
+    sink = DbLLMFailureSink(session_factory=session_factory)
+    sink(record)
+    with session_factory() as db:
+        rows = db.execute(
+            select(LLMCallLog).where(LLMCallLog.call_id == record.call_id)
+        ).scalars().all()
+    assert len(rows) == 1
+    loaded = rows[0]
+    assert loaded.source == "geo_monitoring.report"
+    assert loaded.operation == "report_source_optimization"
+    assert loaded.biz_type == "geo_report"
+    assert loaded.biz_id == "7"
+    assert loaded.template_key == "report_source_optimization"
+    assert loaded.error_code == "parse_failed"
+
+
 def test_unified_llm_call_log_round_trip(session_factory):
     row = LLMCallLog(
         call_id="7b9b4f3d-396d-4da9-8f41-dbf1ff0cf6a9",
-        request_id="analysis-qwen-assess-risk-1",
+        request_id="analysis-source-domain-1",
         source="geo_monitoring.analysis",
-        operation="assess_risk",
+        operation="source_domain_classifier",
         biz_type="monitor_run",
         biz_id="7",
         project_id=3,
@@ -32,7 +71,7 @@ def test_unified_llm_call_log_round_trip(session_factory):
         platform_code="qwen",
         provider="openai_compatible",
         model="agent-model",
-        template_key="assess_risk",
+        template_key="classify_domain_source_types",
         prompt_version="1.0",
         failure_stage="invoke",
         error_category="timeout",
@@ -76,7 +115,7 @@ def test_repair_diagnostics_round_trip_keeps_empty_string_and_none(session_facto
     plain = LLMCallFailureRecord.from_context(
         LLMCallContext.new(
             source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
-            operation="assess_risk",
+            operation="source_domain_classifier",
         ),
         failure_stage="invoke",
         error_category="timeout",
@@ -126,7 +165,7 @@ def test_sink_redacts_before_truncation(session_factory):
     secret = "sk-super-secret-value"
     context = LLMCallContext.new(
         source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
-        operation="assess_risk",
+        operation="source_domain_classifier",
     )
     # 构造跨截断边界的正文：先截断会残留密钥残片，先脱敏则整体替换
     message = f"failed calling llm with key {secret}" + "x" * 20000
@@ -206,10 +245,10 @@ def test_sink_swallows_session_factory_failure():
 
 def test_purge_expired_llm_failure_logs_hard_deletes_only_expired_rows(session_factory):
     old_context = LLMCallContext.new(
-        source=LLMFailureSource.GEO_MONITORING_ANALYSIS, operation="assess_risk"
+        source=LLMFailureSource.GEO_MONITORING_ANALYSIS, operation="source_domain_classifier"
     )
     fresh_context = LLMCallContext.new(
-        source=LLMFailureSource.GEO_MONITORING_ANALYSIS, operation="assess_risk"
+        source=LLMFailureSource.GEO_MONITORING_ANALYSIS, operation="source_domain_classifier"
     )
     sink = DbLLMFailureSink(session_factory)
     sink(
@@ -250,7 +289,7 @@ def test_purge_expired_llm_failure_logs_hard_deletes_only_expired_rows(session_f
 
 def test_purge_disabled_when_retention_days_zero(session_factory):
     context = LLMCallContext.new(
-        source=LLMFailureSource.GEO_MONITORING_ANALYSIS, operation="assess_risk"
+        source=LLMFailureSource.GEO_MONITORING_ANALYSIS, operation="source_domain_classifier"
     )
     DbLLMFailureSink(session_factory)(
         LLMCallFailureRecord.from_context(
@@ -513,7 +552,7 @@ def test_global_llm_call_logs_combined_filters_order_and_pagination(
     _seed_unified_log(
         session_factory,
         source="geo_monitoring.analysis",
-        operation="assess_risk",
+        operation="source_domain_classifier",
         biz_type="monitor_run",
         biz_id="7",
         error_category="timeout",
@@ -574,7 +613,7 @@ def test_run_llm_call_logs_maps_agent_code_to_operation(client, session_factory)
     call_id = _seed_unified_log(
         session_factory,
         source="geo_monitoring.analysis",
-        operation="assess_risk",
+        operation="source_domain_classifier",
         biz_type="monitor_run",
         biz_id=str(seeded["run_id"]),
         project_id=seeded["project_id"],
@@ -585,13 +624,13 @@ def test_run_llm_call_logs_maps_agent_code_to_operation(client, session_factory)
     # 旧 agent_code 参数映射为 operation 筛选；兼容响应保留 agent_code 字段
     response = client.get(
         f"/api/geo-monitoring/runs/{seeded['run_id']}/llm-call-logs",
-        params={"agent_code": "assess_risk"},
+        params={"agent_code": "source_domain_classifier"},
     )
     assert response.status_code == 200
     item = response.json()["data"]["items"][0]
     assert item["call_id"] == call_id
-    assert item["agent_code"] == "assess_risk"
-    assert item["operation"] == "assess_risk"
+    assert item["agent_code"] == "source_domain_classifier"
+    assert item["operation"] == "source_domain_classifier"
     assert item["source"] == "geo_monitoring.analysis"
     assert item["has_rendered_prompt"] is True
     assert "rendered_prompt" not in item

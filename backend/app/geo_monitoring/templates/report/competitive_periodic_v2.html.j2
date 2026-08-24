@@ -56,10 +56,10 @@
   h3 { font-size: 16px; font-weight: 700; color: #1D4F86; background: var(--accent-soft-2); border-left: 3px solid #6FA5D8; border-radius: 6px; padding: 7px 12px; margin: 20px 0 10px; }
   body { font-size: 14px; }
 
-  /* 表格：圆角 + 浅蓝表头 */
-  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-  th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; }
-  th { background: var(--th); color: var(--navy); font-weight: 600; }
+  /* 表格：圆角 + 浅蓝表头（th/td 统一字体族与行距，避免表头粗体行盒变高导致文字垂直错位） */
+  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", sans-serif; }
+  th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; line-height: 1.5; }
+  th { background: var(--th); color: var(--navy); }
   tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
   tr:nth-child(even) td { background: #FAFCFE; }
   tr.best td { background: var(--accent-soft); }
@@ -138,7 +138,8 @@
   <!-- 数据窗口说明 -->
   <div class="note">
     <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}，对比窗口 {{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}，时区 {{ report_meta.timezone }}）。
-    第 2 章信源与优化分析来自同一监测窗口与生成域投影。第 3 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
+    第 2 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
+    第 3 章信源优化分析由报告 LLM 基于第 1、2 章监测事实生成。
     生成时间：{{ report_meta.generated_at }}。
   </div>
 
@@ -147,8 +148,8 @@
     <h3>目录</h3>
     <ol>
       <li><a href="#s1">1 数据概览</a></li>
-      <li><a href="#s2">2 指标分析（优化哪个信源）</a></li>
-      <li><a href="#s3">3 文章引用追踪（GEO 作品）</a></li>
+      <li><a href="#s2">2 文章引用追踪（GEO 作品）</a></li>
+      <li><a href="#s3">3 指标分析（优化哪个信源）</a></li>
     </ol>
   </nav>
 
@@ -215,19 +216,16 @@
   {% if competitor_board.status.status != 'complete' %}<p class="sec-note">{{ competitor_board.status.reason }}</p>{% endif %}
   {% if competitor_board.target %}
   <table>
-    <thead><tr><th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th>提及率</th><th>综合排名</th><th>平均排名</th><th>状态</th></tr></thead>
+    <thead><tr><th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th>提及率</th><th>首位</th><th>综合排名</th></tr></thead>
     <tbody>
-      {% set ns = namespace(i=0) %}
-      {% for row in [competitor_board.target] + competitor_board.competitors %}
-      {% set ns.i = ns.i + 1 %}
+      {% for row in competitor_board.rows %}
       <tr class="{{ 'best' if row.is_target }}">
-        <td class="num">{{ ns.i }}</td>
+        <td class="num">{{ loop.index }}</td>
         <td>{{ row.brand_name }}</td>
         <td>{% if row.is_target %}<span class="tag tag-target">目标品牌</span>{% else %}<span class="tag tag-competitor">关注竞品</span>{% endif %}</td>
         <td class="num">{{ row.mention_rate or '—' }}</td>
+        <td class="num">{{ row.top1_rate or '—' }}</td>
         <td class="num">{{ row.comprehensive_rank if row.comprehensive_rank is not none else '—' }}</td>
-        <td class="num">{{ row.average_rank or '—' }}</td>
-        <td>{{ '数据可用' if row.rank_score is not none else '无排名分母' }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -243,77 +241,18 @@
       <tr><td>有数据日 / 无数据日</td><td class="num">{{ sample_coverage.days_with_data }} / {{ sample_coverage.days_without_data }}</td></tr>
       <tr><td>有效监测批次</td><td class="num">{{ sample_coverage.run_count }}</td></tr>
       <tr><td>平台端点</td><td class="num">{{ sample_coverage.platform_count }}</td></tr>
-      <tr><td>Prompt 集</td><td class="num">{{ sample_coverage.prompt_set_count }}</td></tr>
-      <tr><td>排除批次（进行中 / 不兼容）</td><td class="num">{{ sample_coverage.exclusions.in_progress }} / {{ sample_coverage.exclusions.incompatible }}</td></tr>
-      <tr><td>引用来源</td><td class="num">{{ sample_coverage.citation_source_count if sample_coverage.citation_source_count is not none else '—' }}</td></tr>
+      {% for item in sample_coverage.core_keyword_dialogs %}
+      <tr><td>{{ item.label }}</td><td class="num">{{ item.count }}</td></tr>
+      {% endfor %}
     </tbody>
   </table>
   <p class="sec-note">样本口径与监测窗口一致；无数据不显示为零。</p>
 
-  {% if platform_insights.insight_items %}
-  <h3>1.6 平台洞察（非确定性分析）</h3>
-  <p class="src">锚点 Run #{{ platform_insights.anchor_run_id }} · 生成时间 {{ platform_insights.generated_at or '—' }}</p>
-  {% for item in platform_insights.insight_items %}
-  <div class="sec-note"><b>{{ item.platform_name }}</b>{% if item.risk %} · 风险等级：{{ item.risk }}{% endif %}
-  {% if item.generated_at %} · 生成时间：{{ item.generated_at }}{% endif %}
-  {% if item.summary %}<br>{{ item.summary }}{% endif %}
-  {% for s in item.suggestions %}<br>· {{ s.title }}{% if s.detail %}：{{ s.detail }}{% endif %}{% endfor %}</div>
-  {% endfor %}
-  <p class="sec-note">平台洞察由分析 Agent 生成，属非确定性分析，仅作锚点 Run 参考；不影响确定性指标。</p>
-  {% endif %}
-
-  <!-- 2 指标分析 -->
-  <h2 id="s2">2 指标分析（优化哪个信源）</h2>
-  <p class="note">信源事实 + 带证据的优化分析；「预期指标」仅显示人工维护的运营目标，不代表已实现结果。</p>
-  {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
-
-  <h3>2.1 优化优先级</h3>
-  {% if source_optimization.priority_rows %}
-  <table>
-    <thead><tr><th style="width:9%">优先级</th><th style="width:20%">信源</th><th>核心问题</th><th style="width:11%">当前引用数</th><th style="width:16%">目标平台</th><th style="width:16%">预期指标</th></tr></thead>
-    <tbody>
-      {% for row in source_optimization.priority_rows %}
-      <tr>
-        <td><span class="prio">{{ row.priority }}</span></td>
-        <td>{{ row.source }}</td>
-        <td>{{ row.reason }}</td>
-        <td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td>
-        <td>{{ row.target_platforms or '—' }}</td>
-        <td><span class="tag tag-metric">运营目标</span> {{ row.expected_metric or '暂无' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% else %}
-  <p class="sec-note">本报告周期暂无已完成的优化分析投影，暂无可展示的优先级数据。</p>
-  {% endif %}
-
-  <h3>2.2 分级优化策略</h3>
-  {% if source_optimization.strategy_cards %}
-  {% for card in source_optimization.strategy_cards %}
-  <div class="card">
-    <h4><span class="prio">{{ card.priority }}</span>{{ card.title }}</h4>
-    <table>
-      <thead><tr><th style="width:22%">项</th><th>内容</th></tr></thead>
-      <tbody>
-        <tr><td>文章类型</td><td>{{ card.article_type or '—' }}</td></tr>
-        <tr><td>候选投放来源</td><td>{{ card.source or '—' }}</td></tr>
-        <tr><td>适配平台</td><td>{{ card.target_platforms or '—' }}</td></tr>
-        <tr><td>生成时间</td><td>{{ card.generation_completed_at or '—' }}</td></tr>
-        <tr><td>预期指标</td><td><span class="tag tag-metric">运营目标</span> {{ card.expected_metric or '暂无' }}</td></tr>
-      </tbody>
-    </table>
-  </div>
-  {% endfor %}
-  {% else %}
-  <p class="sec-note">本报告周期暂无已生成文章与分级优化策略。</p>
-  {% endif %}
-
-  <!-- 3 文章引用追踪 -->
-  <h2 id="s3">3 文章引用追踪（GEO 作品）</h2>
+  <!-- 2 文章引用追踪 -->
+  <h2 id="s2">2 文章引用追踪（GEO 作品）</h2>
   {% if work_citation_tracking.status.status != 'complete' %}<p class="sec-note">{{ work_citation_tracking.status.reason }}</p>{% endif %}
 
-  <h3>3.1 作品引用概览</h3>
+  <h3>2.1 作品引用概览</h3>
   {% if work_citation_tracking.overview %}
   <table>
     <thead><tr><th style="width:40%">指标</th><th>数值</th><th>说明</th></tr></thead>
@@ -330,13 +269,13 @@
   <p class="sec-note">作品引用追踪尚未配置或无有效数据，暂无可展示的概览指标。</p>
   {% endif %}
 
-  <h3>3.2 发布来源统计</h3>
+  <h3>2.2 发布来源统计</h3>
   {% if work_citation_tracking.source_stats %}
   <table>
     <thead><tr><th style="width:26%">发布来源</th><th>作品数</th><th>被引作品</th><th>引用次数</th><th>数据范围</th></tr></thead>
     <tbody>
       {% for row in work_citation_tracking.source_stats %}
-      <tr><td>{{ row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count }}</td><td class="num">{{ row.citation_count }}</td><td>{{ row.data_scope or '—' }}</td></tr>
+      <tr><td>{{ row.source_name or row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count if row.cited_work_count is not none else '—' }}</td><td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td><td>{{ row.data_scope or '—' }}</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -344,7 +283,7 @@
   <p class="sec-note">暂无可统计的发布来源数据。</p>
   {% endif %}
 
-  <h3>3.3 作品引用明细</h3>
+  <h3>2.3 作品引用明细</h3>
   {% if work_citation_tracking.works %}
   <table>
     <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th>引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
@@ -358,7 +297,7 @@
   <p class="sec-note">本报告周期内无已发布作品或作品未被引用。</p>
   {% endif %}
 
-  <h3>3.4 有效引用样例</h3>
+  <h3>2.4 有效引用样例</h3>
   {% if work_citation_tracking.samples %}
   {% for s in work_citation_tracking.samples %}
   <div class="card">
@@ -371,7 +310,7 @@
   <p class="sec-note">暂无有效引用样例。</p>
   {% endif %}
 
-  <h3>3.5 作品引用总结与行动建议</h3>
+  <h3>2.5 作品引用总结与行动建议</h3>
   {% if work_citation_summary.status.status != 'complete' %}<p class="sec-note">{{ work_citation_summary.status.reason }}</p>{% endif %}
   {% if work_citation_summary.summary %}
   <ul class="narration">{% for sentence in work_citation_summary.summary %}<li>{{ sentence }}</li>{% endfor %}</ul>
@@ -381,11 +320,63 @@
   {% endif %}
   <p class="note">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出。</p>
 
+  <!-- 3 指标分析（优化哪个信源） -->
+  <h2 id="s3">3 指标分析（优化哪个信源）</h2>
+  <p class="note">信源、类型与当前引用来自监测域确定性事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；「建议目标」不是已实现指标。</p>
+  {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
+  {% if source_optimization.overall_analysis %}
+  <h3>总体分析</h3>
+  <p>{{ source_optimization.overall_analysis }}</p>
+  {% endif %}
+
+  <h3>3.1 本期优化优先级</h3>
+  {% if source_optimization.priority_rows %}
+  <table>
+    <thead><tr><th style="width:9%">优先级</th><th style="width:16%">信源</th><th style="width:13%">类型</th><th style="width:9%">当前引用</th><th>核心问题</th><th style="width:14%">预期拉动平台</th><th style="width:15%">建议目标</th></tr></thead>
+    <tbody>
+      {% for row in source_optimization.priority_rows %}
+      <tr>
+        <td><span class="prio">{{ row.priority }}</span></td>
+        <td>{{ row.source_name or row.source_key }}</td>
+        <td>{{ row.source_type_name or row.source_type or '—' }}</td>
+        <td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td>
+        <td>{{ row.core_problem }}</td>
+        <td>{{ row.expected_platforms_text or '—' }}</td>
+        <td><span class="tag tag-metric">建议目标</span> {{ row.expected_metric }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">缺少已发布作品引用事实，无法形成信源优化分析。</p>
+  {% endif %}
+
+  <h3>3.2 逐信源优化方案</h3>
+  {% if source_optimization.strategy_cards %}
+  {% for card in source_optimization.strategy_cards %}
+  <div class="card">
+    <h4>{{ card.source_name or card.source_key }}</h4>
+    <table>
+      <thead><tr><th style="width:22%">项</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td>信源问题</td><td>{{ card.source_problem }}</td></tr>
+        <tr><td>怎么优化</td><td>{{ card.how_to_optimize }}</td></tr>
+        <tr><td>发什么文章</td><td>{{ card.article_plan | join('；') if card.article_plan else '—' }}</td></tr>
+        <tr><td>预期上升的平台</td><td>{{ card.expected_platforms_text or '—' }}</td></tr>
+        <tr><td>建议目标</td><td><span class="tag tag-metric">建议目标</span> {{ card.expected_metric }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="sec-note">本报告周期暂无逐信源优化方案。</p>
+  {% endif %}
+
   <footer>
     {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
     数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
     作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}（引用范围 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）<br />
-    来源：监测数据大盘、信源引用分析、生成域优化投影、作品引用追踪　·　模板：competitive_periodic_v2
+    来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析　·　模板：competitive_periodic_v2
   </footer>
 </article>
 </body>

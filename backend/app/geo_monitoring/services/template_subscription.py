@@ -1,4 +1,4 @@
-"""二期模板订阅服务：competitive_periodic_v2 周/月/季报订阅读写。
+"""二期模板订阅服务：competitive_periodic_v2 周报订阅读写。
 
 项目租户可见性统一经 ``ensure_project_tenant_access`` 校验；
 停用订阅不删除历史 PDF，已交付报告不受订阅编辑回写。
@@ -46,7 +46,7 @@ def upsert_template_subscription(
     display_title: str | None = None,
     display_subtitle: str | None = None,
 ) -> GeoReportTemplateSubscription:
-    """写入订阅：项目租户校验 + 模板组合校验（二期仅周/月/季）。
+    """写入订阅：项目租户校验 + 模板组合校验（二期仅周报）。
 
     停用订阅不删除历史 PDF；已交付报告不受订阅编辑回写。
     """

@@ -1,4 +1,4 @@
-"""二期模板订阅 API：competitive_periodic_v2 周/月/季报订阅管理。
+"""二期模板订阅 API：competitive_periodic_v2 周报订阅管理。
 
 统一响应 envelope；项目租户不可见保持隐藏语义；
 停用订阅不删除历史 PDF，已交付报告不受订阅编辑回写。
@@ -47,11 +47,11 @@ def _subscription_payload(row, *, project_id: int, report_type: str) -> dict:
 
 @router.get(
     "/projects/{project_id}/report-template-subscriptions/competitive_periodic_v2",
-    summary="查询二期模板订阅（weekly/monthly/quarterly）",
+    summary="查询二期模板订阅（weekly）",
 )
 def get_subscription(
     project_id: int = Path(..., ge=1),
-    report_type: str = Query("weekly", pattern="^(weekly|monthly|quarterly)$"),
+    report_type: str = Query("weekly", pattern="^weekly$"),
     db: Session = Depends(get_db),
 ) -> dict:
     ensure_project_tenant_access(db, project_id)
@@ -70,7 +70,7 @@ def get_subscription(
 def put_subscription(
     payload: TemplateSubscriptionPut,
     project_id: int = Path(..., ge=1),
-    report_type: str = Query("weekly", pattern="^(weekly|monthly|quarterly)$"),
+    report_type: str = Query("weekly", pattern="^weekly$"),
     db: Session = Depends(get_db),
 ) -> dict:
     row = upsert_template_subscription(

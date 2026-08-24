@@ -146,7 +146,7 @@ def _build_platform_scoreboard(platforms: list[dict[str, Any]]) -> list[dict[str
                 "brand_top3_percent": _rate_percent(platform["brand_top3_mention_rate"]),
                 "avg_rank_label": _avg_rank_label(platform),
                 "mention_status_label": _mention_status_label(platform),
-                "summary": (platform["summary_json"] or {}).get("platform_summary", ""),
+                "summary": "",
             }
         )
     rows.sort(key=lambda item: (-item["score"], item["platform_code"]))
@@ -285,32 +285,6 @@ def _build_recommendations(
 
     def _display(platform: dict[str, Any]) -> str:
         return platform.get("platform_name") or platform["platform_code"]
-
-    # 1) 透传各平台 Agent 洞察建议，并补齐可执行结构字段
-    for platform in platforms:
-        display = _display(platform)
-        suggestions = (platform.get("improvement_json") or {}).get("suggestions") or []
-        top_sources = platform.get("top_sources") or []
-        target_sources = (
-            "、".join(str(s.get("domain")) for s in top_sources[:3] if s.get("domain"))
-            or "官网栏目与权威信源"
-        )
-        for item in suggestions:
-            title = item.get("title")
-            detail = item.get("detail")
-            if title and detail:
-                recommendations.append(
-                    {
-                        "title": title,
-                        "basis": f"{display} 平台 Agent 洞察",
-                        "action": detail,
-                        "target_platforms": display,
-                        "target_sources": target_sources,
-                        "content_form": "平台专属优化内容",
-                        "channel": "官网栏目与 AI 问答覆盖",
-                        "expected_metric": "提升该平台品牌可见度与提及率",
-                    }
-                )
 
     weak_platforms = [
         _display(item)

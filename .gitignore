@@ -10,6 +10,7 @@ __pycache__/
 .ruff_cache/
 docs/other_docs
 output/
+tmp/
 
 # ---- Node / Frontend ----
 node_modules/

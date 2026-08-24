@@ -2,7 +2,7 @@
 
 生产死锁根因（psycopg2 DeadlockDetected, e3q8）：同一 Run 至少两个分析事务并发
 执行（stale 自动重入队后旧 worker 仍在跑；补录 force 重算），写阶段（缓存 upsert、
-引用回写、AgentExecution / PlatformInsight / run 状态）之间没有数据库级互斥，
+引用回写、AgentExecution / run 状态）之间没有数据库级互斥，
 多语句加锁顺序随执行交错变化形成循环等待。单条 CASE UPDATE 只能保证单语句
 加锁顺序，不能消除跨语句/跨表死锁。
 
@@ -29,10 +29,7 @@ from sqlalchemy import select
 
 from app.core.timezone import now_store
 from app.geo_monitoring.models import DomainSourceType, MonitorRun
-from app.geo_monitoring.observation_models import (
-    ObservationCitation,
-    PlatformInsight,
-)
+from app.geo_monitoring.observation_models import ObservationCitation
 from app.geo_monitoring.services.analysis import (
     AgentExecution,
     begin_run_analysis,
@@ -383,7 +380,7 @@ def test_run_analysis_stale_token_aborts_before_any_llm(session_factory):
 
 
 def test_graph_llm_nodes_stale_token_abort_before_llm(session_factory):
-    """图内 LLM 节点入口的前置检查：takeover 发生在图执行中途时立即中止。"""
+    """保留的图内 LLM 节点入口在执行中途被接管时立即中止。"""
     from app.geo_monitoring.agents import nodes
 
     with session_factory() as db:
@@ -397,10 +394,6 @@ def test_graph_llm_nodes_stale_token_abort_before_llm(session_factory):
     }
     llm = FakeDomainClassifierLLM()
     with session_factory() as db:
-        with pytest.raises(AnalysisExecutionFenced):
-            nodes.classify_answers(stale_state, llm_client=llm, db=db)
-        with pytest.raises(AnalysisExecutionFenced):
-            nodes.generate_insights(stale_state, llm_client=llm, db=db)
         with pytest.raises(AnalysisExecutionFenced):
             nodes.extract_brand_sentiment(
                 stale_state, db=db, llm_client=llm
@@ -645,7 +638,6 @@ def _persist_state(run_id: int, token: str | None) -> dict:
         "run_id": run_id,
         "execution_token": token,
         "platform_codes": ["qwen"],
-        "platform_metrics": {"qwen": {"relevance_score": 0.9}},
         "execution_records": [],
         "stage_durations_ms": {},
         "analysis_status": "completed",
@@ -714,7 +706,7 @@ def test_load_run_data_current_token_normalizes_and_proceeds(session_factory):
 
 
 def test_persist_results_stale_token_fenced_no_state_change(session_factory):
-    """旧 worker 的 persist_results 被 fence：run 状态、insight、执行记录均不动。"""
+    """旧 worker 的 persist_results 被 fence：run 状态和执行记录均不动。"""
     from app.geo_monitoring.agents import nodes
 
     with session_factory() as db:
@@ -731,12 +723,11 @@ def test_persist_results_stale_token_fenced_no_state_change(session_factory):
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "running"  # 不被旧 worker 改写
         assert run.error_message is None
-        assert db.execute(select(PlatformInsight)).scalars().all() == []
         assert db.execute(select(AgentExecution)).scalars().all() == []
 
 
 def test_persist_results_current_token_persists(session_factory):
-    """持有当前 token 的 persist_results 正常落库分析结果。"""
+    """持有当前 token 的 persist_results 正常落库运行状态与审计记录。"""
     from app.geo_monitoring.agents import nodes
 
     with session_factory() as db:
@@ -752,8 +743,6 @@ def test_persist_results_current_token_persists(session_factory):
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
         assert run.analysis_status == "completed"
-        insights = db.execute(select(PlatformInsight)).scalars().all()
-        assert len(insights) == 1
         orchestrator = db.execute(
             select(AgentExecution).where(
                 AgentExecution.run_id == seeded["run_id"],
