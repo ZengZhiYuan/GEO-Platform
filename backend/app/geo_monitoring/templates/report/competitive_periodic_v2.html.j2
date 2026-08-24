@@ -73,14 +73,7 @@
   .tag-competitor { background: var(--accent-soft); color: var(--accent); }
   .tag-metric { background: #FFF3DC; color: #A05A00; }
   .prio { display: inline-block; background: var(--accent); color: #fff; border-radius: 4px; padding: 1px 8px; font-size: 12px; margin-right: 6px; }
-  .status { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
-  .status-complete { background: #E3F3E6; color: #1C7A34; }
-  .status-partial { background: #FFF3DC; color: #A05A00; }
-  .status-unavailable { background: #FDEAEA; color: #B02A2A; }
-  .status-not_configured { background: var(--accent-soft-2); color: var(--muted); }
-  .status-not_applicable { background: var(--accent-soft-2); color: var(--muted); }
-  .status-reason { font-size: 12px; color: var(--muted); margin-left: 8px; }
-  .section-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  /* 章节状态提示：不再以标题下胶囊展示；非完整状态以小字说明行提示（.sec-note） */
 
   /* 趋势图卡 */
   .chart { width: 100%; margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 8px; }
@@ -167,11 +160,7 @@
   {% endif %}
 
   <h3>1.1 核心指标环比</h3>
-  <div class="section-head">
-    {% if periodic_comparison.comparable %}<span class="status status-complete">可比</span>
-    {% else %}<span class="status status-partial">不可比</span>{% endif %}
-    <span class="status-reason">{{ periodic_comparison.reason or '两期口径一致，环比有效' }}</span>
-  </div>
+  {% if not periodic_comparison.comparable %}<p class="sec-note">{{ periodic_comparison.reason or '两期口径不一致，无法环比' }}</p>{% endif %}
   <table>
     <thead><tr><th style="width:26%">指标</th><th>本期</th><th>上期</th><th>变化</th><th>方向</th></tr></thead>
     <tbody>
@@ -188,7 +177,7 @@
   </table>
 
   <h3>1.2 趋势图（{{ '14 日' if report_meta.report_type == 'weekly' else ('周粒度' if report_meta.report_type == 'monthly' else '月粒度') }}）</h3>
-  <div class="section-head"><span class="status status-{{ trend_series.status.status }}">{{ trend_series.status.status }}</span><span class="status-reason">{{ trend_series.status.reason }}</span></div>
+  {% if trend_series.status.status != 'complete' %}<p class="sec-note">{{ trend_series.status.reason }}</p>{% endif %}
   <div class="chart">
     {% if trend_series.svg %}{{ trend_series.svg | safe }}
     {% else %}<div class="chart-empty">暂无足够趋势数据绘制曲线</div>{% endif %}
@@ -198,10 +187,8 @@
     {% for s in trend_series.series %}<i style="background: {{ s.color }}"></i>{{ s.label }}{% endfor %}
   </p>
   {% endif %}
-  {% if trend_series.gaps > 0 %}<p class="sec-note">趋势存在 {{ trend_series.gaps }} 处数据缺口，缺口不补零。</p>{% endif %}
-
   <h3>1.3 分平台快照</h3>
-  <div class="section-head"><span class="status status-{{ platform_snapshots.status.status }}">{{ platform_snapshots.status.status }}</span><span class="status-reason">{{ platform_snapshots.status.reason }}</span></div>
+  {% if platform_snapshots.status.status != 'complete' %}<p class="sec-note">{{ platform_snapshots.status.reason }}</p>{% endif %}
   {% if platform_snapshots.platforms %}
   <table>
     <thead><tr><th style="width:16%">平台</th><th>提及率</th><th>首位</th><th>Top3</th><th>Top10</th><th>SOV</th><th>综合排名</th><th>覆盖样本</th></tr></thead>
@@ -225,7 +212,7 @@
   {% else %}<p class="sec-note">当前监测窗口内无平台数据。</p>{% endif %}
 
   <h3>1.4 竞品对比</h3>
-  <div class="section-head"><span class="status status-{{ competitor_board.status.status }}">{{ competitor_board.status.status }}</span><span class="status-reason">{{ competitor_board.status.reason }}</span></div>
+  {% if competitor_board.status.status != 'complete' %}<p class="sec-note">{{ competitor_board.status.reason }}</p>{% endif %}
   {% if competitor_board.target %}
   <table>
     <thead><tr><th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th>提及率</th><th>综合排名</th><th>平均排名</th><th>状态</th></tr></thead>
@@ -265,7 +252,7 @@
 
   {% if platform_insights.insight_items %}
   <h3>1.6 平台洞察（非确定性分析）</h3>
-  <div class="section-head"><span class="status status-{{ platform_insights.status.status }}">{{ platform_insights.status.status }}</span><span class="status-reason">锚点 Run #{{ platform_insights.anchor_run_id }} · 生成时间 {{ platform_insights.generated_at or '—' }}</span></div>
+  <p class="src">锚点 Run #{{ platform_insights.anchor_run_id }} · 生成时间 {{ platform_insights.generated_at or '—' }}</p>
   {% for item in platform_insights.insight_items %}
   <div class="sec-note"><b>{{ item.platform_name }}</b>{% if item.risk %} · 风险等级：{{ item.risk }}{% endif %}
   {% if item.generated_at %} · 生成时间：{{ item.generated_at }}{% endif %}
@@ -278,7 +265,7 @@
   <!-- 2 指标分析 -->
   <h2 id="s2">2 指标分析（优化哪个信源）</h2>
   <p class="note">信源事实 + 带证据的优化分析；「预期指标」仅显示人工维护的运营目标，不代表已实现结果。</p>
-  <div class="section-head"><span class="status status-{{ source_optimization.status.status }}">{{ source_optimization.status.status }}</span><span class="status-reason">{{ source_optimization.status.reason }}</span></div>
+  {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
 
   <h3>2.1 优化优先级</h3>
   {% if source_optimization.priority_rows %}
@@ -321,13 +308,10 @@
   {% else %}
   <p class="sec-note">本报告周期暂无已生成文章与分级优化策略。</p>
   {% endif %}
-  {% if source_optimization.status.status == 'not_configured' %}
-  <p class="sec-note">未生成优化分析：本报告周期暂无已完成的生成域优化投影。</p>
-  {% endif %}
 
   <!-- 3 文章引用追踪 -->
   <h2 id="s3">3 文章引用追踪（GEO 作品）</h2>
-  <div class="section-head"><span class="status status-{{ work_citation_tracking.status.status }}">{{ work_citation_tracking.status.status }}</span><span class="status-reason">{{ work_citation_tracking.status.reason }}</span></div>
+  {% if work_citation_tracking.status.status != 'complete' %}<p class="sec-note">{{ work_citation_tracking.status.reason }}</p>{% endif %}
 
   <h3>3.1 作品引用概览</h3>
   {% if work_citation_tracking.overview %}
@@ -388,7 +372,7 @@
   {% endif %}
 
   <h3>3.5 作品引用总结与行动建议</h3>
-  <div class="section-head"><span class="status status-{{ work_citation_summary.status.status }}">{{ work_citation_summary.status.status }}</span><span class="status-reason">{{ work_citation_summary.status.reason }}</span></div>
+  {% if work_citation_summary.status.status != 'complete' %}<p class="sec-note">{{ work_citation_summary.status.reason }}</p>{% endif %}
   {% if work_citation_summary.summary %}
   <ul class="narration">{% for sentence in work_citation_summary.summary %}<li>{{ sentence }}</li>{% endfor %}</ul>
   {% endif %}
@@ -396,9 +380,6 @@
   <ul class="narration">{% for s in work_citation_summary.suggestions %}<li>{{ s }}</li>{% endfor %}</ul>
   {% endif %}
   <p class="note">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出。</p>
-  {% if work_citation_tracking.status.status == 'not_configured' %}
-  <p class="sec-note">作品引用追踪尚未配置或功能关闭，暂无可展示数据。</p>
-  {% endif %}
 
   <footer>
     {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />

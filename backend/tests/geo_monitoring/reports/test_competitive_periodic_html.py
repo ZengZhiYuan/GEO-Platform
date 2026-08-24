@@ -74,13 +74,18 @@ def test_html_styles_blue_design(session_factory):
     assert "break-after: avoid" in html             # 打印：小节标题不孤悬（h3 紧随内容）
 
 
-def test_html_contains_status_pills(session_factory):
+def test_html_no_status_pills_under_titles(session_factory):
+    """模块标题下不再渲染状态胶囊（complete 等）；非完整状态以正文说明行提示。"""
     html = _render_weekly(session_factory)
-    assert 'class="status status-pill status-not_configured"' in html or 'status-not_configured' in html
+    assert "status-" not in html, "模块标题下不得再出现状态胶囊"
+    # 章节状态信息不再以胶囊/原因行重复出现
+    assert "数据完整" not in html
+    assert "两期口径一致，环比有效" not in html
+    # 未接入/无数据章节仍必须提示（状态理由文本保留在章节内）
     assert "未生成优化分析" in html
     assert "尚未登记作品" in html
-    assert 'status-complete' in html
     assert "自动得出" in html or "非人工录入" in html
+    assert "作品引用追踪计算数据" in html
 
 
 def test_html_not_comparable_renders_reason(session_factory):

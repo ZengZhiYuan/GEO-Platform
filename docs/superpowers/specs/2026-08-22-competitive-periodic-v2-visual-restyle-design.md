@@ -104,7 +104,8 @@ source_optimization / work_citation_tracking / work_citation_summary / section_s
 | footer | `report_meta` + 窗口字段 | 报告名 · 品牌（地点）· 数据概览窗口 · 作品窗口 · 来源 · 模板说明 |
 
 **章节状态**：所有章节携带 `status`（complete/partial/unavailable/not_configured/not_applicable）+ `reason`；
-以样稿 note/标签风格渲染，不因字段为空消失整章；`partial/unavailable` 不显示为零。
+**模块标题下不渲染状态胶囊**（用户确认 2026-08-24：去掉「complete 数据完整」类胶囊）——非 `complete`
+状态的原因以正文浅色说明行（`.sec-note`）提示；空章节不得消失、`partial/unavailable` 不显示为零。
 
 ## 6. 后端最小增量（确定性、无 LLM）
 
@@ -130,7 +131,7 @@ source_optimization / work_citation_tracking / work_citation_summary / section_s
 
 - 更新 `test_competitive_periodic_html.py`：org 标签、4 KPI 卡、数据窗口 note、目录、h2/h3 背景样式类、
   浅蓝表头、best/weak 行、图例与分隔线、高/中/低 chip、运营目标 tag、3.5 非人工录入标注、footer；
-  空章节状态提示保留；`unavailable` 不显示为零。
+  标题下无状态胶囊（`status-` 不可出现）、非完整状态理由文本仍在；`unavailable` 不显示为零。
 - 更新 context 单测：3 序列趋势（含缺口/无数据）、平台/竞品结论句规则、overview 扩展字段。
 - 更新 `test_competitive_periodic_pdf.py` 视觉项：固定富数据夹具导出 A4 多页 PDF，
   人工检查章节标题背景、表格圆角/表头、分页、中文字体、换行、无外网资源。
