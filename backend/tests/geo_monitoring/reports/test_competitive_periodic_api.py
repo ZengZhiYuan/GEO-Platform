@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from app.geo_monitoring.reports.storage import GeoReport, process_report_generation
-from app.geo_monitoring.services.report_operations import upsert_template_subscription
+from app.geo_monitoring.services.template_subscription import upsert_template_subscription
 from app.worker.actors import report as report_actor
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
     seed_competitive_periodic_project,

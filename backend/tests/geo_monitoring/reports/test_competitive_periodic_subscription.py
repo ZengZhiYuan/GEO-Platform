@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from app.geo_monitoring.models import GeoReportTemplateSubscription
 from app.geo_monitoring.reports.storage import GeoReport
-from app.geo_monitoring.services.report_operations import (
+from app.geo_monitoring.services.template_subscription import (
     get_template_subscription,
     upsert_template_subscription,
 )

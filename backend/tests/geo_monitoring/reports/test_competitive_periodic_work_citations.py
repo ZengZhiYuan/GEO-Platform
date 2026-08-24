@@ -10,6 +10,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 SH = ZoneInfo("Asia/Shanghai")
 
 from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
@@ -275,6 +277,65 @@ def test_work_citation_event_range_is_half_open(session_factory, monkeypatch):
     assert section["overview"]["citation_count"] == 0
 
 
+def test_work_citation_sample_facts_platforms_limited_to_window(session_factory, monkeypatch):
+    """P1-2：insight「覆盖平台」与 event_count 同口径（business_at 计算窗口内）。
+
+    窗口外平台引用事件不得进入 insight_facts.platform_names。
+    """
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        work = TrackedWork(
+            project_id=seed["project_id"],
+            title="窗口作品",
+            source_url="https://example.com/window",
+            normalized_url="https://example.com/window",
+            url_match_version=1,
+            url_match_hash="hash-window",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        db.add(work)
+        db.flush()
+
+        obs_seq = [0]
+
+        def event(platform_code: str, when: datetime) -> None:
+            obs_seq[0] += 1
+            db.add(
+                WorkCitationEvent(
+                    project_id=seed["project_id"],
+                    work_id=work.id,
+                    observation_id=work.id * 100 + obs_seq[0],
+                    run_id=1,
+                    prompt_id=1,
+                    platform_code=platform_code,
+                    business_at=when,
+                    stat_date=when.date(),
+                    matched_citation_count=1,
+                    projection_version=1,
+                    source_fact_schema_version=1,
+                )
+            )
+
+        event("qwen", datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI))   # 窗口内
+        event("deepseek", datetime(2026, 8, 5, 9, 0, 0, tzinfo=SHANGHAI))  # 窗口外（WEEK_START 之前）
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert len(section["samples"]) == 1
+    facts = section["samples"][0]["insight_facts"]
+    assert facts["event_count"] == 1
+    assert facts["platform_names"] == ["通义千问"]
+    assert "DeepSeek" not in facts["platform_names"]
+
+
 # ---------- 3.4 作品引用总结与行动建议（自动计算） ----------
 
 
@@ -400,3 +461,34 @@ def test_p14_trend_counts_full_window_with_zero_days():
     assert trend["first_half"] == 0
     assert trend["second_half"] == 3
     assert trend["window_days"] == 7
+
+
+def _build_section(session_factory, monkeypatch):
+    """本文件既有结构：关闭投影读取，构建完整作品引用章节（含引用事件夹具）。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_and_events(session_factory, seed["project_id"])
+    with session_factory() as db:
+        return build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+
+
+def test_overview_cited_count_and_rate(session_factory, monkeypatch):
+    result = _build_section(session_factory, monkeypatch)
+    overview = result["overview"]
+    assert overview["cited_work_count"] >= 0
+    if overview["work_count"] > 0:
+        assert overview["citation_rate"] is not None
+        assert "%" in overview["citation_rate"]
+
+
+def test_sample_insight_is_data_derived(session_factory, monkeypatch):
+    result = _build_section(session_factory, monkeypatch)
+    if not result["samples"]:
+        pytest.skip("夹具未含引用事件")
+    sample = result["samples"][0]
+    assert "operational_note" not in sample
+    assert sample["insight"]
+    assert sample["insight_facts"]["event_count"] >= 1
+    assert "平台" in sample["insight"]

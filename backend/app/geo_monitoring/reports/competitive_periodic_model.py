@@ -8,6 +8,8 @@ not_applicable）、面向用户的原因文本与稳定 reason code；模板必
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 SECTION_STATUS_COMPLETE = "complete"
 SECTION_STATUS_PARTIAL = "partial"
@@ -24,6 +26,26 @@ _ALL_STATUSES = frozenset(
         SECTION_STATUS_NOT_APPLICABLE,
     }
 )
+
+
+def format_local_datetime(value: datetime | str | None, timezone: str) -> str:
+    """报告内统一时间显示：项目时区 'YYYY-MM-DD HH:MM:SS'（无 T/偏移/微秒）。
+
+    naive 输入按项目时区解释；无法解析时原样返回（不中断渲染）。
+    """
+    if value is None:
+        return "—"
+    try:
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            dt = datetime.fromisoformat(str(value))
+    except (ValueError, TypeError):
+        return str(value)
+    zone = ZoneInfo(timezone)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=zone)
+    return dt.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
 
 
 @dataclass(frozen=True)

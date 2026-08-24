@@ -141,7 +141,7 @@ def run_competitive_subscription_batch(
     from app.geo_monitoring.reports.template_registry import (
         COMPETITIVE_PERIODIC_V2,
     )
-    from app.geo_monitoring.services.report_operations import (
+    from app.geo_monitoring.services.template_subscription import (
         get_template_subscription,
     )
 

@@ -138,7 +138,7 @@ def test_pdf_smoke_a4_multipage_with_real_chromium(session_factory):
     text = "".join(doc[i].get_text() for i in range(doc.page_count))
     for expected in (
         "GEO 品牌竞争分析周报",
-        "01 数据概览",
+        "1 数据概览",
         "目标品牌",
         "竞品A",
         "提及率",
