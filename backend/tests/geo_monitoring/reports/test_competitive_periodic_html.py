@@ -71,6 +71,7 @@ def test_html_styles_blue_design(session_factory):
     assert "--accent-soft" in html
     assert "#D7E6F6" in html                        # 浅蓝表头
     assert "border-radius" in html                  # 圆角（表格/卡片）
+    assert "break-after: avoid" in html             # 打印：小节标题不孤悬（h3 紧随内容）
 
 
 def test_html_contains_status_pills(session_factory):

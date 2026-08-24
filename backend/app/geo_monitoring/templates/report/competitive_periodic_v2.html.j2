@@ -103,6 +103,8 @@
     .paper { box-shadow: none; margin: 0; max-width: none; padding: 4mm 6mm; border-radius: 0; }
     h2 { break-before: page; }
     h2.h2-first { break-before: auto; }
+    /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
+    h3 { break-after: avoid; page-break-after: avoid; }
     object, .chart { break-inside: avoid; }
   }
   @media (max-width: 800px) {

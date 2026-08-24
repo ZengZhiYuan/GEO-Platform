@@ -51,6 +51,29 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 - 优化分析优先级枚举为 `high/medium/low`（生成域），报告映射显示“高/中/低”；不出现 P0/P1/P2 策略卡中的伪优先级。
 - 作品引用：发布窗口 = `TrackedWork.published_at ∈ 报告周期`；引用窗口 = `resolve_citation_query_scope`（business_at 左闭右开）；`partial` / `unavailable` 不显示为零。
 
+## 视觉改版（2026-08-22）
+
+预览 / PDF 由一期表格流改造为参考样稿同款的「居中文章流」信息结构与蓝色高端风：
+
+- 文章流结构：封面（组织标识 / 报告标题 / 品牌地点 / 周期日期 / 首屏 4 KPI 卡 / 口径行）→ 数据窗口 note → 目录 → 第 1 章数据概览 → 第 2 章指标分析（优化哪个信源）→ 第 3 章文章引用追踪 → 文档 footer；章节 h2 各自成页起排，小节 h3 分页处不孤悬（`break-after: avoid`）。
+- 蓝色高端风要点：h2 / h3 带浅蓝背景底（`--accent-soft` / `--accent-soft-2`）与左侧 accent 竖条；表格圆角（`border-radius` + `overflow:hidden`）配浅蓝表头（`--th` #D7E6F6）；偶数行条纹与 target / best / weak 行底色。
+- 1.3 分平台快照 best / weak 行：最强行浅蓝底、最弱行浅红底，并附确定性结论句（并列最强附加「与最强并列」限定）。
+- 趋势图：内联 SVG 三序列（提及率 / 首位提及率 / SOV）配图例（序列色块 + 标签）与上周/本周虚线分隔（`stroke-dasharray`），缺口断线不补零；图卡白底圆角。
+- 数据窗口 note：封面后统一说明第 1 / 2 / 3 章各自口径（监测窗口、发布窗口、引用计算窗口 business_at 左闭右开）与生成时间。
+- 目录与文档 footer（报告标题 / 数据概览窗口 / 作品发布窗口 / 来源 / 模板代码）并存；Chromium 页脚（监测与对比窗口、生成时间、第 N 页 / 共 N 页）每页呈现。
+- 预览与 PDF 同源（同一 `competitive_periodic_v2.html.j2` 渲染源），样式零外网资源（字体走系统 / 镜像内嵌字体，SVG 内联）。
+
+## 纯数据推导
+
+- 3.4 有效引用样例的每条「分析结论」（insight 句）与 3.5 总结 / 行动建议全部由 `geo_work_citation_event`（引用事件聚合）与 `geo_work_citation_daily`（按日统计）规则化推导：作品级引用事实聚合 + 单作品 / 整体趋势方向（前半 / 后半窗口切半比较），固定可审计句式，不调用 LLM。
+- 报告全部字段来自既有事实数据（监测指标、生成域只读投影、作品引用追踪），无人工填写实体；「运营目标」为固定标签文案（人工台账接入前显示「暂无运营目标」），不编造预期值。
+
+## 台账移除（2026-08-22）
+
+- 删除无人消费的行动项台账 `geo_report_operational_action`：模型（`GeoReportOperationalAction`）、report-actions API、schema、service、专项测试 `test_report_operations_api.py` 全部移除；未发布迁移不再建表（`geo_monitoring_0048` 实施合并，不新增 revision）。
+- 本 change-note「待集成到总文档的清单」API 增量草稿已删除 report-actions 行；「测试」清单已删除 `test_report_operations_api.py`；「实施决策记录」决策 4 已追加「变更（2026-08-22）：行动项台账已移除」。
+- 与设计文档 §7.1 / §8.2 追加注记、实施计划任务 8 注记一致：报告纯数据推导，恢复时按设计文档规则重新实现。
+
 ## 生成域 → 监测域投影
 
 - 监测域：`geo_report_generation_projection` 表 + `upsert_generation_report_projection` / `list_generation_report_projections`（幂等，`(project_id, source_type, source_id)` 唯一）。
