@@ -250,24 +250,13 @@ def test_subscription_scheduler_jobs_registered():
     try:
         scheduler_jobs.register_competitive_subscription_jobs(scheduler)
         ids = {j.id for j in scheduler.get_jobs()}
-        assert {
-            "competitive_subscription:weekly",
-            "competitive_subscription:monthly",
-            "competitive_subscription:quarterly",
-        } <= ids
+        assert ids == {"competitive_subscription:weekly"}
 
         weekly = scheduler.get_job("competitive_subscription:weekly")
         nxt = weekly.next_run_time
         assert nxt.hour == 7 and nxt.minute == 0 and nxt.weekday() == 0
-
-        monthly = scheduler.get_job("competitive_subscription:monthly")
-        nxt = monthly.next_run_time
-        assert nxt.day == 1 and nxt.hour == 7 and nxt.minute == 15
-
-        quarterly = scheduler.get_job("competitive_subscription:quarterly")
-        nxt = quarterly.next_run_time
-        assert nxt.day == 1 and nxt.hour == 7 and nxt.minute == 30
-        assert nxt.month in {1, 4, 7, 10}
+        assert scheduler.get_job("competitive_subscription:monthly") is None
+        assert scheduler.get_job("competitive_subscription:quarterly") is None
     finally:
         scheduler.shutdown()
 

@@ -657,17 +657,6 @@ COMPETITIVE_SUBSCRIPTION_JOB_SPECS: tuple[PeriodicJobSpec, ...] = (
         minute=0,
         day_of_week="mon",
     ),
-    PeriodicJobSpec(
-        "monthly", "competitive_subscription:monthly", hour=7, minute=15, day=1
-    ),
-    PeriodicJobSpec(
-        "quarterly",
-        "competitive_subscription:quarterly",
-        hour=7,
-        minute=30,
-        day=1,
-        month="1,4,7,10",
-    ),
 )
 
 
@@ -684,7 +673,7 @@ def competitive_subscription_fire_callback(
     )
 
 
-# 注册三类二期订阅 Cron（周一 07:00 / 每月 1 日 07:15 / 每季度首月 1 日 07:30）。
+# 注册二期订阅周 Cron（周一 07:00）。
 def register_competitive_subscription_jobs(scheduler: BaseScheduler) -> None:
     timezone = PERIODIC_REPORT_TIMEZONE
     for spec in COMPETITIVE_SUBSCRIPTION_JOB_SPECS:
