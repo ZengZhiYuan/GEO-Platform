@@ -24,7 +24,8 @@ _COMPETITIVE_JINJA_ENV = Environment(
 
 TEMPLATE_NAME = "competitive_periodic_v2.html.j2"
 
-# 页眉/页脚占用边距与模板 @media screen 内边距一致（16mm / 13mm）
+# Chromium 页边距：顶部/底部保留页眉/页脚空间；正文内边距由模板 .paper
+# 承担（屏幕 48px/56px，打印 4mm/6mm），与页边距解耦。
 _PDF_MARGIN = {
     "top": "16mm",
     "right": "13mm",

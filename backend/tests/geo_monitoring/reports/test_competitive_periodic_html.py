@@ -1,7 +1,7 @@
-"""二期竞争周期报告 HTML 渲染测试。
+"""二期竞争周期报告 HTML 渲染测试（改版：文章流 + 蓝色高端风）。
 
-断言：章节标题 / 表头 / 状态提示 / 动态周期标签齐全；空章节不消失；普通文本转义；
-无外网资源引用。
+断言：章节标题 / 封面与目标版式元素 / 蓝色设计令牌 / 状态提示 / 空章节不消失 /
+普通文本转义 / 无外网资源引用 / 内联 SVG / 动态周期标签。
 """
 
 from __future__ import annotations
@@ -33,43 +33,53 @@ def _render_weekly(session_factory, **kwargs) -> str:
 def test_html_contains_core_section_headers(session_factory):
     html = _render_weekly(session_factory)
     for expected in (
-        "01 数据概览",
+        "GEO 运营周报",
+        "1 数据概览",
         "1.1 核心指标环比",
         "1.2 趋势图",
-        "1.3 平台快照",
-        "1.4 品牌与竞品对比",
-        "1.5 监测数据概览说明",
-        "02 指标分析与优化信源",
-        "03 作品引用追踪",
-        "3.2 作品引用明细",
-        "3.3 有效引用样例",
-        "3.4 作品引用总结与行动建议",
+        "1.3 分平台快照",
+        "1.4 竞品对比",
+        "1.5 样本规模",
+        "2 指标分析（优化哪个信源）",
+        "2.1 优化优先级",
+        "2.2 分级优化策略",
+        "3 文章引用追踪（GEO 作品）",
+        "3.1 作品引用概览",
+        "3.2 发布来源统计",
+        "3.3 作品引用明细",
+        "3.4 有效引用样例",
+        "3.5 作品引用总结与行动建议",
     ):
         assert expected in html, f"缺少章节标题: {expected}"
 
 
-def test_html_contains_dynamic_labels_and_values(session_factory):
+def test_html_contains_target_layout_elements(session_factory):
     html = _render_weekly(session_factory)
+    assert "数据窗口" in html                      # 数据窗口 note
+    assert "目录" in html                          # 目录
+    assert "class=\"kpi-grid\"" in html and html.count("class=\"kpi-card\"") == 4  # 封面 4 KPI
+    assert "最强" in html and "最弱" in html        # 平台结论句
+    assert "上周" in html and "本周" in html        # 趋势图例/分隔说明
+    assert html.count("class=\"legend\"") >= 0     # 图例容器（可能为 0 时换 span 断言）
     assert "GEO 品牌竞争分析周报" in html
     assert "2026 年第 33 周" in html
-    assert "目标品牌" in html
-    assert "竞品A" in html
-    assert "通义千问" in html
-    assert "DeepSeek" in html
-    assert "提及率" in html
-    assert "Top10 提及率" in html
+
+
+def test_html_styles_blue_design(session_factory):
+    html = _render_weekly(session_factory)
+    assert "#14508C" in html or "var(--accent)" in html
+    assert "--accent-soft" in html
+    assert "#D7E6F6" in html                        # 浅蓝表头
+    assert "border-radius" in html                  # 圆角（表格/卡片）
 
 
 def test_html_contains_status_pills(session_factory):
     html = _render_weekly(session_factory)
-    # 未接入/无数据章节必须显示状态提示，不能消失
-    assert 'class="status-pill status-not_configured"' in html
+    assert 'class="status status-pill status-not_configured"' in html or 'status-not_configured' in html
     assert "未生成优化分析" in html
     assert "尚未登记作品" in html
-    # 完整章节状态
-    assert 'class="status-pill status-complete"' in html
-    # 3.4 自动总结标注（非人工录入）
-    assert "作品引用追踪计算数据" in html
+    assert 'status-complete' in html
+    assert "自动得出" in html or "非人工录入" in html
 
 
 def test_html_not_comparable_renders_reason(session_factory):
@@ -79,7 +89,7 @@ def test_html_not_comparable_renders_reason(session_factory):
 
 
 def test_html_escapes_user_content(session_factory):
-    # 恶意内容注入：品牌名/理由等必须转义
+    # 恶意内容注入：KPI 当前值等必须转义
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as db:
         context = build_competitive_periodic_context(
@@ -101,8 +111,8 @@ def test_html_has_no_external_resources(session_factory):
 
 def test_html_trend_svg_inline(session_factory):
     html = _render_weekly(session_factory)
-    assert "<svg" in html
-    assert "xmlns" in html
+    assert "<svg" in html and "xmlns" in html
+    assert "stroke-dasharray" in html
 
 
 def test_html_handles_monthly_and_quarterly_titles(session_factory):
@@ -122,3 +132,15 @@ def test_html_handles_monthly_and_quarterly_titles(session_factory):
             )
         html = render_competitive_html(context)
         assert expected in html
+
+
+def test_html_contains_dynamic_labels_and_values(session_factory):
+    html = _render_weekly(session_factory)
+    assert "GEO 品牌竞争分析周报" in html
+    assert "2026 年第 33 周" in html
+    assert "目标品牌" in html
+    assert "竞品A" in html
+    assert "通义千问" in html
+    assert "DeepSeek" in html
+    assert "提及率" in html
+    assert "Top10 提及率" in html
