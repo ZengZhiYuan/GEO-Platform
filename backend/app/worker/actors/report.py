@@ -90,40 +90,6 @@ def _dispatch_report(report_id: int) -> None:
     generate_report_task.send(report_id)
 
 
-# 周期报告批次 Actor：扫描有效项目、按页面 daily_latest scope 检查数据、
-# 幂等建档并投递单报告 Actor。不渲染 PDF、不调用 OSS。
-@dramatiq.actor(queue_name="report", max_retries=0)
-def run_periodic_report_batch(
-    report_type: str,
-    period_start_iso: str,
-    period_end_iso: str,
-    template_code: str = "structured",
-) -> dict:
-    from datetime import datetime
-
-    from app.geo_monitoring.reports.periodic_service import (
-        PeriodicReportTriggerRequest,
-        run_periodic_report_batch_for_all_projects,
-    )
-
-    request = PeriodicReportTriggerRequest(
-        report_type=report_type,
-        period_start=datetime.fromisoformat(period_start_iso),
-        period_end=datetime.fromisoformat(period_end_iso),
-        enqueue=True,
-        template_code=template_code,
-    )
-    db = _open_session()
-    try:
-        counts = run_periodic_report_batch_for_all_projects(
-            db, request, dispatch_report=_dispatch_report
-        ).as_dict()
-        logger.info("periodic batch report_type=%s counts=%s", report_type, counts)
-        return counts
-    finally:
-        db.close()
-
-
 # 二期模板订阅批次 Actor：默认对全部 active 项目生成二期报告；
 # 订阅记录 enabled=false 的项目跳过（订阅作为停用与范围配置手段）。
 # 复用既有幂等触发服务；不等待或触发 LLM；优化投影未就绪时由 context 生成 partial 报告。

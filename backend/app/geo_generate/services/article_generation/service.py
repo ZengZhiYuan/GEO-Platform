@@ -367,16 +367,6 @@ def run_article_generation(
         return "failed"
 
     _complete_article(session_factory, article_id, output)
-    try:
-        from app.geo_generate.services.report_projection import (
-            publish_article_projection,
-        )
-
-        publish_article_projection(session_factory, article_id)
-    except Exception:  # noqa: BLE001 — 投影失败不影响已成功的文章生成
-        logger.exception(
-            "[文章生成] 报告投影发布异常 article_id=%s", article_id
-        )
     if trace is not None:
         trace.set_final_output(output.title, output.content_markdown)
         _flush_agent_trace(trace, article_id=article_id)

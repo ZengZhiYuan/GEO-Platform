@@ -515,6 +515,12 @@ class Settings(BaseSettings):
     REPORT_CHROMIUM_EXECUTABLE_PATH: str = ""
     REPORT_PDF_RENDER_TIMEOUT_MS: int = 30000
     REPORT_PREVIEW_ENABLED: bool = True
+    # 报告 LLM 信源优化分析（competitive_periodic_v2 第 3 章）：报告专用开关、
+    # 超时与有限重试；provider / base URL / 模型 / 密钥仍只来自 AGENT_LLM_*。
+    # 有可分析信源但开关关闭时报告失败，不得静默交付空的第 3 章。
+    REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED: bool = True
+    REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS: int = Field(default=90, gt=0)
+    REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
 
     # OSS 报告存储（新报告统一 OSS-only）。
     # 登录时按 Postman 同口径运行时加密：账号密码 + RSA 公钥 → AES 请求体 + encrypt-key。
@@ -818,6 +824,8 @@ class Settings(BaseSettings):
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS",
         "OSS_CONNECT_TIMEOUT_SECONDS",
         "OSS_READ_TIMEOUT_SECONDS",
     )
@@ -1217,6 +1225,13 @@ class Settings(BaseSettings):
                 "pdf_engine": self.REPORT_PDF_ENGINE,
                 "pdf_enable_fallback": self.REPORT_PDF_ENABLE_FALLBACK,
                 "preview_enabled": self.REPORT_PREVIEW_ENABLED,
+                "source_optimization_llm": {
+                    # 报告专用 LLM 配置只暴露开关/超时/重试；
+                    # 不输出 API key、base URL 或模型（来自 AGENT_LLM_*）
+                    "enabled": self.REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED,
+                    "timeout_seconds": self.REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS,
+                    "max_attempts": self.REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS,
+                },
                 "oss": {
                     "base_url": self.OSS_BASE_URL or None,
                     "purpose_code": self.OSS_UPLOAD_PURPOSE_CODE,

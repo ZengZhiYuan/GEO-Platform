@@ -416,7 +416,7 @@ def test_aggregate_agent_llm_metrics_counts_tokens_and_failures(session_factory)
             [
                 AgentExecution(
                     run_id=run.id,
-                    agent_code="classify_recommendation",
+                    agent_code="source_domain_classifier",
                     status="success",
                     prompt_tokens=100,
                     completion_tokens=20,
@@ -425,7 +425,7 @@ def test_aggregate_agent_llm_metrics_counts_tokens_and_failures(session_factory)
                 ),
                 AgentExecution(
                     run_id=run.id,
-                    agent_code="generate_insights",
+                    agent_code="extract_brand_sentiment_phrases",
                     status="failed",
                     error_message="timeout: upstream LLM",
                     prompt_tokens=50,

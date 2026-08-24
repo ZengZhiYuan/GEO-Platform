@@ -21,10 +21,6 @@ from app.geo_monitoring.agents.schemas import (
     BrandSentimentPhrasesLLMOutput,
     DomainSourceTypeLLMItem,
     DomainSourceTypeLLMOutput,
-    InsightSummaryOutput,
-    RecommendationIntent,
-    RecommendationIntentOutput,
-    RiskAssessmentOutput,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -71,28 +67,6 @@ def test_derive_brand_sentiment_label(polarities, expected):
     assert derive_sentiment_label(make_phrases(polarities)) == expected
 
 
-def _risk_payload() -> dict[str, Any]:
-    return {
-        "level": "low",
-        "topics": ["visibility"],
-        "summary": "风险可控。",
-    }
-
-
-def _insight_payload() -> dict[str, Any]:
-    return {
-        "platform_summary": "表现稳定。",
-        "key_gaps": ["可见度可提升"],
-        "suggestions": [
-            {
-                "priority": "P1",
-                "title": "加强内容",
-                "detail": "补充权威信源。",
-            }
-        ],
-    }
-
-
 class SentimentFakeLLM:
     """可按 template / 平台 / 回答 / 品牌名控制品牌情绪提取结果。"""
 
@@ -130,31 +104,7 @@ class SentimentFakeLLM:
             if db.in_transaction():
                 self.llm_saw_open_transaction = True
         platform_code = request.variables.get("platform_code") or ""
-        if platform_code in self.fail_platforms and request.template_key in {
-            "classify_recommendation",
-            "assess_risk",
-            "generate_insights",
-        }:
-            return AgentLLMFailure(
-                error_code="provider_error",
-                error_message="platform llm failed",
-                prompt_version="1.0.0",
-                input_metadata={"platform_code": platform_code},
-                raw_text=None,
-                repair_attempted=False,
-            )
-
-        if request.template_key == "classify_recommendation":
-            parsed: Any = RecommendationIntentOutput(
-                intent=RecommendationIntent.RECOMMEND,
-                confidence=0.85,
-                evidence="明确推荐目标品牌。",
-            )
-        elif request.template_key == "assess_risk":
-            parsed = RiskAssessmentOutput.model_validate(_risk_payload())
-        elif request.template_key == "generate_insights":
-            parsed = InsightSummaryOutput.model_validate(_insight_payload())
-        elif request.template_key == "classify_domain_source_types":
+        if request.template_key == "classify_domain_source_types":
             import json
 
             parsed = DomainSourceTypeLLMOutput(

@@ -238,7 +238,10 @@ def test_collection_terminal_auto_enqueues_analysis_once(
     assert maybe_enqueue_run_analysis(seeded["run_id"]) is False
 
 
-def test_analyze_run_persists_fact_insight(collection_env, session_factory):
+def test_analyze_run_completes_without_persisting_platform_insight(
+    collection_env, session_factory
+):
+    """成功分析不再写入已废止的 PlatformInsight，状态为 completed。"""
     from app.geo_monitoring.observation_models import PlatformInsight
     from tests.geo_monitoring.observation_factories import init_segment_ids
 
@@ -254,14 +257,13 @@ def test_analyze_run_persists_fact_insight(collection_env, session_factory):
             select(PlatformInsight).where(PlatformInsight.run_id == seeded["run_id"])
         ).scalars().all()
         assert run.analysis_status == "completed"
-        assert len(rows) == 1
-        assert rows[0].platform_code == "qwen"
-        assert rows[0].status == "success"
+        assert rows == []
 
 
-def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
+def test_analyze_run_llm_not_configured_keeps_completed_without_platform_insight(
     session_factory, stub_broker, tmp_path, monkeypatch
 ):
+    """Agent LLM 未配置时品牌情感失败不降级主 Run，也不写旧洞察。"""
     monkeypatch.setenv("AGENT_LLM_BASE_URL", "")
     monkeypatch.setenv("AGENT_LLM_API_KEY", "")
     monkeypatch.setenv("AGENT_LLM_MODEL", "")
@@ -282,14 +284,13 @@ def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
 
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
-        assert run.analysis_status == "partial_success"
-        assert (run.result_json or {}).get("analysis_error")
+        assert run.analysis_status == "completed"
+        assert (run.result_json or {}).get("analysis_error") is None
 
         rows = db.execute(
             select(PlatformInsight).where(PlatformInsight.run_id == seeded["run_id"])
         ).scalars().all()
-        assert len(rows) == 1
-        assert rows[0].status == "failed"
+        assert rows == []
 
         from app.geo_monitoring.services.analysis import AgentExecution
 
@@ -300,8 +301,8 @@ def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
             )
         ).scalar_one_or_none()
         assert orchestrator is not None
-        assert orchestrator.status == "failed"
-        assert orchestrator.error_message
+        assert orchestrator.status == "success"
+        assert orchestrator.error_message is None
 
 
 def test_analyze_run_records_sanitized_error_on_unexpected_failure(

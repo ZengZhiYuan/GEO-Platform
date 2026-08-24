@@ -116,11 +116,24 @@ def test_trigger_analysis_rejects_active_collection_backfill(
         assert body["data"]["queued"] is True
 
 
-def test_get_run_analysis_observation_metrics_and_insight(client, session_factory):
-    """Task 13: run analysis KPIs from Metric Engine; insights from PlatformInsight only."""
+def _seed_analysis_run(
+    session_factory, *, analysis_status: str = "completed", with_observation: bool = True
+) -> int:
+    """构造已就绪的单平台 run（含品牌范围与事实行），返回 run_id。
+
+    满足 EligibleRunScope 的终态/完整性条件，供分析结果读取测试复用。
+    """
     from datetime import datetime
-    from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
-    from app.geo_monitoring.models import AIPlatform, Brand, MonitorProject, MonitorRun, Prompt, PromptSet
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Brand,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+    )
     from app.geo_monitoring.observation_models import (
         CURRENT_FACT_SCHEMA_VERSION,
         CURRENT_METRIC_VERSION,
@@ -128,15 +141,13 @@ def test_get_run_analysis_observation_metrics_and_insight(client, session_factor
         Observation,
         ObservationAnalysisState,
         ObservationBrand,
-        PlatformInsight,
     )
     from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
-    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
 
     with session_factory() as db:
         ensure_fact_tables(db)
         db.commit()
-    init_segment_ids(session_factory)
     with session_factory() as db:
         ensure_fact_tables(db)
         project = MonitorProject(project_name="analysis-t13", status="active")
@@ -159,42 +170,102 @@ def test_get_run_analysis_observation_metrics_and_insight(client, session_factor
             normalization_version=CURRENT_NORMALIZATION_VERSION, metric_version=CURRENT_METRIC_VERSION,
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION, fact_integrity_status="passed",
             platform_codes=["qwen"], status="completed", collection_status="completed",
-            analysis_status="completed", completed_at=datetime(2026, 7, 10, 10, 0, 0),
+            analysis_status=analysis_status, completed_at=datetime(2026, 7, 10, 10, 0, 0),
             finished_at=datetime(2026, 7, 10, 10, 0, 0), total_tasks=1, expected_query_count=1,
-            succeeded_tasks=1, valid_answer_count=1,
+            succeeded_tasks=1, valid_answer_count=1 if with_observation else 0,
         )
         db.add(run)
         db.flush()
-        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
-        target_scope = next(s for s in scopes if s.brand_role == "target")
-        obs = Observation(
-            id=next_segment_id(), project_id=project.id, run_id=run.id, prompt_id=prompt.id,
-            platform_code="qwen", status="success", is_valid=True, contains_brand=False,
-            raw_text="宋城", normalized_text="宋城", normalization_version=CURRENT_NORMALIZATION_VERSION,
-            collected_at=datetime(2026, 7, 10, 10, 0, 0),
-        )
-        db.add(obs)
-        db.flush()
-        db.add(ObservationAnalysisState(
-            id=next_segment_id(), observation_id=obs.id, observation_brand_id=None,
-            analyzer_code="brand", status="success", analysis_version=CURRENT_NORMALIZATION_VERSION,
-        ))
-        db.add(ObservationBrand(
-            id=next_segment_id(), observation_id=obs.id, run_brand_scope_id=target_scope.id,
-            is_mentioned=True, mention_count=1, first_position=0, rank_no=1,
-            analysis_version=CURRENT_NORMALIZATION_VERSION,
-        ))
-        db.add(PlatformInsight(
-            id=next_segment_id(), run_id=run.id, platform_code="qwen",
-            insight_code="platform_summary", analysis_version=1, status="success",
-            content_json={"risk": "low", "insights": {"summary": "insight-only"}},
-        ))
+        if with_observation:
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+            target_scope = next(s for s in scopes if s.brand_role == "target")
+            obs = Observation(
+                id=next_segment_id(), project_id=project.id, run_id=run.id, prompt_id=prompt.id,
+                platform_code="qwen", status="success", is_valid=True, contains_brand=False,
+                raw_text="宋城", normalized_text="宋城", normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=datetime(2026, 7, 10, 10, 0, 0),
+            )
+            db.add(obs)
+            db.flush()
+            db.add(ObservationAnalysisState(
+                id=next_segment_id(), observation_id=obs.id, observation_brand_id=None,
+                analyzer_code="brand", status="success", analysis_version=CURRENT_NORMALIZATION_VERSION,
+            ))
+            db.add(ObservationBrand(
+                id=next_segment_id(), observation_id=obs.id, run_brand_scope_id=target_scope.id,
+                is_mentioned=True, mention_count=1, first_position=0, rank_no=1,
+                analysis_version=CURRENT_NORMALIZATION_VERSION,
+            ))
         db.commit()
-        run_id = run.id
+        return run.id
 
-    data = client.get(f"/api/geo-monitoring/runs/{run_id}/analysis").json()["data"]
-    platform = data["platforms"][0]
-    assert isinstance(platform["brand_mention_rate"], str)
-    assert platform["improvement_json"] == {"summary": "insight-only"}
-    assert (platform.get("summary_json") or {}).get("risk") == "low"
-    shutdown_id_generator()
+
+def test_get_run_analysis_hides_legacy_platform_insight(client, session_factory):
+    """运行指标来自 Metric Engine，历史平台洞察不再对外展示。"""
+    from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
+    from app.geo_monitoring.observation_models import PlatformInsight
+    from app.geo_monitoring.services.analysis import AgentExecution
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        run_id = _seed_analysis_run(session_factory)
+        with session_factory() as db:
+            db.add(PlatformInsight(
+                id=next_segment_id(), run_id=run_id, platform_code="qwen",
+                insight_code="platform_summary", analysis_version=1, status="success",
+                content_json={"risk": "low", "insights": {"summary": "insight-only"}},
+            ))
+            db.add(AgentExecution(
+                run_id=run_id,
+                agent_code="generate_insights",
+                status="success",
+                output_json={"platform_summary": "insight-only"},
+            ))
+            db.commit()
+
+        data = client.get(f"/api/geo-monitoring/runs/{run_id}/analysis").json()["data"]
+        platform = data["platforms"][0]
+        assert isinstance(platform["brand_mention_rate"], str)
+        assert platform["improvement_json"] is None
+        assert platform["summary_json"] is None
+        # 确定性分析状态 completed → 平台状态保持历史值 success
+        assert platform["status"] == "success"
+        executions = client.get(
+            f"/api/geo-monitoring/runs/{run_id}/agent-executions"
+        ).json()["data"]
+        assert executions["total"] == 0
+        assert executions["items"] == []
+    finally:
+        shutdown_id_generator()
+
+
+def test_get_run_analysis_platform_status_reflects_partial_success(
+    client, session_factory
+):
+    """分析部分失败（信源分类降级）时平台状态不得固定为 success。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        run_id = _seed_analysis_run(session_factory, analysis_status="partial_success")
+        data = client.get(f"/api/geo-monitoring/runs/{run_id}/analysis").json()["data"]
+        assert data["platforms"][0]["status"] == "partial_success"
+    finally:
+        shutdown_id_generator()
+
+
+def test_platform_analysis_status_follows_deterministic_run_state():
+    """平台状态映射：completed 保持历史值 success，降级/无数据按确定性状态透传。
+
+    skipped（无有效数据）的 run 会被就绪门禁（40910）拦截不可读，故直接在
+    映射函数上验证确定性状态推导。
+    """
+    from app.geo_monitoring.services.observation_readers import _platform_analysis_status
+
+    assert _platform_analysis_status("completed") == "success"
+    assert _platform_analysis_status("partial_success") == "partial_success"
+    assert _platform_analysis_status("failed") == "failed"
+    assert _platform_analysis_status("skipped") == "skipped"
+    assert _platform_analysis_status(None) == "success"

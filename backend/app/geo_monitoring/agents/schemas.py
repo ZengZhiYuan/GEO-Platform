@@ -6,54 +6,10 @@ from enum import StrEnum
 
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 SCHEMA_VERSION = "1.0"
-
-
-class RecommendationIntent(StrEnum):
-    STRONG_RECOMMEND = "strong_recommend"
-    RECOMMEND = "recommend"
-    NEUTRAL = "neutral"
-    NOT_RECOMMEND = "not_recommend"
-    UNCLEAR = "unclear"
-
-
-class RecommendationIntentOutput(BaseModel):
-    intent: RecommendationIntent
-    confidence: float = Field(ge=0.0, le=1.0)
-    evidence: str = Field(min_length=1)
-
-
-class RiskLevel(StrEnum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-
-
-class RiskAssessmentOutput(BaseModel):
-    level: RiskLevel
-    topics: list[str] = Field(default_factory=list)
-    summary: str = Field(min_length=1)
-
-
-class InsightPriority(StrEnum):
-    P0 = "P0"
-    P1 = "P1"
-    P2 = "P2"
-
-
-class ImprovementSuggestion(BaseModel):
-    priority: InsightPriority
-    title: str = Field(min_length=1)
-    detail: str = Field(min_length=1)
-
-
-class InsightSummaryOutput(BaseModel):
-    platform_summary: str = Field(min_length=1)
-    key_gaps: list[str] = Field(default_factory=list)
-    suggestions: list[ImprovementSuggestion] = Field(default_factory=list)
 
 
 class AiGenerationCompetitorItem(BaseModel):
@@ -147,14 +103,51 @@ class BrandSentimentPhrasesLLMOutput(BaseModel):
     items: list[BrandSentimentPhraseLLMItem] = Field(default_factory=list, max_length=50)
 
 
+class ReportSourceOptimizationPriority(StrEnum):
+    P0 = "P0"
+    P1 = "P1"
+    P2 = "P2"
+
+
+class ReportSourceOptimizationPriorityRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_key: str = Field(min_length=1, max_length=255)
+    priority: ReportSourceOptimizationPriority
+    core_problem: str = Field(min_length=1, max_length=1000)
+    expected_platforms: list[str] = Field(default_factory=list, max_length=20)
+    expected_metric: str = Field(min_length=1, max_length=1000)
+
+
+class ReportSourceOptimizationStrategy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_key: str = Field(min_length=1, max_length=255)
+    source_problem: str = Field(min_length=1, max_length=1000)
+    how_to_optimize: str = Field(min_length=1, max_length=1000)
+    article_plan: list[str] = Field(min_length=1, max_length=10)
+    expected_platforms: list[str] = Field(default_factory=list, max_length=20)
+    expected_metric: str = Field(min_length=1, max_length=1000)
+
+
+class ReportSourceOptimizationOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    overall_analysis: str = Field(min_length=1, max_length=2000)
+    priority_rows: list[ReportSourceOptimizationPriorityRow] = Field(
+        default_factory=list, max_length=20
+    )
+    source_strategies: list[ReportSourceOptimizationStrategy] = Field(
+        default_factory=list, max_length=20
+    )
+
+
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
-    "classify_recommendation": RecommendationIntentOutput,
-    "assess_risk": RiskAssessmentOutput,
-    "generate_insights": InsightSummaryOutput,
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
     "generate_questions": AiQuestionsLLMOutput,
     "cluster_evaluation_tags": EvaluationTagsLLMOutput,
     "classify_domain_source_types": DomainSourceTypeLLMOutput,
     "extract_brand_sentiment_phrases": BrandSentimentPhrasesLLMOutput,
+    "report_source_optimization": ReportSourceOptimizationOutput,
 }

@@ -163,6 +163,20 @@ def aggregate_metrics(
     return results
 
 
+def count_valid_answers_by_prompt(
+    db: Session, scope: ObservationScope
+) -> dict[int, int]:
+    """按 prompt_id 统计有效回答数（status=success && is_valid=True）。
+
+    供报告样本规模按核心词归组使用；无数据返回空 dict。
+    """
+    quality_by_group = _sql_quality_by_group(db, scope, ("prompt_id",))
+    return {
+        int(key[0]): quality.valid_answer_count
+        for key, quality in quality_by_group.items()
+    }
+
+
 def aggregate_brand_metrics(
     db: Session,
     scope: ObservationScope,

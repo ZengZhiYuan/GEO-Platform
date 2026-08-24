@@ -707,10 +707,10 @@ def _seed_fact_insight_run(db) -> dict[str, Any]:
     return {"project_id": project.id, "run_id": run.id}
 
 
-def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
+def test_analyze_writes_no_legacy_source_stats_or_platform_insight(
     client, session_factory, monkeypatch
 ):
-    """/analyze 后分析写入只落 fact 洞察（PlatformInsight），不写 legacy SourceStat。
+    """/analyze 后不再写平台洞察，也不写 legacy SourceStat。
 
     Task 6 已删除 SourceStat 模型：断言类不存在，从结构上保证分析阶段不可能写
     legacy 信源统计行。site_name 落库行为由 ObservationCitation 规范化路径覆盖
@@ -735,15 +735,12 @@ def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
             assert not hasattr(analysis_module, "SourceStat")
             assert not hasattr(models_module, "SourceStat")
 
-            insight = (
+            assert (
                 db.query(PlatformInsight)
-                .filter(
-                    PlatformInsight.run_id == run_id,
-                    PlatformInsight.platform_code == "qwen",
-                )
-                .one()
+                .filter(PlatformInsight.run_id == run_id)
+                .all()
+                == []
             )
-            assert insight.status == "success"
     finally:
         shutdown_id_generator()
 

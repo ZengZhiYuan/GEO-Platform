@@ -233,3 +233,51 @@ def test_same_template_duplicate_still_blocked(db):
     with pytest.raises(IntegrityError):
         db.commit()
     db.rollback()
+
+
+# ---------- 报告 LLM 审计列（geo_monitoring_0049） ----------
+
+
+def test_report_llm_audit_columns_are_registered():
+    """GeoReport 必须包含六个报告 LLM 审计列（迁移 0049 契约）。"""
+    assert {
+        "report_llm_input_snapshot",
+        "report_llm_input_hash",
+        "report_llm_schema_version",
+        "report_llm_result_json",
+        "report_llm_model",
+        "report_llm_generated_at",
+    }.issubset(set(GeoReport.__table__.c.keys()))
+
+
+def test_report_llm_audit_columns_roundtrip(db):
+    report = GeoReport(
+        project_id=1,
+        run_id=None,
+        status="pending",
+        format="pdf",
+        file_name="llm-audit.pdf",
+        relative_storage_path=None,
+        report_type="weekly",
+        template_code="competitive_periodic_v2",
+        period_start=datetime(2026, 8, 10, 0, 0, 0),
+        period_end=datetime(2026, 8, 17, 0, 0, 0),
+        report_llm_input_snapshot={
+            "schema_version": "1.0",
+            "report": {"report_id": 1},
+        },
+        report_llm_input_hash="a" * 64,
+        report_llm_schema_version="1.0",
+        report_llm_result_json={"overall_analysis": "结论"},
+        report_llm_model="fake-report-model",
+        report_llm_generated_at=datetime(2026, 8, 24, 2, 0, 0),
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    assert report.report_llm_input_snapshot["report"]["report_id"] == 1
+    assert report.report_llm_input_hash == "a" * 64
+    assert report.report_llm_schema_version == "1.0"
+    assert report.report_llm_result_json["overall_analysis"] == "结论"
+    assert report.report_llm_model == "fake-report-model"
+    assert report.report_llm_generated_at is not None

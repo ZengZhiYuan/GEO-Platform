@@ -20,10 +20,6 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents.schemas import (
     BrandSentimentPhrasesLLMOutput,
-    InsightSummaryOutput,
-    RecommendationIntent,
-    RecommendationIntentOutput,
-    RiskAssessmentOutput,
 )
 from app.core.id_generator_runtime import next_segment_ids, shutdown_id_generator
 from app.geo_monitoring.models import (
@@ -148,25 +144,7 @@ class FakeDomainClassifierLLM:
                 raw_text=None,
                 repair_attempted=False,
             )
-        if request.template_key == "classify_recommendation":
-            parsed = RecommendationIntentOutput(
-                intent=RecommendationIntent.RECOMMEND,
-                confidence=0.9,
-                evidence="推荐目标品牌。",
-            )
-        elif request.template_key == "assess_risk":
-            parsed = RiskAssessmentOutput(
-                level="low",
-                topics=["信源"],
-                summary="整体风险可控。",
-            )
-        elif request.template_key == "generate_insights":
-            parsed = InsightSummaryOutput(
-                platform_summary="平台表现稳定。",
-                key_gaps=[],
-                suggestions=[],
-            )
-        elif request.template_key == "extract_brand_sentiment_phrases":
+        if request.template_key == "extract_brand_sentiment_phrases":
             parsed = BrandSentimentPhrasesLLMOutput(items=[])
         else:
             parsed = DomainSourceTypeLLMOutput(

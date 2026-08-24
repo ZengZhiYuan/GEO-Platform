@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 
 
 BACKEND_DIR = Path(__file__).parents[1]
@@ -1033,3 +1033,194 @@ def test_competitive_report_v2_upgrade_sql_renders_all_objects():
     assert "CREATE TABLE geo_report_template_subscription" in sql
     assert "prompt_ids" in sql
     assert "version_num='geo_monitoring_0048'" in sql
+
+
+# ---------- 报告 LLM 审计列迁移：geo_monitoring_0049 ----------
+
+REPORT_LLM_SOURCE_OPTIMIZATION_NAME = (
+    "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py"
+)
+
+_REPORT_LLM_AUDIT_COLUMNS = (
+    "report_llm_input_snapshot",
+    "report_llm_input_hash",
+    "report_llm_schema_version",
+    "report_llm_result_json",
+    "report_llm_model",
+    "report_llm_generated_at",
+)
+
+
+def _report_llm_source_optimization_migration_text() -> str:
+    return (VERSIONS_DIR / REPORT_LLM_SOURCE_OPTIMIZATION_NAME).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_report_llm_source_optimization_revision_extends_current_head():
+    migration = _report_llm_source_optimization_migration_text()
+
+    assert 'revision = "geo_monitoring_0049"' in migration
+    assert 'down_revision = "geo_monitoring_0048"' in migration
+
+
+def test_report_llm_source_optimization_adds_six_audit_columns():
+    migration = _report_llm_source_optimization_migration_text()
+
+    for column in _REPORT_LLM_AUDIT_COLUMNS:
+        assert f'"{column}"' in migration
+    # 只动 geo_report；不操作生成域投影表，不删除任何表/数据
+    assert "geo_report_generation_projection" not in migration
+    assert "DROP TABLE" not in migration
+    assert "DELETE" not in migration
+
+
+def test_report_llm_source_optimization_downgrade_drops_six_columns():
+    migration = _report_llm_source_optimization_migration_text()
+
+    downgrade_section = migration.split("def downgrade", maxsplit=1)[1]
+    for column in _REPORT_LLM_AUDIT_COLUMNS:
+        assert f'op.drop_column("geo_report", "{column}")' in downgrade_section
+
+
+def test_report_llm_source_optimization_upgrade_sql_adds_only_geo_report_columns():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0048:geo_monitoring_0049")
+
+    for column in _REPORT_LLM_AUDIT_COLUMNS:
+        assert f"ADD COLUMN {column}" in sql
+    assert "CREATE TABLE" not in sql
+    assert "DROP TABLE" not in sql
+    assert "version_num='geo_monitoring_0049'" in sql
+
+
+def test_report_projection_retirement_upgrade_sql_drops_obsolete_tables():
+    """0050 removes the unconsumed projection and a legacy action-table residue."""
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0049:geo_monitoring_0050")
+
+    assert "DROP TABLE geo_report_generation_projection" in sql
+    assert "DROP TABLE IF EXISTS geo_report_operational_action" in sql
+    assert "version_num='geo_monitoring_0050'" in sql
+
+
+REPORT_PROJECTION_RETIREMENT_NAME = (
+    "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py"
+)
+
+
+def _report_projection_retirement_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0050_remove_obsolete_report_tables",
+        VERSIONS_DIR / REPORT_PROJECTION_RETIREMENT_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_report_projection_retirement(engine, operation: str) -> None:
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            getattr(_report_projection_retirement_module(), operation)()
+
+
+def _seed_report_projection_retirement_tables(
+    engine, *, include_legacy_action: bool
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE geo_report_generation_projection "
+                "(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL)"
+            )
+        )
+        if include_legacy_action:
+            conn.execute(
+                text(
+                    "CREATE TABLE geo_report_operational_action "
+                    "(id INTEGER PRIMARY KEY)"
+                )
+            )
+        conn.execute(
+            text("CREATE TABLE geo_report_template_subscription (id INTEGER PRIMARY KEY)")
+        )
+
+
+def test_report_projection_retirement_sqlite_upgrade_and_downgrade_schema():
+    """真实 SQLite 迁移只删除废表，且 downgrade 恢复 0049 投影结构。"""
+    engine = create_engine("sqlite://")
+    _seed_report_projection_retirement_tables(engine, include_legacy_action=True)
+
+    _run_report_projection_retirement(engine, "upgrade")
+    inspector = inspect(engine)
+    assert "geo_report_generation_projection" not in inspector.get_table_names()
+    assert "geo_report_operational_action" not in inspector.get_table_names()
+    assert "geo_report_template_subscription" in inspector.get_table_names()
+
+    _run_report_projection_retirement(engine, "downgrade")
+    inspector = inspect(engine)
+    projection_columns = {
+        column["name"]
+        for column in inspector.get_columns("geo_report_generation_projection")
+    }
+    assert {
+        "id",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "is_deleted",
+        "tenant_id",
+        "created_by",
+        "updated_by",
+        "project_id",
+        "source_type",
+        "source_id",
+        "source_status",
+        "effective_at",
+        "snapshot_json",
+    } <= projection_columns
+    assert {
+        "uq_geo_report_generation_projection_source": [
+            "project_id",
+            "source_type",
+            "source_id",
+        ]
+    }.items() <= {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints(
+            "geo_report_generation_projection"
+        )
+    }.items()
+    assert {
+        "ck_geo_report_generation_projection_source_type"
+    } <= {
+        constraint["name"]
+        for constraint in inspector.get_check_constraints(
+            "geo_report_generation_projection"
+        )
+    }
+    assert {
+        "ix_geo_report_generation_projection_project_type": [
+            "project_id",
+            "source_type",
+        ],
+        "ix_geo_report_generation_projection_tenant": ["tenant_id"],
+    }.items() <= {
+        index["name"]: index["column_names"]
+        for index in inspector.get_indexes("geo_report_generation_projection")
+    }.items()
+    assert "geo_report_operational_action" not in inspector.get_table_names()
+    assert "geo_report_template_subscription" in inspector.get_table_names()
+
+
+def test_report_projection_retirement_sqlite_upgrade_accepts_canonical_schema():
+    """标准 0049 schema 不含行动项表时，0050 仍可正常升级。"""
+    engine = create_engine("sqlite://")
+    _seed_report_projection_retirement_tables(engine, include_legacy_action=False)
+
+    _run_report_projection_retirement(engine, "upgrade")
+
+    inspector = inspect(engine)
+    assert "geo_report_generation_projection" not in inspector.get_table_names()
+    assert "geo_report_operational_action" not in inspector.get_table_names()
+    assert "geo_report_template_subscription" in inspector.get_table_names()
