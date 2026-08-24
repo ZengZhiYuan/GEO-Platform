@@ -22,6 +22,10 @@ from app.geo_monitoring.services.analysis import (
     resolve_agent_llm_client,
     run_analysis,
 )
+from app.geo_monitoring.services.analysis_guard import (
+    AnalysisExecutionFenced,
+    require_execution_token,
+)
 from app.geo_monitoring.services.fact_integrity import publish_run_after_integrity_check
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 from app.worker import broker as _broker  # noqa: F401
@@ -76,10 +80,13 @@ def maybe_enqueue_run_analysis(
         db = _open_session()
     try:
         run = db.execute(
-            select(MonitorRun).where(
+            select(MonitorRun)
+            .where(
                 MonitorRun.id == run_id,
                 MonitorRun.is_deleted.is_(False),
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if run is None or run.status not in RUN_TERMINAL_STATUSES:
             return False
@@ -189,10 +196,23 @@ def _bump_auto_retry(run: MonitorRun) -> None:
     run.result_json = result_json
 
 
-def _mark_fact_integrity_failed_after_publish_error(db: Session, run_id: int) -> None:
-    """publish 失败时只标 integrity failed，不改写采集/分析阶段状态。"""
+def _mark_fact_integrity_failed_after_publish_error(
+    db: Session,
+    run_id: int,
+    *,
+    execution_token: str | None = None,
+) -> None:
+    """publish 失败时只标 integrity failed，不改写采集/分析阶段状态。
+
+    传入 ``execution_token``（Actor 失败兜底路径）时先校验仍持有当前 token：
+    publish 失败后到兜底写入之间仍可能发生 stale 接管/force 重算，被接管的旧
+    worker 不得把新执行的完整性状态改写为 failed（校验与写入同事务，FOR UPDATE
+    与认领互斥）。调度/无执行上下文路径不传 token，保持原有行为。
+    """
     try:
         db.rollback()
+        if execution_token is not None:
+            require_execution_token(db, run_id, execution_token)
         run = db.execute(
             select(MonitorRun).where(
                 MonitorRun.id == run_id,
@@ -203,6 +223,11 @@ def _mark_fact_integrity_failed_after_publish_error(db: Session, run_id: int) ->
             return
         run.fact_integrity_status = "failed"
         db.commit()
+    except AnalysisExecutionFenced:
+        db.rollback()
+        logger.info(
+            "fact integrity failed-mark superseded run_id=%s", run_id
+        )
     except Exception:  # noqa: BLE001
         db.rollback()
         logger.warning(
@@ -219,6 +244,7 @@ def analyze_run(run_id: int) -> None:
     db = _open_session()
     analysis_status = ""
     is_fact_schema_run = False
+    execution_token: str | None = None
     try:
         run = db.execute(
             select(MonitorRun).where(
@@ -232,15 +258,26 @@ def analyze_run(run_id: int) -> None:
         is_fact_schema_run = run.fact_schema_version is not None
 
         try:
-            begin_run_analysis(db, run_id)
+            run = begin_run_analysis(db, run_id)
         except BusinessException as exc:
             if exc.code == 40911:
                 logger.info("analysis already running run_id=%s", run_id)
                 return
             raise
 
+        # 认领时生成的 execution token：写阶段 fencing 依据。stale 接管后新执行
+        # 会替换 token，本执行所有写（引用/缓存/分析状态/执行记录）被 fenced。
+        from app.geo_monitoring.services.analysis import read_analysis_runtime
+
+        execution_token = read_analysis_runtime(run).get("execution_token")
+
         llm_client = resolve_agent_llm_client()
-        result = run_analysis(db, run_id, llm_client=llm_client)
+        result = run_analysis(
+            db,
+            run_id,
+            llm_client=llm_client,
+            execution_token=execution_token,
+        )
         analysis_status = str(result.get("analysis_status") or "")
         logger.info(
             "analysis finished run_id=%s status=%s skip_reason=%s",
@@ -248,11 +285,28 @@ def analyze_run(run_id: int) -> None:
             analysis_status,
             result.get("skip_reason"),
         )
+    except AnalysisExecutionFenced:
+        # 本执行已被 stale 接管的新执行取代：安全退出，不得覆盖新执行的数据/状态
+        logger.info("analysis superseded by newer execution run_id=%s", run_id)
+        return
     except Exception as exc:
         db.rollback()
         run = db.get(MonitorRun, run_id)
         if run is not None:
-            record_run_analysis_error(db, run, str(exc), status="failed")
+            try:
+                record_run_analysis_error(
+                    db,
+                    run,
+                    str(exc),
+                    status="failed",
+                    execution_token=execution_token,
+                )
+            except AnalysisExecutionFenced:
+                # 失败收尾时已被接管：同样不得改写新执行的 running 状态
+                logger.info(
+                    "analysis error recording superseded run_id=%s", run_id
+                )
+                return
         logger.exception("analysis failed run_id=%s", run_id)
         raise
     else:
@@ -261,6 +315,16 @@ def analyze_run(run_id: int) -> None:
             is_fact_schema_run
             and analysis_status in {"completed", "partial_success"}
         ):
+            # 分析完成到完整性发布之间仍可能发生 stale 接管/force 重算：发布前
+            # 校验 execution token（FOR UPDATE 与认领互斥），被接管则跳过发布，
+            # 由新执行负责完整性门禁，旧 worker 不得改写 integrity 状态。
+            try:
+                require_execution_token(db, run_id, execution_token)
+            except AnalysisExecutionFenced:
+                logger.info(
+                    "integrity publish superseded run_id=%s", run_id
+                )
+                return
             try:
                 publish_run_after_integrity_check(db, run_id)
             except Exception:  # noqa: BLE001
@@ -269,6 +333,8 @@ def analyze_run(run_id: int) -> None:
                     run_id,
                     exc_info=True,
                 )
-                _mark_fact_integrity_failed_after_publish_error(db, run_id)
+                _mark_fact_integrity_failed_after_publish_error(
+                    db, run_id, execution_token=execution_token
+                )
     finally:
         db.close()

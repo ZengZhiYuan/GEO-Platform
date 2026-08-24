@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
@@ -283,8 +284,21 @@ def record_run_analysis_error(
     *,
     status: str = "failed",
     commit: bool = True,
+    execution_token: str | None = None,
 ) -> None:
-    """将脱敏后的分析失败摘要写回 run。"""
+    """将脱敏后的分析失败摘要写回 run。
+
+    传入 ``execution_token``（Actor 失败路径）时先校验仍持有当前 token：被
+    stale 接管后的旧 worker 不得把新执行的 running 状态改写为 failed，校验
+    失败抛 ``AnalysisExecutionFenced`` 由调用方安全退出。调度/入队路径（无
+    执行上下文）不传 token，保持原有行为。
+    """
+    if execution_token is not None:
+        from app.geo_monitoring.services.analysis_guard import (
+            require_execution_token,
+        )
+
+        require_execution_token(db, run.id, execution_token)
     sanitized = _sanitize_analysis_error_message(message)
     run.analysis_status = status
     run.error_message = sanitized
@@ -595,6 +609,10 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
     runtime["started_at"] = now.isoformat()
     runtime["attempt"] = int(runtime.get("attempt") or 0) + 1
     runtime.setdefault("auto_retry_count", int(runtime.get("auto_retry_count") or 0))
+    # 每次认领生成新的 execution token：stale 接管产生新执行时旧 token 自动失效，
+    # 旧 worker 在写引用/缓存/分析状态/执行记录前必须持有当前 token（见
+    # services/analysis_guard.py），否则安全退出，不得覆盖新执行。
+    runtime["execution_token"] = uuid.uuid4().hex
     _write_analysis_runtime(run, runtime)
     db.commit()
     return run
@@ -607,8 +625,15 @@ def run_analysis(
     llm_client: AgentLLMClient | None = None,
     settings: Settings | None = None,
     include_state: bool = False,
+    execution_token: str | None = None,
 ) -> dict[str, Any]:
-    """执行 LangGraph 分析流程并返回运行分析状态。"""
+    """执行 LangGraph 分析流程并返回运行分析状态。
+
+    ``execution_token`` 为本次分析在 ``begin_run_analysis`` 认领时生成的执行
+    token；写阶段（引用/缓存/分析状态/执行记录）以此做 fencing，被新执行取代
+    时抛 ``AnalysisExecutionFenced``（见 services/analysis_guard.py）。不传则
+    视为无认领的 legacy/测试直调，仅当 run 当前也没有 token 时允许写入。
+    """
     from app.geo_monitoring.agents.graph import build_analysis_graph
     from app.geo_monitoring.services.domain_source_types import classify_run_source_types
 
@@ -619,10 +644,12 @@ def run_analysis(
         db,
         run_id,
         llm_client=client,
+        execution_token=execution_token,
     )
     graph = build_analysis_graph(db=db, llm_client=client)
     initial_state = {
         "run_id": run_id,
+        "execution_token": execution_token,
         "source_classifier_summary": source_classifier_summary.to_dict(),
         "source_classifier_failed_platforms": list(
             source_classifier_summary.affected_platform_codes
