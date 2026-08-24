@@ -76,10 +76,10 @@ def test_competitor_board_rows_global_order_in_context(session_factory):
 
     rates = [Decimal(r["mention_rate"] or "0") for r in rows]
     assert rates == sorted(rates, reverse=True)
-    # 模板：1.4 无平均排名/状态列，含首位列
+    # 模板：1.4 无平均排名/状态列，含首位列；数值列表头右对齐（th.num）与数据列对位
     html = render_competitive_html(context)
     assert "无排名分母" not in html  # 状态列文案已移除
-    assert "<th>提及率</th><th>首位</th><th>综合排名</th>" in html
+    assert "<th class=\"num\">提及率</th><th class=\"num\">首位</th><th class=\"num\">综合排名</th>" in html
 
 
 def test_sample_core_keyword_dialogs(session_factory):
