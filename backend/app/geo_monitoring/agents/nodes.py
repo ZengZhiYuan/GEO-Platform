@@ -239,16 +239,24 @@ def _recommendation_bool(output: RecommendationIntentOutput) -> bool | None:
 def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     stage_started = time.perf_counter_ns()
     run_id = state["run_id"]
-    # Task 7：新 schema Run 在加载指标输入前写入品牌/引用归一化事实（不切换读取器）
+    # Task 7：新 schema Run 在加载指标输入前写入品牌/引用归一化事实（不切换读取器）。
+    # 归一化直接写品牌/引用事实与 AnalysisState，且与新执行并发写同一批事实表：
+    # 纳入写临界区（advisory lock + 锁内 execution token 校验，40P01 有限重试），
+    # stale 接管后旧 worker 在归一化前被 fence，不写也不与新执行并发改引用表。
+    # normalize 只 flush 不提交，由 guard 统一 commit；后续 sentiment 节点会先
+    # rollback 再以全新事务查询 ObservationBrand。不在此提交会把归一化事实一并
+    # 回滚，导致情感提取全部 skip、geo_brand_sentiment_phrase 为空（run 12143 实证）。
+    from app.geo_monitoring.services.analysis_guard import persist_analysis_write
     from app.geo_monitoring.services.fact_normalization import (
         normalize_run_observation_facts,
     )
 
-    normalize_run_observation_facts(db, run_id)
-    # normalize 只 flush 不提交；后续 sentiment 节点会先 rollback 再以全新
-    # 事务查询 ObservationBrand。不在此提交会把归一化事实一并回滚，导致
-    # 情感提取全部 skip、geo_brand_sentiment_phrase 为空（run 12143 实证）。
-    db.commit()
+    persist_analysis_write(
+        db,
+        run_id,
+        state.get("execution_token"),
+        lambda db: normalize_run_observation_facts(db, run_id),
+    )
     context = load_run_context(db, run_id)
     collection_source = context["run"].collection_source
     answers = [
@@ -296,6 +304,19 @@ def load_run_data(state: AnalysisState, *, db: Session) -> AnalysisState:
     return next_state
 
 
+# LLM 节点入口的前置 token 检查：已被 stale 接管的新执行取代时立即中止，
+# 不消耗本已沉没的剩余 LLM 调用（写阶段另有锁内校验兜底接管发生在检查之后的窗口）。
+# 检查本身会开启读事务，通过后立即 rollback 关闭——LLM await 期间不得持有 DB 事务
+# （此处入口无待提交状态：load_run_data 已 commit、calculate_metrics 纯计算）。
+def _require_current_execution_token(db: Session, state: AnalysisState) -> None:
+    from app.geo_monitoring.services.analysis_guard import (
+        require_execution_token,
+    )
+
+    require_execution_token(db, state["run_id"], state.get("execution_token"))
+    db.rollback()
+
+
 # 按平台计算确定性指标并写入状态
 def calculate_metrics(state: AnalysisState) -> AnalysisState:
     if state.get("analysis_status") == "skipped":
@@ -333,9 +354,15 @@ def calculate_metrics(state: AnalysisState) -> AnalysisState:
 
 
 # 调用 LLM 对每条有效回答进行情感与推荐意图分类
-def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> AnalysisState:
+def classify_answers(
+    state: AnalysisState,
+    *,
+    llm_client: LLMClientProtocol,
+    db: Session,
+) -> AnalysisState:
     if state.get("analysis_status") == "skipped":
         return {}
+    _require_current_execution_token(db, state)
 
     stage_started = time.perf_counter_ns()
 
@@ -497,9 +524,15 @@ def classify_answers(state: AnalysisState, *, llm_client: LLMClientProtocol) -> 
 
 
 # 基于平台指标调用 LLM 生成风险评估与改进洞察
-def generate_insights(state: AnalysisState, *, llm_client: LLMClientProtocol) -> AnalysisState:
+def generate_insights(
+    state: AnalysisState,
+    *,
+    llm_client: LLMClientProtocol,
+    db: Session,
+) -> AnalysisState:
     if state.get("analysis_status") == "skipped":
         return {}
+    _require_current_execution_token(db, state)
 
     stage_started = time.perf_counter_ns()
 
@@ -626,6 +659,7 @@ def extract_brand_sentiment(
     """
     if state.get("analysis_status") == "skipped":
         return {}
+    _require_current_execution_token(db, state)
 
     stage_started = time.perf_counter_ns()
     from app.geo_monitoring.services.brand_sentiment import (
@@ -641,6 +675,9 @@ def extract_brand_sentiment(
             target_brand_id=state.get("target_brand_id"),
             target_aliases=tuple(state.get("target_aliases") or ()),
             competitor_brand_ids=tuple(state.get("competitor_brand_ids") or ()),
+            # 每个 LLM 后短写事务的 fencing token：接管发生在 await 期间时
+            # 旧 worker 的短语/标签/状态写入被 fence（brand_sentiment.py）
+            execution_token=state.get("execution_token"),
         )
     )
     # 品牌情绪 job 数 = 实际发起 LLM 的品牌级任务（成功 + 失败）
@@ -685,44 +722,25 @@ def _write_analysis_runtime_stats(
 
 
 def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
+    """把分析结果持久化到数据库并更新运行状态。
+
+    计算（状态推导）与写入拆分：写事务在 PostgreSQL advisory lock（按 run_id
+    命名空间）+ execution token fencing 内执行（见 services/analysis_guard.py），
+    stale 接管后旧 worker 被 fence（AnalysisExecutionFenced），不得覆盖新执行的
+    PlatformInsight / AgentExecution / run 状态；DeadlockDetected（40P01）仅
+    重试本短写事务，不重试整轮分析或 LLM 调用。
+    """
+    from app.geo_monitoring.services.analysis_guard import persist_analysis_write
+
     stage_started = time.perf_counter_ns()
     run_id = state["run_id"]
+    execution_token = state.get("execution_token")
     now = _store_now()
-    run = db.execute(
-        select(MonitorRun).where(MonitorRun.id == run_id)
-    ).scalar_one()
-    # 沿用 begin_run_analysis 认领时记录的真实开始时间，保证单次分析耗时可审计
-    started = _orchestrator_started_at(run) or now
-
-    if state.get("analysis_status") == "skipped":
-        _upsert_execution(
-            db,
-            run_id=run_id,
-            platform_code=None,
-            agent_code="analysis_orchestrator",
-            status="skipped",
-            error_message=state.get("skip_reason") or "skipped",
-            started_at=started,
-            finished_at=now,
-            input_snapshot={"reason": state.get("skip_reason")},
-        )
-        _write_analysis_runtime_stats(
-            run,
-            state,
-            stage_durations_ms={
-                **state.get("stage_durations_ms", {}),
-                "persist_results": _stage_duration_ms(stage_started),
-            },
-        )
-        run.analysis_status = "skipped"
-        db.commit()
-        return {"analysis_status": "skipped", "skip_reason": state.get("skip_reason")}
+    skip_reason = state.get("skip_reason") if state.get("analysis_status") == "skipped" else None
 
     platform_failures = state.get("platform_failures") or {}
     completed_platforms = 0
     partial_platforms = 0
-    insight_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
-
     for platform_code in state["platform_codes"]:
         metrics_dict = (state.get("platform_metrics") or {}).get(platform_code)
         if not metrics_dict:
@@ -732,79 +750,119 @@ def persist_results(state: AnalysisState, *, db: Session) -> AnalysisState:
             partial_platforms += 1
         else:
             completed_platforms += 1
-
-        insights = (state.get("platform_insights") or {}).get(platform_code) or {}
-        insight_status = "success" if not failures else "failed"
-        observation_repo.upsert_platform_insight(
-            db,
-            run_id=run_id,
-            platform_code=platform_code,
-            insight_code=PLATFORM_INSIGHT_CODE,
-            analysis_version=insight_version,
-            status=insight_status,
-            content_json=insight_payload_without_metrics(insights),
-            error_code="llm_partial_failure" if failures else None,
-            error_message=",".join(failures) if failures else None,
-        )
-
-    upsert_execution_records(db, state.get("execution_records") or [])
-
-    if partial_platforms and completed_platforms:
+    if skip_reason is not None:
+        analysis_status = "skipped"
+    elif partial_platforms and completed_platforms:
         analysis_status = "partial_success"
     elif partial_platforms and not completed_platforms:
         analysis_status = "partial_success"
     else:
         analysis_status = "completed"
 
-    has_llm_failures = any(platform_failures.values())
-    if has_llm_failures:
-        analysis_error = summarize_analysis_llm_failures(
-            platform_failures,
-            state.get("execution_records"),
-        )
-        result_json = dict(run.result_json or {})
-        result_json["analysis_error"] = analysis_error
-        run.result_json = result_json
-        orchestrator_message = analysis_error.get("message") or "Agent LLM 部分或全部失败"
-        _upsert_execution(
-            db,
-            run_id=run_id,
-            platform_code=None,
-            agent_code="analysis_orchestrator",
-            status="failed",
-            error_message=orchestrator_message,
-            started_at=started,
-            finished_at=now,
-            input_snapshot={
-                "platform_failures": platform_failures,
-                "analysis_error": analysis_error,
+    def _write(db: Session) -> None:
+        run = db.execute(
+            select(MonitorRun).where(MonitorRun.id == run_id)
+        ).scalar_one()
+        # 沿用 begin_run_analysis 认领时记录的真实开始时间，保证单次分析耗时可审计
+        started = _orchestrator_started_at(run) or now
+
+        if analysis_status == "skipped":
+            _upsert_execution(
+                db,
+                run_id=run_id,
+                platform_code=None,
+                agent_code="analysis_orchestrator",
+                status="skipped",
+                error_message=skip_reason or "skipped",
+                started_at=started,
+                finished_at=now,
+                input_snapshot={"reason": skip_reason},
+            )
+            _write_analysis_runtime_stats(
+                run,
+                state,
+                stage_durations_ms={
+                    **state.get("stage_durations_ms", {}),
+                    "persist_results": _stage_duration_ms(stage_started),
+                },
+            )
+            run.analysis_status = "skipped"
+            return
+
+        insight_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
+        for platform_code in state["platform_codes"]:
+            metrics_dict = (state.get("platform_metrics") or {}).get(platform_code)
+            if not metrics_dict:
+                continue
+            failures = platform_failures.get(platform_code) or []
+            insights = (state.get("platform_insights") or {}).get(platform_code) or {}
+            insight_status = "success" if not failures else "failed"
+            observation_repo.upsert_platform_insight(
+                db,
+                run_id=run_id,
+                platform_code=platform_code,
+                insight_code=PLATFORM_INSIGHT_CODE,
+                analysis_version=insight_version,
+                status=insight_status,
+                content_json=insight_payload_without_metrics(insights),
+                error_code="llm_partial_failure" if failures else None,
+                error_message=",".join(failures) if failures else None,
+            )
+
+        upsert_execution_records(db, state.get("execution_records") or [])
+
+        has_llm_failures = any(platform_failures.values())
+        if has_llm_failures:
+            analysis_error = summarize_analysis_llm_failures(
+                platform_failures,
+                state.get("execution_records"),
+            )
+            result_json = dict(run.result_json or {})
+            result_json["analysis_error"] = analysis_error
+            run.result_json = result_json
+            orchestrator_message = analysis_error.get("message") or "Agent LLM 部分或全部失败"
+            _upsert_execution(
+                db,
+                run_id=run_id,
+                platform_code=None,
+                agent_code="analysis_orchestrator",
+                status="failed",
+                error_message=orchestrator_message,
+                started_at=started,
+                finished_at=now,
+                input_snapshot={
+                    "platform_failures": platform_failures,
+                    "analysis_error": analysis_error,
+                },
+            )
+        else:
+            # 成功路径：把 begin_run_analysis 预写的 orchestrator(running) 收尾为终态。
+            # AgentExecution.status 枚举为 pending/running/success/failed/skipped
+            # （ck_geo_agent_execution_status），run 的 completed 对应 orchestrator 的 success；
+            # partial_success 必伴随 LLM 失败，已由上方 has_llm_failures 分支收尾为 failed。
+            _upsert_execution(
+                db,
+                run_id=run_id,
+                platform_code=None,
+                agent_code="analysis_orchestrator",
+                status="success",
+                started_at=started,
+                finished_at=now,
+            )
+
+        _write_analysis_runtime_stats(
+            run,
+            state,
+            stage_durations_ms={
+                **state.get("stage_durations_ms", {}),
+                "persist_results": _stage_duration_ms(stage_started),
             },
         )
-    else:
-        # 成功路径：把 begin_run_analysis 预写的 orchestrator(running) 收尾为终态。
-        # AgentExecution.status 枚举为 pending/running/success/failed/skipped
-        # （ck_geo_agent_execution_status），run 的 completed 对应 orchestrator 的 success；
-        # partial_success 必伴随 LLM 失败，已由上方 has_llm_failures 分支收尾为 failed。
-        _upsert_execution(
-            db,
-            run_id=run_id,
-            platform_code=None,
-            agent_code="analysis_orchestrator",
-            status="success",
-            started_at=started,
-            finished_at=now,
-        )
+        run.analysis_status = analysis_status
 
-    _write_analysis_runtime_stats(
-        run,
-        state,
-        stage_durations_ms={
-            **state.get("stage_durations_ms", {}),
-            "persist_results": _stage_duration_ms(stage_started),
-        },
-    )
-    run.analysis_status = analysis_status
-    db.commit()
+    persist_analysis_write(db, run_id, execution_token, _write)
+    if skip_reason is not None:
+        return {"analysis_status": "skipped", "skip_reason": skip_reason}
     return {"analysis_status": analysis_status}
 
 

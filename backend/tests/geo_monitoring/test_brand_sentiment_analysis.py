@@ -1616,7 +1616,14 @@ def test_sentiment_job_materialization_has_bounded_select_count(session_factory)
             finally:
                 event.remove(engine, "before_cursor_execute", _before)
 
-            assert counter.count <= 8, f"情感 job 物化读查询过多: {counter.count}"
+            # 契约：物化读查询固定上界（不随 Observation 数线性增长）+
+            # 每 job 写前 execution token 校验（fencing，审核 P1-1：接管发生在
+            # LLM await 期间时旧 worker 不得覆盖新执行的情感事实）。8 个 job
+            # = 8 次单行 PK 锁读；物化部分仍为固定 ~8。
+            job_count = 4 * 2  # 4 条 Observation × 目标/竞品 2 brand/job
+            assert counter.count <= 8 + job_count, (
+                f"情感 job 物化读查询过多: {counter.count}"
+            )
     finally:
         shutdown_id_generator()
 
