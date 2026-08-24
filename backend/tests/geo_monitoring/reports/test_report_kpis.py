@@ -331,8 +331,8 @@ def test_failed_run_never_enters_report_context(session_factory):
         shutdown_id_generator()
 
 
-def test_report_insights_readable_but_numeric_kpis_not_from_insight(session_factory):
-    """PlatformInsight text is available; invented mention_rate in insight is ignored."""
+def test_report_hides_legacy_insights_and_keeps_deterministic_kpis(session_factory):
+    """历史 PlatformInsight 不展示，报告 KPI 仍只来自确定性事实。"""
     from app.geo_monitoring.reports.renderer import build_report_context
     from app.geo_monitoring.reports.template_builder import build_structured_report
     from tests.geo_monitoring.reports._task17_observation_seeds import (
@@ -346,14 +346,9 @@ def test_report_insights_readable_but_numeric_kpis_not_from_insight(session_fact
     try:
         with session_factory() as db:
             ctx = build_report_context(db, seeded["run_id"])
-        assert any(
-            (row.get("output_json") or {}).get("insights", {}).get("summary") == "洞察文案"
-            or (row.get("output_json") or {}).get("summary") == "洞察文案"
-            or "洞察文案"
-            in str(row.get("output_json") or {})
-            for row in ctx.get("agent_insights") or []
-        )
+        assert "agent_insights" not in ctx
         doc = build_structured_report(ctx)
+        assert doc.get_section("platform_gap_cards") is None
         by_label = {
             item.label: item.value
             for item in doc.get_section("overall_kpis").data["items"]

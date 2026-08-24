@@ -101,55 +101,6 @@ def test_generate_questions_prompt_adapts_template_keyword_to_current_region():
     assert "两者都无法确定时去掉地域限定" in user_prompt
 
 
-def test_classify_recommendation_prompt_defines_intent_boundaries():
-    system_prompt, user_prompt, version = render_prompt(
-        "classify_recommendation",
-        {"answer_text": "值得优先选择。", "platform_code": "deepseek"},
-    )
-
-    assert version == "1.1.0"
-    assert "不要假定具体品牌" in system_prompt
-    assert "strong_recommend" in user_prompt
-    assert "明确劝退或否定" in user_prompt
-    assert "最小充分依据" in user_prompt
-
-
-def test_assess_risk_prompt_uses_only_deterministic_metric_summary():
-    system_prompt, user_prompt, version = render_prompt(
-        "assess_risk",
-        {
-            "metrics_summary": (
-                "valid_answers=10; brand_visibility=0.5; citation_rate=0.2; "
-                "recommendation_rate=0.3; competitor_gap=-0.1"
-            )
-        },
-    )
-
-    assert version == "1.1.0"
-    assert "仅依据输入的指标摘要" in system_prompt
-    assert "不把缺失值当作 0" in user_prompt
-    assert "不得补充指标之外的原因" in user_prompt
-
-
-def test_generate_insights_prompt_preserves_metrics_and_prioritizes_actions():
-    system_prompt, user_prompt, version = render_prompt(
-        "generate_insights",
-        {
-            "metrics_summary": (
-                "valid_answers=10; brand_visibility=0.5; citation_rate=0.2; "
-                "recommendation_rate=0.3; competitor_gap=-0.1"
-            ),
-            "platform_code": "deepseek",
-        },
-    )
-
-    assert version == "1.1.0"
-    assert "不得重算或修改确定性指标" in system_prompt
-    assert "P0" in user_prompt and "P1" in user_prompt and "P2" in user_prompt
-    assert "信息不足时减少条目" in user_prompt
-    assert "不得虚构信源" in user_prompt
-
-
 def test_generate_brand_words_prompt_limits_candidates_to_brand_variants():
     system_prompt, user_prompt, version = render_prompt(
         "generate_brand_words",

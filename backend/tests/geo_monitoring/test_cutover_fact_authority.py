@@ -1,7 +1,7 @@
 """Task 18：新事实权威性与在途兼容 Cutover 契约测试。
 
-新 schema Run 的采集与分析终态必须只读写新事实（Observation 及其子事实、
-PlatformInsight），不得再创建 legacy QueryTask / Answer / PlatformAnalysis /
+新 schema Run 的采集与分析终态必须只读写新事实（Observation 及其子事实），
+不得再创建 legacy QueryTask / Answer / PlatformAnalysis /
 SourceStat / PromptCompetitiveness / MetricSnapshot / AnswerProviderBrandRanking。
 旧 schema 在途 Run 的 ProviderBatch、回调和停止监测在 Stabilize 期仍可结束；
 Run 版本由创建时冻结，不能中途改变。
@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
-
 from sqlalchemy import func, select
 
 import app.geo_monitoring.models as models_module  # noqa: F401 — legacy 符号存在性断言
@@ -25,10 +23,6 @@ from app.geo_monitoring.agents.llm import (
 from app.geo_monitoring.agents.schemas import (
     DomainSourceTypeLLMItem,
     DomainSourceTypeLLMOutput,
-    InsightSummaryOutput,
-    RecommendationIntent,
-    RecommendationIntentOutput,
-    RiskAssessmentOutput,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -53,61 +47,18 @@ from tests.geo_monitoring.test_collection_contract import (
 )
 
 
-def _insight_payload(**overrides: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "platform_summary": "平台表现稳定。",
-        "key_gaps": ["竞品提及更高"],
-        "suggestions": [
-            {"priority": "P1", "title": "加强引用", "detail": "增加官方来源曝光。"}
-        ],
-    }
-    payload.update(overrides)
-    return payload
-
-
-def _risk_payload(**overrides: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "level": "low",
-        "topics": ["可见度"],
-        "summary": "整体风险可控。",
-    }
-    payload.update(overrides)
-    return payload
-
-
 class _FakeLLMClient:
     """Task 18 约束：Fake Agent LLM，不产生任何付费调用，不连接真实平台。"""
 
-    def __init__(self, *, fail_platforms: set[str] | None = None) -> None:
+    def __init__(self) -> None:
         self.calls: list[AgentLLMRequest] = []
-        self.fail_platforms = fail_platforms or set()
 
     async def generate_structured(
         self, request: AgentLLMRequest
     ) -> AgentLLMResult | AgentLLMFailure:
         self.calls.append(request)
         platform_code = request.variables.get("platform_code") or ""
-        if platform_code in self.fail_platforms:
-            return AgentLLMFailure(
-                error_code="provider_error",
-                error_message="platform llm failed",
-                prompt_version="1.0.0",
-                input_metadata={"platform_code": platform_code},
-                raw_text=None,
-                repair_attempted=False,
-            )
-
-        if request.template_key == "classify_recommendation":
-            parsed = RecommendationIntentOutput(
-                intent=RecommendationIntent.RECOMMEND,
-                confidence=0.85,
-                evidence="明确推荐目标品牌。",
-            )
-        elif request.template_key == "assess_risk":
-            parsed = RiskAssessmentOutput.model_validate(_risk_payload())
-        elif request.template_key == "generate_insights":
-            parsed = InsightSummaryOutput.model_validate(_insight_payload())
-        elif request.template_key == "classify_domain_source_types":
+        if request.template_key == "classify_domain_source_types":
             parsed = DomainSourceTypeLLMOutput(
                 items=[
                     DomainSourceTypeLLMItem(

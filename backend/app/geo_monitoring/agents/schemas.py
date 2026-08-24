@@ -12,50 +12,6 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 SCHEMA_VERSION = "1.0"
 
 
-class RecommendationIntent(StrEnum):
-    STRONG_RECOMMEND = "strong_recommend"
-    RECOMMEND = "recommend"
-    NEUTRAL = "neutral"
-    NOT_RECOMMEND = "not_recommend"
-    UNCLEAR = "unclear"
-
-
-class RecommendationIntentOutput(BaseModel):
-    intent: RecommendationIntent
-    confidence: float = Field(ge=0.0, le=1.0)
-    evidence: str = Field(min_length=1)
-
-
-class RiskLevel(StrEnum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-
-
-class RiskAssessmentOutput(BaseModel):
-    level: RiskLevel
-    topics: list[str] = Field(default_factory=list)
-    summary: str = Field(min_length=1)
-
-
-class InsightPriority(StrEnum):
-    P0 = "P0"
-    P1 = "P1"
-    P2 = "P2"
-
-
-class ImprovementSuggestion(BaseModel):
-    priority: InsightPriority
-    title: str = Field(min_length=1)
-    detail: str = Field(min_length=1)
-
-
-class InsightSummaryOutput(BaseModel):
-    platform_summary: str = Field(min_length=1)
-    key_gaps: list[str] = Field(default_factory=list)
-    suggestions: list[ImprovementSuggestion] = Field(default_factory=list)
-
-
 class AiGenerationCompetitorItem(BaseModel):
     brand_name: str = Field(min_length=1, max_length=255)
     competitor_words: list[str] = Field(default_factory=list, max_length=20)
@@ -148,9 +104,6 @@ class BrandSentimentPhrasesLLMOutput(BaseModel):
 
 
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
-    "classify_recommendation": RecommendationIntentOutput,
-    "assess_risk": RiskAssessmentOutput,
-    "generate_insights": InsightSummaryOutput,
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
     "generate_questions": AiQuestionsLLMOutput,
