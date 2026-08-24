@@ -1192,59 +1192,11 @@ class WorkCitationProjectProjectionState(TimestamptzBaseModel):
     )
 
 
-class GeoReportGenerationProjection(TimestamptzBaseModel):
-    """GEO 生成域 → 监测域报告只读投影。
-
-    生成域（优化分析 / 文章生成）在结果成功落库后，以独立短事务调用监测域
-    ``upsert_generation_report_projection`` 写入脱敏快照；二期竞争周期报告只读
-    本表与监测事实，禁止监测域反向导入生成域 ORM / 服务 / API。
-
-    ``snapshot_json`` 仅保存报告所需、已脱敏字段（分析时间窗、问题/优先级/平台/
-    优化理由、文章标题/状态/目标来源/文章类型/关联问题）；不保存完整提示词、
-    LLM trace、知识库正文或密钥。
-    """
-
-    __tablename__ = "geo_report_generation_projection"
-    __table_args__ = (
-        UniqueConstraint(
-            "project_id",
-            "source_type",
-            "source_id",
-            name="uq_geo_report_generation_projection_source",
-        ),
-        CheckConstraint(
-            "source_type IN ('optimization_analysis', 'article')",
-            name="ck_geo_report_generation_projection_source_type",
-        ),
-        Index(
-            "ix_geo_report_generation_projection_project_type",
-            "project_id",
-            "source_type",
-        ),
-        Index("ix_geo_report_generation_projection_tenant", "tenant_id"),
-    )
-
-    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # optimization_analysis / article
-    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    # 生成域源记录 ID（OptimizationAnalysis.id / GenerateArticle.id）
-    source_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # 源记录状态快照（succeeded / completed / failed …），供报告判断可用性
-    source_status: Mapped[str] = mapped_column(String(32), nullable=False)
-    # 源记录完成时间（投影有效时间点）
-    effective_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    snapshot_json: Mapped[dict | None] = mapped_column(
-        JSON_VALUE, nullable=True, default=None
-    )
-
-
 class GeoReportTemplateSubscription(BaseModel):
     """二期模板订阅：项目级自动生成配置（默认全量，订阅用于停用与范围配置）。
 
     唯一键 (project_id, template_code, report_type)；二期仅允许
-    ``competitive_periodic_v2 + weekly/monthly/quarterly``（服务与检查约束双重校验）。
+    ``competitive_periodic_v2 + weekly``（服务与检查约束双重校验）。
     ``prompt_ids`` 可空：为空表示该报告类型使用项目全部活跃 Prompt（默认全量）；
     非空时二期报告仅统计勾选的问题。停用（enabled=false）项目不生成，
     不删除历史 PDF；一期全项目周期任务不受本表影响。
@@ -1263,7 +1215,7 @@ class GeoReportTemplateSubscription(BaseModel):
             name="ck_geo_report_subscription_template",
         ),
         CheckConstraint(
-            "report_type IN ('weekly', 'monthly', 'quarterly')",
+            "report_type IN ('weekly')",
             name="ck_geo_report_subscription_type",
         ),
         Index(

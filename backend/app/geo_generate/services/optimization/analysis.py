@@ -713,25 +713,6 @@ def finalize_analysis(
     )
 
 
-def _publish_succeeded_projection(
-    session_factory: Callable[[], Session], analysis_id: int
-) -> None:
-    """终态 succeeded 提交后 best-effort 发布报告投影；失败仅日志，绝不抛出。
-
-    独立短事务在生成业务成功落库之后调用；投影失败不回滚、不重试阻塞业务。
-    """
-    from app.geo_generate.services.report_projection import (
-        publish_optimization_analysis_projection,
-    )
-
-    try:
-        publish_optimization_analysis_projection(session_factory, analysis_id)
-    except Exception:  # noqa: BLE001 — 投影失败不得影响已成功的生成业务
-        logger.exception(
-            "[优化分析] 报告投影发布异常 analysis_id=%s", analysis_id
-        )
-
-
 def build_partial_reason_error_summary(
     *,
     passed: int,
@@ -1267,7 +1248,6 @@ def run_analysis_pipeline(
                 analysis_id,
                 project_id,
             )
-            _publish_succeeded_projection(session_factory, analysis_id)
             return "succeeded"
 
         db = session_factory()
@@ -1386,7 +1366,6 @@ def run_analysis_pipeline(
             project_id,
             persisted,
         )
-        _publish_succeeded_projection(session_factory, analysis_id)
         return "succeeded"
     except Exception as exc:
         db = session_factory()
@@ -1446,7 +1425,6 @@ def run_analysis_pipeline(
                     project_id,
                     len(existing_issues),
                 )
-                _publish_succeeded_projection(session_factory, analysis_id)
                 return "succeeded"
 
             summary = build_diagnostic_error_summary(

@@ -49,8 +49,6 @@ def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingSch
     )
     sync_job()  # 启动时立即同步一次
 
-    # 注册四个固定系统周期报告 Cron（周/月/季/年），不写入 geo_monitor_schedule
-    scheduler_jobs.register_periodic_report_jobs(scheduler)
     # 每周一 06:00 Asia/Shanghai 优化分析批次
     scheduler_jobs.register_optimization_analysis_job(scheduler)
     # 二期模板订阅批次（仅显式订阅项目）：周一 07:00 / 每月 1 日 07:15 / 季度首月 1 日 07:30

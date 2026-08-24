@@ -19,6 +19,7 @@ from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
+    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -77,6 +78,8 @@ def seed_competitive_periodic_project(
     previous_runs: list[dict[str, Any]] | None = None,
     with_competitor: bool = True,
     with_citations: bool = True,
+    core_keywords: list[str] | None = None,
+    prompt_specs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """构建二期报告所需的跨期项目数据。
 
@@ -163,17 +166,39 @@ def seed_competitive_periodic_project(
         )
         db.add(prompt_set)
         db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="p1",
-            prompt_text="哪个文旅品牌更值得推荐？",
-            prompt_type="brand_recommendation",
-            contains_brand=False,
-            enabled=True,
-            sort_order=0,
-        )
-        db.add(prompt)
+        kw_id_by_name: dict[str, int] = {}
+        for idx, name in enumerate(core_keywords or []):
+            kw = CoreKeyword(
+                project_id=project.id, keyword=name, sort_order=idx, enabled=True
+            )
+            db.add(kw)
+            db.flush()
+            kw_id_by_name[name] = kw.id
+
+        specs = prompt_specs if prompt_specs is not None else [
+            {"code": "p1", "text": "哪个文旅品牌更值得推荐？", "core_keyword": None}
+        ]
+        prompts: list[Prompt] = []
+        invalid_by_code: dict[str, int] = {}
+        for spec in specs:
+            kw_name = spec.get("core_keyword")
+            prompts.append(
+                Prompt(
+                    prompt_set_id=prompt_set.id,
+                    prompt_code=spec["code"],
+                    prompt_text=spec.get("text", spec["code"]),
+                    prompt_type=spec.get("prompt_type", "brand_recommendation"),
+                    contains_brand=bool(spec.get("contains_brand", False)),
+                    core_keyword_id=kw_id_by_name.get(kw_name) if kw_name else None,
+                    enabled=True,
+                    sort_order=len(prompts),
+                )
+            )
+            invalid_by_code[spec["code"]] = int(spec.get("invalid_count", 0))
+        db.add_all(prompts)
         db.flush()
+        prompt_set.prompt_count = len(prompts)
+        prompt = prompts[0]  # 兼容既有单 prompt 引用
 
         run_ids: dict[str, int] = {}
         current_run_ids: list[int] = []
@@ -225,93 +250,96 @@ def seed_competitive_periodic_project(
                 )
             target_rank = spec.get("target_rank", 1)
             competitor_rank = spec.get("competitor_rank", 2)
-            for platform_code in codes:
-                obs = Observation(
-                    id=next_segment_id(),
-                    project_id=project.id,
-                    run_id=run.id,
-                    prompt_id=prompt.id,
-                    platform_code=platform_code,
-                    status="success",
-                    is_valid=True,
-                    contains_brand=False,
-                    raw_text=f"{target.brand_name} 优于竞品",
-                    normalized_text=f"{target.brand_name} 优于竞品",
-                    normalization_version=CURRENT_NORMALIZATION_VERSION,
-                    collected_at=completed_at,
-                )
-                db.add(obs)
-                db.flush()
-                db.add(
-                    ObservationAnalysisState(
+            for prompt in prompts:
+                invalid_left = invalid_by_code.get(prompt.prompt_code, 0)
+                for obs_index, platform_code in enumerate(codes):
+                    is_valid = obs_index >= invalid_left
+                    obs = Observation(
                         id=next_segment_id(),
-                        observation_id=obs.id,
-                        observation_brand_id=None,
-                        analyzer_code="brand",
+                        project_id=project.id,
+                        run_id=run.id,
+                        prompt_id=prompt.id,
+                        platform_code=platform_code,
                         status="success",
-                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                        is_valid=is_valid,
+                        contains_brand=False,
+                        raw_text=f"{target.brand_name} 优于竞品",
+                        normalized_text=f"{target.brand_name} 优于竞品",
+                        normalization_version=CURRENT_NORMALIZATION_VERSION,
+                        collected_at=completed_at,
                     )
-                )
-                db.add(
-                    ObservationBrand(
-                        id=next_segment_id(),
-                        observation_id=obs.id,
-                        run_brand_scope_id=target_scope.id,
-                        is_mentioned=True,
-                        mention_count=1,
-                        first_position=0,
-                        rank_no=target_rank,
-                        sentiment_label="positive",
-                        analysis_version=CURRENT_NORMALIZATION_VERSION,
-                    )
-                )
-                if competitor_scope is not None:
-                    db.add(
-                        ObservationBrand(
-                            id=next_segment_id(),
-                            observation_id=obs.id,
-                            run_brand_scope_id=competitor_scope.id,
-                            is_mentioned=True,
-                            mention_count=1,
-                            first_position=10,
-                            rank_no=competitor_rank,
-                            sentiment_label="neutral",
-                            analysis_version=CURRENT_NORMALIZATION_VERSION,
-                        )
-                    )
-                if with_citations:
+                    db.add(obs)
+                    db.flush()
                     db.add(
                         ObservationAnalysisState(
                             id=next_segment_id(),
                             observation_id=obs.id,
                             observation_brand_id=None,
-                            analyzer_code="citation",
+                            analyzer_code="brand",
                             status="success",
                             analysis_version=CURRENT_NORMALIZATION_VERSION,
                         )
                     )
-                    domain = (
-                        "news.example.com"
-                        if platform_code == "qwen"
-                        else "example.com"
-                    )
                     db.add(
-                        ObservationCitation(
+                        ObservationBrand(
                             id=next_segment_id(),
                             observation_id=obs.id,
-                            citation_no=1,
-                            title=f"{platform_code}-src",
-                            url=f"https://{domain}/a",
-                            domain=domain,
-                            normalized_url=f"https://{domain}/a",
-                            normalized_domain=domain,
-                            source_type=(
-                                "media" if platform_code == "qwen" else "official"
-                            ),
-                            site_name="示例站点",
-                            is_citation=True,
+                            run_brand_scope_id=target_scope.id,
+                            is_mentioned=True,
+                            mention_count=1,
+                            first_position=0,
+                            rank_no=target_rank,
+                            sentiment_label="positive",
+                            analysis_version=CURRENT_NORMALIZATION_VERSION,
                         )
                     )
+                    if competitor_scope is not None:
+                        db.add(
+                            ObservationBrand(
+                                id=next_segment_id(),
+                                observation_id=obs.id,
+                                run_brand_scope_id=competitor_scope.id,
+                                is_mentioned=True,
+                                mention_count=1,
+                                first_position=10,
+                                rank_no=competitor_rank,
+                                sentiment_label="neutral",
+                                analysis_version=CURRENT_NORMALIZATION_VERSION,
+                            )
+                        )
+                    if with_citations:
+                        db.add(
+                            ObservationAnalysisState(
+                                id=next_segment_id(),
+                                observation_id=obs.id,
+                                observation_brand_id=None,
+                                analyzer_code="citation",
+                                status="success",
+                                analysis_version=CURRENT_NORMALIZATION_VERSION,
+                            )
+                        )
+                        domain = (
+                            "news.example.com"
+                            if platform_code == "qwen"
+                            else "example.com"
+                        )
+                        db.add(
+                            ObservationCitation(
+                                id=next_segment_id(),
+                                observation_id=obs.id,
+                                citation_no=1,
+                                title=f"{platform_code}-src",
+                                url=f"https://{domain}/a",
+                                domain=domain,
+                                normalized_url=f"https://{domain}/a",
+                                normalized_domain=domain,
+                                source_type=(
+                                    "media" if platform_code == "qwen" else "official"
+                                ),
+                                site_name="示例站点",
+                                is_citation=True,
+                            )
+                        )
             if period_label == "current":
                 current_run_ids.append(run.id)
             else:
@@ -327,6 +355,7 @@ def seed_competitive_periodic_project(
             "project_id": project.id,
             "prompt_set_id": prompt_set.id,
             "prompt_id": prompt.id,
+            "prompt_ids": [p.id for p in prompts],
             "current_start": current_start,
             "period_end": period_end,
             "previous_start": previous_start,

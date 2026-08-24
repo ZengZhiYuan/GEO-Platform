@@ -295,7 +295,7 @@ def test_get_agent_executions(client, analyzed_run):
     assert body["code"] == 0
     assert body["data"]["total"] >= 1
     assert any(
-        item["agent_code"] == "classify_recommendation"
+        item["agent_code"] == "analysis_orchestrator"
         for item in body["data"]["items"]
     )
 
@@ -6662,7 +6662,7 @@ def test_scope_metadata_cache_changes_only_on_run_stage_transition(
         fixture.publish_running_run()
         db.commit()
         assert fixture.key() != first
-def test_run_analysis_uses_metric_engine_and_platform_insight_only(
+def test_run_analysis_uses_metric_engine_and_hides_platform_insight(
     client, observation_golden_project
 ):
     run_id = observation_golden_project["run_ids"][-1]
@@ -6670,10 +6670,8 @@ def test_run_analysis_uses_metric_engine_and_platform_insight_only(
     platform = data["platforms"][0]
     assert platform["platform_code"] == "qwen"
     assert isinstance(platform["brand_mention_rate"], str)
-    assert platform["improvement_json"] == {"summary": "ok"}
-    assert (platform.get("summary_json") or {}).get("risk") == "low"
-    # Must not treat insight JSON as KPI source
-    assert "brand_mention_rate" not in (platform.get("improvement_json") or {})
+    assert platform["improvement_json"] is None
+    assert platform["summary_json"] is None
 
 
 def test_overview_run_id_preserves_single_run_data_scope_mode(

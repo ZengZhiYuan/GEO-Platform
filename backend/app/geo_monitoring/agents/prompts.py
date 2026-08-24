@@ -14,72 +14,6 @@ class PromptTemplate:
 
 
 PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
-    "classify_recommendation": PromptTemplate(
-        key="classify_recommendation",
-        version="1.1.0",
-        system=(
-            "你是 AI 应用监测分析助手。仅根据输入的回答文本判断其推荐意图，"
-            "不要假定具体品牌，不引入外部背景或文本中不存在的信息。"
-            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
-        ),
-        user=(
-            "回答文本：\n{answer_text}\n\n"
-            "输出字段：intent(strong_recommend|recommend|neutral|not_recommend|unclear)、"
-            "confidence(0-1)、evidence。\n"
-            "判定规则：\n"
-            "1. strong_recommend：明确将品牌作为首选、最佳或强烈建议优先选择；\n"
-            "2. recommend：有清晰正向建议，但不是唯一选择或没有强首选语气；\n"
-            "3. neutral：仅客观介绍，或正反信息并列且没有明确推荐倾向；\n"
-            "4. not_recommend：明确劝退或否定选择该品牌；\n"
-            "5. unclear：文本信息不足、指代不明或无法可靠判断。\n"
-            "confidence 只反映文本证据的清晰程度；evidence 提取或紧贴原文中的"
-            "最小充分依据，不得补造理由。"
-        ),
-    ),
-    "assess_risk": PromptTemplate(
-        key="assess_risk",
-        version="1.1.0",
-        system=(
-            "你是 AI 应用监测分析助手。仅依据输入的指标摘要评估品牌在指定平台的风险，"
-            "不引入外部行业数据，不推断指标无法支持的原因。"
-            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
-        ),
-        user=(
-            "指标摘要：\n{metrics_summary}\n\n"
-            "输出字段：level(low|medium|high)、topics(字符串数组)、summary。\n"
-            "评估规则：\n"
-            "1. 综合 valid_answers、brand_visibility、citation_rate、"
-            "recommendation_rate 与 competitor_gap 判断，不另设输入中不存在的指标；\n"
-            "2. 多项核心指标明显不利或竞品差距突出时提高风险等级，"
-            "整体表现稳定且无明显短板时降低风险等级；\n"
-            "3. 样本不足、指标缺失或为 null 时使用审慎表述，不把缺失值当作 0；\n"
-            "4. topics 使用简短、去重的风险主题；summary 说明结论与指标的对应关系，"
-            "不得补充指标之外的原因。"
-        ),
-    ),
-    "generate_insights": PromptTemplate(
-        key="generate_insights",
-        version="1.1.0",
-        system=(
-            "你是 AI 应用监测分析助手。根据指定平台的指标摘要生成改进洞察，"
-            "不得重算或修改确定性指标，不引入输入中不存在的事实。"
-            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
-        ),
-        user=(
-            "平台：{platform_code}\n"
-            "指标摘要：\n{metrics_summary}\n\n"
-            "输出字段：platform_summary、key_gaps(字符串数组)、"
-            "suggestions(数组，每项含 priority(P0|P1|P2)、title、detail)。\n"
-            "生成规则：\n"
-            "1. platform_summary 概括当前表现，结论必须能由指标摘要支持；\n"
-            "2. key_gaps 聚焦品牌可见度、引用率、推荐率和竞品差距，"
-            "信息不足时减少条目，不为凑数编造缺口；\n"
-            "3. suggestions 必须与具体缺口对应且可执行：P0 表示直接影响品牌被提及或"
-            "被推荐的核心短板，P1 表示重要优化，P2 表示持续改进；\n"
-            "4. 不承诺确定效果，不给出输入无法支持的精确目标值，不得虚构信源、"
-            "渠道或市场事实。"
-        ),
-    ),
     "generate_brand_words": PromptTemplate(
         key="generate_brand_words",
         version="1.1.0",
@@ -236,6 +170,34 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             '{{"items":[{{"domain":"输入中的完整 hostname","source_type":"8 种 code 之一"}}]}}\n\n'
             "items 中必须逐字覆盖每一个输入 domain，且每个 domain 恰好一次。\n"
             "不得输出 Markdown、代码块、解释或 items 之外的根节点字段。"
+        ),
+    ),
+    "report_source_optimization": PromptTemplate(
+        key="report_source_optimization",
+        version="1.0.0",
+        system=(
+            "你是 GEO 信源优化分析助手。只能依据输入的事实包 JSON 进行分析，"
+            "不得引入事实包之外的知识、作品、网站、渠道或平台。"
+            "只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
+        ),
+        user=(
+            "事实包 JSON：\n{fact_snapshot_json}\n\n"
+            "输出字段：overall_analysis（总体分析文字）；priority_rows（数组，每项含 "
+            "source_key、priority（只能 P0|P1|P2）、core_problem、expected_platforms、"
+            "expected_metric）；source_strategies（数组，每项含 source_key、"
+            "source_problem、how_to_optimize、article_plan（字符串数组）、"
+            "expected_platforms、expected_metric）。\n"
+            "规则（必须严格遵守）：\n"
+            "1. source_key 只能选择 source_candidates 中的稳定键，逐字原样使用；"
+            "不得发明网站、渠道、平台或已发布作品，也不得改写或归并域名；\n"
+            "2. expected_platforms 只能选择对应候选的 platform_codes 中已出现的平台；\n"
+            "3. 同一 source_key 在 priority_rows 与 source_strategies 中各至多出现一次；\n"
+            "4. 分析必须引用事实包中的数值与状态：不得把缺失值（null）当作零，"
+            "对 partial / unavailable 数据必须披露范围限制，不得下确定性结论；\n"
+            "5. 事实包标记 candidate_truncated=true 时，必须披露候选被截断的范围限制；\n"
+            "6. expected_metric 是建议目标，不是已实现指标；不得编造无法从输入定位的"
+            "精确历史数值或百分比，如建议数值目标须明确是目标值；\n"
+            "7. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
         ),
     ),
     "extract_brand_sentiment_phrases": PromptTemplate(

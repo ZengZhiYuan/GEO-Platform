@@ -33,6 +33,7 @@ class LLMFailureSource(StrEnum):
     GEO_MONITORING_WORK_SOURCE_CLASSIFY = "geo_monitoring.work_source_classify"
     GEO_MONITORING_AI_GENERATION = "geo_monitoring.ai_generation"
     GEO_MONITORING_EVALUATION_TAGS = "geo_monitoring.evaluation_tags"
+    GEO_MONITORING_REPORT = "geo_monitoring.report"
     GEO_GENERATE_COMPETITOR_ALIAS = "geo_generate.competitor_alias"
     GEO_GENERATE_KNOWLEDGE_SUMMARY = "geo_generate.knowledge_summary"
     GEO_GENERATE_MATERIAL_DELETE_REBUILD = "geo_generate.material_delete_rebuild"

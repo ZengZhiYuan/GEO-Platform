@@ -1,4 +1,4 @@
-"""周期报告类型、固定 Cron 规范与自然周期边界计算。
+"""周期报告类型与自然周期边界计算。
 
 DB 时间点统一存储为 UTC aware 时间；周期报表仍按固定业务时区
 ``Asia/Shanghai`` 划分自然周期。
@@ -29,28 +29,6 @@ class PeriodicJobSpec:
     day_of_week: str | None = None
     day: str | int | None = None
     month: str | int | None = None
-
-
-# 四个固定系统 Cron：错峰触发（02/03/04/05），时区 Asia/Shanghai。
-PERIODIC_REPORT_JOB_SPECS: tuple[PeriodicJobSpec, ...] = (
-    PeriodicJobSpec(
-        "weekly", "periodic_report:weekly", hour=2, minute=0, day_of_week="mon"
-    ),
-    PeriodicJobSpec(
-        "monthly", "periodic_report:monthly", hour=3, minute=0, day=1
-    ),
-    PeriodicJobSpec(
-        "quarterly",
-        "periodic_report:quarterly",
-        hour=4,
-        minute=0,
-        day=1,
-        month="1,4,7,10",
-    ),
-    PeriodicJobSpec(
-        "yearly", "periodic_report:yearly", hour=5, minute=0, day=1, month=1
-    ),
-)
 
 
 def _quarter_start_month(month: int) -> int:

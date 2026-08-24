@@ -21,7 +21,6 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.observation_models import (
     Observation,
     ObservationBrand,
-    PlatformInsight,
     RunBrandScope,
 )
 from app.geo_monitoring.reports.template_builder import (
@@ -401,7 +400,6 @@ def _platform_rows_from_observation(
                 "rate": rate,
             }
 
-        insight_summary = analysis.get("summary_json") or {}
         platforms.append(
             {
                 "platform_code": code,
@@ -435,9 +433,8 @@ def _platform_rows_from_observation(
                 "prompt_competitiveness_summary": _prompt_competitiveness_from_observations(
                     db, platform_scope
                 ),
-                "improvement_json": analysis.get("improvement_json") or {},
+                "improvement_json": {},
                 "summary_json": {
-                    "risk": insight_summary.get("risk"),
                     "metrics": metrics_blob,
                 },
             }
@@ -587,37 +584,8 @@ def _answers_from_observations(
     return payload
 
 
-def _platform_insights_as_agent_rows(
-    db: Session,
-    *,
-    run_id: int,
-    platform_name_map: dict[str, str],
-) -> list[dict[str, Any]]:
-    rows = list(
-        db.execute(
-            select(PlatformInsight).where(PlatformInsight.run_id == run_id)
-        )
-        .scalars()
-        .all()
-    )
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        out.append(
-            {
-                "platform_code": row.platform_code,
-                "platform_name": platform_name_map.get(
-                    row.platform_code, row.platform_code
-                ),
-                "agent_code": row.insight_code or "platform_insight",
-                "output_json": row.content_json or {},
-                "model_name": None,
-            }
-        )
-    return out
-
-
 def build_observation_report_context(db: Session, run_id: int) -> dict[str, Any]:
-    """Single-run report context from Observation facts (insight JSON only)."""
+    """Single-run report context from Observation facts."""
     run = db.execute(
         select(MonitorRun).where(
             MonitorRun.id == run_id,
@@ -670,10 +638,6 @@ def build_observation_report_context(db: Session, run_id: int) -> dict[str, Any]
     answers = _answers_from_observations(
         db, scope, platform_name_map=platform_name_map
     )
-    agent_insights = _platform_insights_as_agent_rows(
-        db, run_id=run_id, platform_name_map=platform_name_map
-    )
-
     # Lightweight derived sections reused by Markdown templates
     from app.geo_monitoring.reports.renderer import (
         _build_diagnosis,
@@ -736,7 +700,6 @@ def build_observation_report_context(db: Session, run_id: int) -> dict[str, Any]
         "platforms": platforms,
         "sources": sources,
         "answers": answers,
-        "agent_insights": agent_insights,
         "diagnosis": diagnosis,
         "platform_scoreboard": platform_scoreboard,
         "prompt_scene_cards": prompt_scene_cards,
