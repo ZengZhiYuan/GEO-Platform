@@ -189,6 +189,9 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "REPORT_CHROMIUM_EXECUTABLE_PATH",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
         "REPORT_PREVIEW_ENABLED",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS",
         "OSS_BASE_URL",
         "OSS_CLIENT_ID",
         "OSS_USERNAME",
@@ -1704,3 +1707,36 @@ def test_analysis_stale_seconds_covers_analyze_run_actor_time_limit(tmp_path):
         settings.ANALYSIS_STALE_SECONDS * 1000
         >= analyze_run.options["time_limit"]
     )
+
+
+# ---------- 报告 LLM 信源优化配置（REPORT_SOURCE_OPTIMIZATION_LLM_*） ----------
+
+
+def test_report_source_optimization_llm_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    assert settings.REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED is True
+    assert settings.REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS > 0
+    assert settings.REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS >= 1
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS": 0},
+        {"REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS": -1},
+        {"REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS": 0},
+        {"REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS": 6},
+    ],
+)
+def test_report_source_optimization_llm_rejects_invalid_values(tmp_path, overrides):
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **overrides)
+
+
+def test_runtime_summary_report_llm_block_desensitized():
+    settings = make_settings()
+    report_llm = settings.runtime_summary()["report"]["source_optimization_llm"]
+    assert report_llm["enabled"] is True
+    assert report_llm["timeout_seconds"] > 0
+    assert report_llm["max_attempts"] >= 1
+    assert "api_key" not in repr(report_llm)

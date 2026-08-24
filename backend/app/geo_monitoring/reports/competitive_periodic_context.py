@@ -26,6 +26,7 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
     NO_DATA_STATUS,
     NOT_CONFIGURED_STATUS,
     SECTION_STATUS_COMPLETE,
+    SECTION_STATUS_NOT_CONFIGURED,
     SECTION_STATUS_PARTIAL,
     SectionStatus,
     section_status,
@@ -940,9 +941,13 @@ def build_competitive_periodic_context(
             current_payload,
             current_scope,
         ),
-        # 阶段 B/C：信源优化、作品引用追踪与 3.4 自动总结（只读监测域事实）
-        "source_optimization": _source_optimization_section(
-            db, project_id, period_start, period_end, timezone
+        # 阶段 B/C：信源优化、作品引用追踪与 3.4 自动总结（只读监测域事实）。
+        # 第 3 章（指标分析·优化哪个信源）由报告 Worker 在生成阶段注入已校验的
+        # section；预览/占位路径只生成无副作用提示，绝不读取生成域投影或调用 LLM。
+        "source_optimization": (
+            options["source_optimization_section"]
+            if options and options.get("source_optimization_section") is not None
+            else _source_optimization_placeholder()
         ),
         "work_citation_tracking": _work_citation_section(
             db, project_id, period_start, period_end, timezone
@@ -985,20 +990,22 @@ def _work_citation_summary_section(
 
 
 
-def _source_optimization_section(
-    db: Session,
-    project_id: int,
-    period_start: datetime,
-    period_end: datetime,
-    timezone: str = "Asia/Shanghai",
-) -> dict[str, Any]:
-    from app.geo_monitoring.reports.competitive_periodic_sources import (
-        build_source_optimization_section,
-    )
+def _source_optimization_placeholder() -> dict[str, Any]:
+    """第 3 章占位：预览 / 未生成时的无副作用提示（不读取生成域投影、不调用 LLM）。
 
-    return build_source_optimization_section(
-        db, project_id, period_start, period_end, timezone
-    )
+    正式报告生成时由 report-worker 在生成阶段以已校验的 section 覆盖此占位。
+    """
+    return {
+        "status": section_status(
+            SECTION_STATUS_NOT_CONFIGURED,
+            "report_llm_not_run",
+            "正式报告生成时形成信源优化分析",
+        ).to_dict(),
+        "overall_analysis": None,
+        "priority_rows": [],
+        "strategy_cards": [],
+        "note": "正式报告生成时形成信源优化分析",
+    }
 
 
 def _work_citation_section(

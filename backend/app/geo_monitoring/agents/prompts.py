@@ -172,6 +172,34 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "不得输出 Markdown、代码块、解释或 items 之外的根节点字段。"
         ),
     ),
+    "report_source_optimization": PromptTemplate(
+        key="report_source_optimization",
+        version="1.0.0",
+        system=(
+            "你是 GEO 信源优化分析助手。只能依据输入的事实包 JSON 进行分析，"
+            "不得引入事实包之外的知识、作品、网站、渠道或平台。"
+            "只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
+        ),
+        user=(
+            "事实包 JSON：\n{fact_snapshot_json}\n\n"
+            "输出字段：overall_analysis（总体分析文字）；priority_rows（数组，每项含 "
+            "source_key、priority（只能 P0|P1|P2）、core_problem、expected_platforms、"
+            "expected_metric）；source_strategies（数组，每项含 source_key、"
+            "source_problem、how_to_optimize、article_plan（字符串数组）、"
+            "expected_platforms、expected_metric）。\n"
+            "规则（必须严格遵守）：\n"
+            "1. source_key 只能选择 source_candidates 中的稳定键，逐字原样使用；"
+            "不得发明网站、渠道、平台或已发布作品，也不得改写或归并域名；\n"
+            "2. expected_platforms 只能选择对应候选的 platform_codes 中已出现的平台；\n"
+            "3. 同一 source_key 在 priority_rows 与 source_strategies 中各至多出现一次；\n"
+            "4. 分析必须引用事实包中的数值与状态：不得把缺失值（null）当作零，"
+            "对 partial / unavailable 数据必须披露范围限制，不得下确定性结论；\n"
+            "5. 事实包标记 candidate_truncated=true 时，必须披露候选被截断的范围限制；\n"
+            "6. expected_metric 是建议目标，不是已实现指标；不得编造无法从输入定位的"
+            "精确历史数值或百分比，如建议数值目标须明确是目标值；\n"
+            "7. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
+        ),
+    ),
     "extract_brand_sentiment_phrases": PromptTemplate(
         key="extract_brand_sentiment_phrases",
         version="1.0.0",

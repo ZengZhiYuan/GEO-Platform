@@ -316,6 +316,103 @@ def _put_run_in_period(session_factory, run_id, when):
         db.commit()
 
 
+def test_periodic_api_create_is_async_and_never_calls_report_llm(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """正式创建接口异步：HTTP 请求内不调用报告 LLM，仅返回 pending 并投递任务。"""
+    from datetime import datetime
+
+    import app.geo_monitoring.agents.llm as llm_module
+    import app.geo_monitoring.reports.report_source_optimization as rso_module
+
+    _put_run_in_period(
+        session_factory, analyzed_run["run_id"], datetime(2026, 7, 22, 12, 0, 0)
+    )
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+    monkeypatch.setattr(
+        rso_module,
+        "generate_report_source_optimization",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("API 创建不得调用报告 LLM")
+        ),
+    )
+    monkeypatch.setattr(
+        llm_module,
+        "AgentLLMClient",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("API 创建不得创建 LLM 客户端")
+        ),
+    )
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
+            "template_code": "competitive_periodic_v2",
+            "enqueue": True,
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["report"]["status"] == "pending"
+    assert sent_report_ids == [body["data"]["report"]["id"]]
+    # 普通 API payload 不暴露报告 LLM 审计正文（内部提示词/建议不在响应中）
+    for key in (
+        "report_llm_input_snapshot",
+        "report_llm_input_hash",
+        "report_llm_schema_version",
+        "report_llm_result_json",
+        "report_llm_model",
+        "report_llm_generated_at",
+    ):
+        assert key not in body["data"]["report"]
+
+
+def test_report_payload_omits_report_llm_audit_fields(
+    db, analyzed_run, session_factory, monkeypatch
+):
+    """报告详情 payload 不包含报告 LLM 审计正文（即使行内已保存完整输入/结果）。"""
+    from datetime import datetime
+
+    from app.geo_monitoring.api.reports import _report_payload
+
+    report = GeoReport(
+        project_id=analyzed_run["project_id"],
+        run_id=None,
+        status="completed",
+        format="pdf",
+        file_name="audit.pdf",
+        relative_storage_path=None,
+        report_type="weekly",
+        template_code="competitive_periodic_v2",
+        period_start=datetime(2026, 7, 19, 16, 0, 0),
+        period_end=datetime(2026, 7, 26, 16, 0, 0),
+        data_scope_snapshot={"template_code": "competitive_periodic_v2"},
+        report_llm_input_snapshot={"schema_version": "1.0", "source_candidates": []},
+        report_llm_input_hash="b" * 64,
+        report_llm_schema_version="1.0",
+        report_llm_result_json={"overall_analysis": "内部建议正文"},
+        report_llm_model="fake-report-model",
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    payload = _report_payload(report)
+    assert payload["data_scope_snapshot"]["template_code"] == "competitive_periodic_v2"
+    for key in (
+        "report_llm_input_snapshot",
+        "report_llm_input_hash",
+        "report_llm_schema_version",
+        "report_llm_result_json",
+        "report_llm_model",
+        "report_llm_generated_at",
+    ):
+        assert key not in payload
+
+
 def test_manual_periodic_report_api_creates_weekly_report(
     client, analyzed_run, session_factory, monkeypatch
 ):

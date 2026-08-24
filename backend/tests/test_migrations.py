@@ -1033,3 +1033,61 @@ def test_competitive_report_v2_upgrade_sql_renders_all_objects():
     assert "CREATE TABLE geo_report_template_subscription" in sql
     assert "prompt_ids" in sql
     assert "version_num='geo_monitoring_0048'" in sql
+
+
+# ---------- 报告 LLM 审计列迁移：geo_monitoring_0049 ----------
+
+REPORT_LLM_SOURCE_OPTIMIZATION_NAME = (
+    "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py"
+)
+
+_REPORT_LLM_AUDIT_COLUMNS = (
+    "report_llm_input_snapshot",
+    "report_llm_input_hash",
+    "report_llm_schema_version",
+    "report_llm_result_json",
+    "report_llm_model",
+    "report_llm_generated_at",
+)
+
+
+def _report_llm_source_optimization_migration_text() -> str:
+    return (VERSIONS_DIR / REPORT_LLM_SOURCE_OPTIMIZATION_NAME).read_text(
+        encoding="utf-8"
+    )
+
+
+def test_report_llm_source_optimization_revision_extends_current_head():
+    migration = _report_llm_source_optimization_migration_text()
+
+    assert 'revision = "geo_monitoring_0049"' in migration
+    assert 'down_revision = "geo_monitoring_0048"' in migration
+
+
+def test_report_llm_source_optimization_adds_six_audit_columns():
+    migration = _report_llm_source_optimization_migration_text()
+
+    for column in _REPORT_LLM_AUDIT_COLUMNS:
+        assert f'"{column}"' in migration
+    # 只动 geo_report；不操作生成域投影表，不删除任何表/数据
+    assert "geo_report_generation_projection" not in migration
+    assert "DROP TABLE" not in migration
+    assert "DELETE" not in migration
+
+
+def test_report_llm_source_optimization_downgrade_drops_six_columns():
+    migration = _report_llm_source_optimization_migration_text()
+
+    downgrade_section = migration.split("def downgrade", maxsplit=1)[1]
+    for column in _REPORT_LLM_AUDIT_COLUMNS:
+        assert f'op.drop_column("geo_report", "{column}")' in downgrade_section
+
+
+def test_report_llm_source_optimization_upgrade_sql_adds_only_geo_report_columns():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0048:geo_monitoring_0049")
+
+    for column in _REPORT_LLM_AUDIT_COLUMNS:
+        assert f"ADD COLUMN {column}" in sql
+    assert "CREATE TABLE" not in sql
+    assert "DROP TABLE" not in sql
+    assert "version_num='geo_monitoring_0049'" in sql

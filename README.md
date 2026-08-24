@@ -390,6 +390,19 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 
 系统固定注册四个全局周期任务（不写入 `geo_monitor_schedule`，时区 `Asia/Shanghai`）：周报每周一 02:00、月报每月 1 日 03:00、季报每季度首月 1 日 04:00、年报每年 1 月 1 日 05:00。每个 Cron 只计算上一个自然周期（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（唯一键 `project_id+report_type+period_start+period_end+format`）并投递 **单报告 Actor** 渲染 PDF 并走 OSS-only 上链。周期报告 `run_id=NULL`、`format=pdf`、确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
 
+> **报告 LLM 信源优化分析：** `competitive_periodic_v2` 报告第 3 章「指标分析（优化哪个信源）」
+> 由 `worker-report` 在报告生成阶段同步等待一次 Agent LLM 调用（API 与 Scheduler 不等待）。
+> LLM 输入只来自监测域：第 1 章确定性指标、`geo_tracked_work` 与作品引用事实的确定性聚合；
+> `source_key` 固定为 `TrackedWork.normalized_domain`，输出必须通过候选边界校验。
+> 无已发布作品引用事实时不调用 LLM，第 3 章显示「缺少已发布作品引用事实，无法形成信源优化分析」；
+> LLM 未配置/超时/解析或校验失败时报告进入 `failed`，不交付缺失第 3 章的 PDF。
+> 输入与成功结果先落 `geo_report` 审计列（`report_llm_input_snapshot` /
+> `report_llm_input_hash` / `report_llm_schema_version` / `report_llm_result_json` /
+> `report_llm_model` / `report_llm_generated_at`），PDF/OSS 重试只复用已保存结果，不重复调用 LLM。
+> 生产启用前需确认 `AGENT_LLM_BASE_URL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_MODEL` 显式配置、
+> `REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED=true`、超时/重试（默认 90s / 2 次）、
+> `geo_llm_call_log` 失败审计表与 `worker-report` 的网络可达性。
+
 项目报告中心（分页、租户隔离、周期相交筛选）：
 
 ```http

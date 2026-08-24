@@ -18,6 +18,45 @@ from app.core.timezone import now_store
 from app.models.llm_call_log import LLMCallLog
 
 
+def test_report_llm_failure_source_registered_and_round_trip(session_factory):
+    """报告 LLM 失败来源 geo_monitoring.report 已登记，并复用既有失败审计机制落库。"""
+    source = LLMFailureSource.GEO_MONITORING_REPORT
+    assert source.value == "geo_monitoring.report"
+    context = LLMCallContext.new(
+        source=source,
+        operation="report_source_optimization",
+        biz_type="geo_report",
+        biz_id="7",
+        project_id=3,
+        tenant_id=9,
+    )
+    record = LLMCallFailureRecord.from_context(
+        context,
+        failure_stage="parse",
+        error_category="parse",
+        error_code="parse_failed",
+        error_message="报告 LLM 输出校验失败",
+        template_key="report_source_optimization",
+        prompt_version="1.0.0",
+        attempts=1,
+        repair_attempted=False,
+    )
+    sink = DbLLMFailureSink(session_factory=session_factory)
+    sink(record)
+    with session_factory() as db:
+        rows = db.execute(
+            select(LLMCallLog).where(LLMCallLog.call_id == record.call_id)
+        ).scalars().all()
+    assert len(rows) == 1
+    loaded = rows[0]
+    assert loaded.source == "geo_monitoring.report"
+    assert loaded.operation == "report_source_optimization"
+    assert loaded.biz_type == "geo_report"
+    assert loaded.biz_id == "7"
+    assert loaded.template_key == "report_source_optimization"
+    assert loaded.error_code == "parse_failed"
+
+
 def test_unified_llm_call_log_round_trip(session_factory):
     row = LLMCallLog(
         call_id="7b9b4f3d-396d-4da9-8f41-dbf1ff0cf6a9",

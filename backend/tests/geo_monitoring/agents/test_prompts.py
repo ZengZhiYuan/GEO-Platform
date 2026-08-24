@@ -137,6 +137,31 @@ def test_generate_competitors_prompt_requires_comparable_real_brands():
     assert "不得超过 5 个" in user_prompt
 
 
+def test_report_source_optimization_prompt_binds_fact_snapshot_and_candidates():
+    system_prompt, user_prompt, version = render_prompt(
+        "report_source_optimization",
+        {
+            "fact_snapshot_json": json.dumps(
+                {
+                    "source_candidates": [
+                        {"source_key": "travel.example", "platform_codes": ["qwen"]}
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        },
+    )
+
+    assert version == "1.0.0"
+    assert "travel.example" in user_prompt
+    assert "source_candidates" in user_prompt
+    assert "不得发明网站、渠道、平台或已发布作品" in user_prompt
+    assert "expected_platforms" in user_prompt
+    assert "expected_metric" in user_prompt
+    assert "partial" in user_prompt and "unavailable" in user_prompt
+    assert "只输出符合 JSON Schema 的 JSON" in system_prompt
+
+
 def test_classify_domain_source_types_prompt_enforces_items_root_object():
     system_prompt, user_prompt, version = render_prompt(
         "classify_domain_source_types",

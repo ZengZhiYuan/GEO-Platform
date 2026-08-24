@@ -40,17 +40,27 @@ def test_html_contains_core_section_headers(session_factory):
         "1.3 分平台快照",
         "1.4 竞品对比",
         "1.5 样本规模",
-        "2 指标分析（优化哪个信源）",
-        "2.1 优化优先级",
-        "2.2 分级优化策略",
-        "3 文章引用追踪（GEO 作品）",
-        "3.1 作品引用概览",
-        "3.2 发布来源统计",
-        "3.3 作品引用明细",
-        "3.4 有效引用样例",
-        "3.5 作品引用总结与行动建议",
+        "2 文章引用追踪（GEO 作品）",
+        "2.1 作品引用概览",
+        "2.2 发布来源统计",
+        "2.3 作品引用明细",
+        "2.4 有效引用样例",
+        "2.5 作品引用总结与行动建议",
+        "3 指标分析（优化哪个信源）",
+        "3.1 本期优化优先级",
+        "3.2 逐信源优化方案",
     ):
         assert expected in html, f"缺少章节标题: {expected}"
+
+
+def test_html_chapter_order_and_footer_source(session_factory):
+    """章节顺序固定：1 数据概览 → 2 文章引用追踪 → 3 指标分析；页脚不再出现生成域投影。"""
+    html = _render_weekly(session_factory)
+    assert html.index("2 文章引用追踪（GEO 作品）") < html.index(
+        "3 指标分析（优化哪个信源）"
+    )
+    assert "生成域优化投影" not in html
+    assert "报告 LLM 信源优化分析" in html
 
 
 def test_html_contains_target_layout_elements(session_factory):
@@ -82,7 +92,7 @@ def test_html_no_status_pills_under_titles(session_factory):
     assert "数据完整" not in html
     assert "两期口径一致，环比有效" not in html
     # 未接入/无数据章节仍必须提示（状态理由文本保留在章节内）
-    assert "未生成优化分析" in html
+    assert "正式报告生成时形成信源优化分析" in html
     assert "尚未登记作品" in html
     assert "自动得出" in html or "非人工录入" in html
     assert "作品引用追踪计算数据" in html
