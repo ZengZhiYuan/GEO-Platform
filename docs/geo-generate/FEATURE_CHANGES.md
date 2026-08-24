@@ -1,5 +1,55 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-24 骨架抓取新增引文命中闸门（未命中 quoted_texts 不采信正文）
+
+### 变更摘要
+
+- `TieredUrlFetcher.fetch_once` 新增引文闸门：抽取出的正文必须至少命中一条 `quoted_texts` 引用片段，否则判抓取失败，错误码 `quoted_not_matched`。
+- 严格口径：`quoted_texts` 为空列表同样视为未命中——没有引文佐证的 URL 不产出正文。
+- 主路径（httpx）未命中时直接失败，不再触发 Playwright 渲染回退，避免为注定失败的页面白跑 Chromium；Playwright 渲染层抽出正文后走同一闸门，渲染层未命中记 `fallback_error='quoted_not_matched'`。
+- 失败 URL 沿用既有「抓取失败」路径：明细行 `fetch_status='failed'`、不进分类批次、不进 combo 合成，run 计数器计入 `url_fetch_failed`。
+- 新增公开辅助 `body_extract.count_quoted_hits`（与候选评分完全同口径：片段切分 + 归一化子串匹配）；`extract_article_body` / `inspect_article_body_extraction` 纯函数语义不变。
+- 新增不可分析 URL 排除规则（`fetch_tool.EXCLUDED_URL_RULES`）：`tw.trip.com` / `hk.trip.com` 路径含 `/poi-`、`m.ctrip.com` 路径含 `/xranking/cranking` 的 URL 直接判抓取失败（错误码 `url_excluded`），**不发起任何请求**（含 Playwright 渲染）——POI 详情页与榜单页无法产出可分析正文。
+- `trafilatura_probe.py` 信源探测脚本改为生产同款链路：Stage A 聚合 `include_evidence=True` 取回引用文本（quoted 前缀去重 / ≤5 条 / ≤300 字符，与生产同口径），抓取改走 `fetch_contents` 生产 TieredUrlFetcher（引文闸门 + Playwright 回退 + SSRF/DoH 校验），删除自建裸 httpx 与裸 trafilatura 兜底；仍不做 LLM 分析、不写库。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/clients/fetch_tool.py`、`backend/app/geo_generate/clients/body_extract.py`、`backend/scripts/trafilatura_probe.py`。
+- 行为变化：骨架 Stage B 抓取失败口径收紧。此前任何可抽取正文的 URL 都会成功入库；现在只有正文能命中平台实际引用句子的 URL 才进入分类与合成，且 POI 详情（tw/hk.trip.com `/poi-`）与榜单页（m.ctrip.com `/xranking/cranking`）不发起抓取直接记失败。探查脚本 `query_source_domain_urls.py`（生产 fetcher 路径）与 `trafilatura_probe.py`（本次改造）行为同步收紧；`fetch_url_content.py` 使用自有 Raw fetcher，不受影响。
+- `trafilatura_probe.py` 参数变化：新增 `--max-chars`，删除 `--extract-format`，`--concurrency` 默认 5→3 对齐生产；输出台账 url 行移除 `http_status/final_url`（生产链路不暴露），新增 `fetch_method` / `quoted_text_count`。
+- 数据库结构、API 契约、配置项均无变化。
+
+### 验证方式
+
+- Red-Green TDD：`tests/geo_generate/skeleton/test_tiered_fetch_tool.py` 新增 4 个闸门用例（主路径未命中跳过回退、空引文不提取、主路径未命中但渲染层命中放行、渲染层未命中失败），并适配既有默认无引文用例；新增 3 个排除规则用例（tw/hk.trip.com `/poi-`、m.ctrip.com `/xranking/cranking` 不发请求直接失败，同域名非排除 URL 照常抓取）。
+- `test_trafilatura_probe.py` 重写为生产契约：聚合含引用文本（前缀去重/保留最长）、`fetch_targets` 结果映射（method/error/引文计数）、settings 不含 LLM 键、CLI 默认值对齐生产。
+- 专项：16 passed（tiered fetch）+ 8 passed（probe）；skeleton 全目录 453 passed。
+- 生成域全量回归：1148 passed。
+
+## 2026-08-22 文章生成探查脚本支持自定义 Markdown 骨架
+
+### 变更摘要
+
+- `backend/scripts/article_gen_probe.py` 新增 `--skeleton-md <path>`，支持将用户指定的 UTF-8 Markdown 文件原样注入「当前信源文章骨架」。
+- 自定义骨架模式不再要求数据库存在当前成功骨架；文章选题、品牌、发布配置、知识、链接与竞品上下文仍按 `article_id` 从数据库只读加载。
+- 不传 `--skeleton-md` 时保持原有数据库骨架精确匹配行为。
+- 自定义骨架文件缺失、不是普通文件、非 UTF-8 或内容为空时，在 LLM / 知识库调用前受控失败。
+- 默认输出目录改为仓库根目录 `.tmp/article_probe`，不再随启动时工作目录漂移。
+
+### 影响范围
+
+- 脚本仍复用生产 `build_article_generation_prompts`、`build_article_chat_model`、`HttpKnowledgeBaseClient` 和 `run_article_agent`。
+- 脚本仍为只读探查：不更新文章状态或正文，不写数据库，不投递 broker / Worker。
+- API 契约、数据库结构、Alembic 迁移、生产 Worker 和前端无变化。
+
+### 验证方式
+
+- 新增 `test_article_gen_probe.py`：覆盖 CLI 参数与默认输出、原文保留、四类非法文件、无数据库骨架的自定义注入，以及原数据库骨架回退。
+- 脚本专项：8 passed。
+- 文章生成 context / prompt / agent / pipeline 相关回归：76 passed。
+- 生成域全量回归：1110 passed。
+- Ruff check / format check 通过。
+
 ## 2026-08-21 骨架二级分类体系落地（正文抓取缓存 + 叶子类型）
 
 ### 变更摘要
@@ -23,7 +73,7 @@
 ### 影响范围
 
 - 代码：`article_types.py`、`services/skeleton/classification*.py`、`combo_execution.py`、`combo_types.py`、`repositories/skeleton.py`、`services/publication_candidates.py`、`geo_generate/models.py`、`core/config.py`、`worker/actors/skeleton_analysis.py`（时间限额默认值下调）。
-- 数据库：Alembic 迁移 `geo_generate_0011`（仅结构变更，不迁移历史数据）：run/明细/task/guide 加列、正文缓存新表、combo 唯一索引四列版。
+- 数据库：Alembic 迁移 `geo_generate_0011`：run/明细/task/guide 加列、正文缓存新表、combo 唯一索引四列版；历史 run 的旧链路没有正文抓取计数，升级时兼容回填 `url_fetch_succeeded=url_total`、`url_fetch_failed=0` 后再创建新约束，且 online 升级存在 `pending/running` 骨架 run 时在 DDL 前拒绝执行。
 - 配置：新增 `GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET`（默认 256000）、`GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS`（默认 7）；`GEO_GENERATE_SKELETON_FETCH_MAX_CHARS` 默认值调整为 20000。
 - 行为变化：分类历史结果仅在与正文缓存双命中且 version 3 时复用（正文重抓必重分类）；combo 建组粒度变细，同一信源按二级出多份骨架；combo 执行不再触网抓取；单 URL 抓取异常不再导致整个 classification task 失败。
 
@@ -31,7 +81,8 @@
 
 - `pytest -q backend/tests/geo_generate`：1096 passed（无基线失败）。
 - `pytest -q backend/tests/geo_monitoring`（排除环境相关 `test_report_volume_permissions`）：1965 passed。
-- Alembic：`APP_TIMEZONE=UTC alembic heads` 单头（geo_generate_0011），`upgrade head --sql` 人工核查。
+- Alembic：`APP_TIMEZONE=UTC alembic heads` 核对目标 revision；`upgrade geo_monitoring_0046:geo_generate_0011 --sql` 人工核查完整 SQL 与回填顺序。
+- 迁移回归：离线 SQL 断言历史 fetch 计数回填位于新增列与替换约束之间；`upgrade()` 断言非终态 run 在 DDL 前被拒绝；`pytest -q backend/tests/test_migrations.py`：55 passed。
 - prompt 文案不加断言测试（既定规则），二级准确率由 `skeleton_combo_probe.py` 真实域名实证人工核对（SPEC §13 开放项回填）。
 - 修复专项：`test_skeleton_classification_execution.py` 20 passed；`test_skeleton_config.py` 与 `test_tiered_fetch_tool.py` 11 passed；文章生成叶子类型反查、正文批量 upsert 均有对应回归测试。
 

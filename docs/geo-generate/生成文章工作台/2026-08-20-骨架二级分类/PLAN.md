@@ -10,8 +10,7 @@
 - 方法论：行为变更全部 Red-Green TDD；prompt 文案不加断言测试（既定规则），靠回归 + probe 实证。
 - 数据/LLM 边界：LLM 调用与抓取不得位于数据库写事务内（沿用现状「LLM 必须在写事务外」模式）；测试用 SQLite + Stub broker + Fake LLM + stub fetcher，不触真实平台。
 - 极简与复用：抓取设施、修正重试、`_params_int` 覆盖、台账聚合等一律复用现有实现；不新建平行流程。
-- 迁移：revision `geo_generate_0011`，down_revision `geo_generate_0010`；仅结构变更，不迁移历史数据；本地跑 alembic 需 `APP_TIMEZONE=UTC`。
-  - 实施修正：0010 已有后继 0045/0046（已合入），0011 实际 down_revision = `geo_monitoring_0046`（链尾追加）。
+- 迁移：revision `geo_generate_0011`，down_revision `geo_monitoring_0046`（0010 已有后继 0045/0046）；结构变更之外，仅对历史 run 做计数口径兼容回填（`url_fetch_succeeded=url_total`、`url_fetch_failed=0`），不改分类/task/guide 业务行；online 升级存在 `pending/running` 骨架 run 时在 DDL 前拒绝；本地跑 alembic 需 `APP_TIMEZONE=UTC`。
 - 每个 Task 完成后跑对应专项测试；全部完成后跑 `backend/tests/geo_generate` 全量（既有 9 个基线失败不属本主题：preparation 7 + manual_trigger_api 2；本次实测已无该基线失败）。
 
 ## Task 1: 类型常量树形化与 9 个二级 code
@@ -54,11 +53,12 @@
 - task：`+article_subtype_code`（String(64) NOT NULL DEFAULT ''）；ck 改写；combo 唯一索引改为四列 `(run_id, normalized_domain, article_type_code, article_subtype_code)`（部分索引条件不变）；
 - guide：`+article_type_code`（String(64) NOT NULL）、`+article_subtype_code`（NOT NULL DEFAULT ''）；新增 `ix(run_id, article_type_code, article_subtype_code)`。
 
-**迁移**：`backend/alembic/versions/20260820_0011_geo_skeleton_subtype.py`（revision `geo_generate_0011`）；upgrade/downgrade 完整；旧索引 `uq_geo_skeleton_task_combo_domain_type` 先删后建四列版。
+**迁移**：`backend/alembic/versions/20260820_0048-geo_generate_0011_geo_skeleton_subtype.py`（revision `geo_generate_0011`）；upgrade/downgrade 完整；新增 fetch 计数列后先按旧链路语义将历史 run 回填为 `url_fetch_succeeded=url_total`、`url_fetch_failed=0`，再替换计数约束；online 升级存在 `pending/running` 骨架 run 时在任何 DDL 前拒绝；旧索引 `uq_geo_skeleton_task_combo_domain_type` 先删后建四列版。
 
 **TDD/验证**：
 - `test_skeleton_models.py` 适配：新列默认值、ck 约束正反例、combo 四列唯一（含 `''` 与二级 code 共存不撞）；
-- `APP_TIMEZONE=UTC alembic heads` 单头、`upgrade head --sql` 出 SQL 人工核查。
+- `test_migrations.py`：离线 SQL 验证历史 fetch 计数先回填再替换约束；online `upgrade()` 验证非终态 run 在 DDL 前被拒绝；
+- `APP_TIMEZONE=UTC alembic heads` 核对目标 revision；`upgrade geo_monitoring_0046:geo_generate_0011 --sql` 出完整 SQL 并人工核查回填顺序。
 
 ## Task 4: 正文缓存仓储
 

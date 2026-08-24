@@ -30,6 +30,8 @@ def _run_alembic_sql(*args: str) -> str:
         check=True,
     )
     return result.stdout
+
+
 COLLECTION_NAME = "20260615_0002-geo_monitoring_0002_collection.py"
 ANALYSIS_NAME = "20260615_0003-geo_monitoring_0003_analysis_metrics.py"
 SCHEDULE_REPORT_NAME = "20260615_0004-geo_monitoring_0004_schedule_report.py"
@@ -235,7 +237,7 @@ def test_analysis_revision_uses_jsonb_and_cascade_foreign_keys():
 def test_analysis_revision_uses_null_safe_unique_indexes():
     migration = _analysis_migration_text()
 
-    assert 'coalesce(platform_code, \'\')' in migration
+    assert "coalesce(platform_code, '')" in migration
     assert "coalesce(prompt_id, -1)" in migration
     for name in {
         "uq_geo_agent_execution_run_agent",
@@ -243,7 +245,7 @@ def test_analysis_revision_uses_null_safe_unique_indexes():
         "uq_geo_source_stat_run_platform_domain",
     }:
         assert f'"{name}"' in migration
-        assert 'unique=True' in migration
+        assert "unique=True" in migration
 
 
 def test_analysis_revision_adds_required_indexes_and_uniques():
@@ -274,13 +276,7 @@ def test_analysis_downgrade_drops_new_objects_in_reverse_order():
     platform_drop = migration.index('op.drop_table("geo_platform_analysis")')
     agent_drop = migration.index('op.drop_table("geo_agent_execution")')
 
-    assert (
-        source_drop
-        < prompt_comp_drop
-        < snapshot_drop
-        < platform_drop
-        < agent_drop
-    )
+    assert source_drop < prompt_comp_drop < snapshot_drop < platform_drop < agent_drop
     for table in {
         "geo_source_stat",
         "geo_prompt_competitiveness",
@@ -430,7 +426,9 @@ MOLIZHISHU_COLLECTION_SOURCE_NAME = (
 
 
 def _molizhishu_migration_text() -> str:
-    return (VERSIONS_DIR / MOLIZHISHU_COLLECTION_SOURCE_NAME).read_text(encoding="utf-8")
+    return (VERSIONS_DIR / MOLIZHISHU_COLLECTION_SOURCE_NAME).read_text(
+        encoding="utf-8"
+    )
 
 
 def test_molizhishu_collection_source_revision_extends_project_draft():
@@ -493,7 +491,10 @@ def test_molizhishu_collection_source_seeds_eleven_platforms():
     }:
         assert code in migration
     assert migration.count('"molizhishu_platform"') == 11
-    assert "for code, name, molizhishu_platform, extra_config in MOLIZHISHU_PLATFORM_ROWS" in migration
+    assert (
+        "for code, name, molizhishu_platform, extra_config in MOLIZHISHU_PLATFORM_ROWS"
+        in migration
+    )
 
 
 def test_molizhishu_collection_source_upgrade_sql_renders_check_and_seed():
@@ -596,7 +597,10 @@ def test_molizhishu_provider_backfill_migration_updates_query_task_columns():
         "molizhishu_subtask_id",
     ):
         assert fragment in migration
-    assert "geo_provider_batch" not in migration or "INSERT INTO geo_provider_batch" not in migration
+    assert (
+        "geo_provider_batch" not in migration
+        or "INSERT INTO geo_provider_batch" not in migration
+    )
 
 
 def test_molizhishu_provider_backfill_upgrade_sql_renders_updates():
@@ -713,7 +717,9 @@ def _schedule_active_name_index_module():
     return module
 
 
-def _seed_schedule_table_with_partial_index(engine, rows: list[tuple[int, str, int]]) -> None:
+def _seed_schedule_table_with_partial_index(
+    engine, rows: list[tuple[int, str, int]]
+) -> None:
     """构造升级后的最小 schema：表 + 仅约束有效行的部分唯一索引。"""
     with engine.begin() as conn:
         conn.execute(
@@ -803,9 +809,7 @@ def test_schedule_active_name_index_downgrade_succeeds_without_duplicate_groups(
 
 def test_work_citation_concurrent_indexes_are_retry_safe() -> None:
     """并发建索引前先清理同名残留，避免 PostgreSQL 无效索引阻断重试。"""
-    sql = _run_alembic_sql(
-        "upgrade", "geo_monitoring_0041:geo_monitoring_0042"
-    )
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0041:geo_monitoring_0042")
     index_names = (
         "ix_geo_tracked_work_recheck_nulls_first",
         "ix_geo_observation_citation_match_hash_observation",
@@ -954,3 +958,63 @@ def test_work_citation_projection_concurrency_declares_work_state_constraints():
         "ix_geo_work_citation_work_projection_state_project_status",
     ):
         assert name in migration
+
+
+def test_skeleton_subtype_migration_backfills_legacy_fetch_counters_before_check():
+    """历史分类计数必须先映射到 fetch 口径，再替换更严格的计数约束。"""
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0046:geo_generate_0011")
+
+    add_fetch_columns = sql.index(
+        "ALTER TABLE geo_skeleton_analysis_run ADD COLUMN url_fetch_failed"
+    )
+    backfill = sql.index("UPDATE geo_skeleton_analysis_run")
+    drop_old_check = sql.index(
+        "ALTER TABLE geo_skeleton_analysis_run DROP CONSTRAINT "
+        "ck_geo_skeleton_analysis_run_counters"
+    )
+    create_new_check = sql.index(
+        "ALTER TABLE geo_skeleton_analysis_run ADD CONSTRAINT "
+        "ck_geo_skeleton_analysis_run_counters"
+    )
+
+    assert "SET url_fetch_succeeded = url_total" in sql
+    assert "url_fetch_failed = 0" in sql
+    assert add_fetch_columns < backfill < drop_old_check < create_new_check
+
+
+def test_skeleton_subtype_migration_refuses_in_progress_runs_before_ddl(
+    monkeypatch,
+):
+    """旧 Worker 仍可能写旧计数时，online upgrade 必须在 DDL 前失败。"""
+    migration_path = (
+        VERSIONS_DIR / "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "geo_generate_0011_geo_skeleton_subtype", migration_path
+    )
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    class _CountResult:
+        @staticmethod
+        def scalar():
+            return 1
+
+    class _Bind:
+        @staticmethod
+        def execute(statement, params):
+            return _CountResult()
+
+    class _OnlineOperations:
+        @staticmethod
+        def get_context():
+            return type("Context", (), {"as_sql": False})()
+
+        @staticmethod
+        def get_bind():
+            return _Bind()
+
+    monkeypatch.setattr(migration, "op", _OnlineOperations())
+
+    with pytest.raises(RuntimeError, match="存在 1 条 pending/running"):
+        migration.upgrade()

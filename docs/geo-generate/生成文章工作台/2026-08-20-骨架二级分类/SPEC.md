@@ -21,7 +21,7 @@
 - 阶段 B classification task 改造：抓取（含缓存）→ 单次两级分类 → 落库；
 - 新建正文缓存表与跨 run 复用规则；
 - combo 建组按键 `(域名, 一级, 二级)`；阶段 C combo 改为读缓存正文合成；
-- task / guide / run 表结构与计数器适配，Alembic 迁移 0011（仅结构变更，不迁移历史数据）；
+- task / guide / run 表结构与计数器适配，Alembic 迁移 0011（历史 run 仅做 fetch 计数口径兼容回填，不迁移其他业务数据）；
 - 发布候选（publication_candidates）改按 guide 叶子类型取最优；
 - 分类 prompt 重写与 prompt version 升级；
 - token 预算配置化与动态分批。
@@ -115,7 +115,7 @@ Stage C（改造）：combo task 执行：
 - combo 状态语义不变：succeeded / skipped / failed；skip 原因枚举沿用。
 - combo 时限：卸载抓取后剩余合成耗时，现行 2400/2700 时限下调，具体值实施时按实测定（§13）。
 
-## 8. 数据库设计（迁移 0011，仅结构变更）
+## 8. 数据库设计（迁移 0011，结构变更与计数兼容回填）
 
 ### 8.1 `geo_skeleton_analysis_run`（计数器重排）
 
@@ -125,6 +125,11 @@ Stage C（改造）：combo task 执行：
 | url_fetch_failed | 新增，Integer NOT NULL DEFAULT 0 |
 | url_classified / url_classification_failed | 保留，语义改为仅统计进入分类的 URL |
 | 计数器 ck | 改为 `url_fetch_succeeded + url_fetch_failed <= url_total` 且 `url_classified + url_classification_failed <= url_fetch_succeeded`，combo 约束不变 |
+
+历史 run 由旧链路产生，不记录正文抓取结果；升级时先兼容回填
+`url_fetch_succeeded=url_total`、`url_fetch_failed=0`，再创建新计数约束，避免把旧的
+分类失败误记为抓取失败。online 升级若存在未删除的 `pending/running` 骨架 run，
+必须在任何 DDL 前拒绝，待旧消费者停止且 run 进入终态后再升级。
 
 ### 8.2 `geo_skeleton_url_classification`（明细兼复用依据）
 

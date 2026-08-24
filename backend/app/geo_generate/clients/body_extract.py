@@ -50,8 +50,9 @@ import html
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
 import trafilatura
@@ -80,8 +81,20 @@ _SIDEBAR_WORDS = (
 # HTML 空元素：HTMLParser 会按 starttag 回调，入栈后无 endtag 会破坏恢复链
 _VOID_TAGS = frozenset(
     {
-        "area", "base", "br", "col", "embed", "hr", "img", "input",
-        "link", "meta", "param", "source", "track", "wbr",
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
     }
 )
 
@@ -94,17 +107,72 @@ _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _MD_MARKERS_RE = re.compile(r"(?:\*{1,}|_{1,}|`{1,}|#{1,}|>{1,}|~{1,})")
 _MD_LIST_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", flags=re.M)
 
+_TEXT_FIELD_NAMES = frozenset(
+    {
+        "articleBody",
+        "body",
+        "content",
+        "description",
+        "reviewBody",
+        "reviewText",
+        "summary",
+        "text",
+    }
+)
+_ARTICLE_TYPES = frozenset(
+    {
+        "Article",
+        "BlogPosting",
+        "DiscussionForumPosting",
+        "NewsArticle",
+        "Posting",
+        "Review",
+        "SocialMediaPosting",
+    }
+)
+_SOCIAL_POST_TYPES = frozenset(
+    {"DiscussionForumPosting", "Posting", "SocialMediaPosting"}
+)
+_COMMENT_TYPES = frozenset({"Comment", "UserComments"})
+_JSON_SCRIPT_IDS = frozenset({"__NEXT_DATA__", "__NUXT_DATA__"})
+
 
 @dataclass(frozen=True, slots=True)
 class _Candidate:
     """候选：纯文本 + 来源类型，用于评分。"""
 
     text: str
-    kind: str  # "jsonld" | "main" | "sidebar" | "neutral"
+    kind: str  # json_anchor/json_structured/dom_anchor/dom_main/sidebar/neutral/jsonld/main
+    source: str = ""
+    meta: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateDiagnostic:
+    """正文候选诊断信息：只暴露短预览，不返回完整候选正文。"""
+
+    index: int
+    kind: str
+    chars: int
+    score: int
+    quoted_hits: int
+    selected: bool
+    preview: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionDiagnostic:
+    """一次 HTML 正文抽取的候选评分结果。"""
+
+    selected_index: int | None
+    selected_kind: str | None
+    selected_text: str | None
+    candidates: list[CandidateDiagnostic]
 
 
 def _normalize_text(text: str) -> str:
     """去控制字符、折叠空白并 strip，得到可评分的纯文本。"""
+    text = html.unescape(text or "")
     text = _CTRL_RE.sub("", text)
     text = _WS_RE.sub(" ", text)
     return text.strip()
@@ -127,6 +195,42 @@ def _markdown_to_text(markdown: str) -> str:
     text = _MD_MARKERS_RE.sub(" ", text)
     text = _MD_LIST_RE.sub("", text)
     return _normalize_text(text)
+
+
+def _match_key(text: str) -> str:
+    """正文/引用匹配键：忽略空白、标点、大小写与全半角差异。"""
+    normalized = unicodedata.normalize("NFKC", _normalize_text(text)).casefold()
+    return re.sub(r"[\s\W_]+", "", normalized, flags=re.UNICODE)
+
+
+def _quote_segments(quoted_texts: Sequence[str]) -> list[str]:
+    """把平台引用拆成可匹配的高信息片段，避免整段省略号导致失配。"""
+    segments: list[str] = []
+    seen: set[str] = set()
+    for quoted in quoted_texts:
+        raw_parts = re.split(r"[\n\r]+|\.{2,}|…+", quoted or "")
+        for raw in raw_parts:
+            text = _normalize_text(raw)
+            if len(_match_key(text)) < 4:
+                continue
+            pieces = re.split(r"[。！？!?；;|｜]", text)
+            for piece in (text, *pieces):
+                piece = _normalize_text(piece)
+                key = _match_key(piece)
+                if len(key) < 4:
+                    continue
+                variants = [piece]
+                if len(key) > 40:
+                    variants = [
+                        piece[:48],
+                        piece[len(piece) // 3 : len(piece) // 3 + 48],
+                    ]
+                for item in variants:
+                    item_key = _match_key(item)
+                    if len(item_key) >= 4 and item_key not in seen:
+                        seen.add(item_key)
+                        segments.append(item)
+    return segments[:24]
 
 
 def _attr_value(attrs: Sequence[tuple[str, str | None]], key: str) -> str:
@@ -191,9 +295,7 @@ class _ContainerCollector(HTMLParser):
                     break
                 if inner_kind in ("main", "script-jsonld", "script-other"):
                     break
-        self._stack.append(
-            {"tag": tag, "kind": kind, "rank": rank, "buffer": []}
-        )
+        self._stack.append({"tag": tag, "kind": kind, "rank": rank, "buffer": []})
 
     def handle_starttag(self, tag, attrs):
         if tag in _VOID_TAGS:
@@ -251,6 +353,293 @@ class _ContainerCollector(HTMLParser):
             if raw.strip():
                 self.jsonld_raw.append(raw)
         # script-other / None 丢弃
+
+
+@dataclass(slots=True)
+class _DomNode:
+    """轻量 DOM 节点，仅保存正文抽取所需的标签、属性、文本和孩子。"""
+
+    tag: str
+    attrs: dict[str, str]
+    parent: "_DomNode | None"
+    children: list["_DomNode"] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
+
+    def text_content(self) -> str:
+        parts: list[str] = []
+
+        def visit(node: _DomNode) -> None:
+            parts.extend(node.texts)
+            for child in node.children:
+                visit(child)
+
+        visit(self)
+        return _normalize_text(" ".join(parts))
+
+    def selector_hint(self) -> str:
+        value = self.tag
+        node_id = self.attrs.get("id", "")
+        classes = self.attrs.get("class", "")
+        if node_id:
+            value += f"#{node_id[:60]}"
+        if classes:
+            value += "." + ".".join(classes.split()[:4])
+        return value
+
+
+class _AnchorContentParser(HTMLParser):
+    """收集 JSON-LD / app-state JSON，同时构建轻量 DOM 文本树。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _DomNode("document", {}, None)
+        self._stack = [self.root]
+        self.json_scripts: list[tuple[str, str]] = []
+        self._script_kind: str | None = None
+        self._script_buffer: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs_dict = {name: value or "" for name, value in attrs}
+        if tag == "script":
+            script_type = attrs_dict.get("type", "").lower()
+            script_id = attrs_dict.get("id", "")
+            if "application/ld+json" in script_type:
+                self._script_kind = "jsonld"
+                self._script_buffer = []
+            elif "application/json" in script_type or script_id in _JSON_SCRIPT_IDS:
+                self._script_kind = f"script:{script_id or script_type}"
+                self._script_buffer = []
+            else:
+                self._script_kind = None
+                self._skip_depth += 1
+            return
+        if tag == "style":
+            self._skip_depth += 1
+            return
+        if tag in _VOID_TAGS:
+            return
+        parent = self._stack[-1]
+        node = _DomNode(tag, attrs_dict, parent)
+        parent.children.append(node)
+        self._stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        if tag not in _VOID_TAGS and tag not in {"script", "style"}:
+            self.handle_starttag(tag, attrs)
+            self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self._script_kind is not None:
+            self._script_buffer.append(data)
+            return
+        if self._skip_depth:
+            return
+        if data.strip():
+            self._stack[-1].texts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            if self._script_kind is not None:
+                self.json_scripts.append(
+                    (self._script_kind, "".join(self._script_buffer))
+                )
+                self._script_kind = None
+                self._script_buffer = []
+            elif self._skip_depth:
+                self._skip_depth -= 1
+            return
+        if tag == "style":
+            if self._skip_depth:
+                self._skip_depth -= 1
+            return
+        for index in range(len(self._stack) - 1, 0, -1):
+            if self._stack[index].tag == tag:
+                del self._stack[index:]
+                return
+
+
+def _load_script_json(kind: str, raw: str):
+    text = html.unescape(raw).strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    match = re.search(r"=\s*({.*})\s*;?\s*$", text, flags=re.DOTALL)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(1))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _iter_json_objects(root) -> list[dict]:
+    """显式栈遍历 JSON 对象，避免递归深度穿透。"""
+    objects: list[dict] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            objects.append(node)
+            stack.extend(reversed(list(node.values())))
+        elif isinstance(node, list):
+            stack.extend(reversed(node))
+    return objects
+
+
+def _type_names(node: dict) -> set[str]:
+    value = node.get("@type") or node.get("type")
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, list):
+        return {str(item) for item in value}
+    return set()
+
+
+def _sibling_text_from_json_object(node: dict, field_name: str) -> str:
+    preferred = (
+        "articleBody",
+        "text",
+        "content",
+        "body",
+        "description",
+        "summary",
+        "reviewBody",
+        "reviewText",
+    )
+    parts: list[str] = []
+    for key in preferred:
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    if not parts and isinstance(node.get(field_name), str):
+        parts.append(str(node[field_name]))
+    return _normalize_text("\n".join(_strip_html_tags(item) for item in parts))
+
+
+def _json_candidates(
+    scripts: list[tuple[str, str]],
+    quoted_texts: Sequence[str],
+) -> list[_Candidate]:
+    segments = _quote_segments(quoted_texts)
+    candidates: list[_Candidate] = []
+    for script_index, (kind, raw) in enumerate(scripts):
+        data = _load_script_json(kind, raw)
+        if data is None:
+            continue
+        for node_index, node in enumerate(_iter_json_objects(data)):
+            node_types = _type_names(node)
+            if node_types & _COMMENT_TYPES:
+                continue
+            present_fields = [
+                field_name
+                for field_name in (
+                    "articleBody",
+                    "text",
+                    "content",
+                    "body",
+                    "description",
+                    "summary",
+                    "reviewBody",
+                    "reviewText",
+                )
+                if isinstance(node.get(field_name), str) and node[field_name].strip()
+            ]
+            if not present_fields:
+                continue
+            text = _sibling_text_from_json_object(node, present_fields[0])
+            if len(text) < 2:
+                continue
+            hits = _quoted_hits(text, segments)
+            is_article = (
+                bool(node_types & _ARTICLE_TYPES) or "articleBody" in present_fields
+            )
+            source_bonus = _JSON_LD_BONUS if is_article else 35
+            if present_fields == ["description"] and not is_article:
+                source_bonus = 20
+            candidates.append(
+                _Candidate(
+                    text=text,
+                    kind="json_anchor" if hits else "json_structured",
+                    source=kind,
+                    meta={
+                        "fields": tuple(present_fields),
+                        "types": tuple(sorted(node_types)),
+                        "script_index": script_index,
+                        "node_index": node_index,
+                        "source_bonus": source_bonus,
+                    },
+                )
+            )
+    return candidates
+
+
+def _node_bonus(node: _DomNode) -> tuple[str | None, int]:
+    attrs = " ".join((node.attrs.get("id", ""), node.attrs.get("class", ""))).casefold()
+    role = node.attrs.get("role", "").casefold()
+    if (
+        node.tag in ("aside", "nav", "footer")
+        or role == "complementary"
+        or any(word in attrs for word in _SIDEBAR_WORDS)
+    ):
+        return "sidebar", -_SIDEBAR_PENALTY
+    if node.tag == "article":
+        return "main", _MAIN_BONUS
+    if node.tag == "main" or role == "main":
+        return "main", _MAIN_BONUS
+    if any(word in attrs for word in _MAIN_CONTENT_WORDS):
+        return "main", _MAIN_BONUS
+    return None, 0
+
+
+def _iter_dom_nodes(root: _DomNode) -> list[_DomNode]:
+    nodes: list[_DomNode] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        stack.extend(reversed(node.children))
+    return nodes
+
+
+def _dom_candidates(root: _DomNode, quoted_texts: Sequence[str]) -> list[_Candidate]:
+    segments = _quote_segments(quoted_texts)
+    candidates: list[_Candidate] = []
+    seen_texts: set[str] = set()
+    for node in _iter_dom_nodes(root):
+        text = node.text_content()
+        if not text:
+            continue
+        hits = _quoted_hits(text, segments)
+        base_kind, bonus = _node_bonus(node)
+        if base_kind is None and not hits:
+            continue
+        key = _match_key(text[:2000])
+        if key in seen_texts:
+            continue
+        seen_texts.add(key)
+        if base_kind == "sidebar":
+            kind = "sidebar"
+        elif hits:
+            kind = "dom_anchor"
+        else:
+            kind = "dom_main"
+        candidates.append(
+            _Candidate(
+                text=text,
+                kind=kind,
+                source=node.selector_hint(),
+                meta={
+                    "tag": node.tag,
+                    "selector": node.selector_hint(),
+                    "source_bonus": bonus,
+                },
+            )
+        )
+    return candidates
 
 
 def _iter_article_bodies(root) -> list[str]:
@@ -322,25 +711,18 @@ def _extract_trafilatura_texts(html_text: str) -> tuple[str | None, str | None]:
     return (md or None), (txt or None)
 
 
-def _collect_candidates(html_text: str) -> list[_Candidate]:
+def _collect_candidates(
+    html_text: str,
+    quoted_texts: Sequence[str] = (),
+) -> list[_Candidate]:
     """按候选来源顺序收集非空候选（顺序即并列时的优先级）。"""
-    collector = _ContainerCollector()
-    collector.feed(html_text)
-    collector.close()
+    parser = _AnchorContentParser()
+    parser.feed(html_text)
+    parser.close()
 
     candidates: list[_Candidate] = []
-
-    jsonld_body = _extract_jsonld_bodies(collector)
-    if jsonld_body:
-        candidates.append(_Candidate(text=jsonld_body, kind="jsonld"))
-
-    main_text = _extract_main_container_text(collector)
-    if main_text:
-        candidates.append(_Candidate(text=main_text, kind="main"))
-
-    sidebar_text = _extract_sidebar_text(collector)
-    if sidebar_text:
-        candidates.append(_Candidate(text=sidebar_text, kind="sidebar"))
+    candidates.extend(_json_candidates(parser.json_scripts, quoted_texts))
+    candidates.extend(_dom_candidates(parser.root, quoted_texts))
 
     md_text, txt_text = _extract_trafilatura_texts(html_text)
     if md_text:
@@ -352,27 +734,132 @@ def _collect_candidates(html_text: str) -> list[_Candidate]:
 
 
 def _quoted_hits(text: str, quoted_texts: Sequence[str]) -> int:
-    """候选文本命中的引用条目数（去空白规范化后子串匹配，每条至多一次）。"""
-    normalized = " ".join(text.split())
+    """候选文本命中的引用片段数（归一化后子串匹配，每片段至多一次）。"""
+    if not quoted_texts:
+        return 0
+    segments = list(quoted_texts)
+    if not segments:
+        return 0
+    normalized = _match_key(text)
     hits = 0
-    for quoted in quoted_texts:
-        quoted_norm = " ".join(quoted.split())
+    for quoted in segments:
+        quoted_norm = _match_key(quoted)
         if quoted_norm and quoted_norm in normalized:
             hits += 1
     return hits
 
 
+def count_quoted_hits(text: str, *, quoted_texts: Sequence[str]) -> int:
+    """文本对引用片段的命中数（与候选评分完全同口径）。
+
+    供抓取层做「未命中引用即不采信正文」的闸门判断；空 quoted_texts
+    返回 0（严格口径：无引文佐证视为未命中）。
+    """
+    return _quoted_hits(text, _quote_segments(quoted_texts))
+
+
 def _score_candidate(candidate: _Candidate, quoted_texts: Sequence[str]) -> int:
     """候选评分：对数长度基准 + 类型权重 + quoted 命中加分。"""
     score = round(10 * math.log10(1 + len(candidate.text)))
-    if candidate.kind == "jsonld":
+    source_bonus = candidate.meta.get("source_bonus")
+    if isinstance(source_bonus, int):
+        score += source_bonus
+    elif candidate.kind in ("jsonld", "json_structured"):
         score += _JSON_LD_BONUS
-    elif candidate.kind == "main":
+    elif candidate.kind == "json_anchor":
+        score += _JSON_LD_BONUS + 15
+    elif candidate.kind in ("main", "dom_main"):
         score += _MAIN_BONUS
+    elif candidate.kind == "dom_anchor":
+        score += 35
     elif candidate.kind == "sidebar":
         score -= _SIDEBAR_PENALTY
     score += _QUOTED_HIT_BONUS * _quoted_hits(candidate.text, quoted_texts)
     return score
+
+
+def _is_social_json_candidate(candidate: _Candidate) -> bool:
+    if not candidate.kind.startswith("json_"):
+        return False
+    raw_types = candidate.meta.get("types") or ()
+    types = {str(item) for item in raw_types}
+    return bool(types & _SOCIAL_POST_TYPES)
+
+
+def _select_best_index(
+    candidates: list[_Candidate],
+    quoted_texts: Sequence[str],
+) -> tuple[int | None, list[tuple[_Candidate, int, int]]]:
+    best_index: int | None = None
+    best_score = -10_000
+    scored: list[tuple[_Candidate, int, int]] = []
+    segments = _quote_segments(quoted_texts)
+    for index, candidate in enumerate(candidates):
+        score = _score_candidate(candidate, segments)
+        hits = _quoted_hits(candidate.text, segments)
+        scored.append((candidate, score, hits))
+        if best_index is None or score > best_score:
+            best_index = index
+            best_score = score
+
+    social_indices = [
+        index
+        for index, (candidate, _, _) in enumerate(scored)
+        if _is_social_json_candidate(candidate)
+    ]
+    if social_indices:
+        matched = [index for index in social_indices if scored[index][2] > 0]
+        if matched:
+            best_index = max(
+                matched, key=lambda item: (scored[item][2], scored[item][1])
+            )
+        elif best_index is not None and candidates[best_index].kind == "dom_anchor":
+            best_index = max(social_indices, key=lambda item: scored[item][1])
+
+    return best_index, scored
+
+
+def inspect_article_body_extraction(
+    html_text: str,
+    *,
+    quoted_texts: Sequence[str] = (),
+    preview_chars: int = 240,
+) -> ExtractionDiagnostic:
+    """诊断正文抽取候选与评分；不做 IO，不截断最终正文。
+
+    供只读探查脚本解释「为什么最终选中了这段正文」。生产抓取默认仍只调用
+    ``extract_article_body``，避免无诊断需求时构造候选预览。
+    """
+    if not html_text or not html_text.strip():
+        return ExtractionDiagnostic(
+            selected_index=None,
+            selected_kind=None,
+            selected_text=None,
+            candidates=[],
+        )
+
+    candidates = _collect_candidates(html_text, quoted_texts)
+    best_index, scored = _select_best_index(candidates, quoted_texts)
+
+    diagnostics = [
+        CandidateDiagnostic(
+            index=index,
+            kind=candidate.kind,
+            chars=len(candidate.text),
+            score=score,
+            quoted_hits=hits,
+            selected=index == best_index,
+            preview=candidate.text[: max(0, preview_chars)],
+        )
+        for index, (candidate, score, hits) in enumerate(scored)
+    ]
+    selected = candidates[best_index] if best_index is not None else None
+    return ExtractionDiagnostic(
+        selected_index=best_index,
+        selected_kind=selected.kind if selected is not None else None,
+        selected_text=selected.text if selected is not None else None,
+        candidates=diagnostics,
+    )
 
 
 def extract_article_body(
@@ -395,10 +882,8 @@ def extract_article_body(
         return None
 
     best: _Candidate | None = None
-    best_score = -1
-    for candidate in _collect_candidates(html_text):
-        score = _score_candidate(candidate, quoted_texts)
-        if best is None or score > best_score:
-            best = candidate
-            best_score = score
+    candidates = _collect_candidates(html_text, quoted_texts)
+    best_index, _ = _select_best_index(candidates, quoted_texts)
+    if best_index is not None:
+        best = candidates[best_index]
     return best.text if best else None

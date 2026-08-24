@@ -19,7 +19,20 @@ from sqlalchemy.orm import Session
 
 from app.geo_generate.clients.doh_resolver import DohDnsResolver
 from app.geo_generate.clients.fetch_security import UrlSecurityPolicy
-from app.geo_generate.clients.fetch_tool import FetchOutcome, TieredUrlFetcher
+from app.geo_generate.clients.fetch_tool import (
+    DESKTOP_FETCH_HEADERS as _DESKTOP_FETCH_HEADERS,
+)
+from app.geo_generate.clients.fetch_tool import (
+    DEFAULT_MOBILE_UA_DOMAIN_SUFFIXES as _MOBILE_UA_DOMAIN_SUFFIXES,
+)
+from app.geo_generate.clients.fetch_tool import (
+    MOBILE_FETCH_HEADERS as _MOBILE_UA_HEADERS,
+)
+from app.geo_generate.clients.fetch_tool import (
+    FetchOutcome,
+    TieredUrlFetcher,
+    select_fetch_headers,
+)
 from app.geo_generate.clients.chromium_process_runtime import run_on_process_loop
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.skeleton.citations import CitedUrl
@@ -31,14 +44,9 @@ DEFAULT_FETCH_TIMEOUT_SECONDS = 20
 DEFAULT_FETCH_MAX_BYTES = 2_000_000
 DEFAULT_FETCH_MAX_CHARS = 20_000
 
-_FETCH_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-}
+# 请求头与 UA 分流统一由 fetch_tool 维护；此处转发导出保持既有导入路径可用。
+MOBILE_UA_HEADERS = _MOBILE_UA_HEADERS
+MOBILE_UA_DOMAIN_SUFFIXES = _MOBILE_UA_DOMAIN_SUFFIXES
 _DNS_RESOLVER = DohDnsResolver()
 
 FetcherFactory = Callable[..., Any]
@@ -62,6 +70,14 @@ class PreparedContent:
 @dataclass(frozen=True, slots=True)
 class FetchBatchResult:
     prepared_by_url: dict[str, PreparedContent]
+    outcome_by_url: dict[str, FetchOutcome]
+
+
+@dataclass(frozen=True, slots=True)
+class FetchContentsResult:
+    """只读抓取结果；用于探查脚本等不应写正文缓存的调用方。"""
+
+    content_by_url: dict[str, str]
     outcome_by_url: dict[str, FetchOutcome]
 
 
@@ -142,11 +158,13 @@ async def _default_dns_resolver(host: str) -> list[str]:
     return await _DNS_RESOLVER.resolve(host)
 
 
-def _build_http_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
+def _build_http_client(
+    timeout: httpx.Timeout, *, headers: dict[str, str] | None = None
+) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         follow_redirects=False,
         timeout=timeout,
-        headers=_FETCH_HEADERS,
+        headers=headers if headers is not None else dict(_DESKTOP_FETCH_HEADERS),
     )
 
 
@@ -191,10 +209,42 @@ async def _fetch_async(
     runtime: Any,
     options: FetchOptions,
 ) -> dict[str, FetchOutcome]:
+    timeout = httpx.Timeout(options.timeout_seconds)
+    # 按 UA 分流分组：移动端域名与默认桌面域名各自建 client，避免串 UA。
+    groups: dict[tuple[str, ...], list[CitedUrl]] = {}
+    for item in items:
+        headers = select_fetch_headers(item.url)
+        key = tuple(sorted(headers.items()))
+        groups.setdefault(key, []).append(item)
+
+    outcomes: dict[str, FetchOutcome] = {}
+    for group_items in groups.values():
+        headers = select_fetch_headers(group_items[0].url)
+        outcomes.update(
+            await _fetch_group_async(
+                items=group_items,
+                fetcher_factory=fetcher_factory,
+                runtime=runtime,
+                options=options,
+                timeout=timeout,
+                headers=headers,
+            )
+        )
+    return outcomes
+
+
+async def _fetch_group_async(
+    *,
+    items: list[CitedUrl],
+    fetcher_factory: FetcherFactory | None,
+    runtime: Any,
+    options: FetchOptions,
+    timeout: httpx.Timeout,
+    headers: dict[str, str],
+) -> dict[str, FetchOutcome]:
     allowed = {item.url for item in items}
     policy = UrlSecurityPolicy(allowed, _default_dns_resolver)
-    timeout = httpx.Timeout(options.timeout_seconds)
-    async with _build_http_client(timeout) as http_client:
+    async with _build_http_client(timeout, headers=headers) as http_client:
         if fetcher_factory is not None:
             fetcher = fetcher_factory(
                 runtime=runtime,
@@ -215,6 +265,33 @@ async def _fetch_async(
             items=items,
             concurrency=options.concurrency,
         )
+
+
+def fetch_contents(
+    *,
+    items: list[CitedUrl],
+    fetcher_factory: FetcherFactory | None,
+    runtime: Any,
+    options: FetchOptions,
+) -> FetchContentsResult:
+    """复用 Stage B 抓取链路并返回正文，不创建或更新任何缓存记录。"""
+    outcomes = run_on_process_loop(
+        _fetch_async(
+            items=items,
+            fetcher_factory=fetcher_factory,
+            runtime=runtime,
+            options=options,
+        )
+    )
+    content_by_url = {
+        url: str(outcome.text)
+        for url, outcome in outcomes.items()
+        if outcome.ok and outcome.text and outcome.text.strip()
+    }
+    return FetchContentsResult(
+        content_by_url=content_by_url,
+        outcome_by_url=outcomes,
+    )
 
 
 def fetch_and_cache_contents(
@@ -295,11 +372,16 @@ __all__ = [
     "DEFAULT_FETCH_TIMEOUT_SECONDS",
     "FetcherFactory",
     "FetchBatchResult",
+    "FetchContentsResult",
     "FetchOptions",
+    "MOBILE_UA_DOMAIN_SUFFIXES",
+    "MOBILE_UA_HEADERS",
     "PreparedContent",
     "fetch_and_cache_contents",
+    "fetch_contents",
     "lookup_fresh_contents",
     "lookup_reuse",
+    "select_fetch_headers",
     "touch_contents",
     "url_hash",
 ]
