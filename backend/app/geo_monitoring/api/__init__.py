@@ -26,9 +26,6 @@ from app.geo_monitoring.api.projects import router as projects_router
 from app.geo_monitoring.api.prompt_library import router as prompt_library_router
 from app.geo_monitoring.api.prompts import router as prompts_router
 from app.geo_monitoring.api.provider_callbacks import router as provider_callbacks_router
-from app.geo_monitoring.api.report_operations import (
-    router as report_operations_router,
-)
 from app.geo_monitoring.api.reports import router as reports_router
 from app.geo_monitoring.api.runs import router as runs_router
 from app.geo_monitoring.api.schedules import router as schedules_router
@@ -38,6 +35,9 @@ from app.geo_monitoring.api.work_citation_tracking import (
 )
 from app.geo_monitoring.api.analysis_filter_options import (
     router as analysis_filter_options_router,
+)
+from app.geo_monitoring.api.template_subscription import (
+    router as template_subscription_router,
 )
 from app.geo_monitoring.api.llm_call_logs import router as llm_call_logs_router
 
@@ -66,7 +66,7 @@ _SUB_ROUTERS = (
     llm_call_logs_router,
     dashboard_router,
     reports_router,
-    report_operations_router,
+    template_subscription_router,
     provider_brand_analysis_router,
     work_citation_tracking_router,
 )

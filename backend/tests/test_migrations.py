@@ -991,20 +991,19 @@ def test_competitive_report_v2_adds_report_template_metadata():
     )
 
 
-def test_competitive_report_v2_creates_projection_action_subscription_tables():
+def test_competitive_report_v2_creates_projection_subscription_tables():
     migration = _competitive_report_v2_migration_text()
 
     assert 'op.create_table(' in migration
     assert '"geo_report_generation_projection"' in migration
-    assert '"geo_report_operational_action"' in migration
     assert '"geo_report_template_subscription"' in migration
-    # 本期不建排期表与返稿台账表
+    # 行动项台账已移除；本期不建排期表与返稿台账表
+    assert '"geo_report_operational_action"' not in migration
     assert '"geo_content_publication_plan"' not in migration
     assert '"geo_work_delivery_ledger"' not in migration
     for name in (
         "uq_geo_report_generation_projection_source",
         "ck_geo_report_generation_projection_source_type",
-        "ck_geo_report_action_priority",
         "uq_geo_report_template_subscription",
         "ck_geo_report_subscription_template",
         "ck_geo_report_subscription_type",
@@ -1021,7 +1020,7 @@ def test_competitive_report_v2_downgrade_restores_old_constraint():
     assert '"project_id", "report_type", "period_start", "period_end", "format"' in downgrade_section
     assert 'op.drop_column("geo_report", "template_code")' in downgrade_section
     assert 'op.drop_table("geo_report_template_subscription")' in downgrade_section
-    assert 'op.drop_table("geo_report_operational_action")' in downgrade_section
+    assert 'op.drop_table("geo_report_operational_action")' not in downgrade_section
     assert 'op.drop_table("geo_report_generation_projection")' in downgrade_section
 
 
@@ -1030,7 +1029,7 @@ def test_competitive_report_v2_upgrade_sql_renders_all_objects():
 
     assert "template_code" in sql
     assert "CREATE TABLE geo_report_generation_projection" in sql
-    assert "CREATE TABLE geo_report_operational_action" in sql
+    assert "CREATE TABLE geo_report_operational_action" not in sql
     assert "CREATE TABLE geo_report_template_subscription" in sql
     assert "prompt_ids" in sql
     assert "version_num='geo_monitoring_0048'" in sql

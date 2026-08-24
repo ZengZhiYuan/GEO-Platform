@@ -27,7 +27,7 @@ from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_html,
 )
 from app.geo_monitoring.reports.renderer import PeriodicReportNoData
-from app.geo_monitoring.services.report_operations import upsert_template_subscription
+from app.geo_monitoring.services.template_subscription import upsert_template_subscription
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
     seed_competitive_periodic_project,
 )

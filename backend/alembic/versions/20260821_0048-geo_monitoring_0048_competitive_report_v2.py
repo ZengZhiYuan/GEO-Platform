@@ -14,8 +14,7 @@ Create Date: 2026-08-21
    监测域写入脱敏快照，二期报告只读本表与监测事实；(project_id, source_type,
    source_id) 唯一，source_type ∈ optimization_analysis/article，审计时间列
    使用 TIMESTAMPTZ（新增投影表约定）。
-3. 新建 geo_report_operational_action：人工运营行动项（目标/实际结果字段隔离）。
-4. 新建 geo_report_template_subscription：二期模板订阅（仅 competitive_periodic_v2
+3. 新建 geo_report_template_subscription：二期模板订阅（仅 competitive_periodic_v2
    + weekly/monthly/quarterly；prompt_ids 勾选配置，空 = 默认全量）。
 
 说明：内容发布计划（2.3 排期）本期不上线，不建表；返稿事实统一由作品表
@@ -115,50 +114,7 @@ def upgrade() -> None:
         ["tenant_id"],
     )
 
-    # ---------- 3) 运营行动项表 ----------
-    op.create_table(
-        "geo_report_operational_action",
-        *_BASE_COLUMNS,
-        sa.Column("project_id", sa.BigInteger(), nullable=False),
-        sa.Column("period_start", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("period_end", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("priority", sa.String(length=8), nullable=False),
-        sa.Column("action_type", sa.String(length=20), nullable=False),
-        sa.Column("title", sa.String(length=255), nullable=False),
-        sa.Column("description", sa.Text(), nullable=True),
-        sa.Column("linked_source_domain", sa.String(length=255), nullable=True),
-        sa.Column("optimization_issue_id", sa.BigInteger(), nullable=True),
-        sa.Column("article_id", sa.BigInteger(), nullable=True),
-        sa.Column("tracked_work_id", sa.BigInteger(), nullable=True),
-        sa.Column("target_prompt_ids", sa.JSON(), nullable=True),
-        sa.Column("target_platform_codes", sa.JSON(), nullable=True),
-        sa.Column("expected_metrics", sa.JSON(), nullable=True),
-        sa.Column("owner", sa.String(length=100), nullable=True),
-        sa.Column("status", sa.String(length=20), server_default="draft", nullable=False),
-        sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("result_summary", sa.Text(), nullable=True),
-        sa.Column("actual_metric_snapshot", sa.JSON(), nullable=True),
-        sa.PrimaryKeyConstraint("id"),
-        sa.CheckConstraint("priority IN ('P0', 'P1', 'P2')", name="ck_geo_report_action_priority"),
-        sa.CheckConstraint(
-            "action_type IN ('source', 'content', 'publication', 'other')",
-            name="ck_geo_report_action_type",
-        ),
-        sa.CheckConstraint(
-            "status IN ('draft', 'planned', 'in_progress', 'completed', 'cancelled')",
-            name="ck_geo_report_action_status",
-        ),
-    )
-    op.create_index(
-        "ix_geo_report_action_project_period",
-        "geo_report_operational_action",
-        ["project_id", "period_start", "period_end"],
-    )
-    op.create_index(
-        "ix_geo_report_action_tenant", "geo_report_operational_action", ["tenant_id"]
-    )
-
-    # ---------- 4) 二期模板订阅表 ----------
+    # ---------- 3) 二期模板订阅表 ----------
     op.create_table(
         "geo_report_template_subscription",
         *_BASE_COLUMNS,
@@ -209,12 +165,6 @@ def downgrade() -> None:
         table_name="geo_report_template_subscription",
     )
     op.drop_table("geo_report_template_subscription")
-    op.drop_index("ix_geo_report_action_tenant", table_name="geo_report_operational_action")
-    op.drop_index(
-        "ix_geo_report_action_project_period",
-        table_name="geo_report_operational_action",
-    )
-    op.drop_table("geo_report_operational_action")
     op.drop_index(
         "ix_geo_report_generation_projection_tenant",
         table_name="geo_report_generation_projection",

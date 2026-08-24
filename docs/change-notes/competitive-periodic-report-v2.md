@@ -15,7 +15,7 @@
 - 环比可比性五条件（双期数据、Prompt 集版本、Prompt 范围、平台端点集合、数据完整度）任一不满足即显示“不可比”+ 稳定 reason code。
 - 报告生成与预览不调用 LLM / Agent：总结由确定性叙述组装器生成；`optimization_reason` 只作为带分析批次锚点的优化分析展示；`PlatformInsight` 仅作锚点 Run 非确定性洞察展示（含生成时间标注）。
 - 生成域结果经监测域只读投影表（`geo_report_generation_projection`）提供给报告；`geo_monitoring` 无 `geo_generate` 反向依赖（有导入边界测试）。
-- 新增运营台账（行动项 / 内容发布计划 API）与二期模板订阅；返稿事实统一来自作品表（`geo_tracked_work`），不另建台账表；二期订阅批次默认全项目生成，订阅 `enabled=false` 作为停用开关，不影响一期四类全项目周期任务。
+- 二期报告全部由既有事实数据推导：3.4 自动总结、样例分析结论均来自引用事件事实；行动项台账（`geo_report_operational_action`）因无消费者已移除；二期订阅批次默认全项目生成，订阅 `enabled=false` 作为停用开关，不影响一期四类全项目周期任务。
 
 ## API 契约变化
 
@@ -25,10 +25,9 @@
 | `POST /api/geo-monitoring/projects/{project_id}/reports/periodic/preview` | 新增无副作用二期预览：不创建 `GeoReport`、不投递 Worker、不上传 OSS、不调用 LLM；受 `REPORT_PREVIEW_ENABLED` 控制。 |
 | `GET /api/geo-monitoring/projects/{project_id}/reports` | 新增 `template_code` 筛选；响应新增 `template_code` / `data_completeness` / `data_scope_snapshot`（脱敏，仅 ID/边界/完整度/选择规则）。 |
 | `GET/PUT /projects/{project_id}/report-template-subscriptions/competitive_periodic_v2` | 管理二期自动周/月/季报订阅（`report_type` 枚举 weekly/monthly/quarterly）；唯一键 `project_id + template_code + report_type`。 |
-| `GET/POST/PATCH/DELETE /projects/{project_id}/report-actions` | 运营行动项台账 CRUD（软删除）。 |
 （2.3 内容发布排期本期不上线：不建 `geo_content_publication_plan` 表、不提供 content-publication-plans API，后续恢复时重新实现）
 
-错误码：非法模板/组合 `40060`；跨项目/租户资源不可见 `40430`；预览关闭 `40320`；周期无数据沿用 `PeriodicReportNoData -> failed`。
+错误码：非法模板/组合 `40060`；预览关闭 `40320`；周期无数据沿用 `PeriodicReportNoData -> failed`。
 
 ## 数据表与迁移
 
@@ -38,7 +37,7 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 | --- | --- |
 | `geo_monitoring_0047` | `geo_report` 新增 `template_code`（默认 `structured`，历史回填）/ `data_scope_snapshot` / `data_completeness`；周期唯一约束加入 `template_code`（同周期双模板可并存）。 |
 | `geo_monitoring_0048` | 新建 `geo_report_generation_projection`：生成域 → 监测域脱敏投影（`(project_id, source_type, source_id)` 唯一；source_type ∈ optimization_analysis/article）。 |
-| `geo_monitoring_0047`（合并） | 二期报告结构变更合并为一个版本：`geo_report` 模板元数据 + 唯一约束；`geo_report_generation_projection` 投影表；`geo_report_operational_action` 行动项表；`geo_report_template_subscription` 订阅表（含 `prompt_ids`）。2.3 排期不建表；返稿由作品表提供。 |
+| `geo_monitoring_0047`（合并） | 二期报告结构变更合并为一个版本：`geo_report` 模板元数据 + 唯一约束；`geo_report_generation_projection` 投影表；`geo_report_template_subscription` 订阅表（含 `prompt_ids`）。行动项台账 `geo_report_operational_action` 因无消费者已移除，不建表；2.3 排期不建表；返稿由作品表提供。 |
 
 - `article_id` / `optimization_issue_id` / `tracked_work_id` 只保存外部 ID，不建立跨域外键；可见性经监测域作品表与投影表校验。
 - 生产升级前按既有规范备份数据库与报告存储；应用回滚不默认 downgrade 数据库。
@@ -75,7 +74,7 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 
 ## 测试
 
-- 新增专项：`test_template_registry.py`、`test_competitive_periodic_scope.py`、`test_competitive_periodic_context.py`、`test_competitive_periodic_html.py`、`test_competitive_periodic_pdf.py`（含真实 Chromium smoke）、`test_competitive_periodic_api.py`、`test_competitive_periodic_sources.py`、`test_competitive_periodic_work_citations.py`（含 3.4 自动总结：引用率/来源分布/趋势方向/规则化建议）、`test_competitive_periodic_subscription.py`、`test_report_operations_api.py`、`test_generation_report_projection.py`（监测侧）、`tests/geo_generate/test_report_projection_publish.py`（生成域侧，15 项）。
+- 新增专项：`test_template_registry.py`、`test_competitive_periodic_scope.py`、`test_competitive_periodic_context.py`、`test_competitive_periodic_html.py`、`test_competitive_periodic_pdf.py`（含真实 Chromium smoke）、`test_competitive_periodic_api.py`、`test_competitive_periodic_sources.py`、`test_competitive_periodic_work_citations.py`（含 3.4 自动总结：引用率/来源分布/趋势方向/规则化建议）、`test_competitive_periodic_subscription.py`、`test_generation_report_projection.py`（监测侧）、`tests/geo_generate/test_report_projection_publish.py`（生成域侧，15 项）。
 - 回归：`backend/tests/geo_monitoring` 全量、`backend/tests/geo_generate -k "optimization or article"`、`backend/tests/test_migrations.py` 全部通过；`test_report_volume_permissions.py` 已按入口本意修复（允许仅限文章轨迹日志目录的 mkdir/chown，报告存储零触碰）。
 - PDF 视觉检查（真实 Chromium + pymupdf 栅格化）：周/月/季三份 PDF 均为 A4（595×841.9pt）、MicrosoftYaHei 中文字体嵌入、每页页脚含监测/对比窗口、生成时间与“第 N 页 / 共 N 页”页码、章节标题齐全、动态周期标签正确、不可比提示与原因渲染正确、3.4 自动总结与“非人工录入”标注渲染正确、无外网资源。
 
@@ -94,7 +93,7 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 | 1 | 默认全量，保留每个项目可自行勾选问题的能力 | 订阅表新增 `prompt_ids`（空 = 全量）；勾选后随报告行 `data_scope_snapshot.prompt_ids` 快照保存，渲染时透传 `ObservationScopeRequest.prompt_ids`（当前/上期/趋势 scope 同口径）；手工触发接口也支持可选 `prompt_ids` |
 | 2 | 默认全部项目，保留可订阅报名的功能 | `run_competitive_subscription_batch` 默认扫描全部 active 项目生成二期报告；订阅 `enabled=false` 作为停用开关（跳过且不删除历史 PDF）；订阅仍可配置封面地点/展示标题与 Prompt 范围 |
 | 3 | 返稿事实统一来自 `geo_tracked_work`（作品表含返稿 URL 等信息），不另建台账 | 移除 `geo_work_delivery_ledger` 表（迁移 0049 不再创建）；报告作品引用章节 `overview.delivery_basis=tracked_work.published_at`，发布窗口即返稿窗口；作品单条新增/批量上传复用既有能力 |
-| 4 | 负责人先以文本落地 | 行动项与内容发布计划均为文本 `owner`；后续接入用户体系时再升级。**追加变更：2.3 排期本期不上线；3.4 不再展示人工行动台账，改由作品引用追踪计算数据自动生成总结与行动建议（规则化句式，LLM 自由文本总结为可选异步扩展，不进渲染链路）** |
+| 4 | 负责人先以文本落地 | 行动项与内容发布计划均为文本 `owner`；后续接入用户体系时再升级。**追加变更：2.3 排期本期不上线；3.4 不再展示人工行动台账，改由作品引用追踪计算数据自动生成总结与行动建议（规则化句式，LLM 自由文本总结为可选异步扩展，不进渲染链路）**；变更（2026-08-22）：行动项台账已移除 |
 
 ## 代码审核修复记录（2026-08-22 第二轮 Codex 审核）
 
@@ -154,15 +153,6 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 - 查询参数 `report_type`（weekly/monthly/quarterly）；PUT 请求体：`enabled`、`location_label`、`display_title`、`display_subtitle`。
 - 唯一键 project_id + template_code + report_type；仅二期模板可订阅（其余 40060）；停用不删除历史 PDF。
 
-### 运营台账（项目级 CRUD，统一 envelope + items/total/page/page_size）
-
-| 端点 | 说明 |
-| --- | --- |
-| GET/POST /projects/{project_id}/report-actions；PATCH/DELETE .../{action_id} | 行动项：priority P0/P1/P2、action_type source/content/publication/other、状态 draft/planned/in_progress/completed/cancelled；expected_metrics 必须带 kind='target'（422）；软删除 |
-| GET/POST /projects/{project_id}/content-publication-plans；PATCH/DELETE .../{plan_id} | 排期：状态 draft/planned/published/cancelled；published 必须填 published_url（422） |
-- 返稿事实不另设台账接口：统一由作品管理（geo_tracked_work 单条/批量导入）与作品引用追踪提供。
-
-- 跨项目/租户资源不可见返回 40430；关联 tracked_work_id / article_id / optimization_issue_id 在写入时校验项目内可见（经作品表与生成投影表）。
 ```
 
 ### docs/原型功能_API映射整合精简版.md 增量草稿
@@ -173,7 +163,6 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 - 周期报告列表支持按模板筛选（structured / competitive_periodic_v2）；列表项展示模板代码、数据完整度与范围摘要。
 - 「生成报告」弹窗新增模板选择；二期模板仅周/月/季可选（年报置灰）。
 - 新增「品牌竞争分析」订阅管理：项目页可启用/停用二期自动周/月/季报，配置封面地点与展示标题。
-- 新增运营台账入口：行动项、内容发布排期管理页（对应 report-actions / content-publication-plans）；返稿事实由既有作品管理（geo_tracked_work 单条/批量导入）提供。
 
 ### 二期报告页面（PDF 视觉参考）
 
@@ -183,5 +172,5 @@ Alembic revisions（自 head `geo_monitoring_0046` 线性衔接，实施过程�
 ### _integration-log.md 记录（集成分支执行时追加）
 
 ```markdown
-- YYYY-MM-DD：按 docs/change-notes/competitive-periodic-report-v2.md 同步 API 文档（周期创建 template_code、周期预览、报告中心筛选、订阅、台账三组端点、40430）与原型映射（二期报告中心/订阅/台账页面）；二期报告 PDF 视觉结构见该 change-note。
+- YYYY-MM-DD：按 docs/change-notes/competitive-periodic-report-v2.md 同步 API 文档（周期创建 template_code、周期预览、报告中心筛选、订阅）与原型映射（二期报告中心/订阅页面）；二期报告 PDF 视觉结构见该 change-note。
 ```

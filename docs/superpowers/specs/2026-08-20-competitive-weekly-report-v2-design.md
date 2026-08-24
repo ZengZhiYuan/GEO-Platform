@@ -307,6 +307,8 @@ section_statuses
 报告中的“预期指标”只能从 `expected_metrics` 读取，并固定显示“目标”；实际结果只能从同一范围下重新计算或 `actual_metric_snapshot` 读取。二者不得混排。
 
 > 变更（2026-08-21 产品确认）：报告 3.4 节不再展示人工行动台账，改由作品引用追踪计算数据自动生成“作品引用总结与行动建议”；行动项表与 API 保留，供运营在其他界面维护，报告不直接引用。
+>
+> 变更（2026-08-22）：`geo_report_operational_action` 与 report-actions API 已删除（无消费者，报告纯数据推导）；恢复时按本节规则重新实现。
 
 ### 7.2 内容发布计划（本期不建表，规则存档）
 
@@ -353,6 +355,7 @@ section_statuses
 
 - `GET/POST/PATCH /projects/{project_id}/report-actions`（报告 3.4 不展示人工台账，API 保留供运营维护）
 （2.3 内容发布排期本期不上线：不建表、不提供 `content-publication-plans` API，后续恢复时重新实现）
+- 变更（2026-08-22）：`geo_report_operational_action` 与 report-actions API 已删除（无消费者，报告纯数据推导）；恢复时按本节规则重新实现
 - `GET/PUT /projects/{project_id}/report-template-subscriptions/competitive_periodic_v2`
 
 删除使用软删除或取消状态；已交付 PDF 不会被后续台账编辑回写。跨租户、跨项目的 `issue_id`、`article_id`、`tracked_work_id` 必须返回资源不可见语义。
