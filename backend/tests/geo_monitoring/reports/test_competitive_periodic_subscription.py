@@ -1,6 +1,6 @@
 """二期模板订阅与订阅批次测试。
 
-覆盖：订阅唯一键与幂等 upsert、二期仅周/月/季、订阅 API（启用/停用/租户）、
+覆盖：订阅唯一键与幂等 upsert、二期仅周报、订阅 API（启用/停用/租户）、
 订阅批次只处理显式启用项目（不碰未订阅项目、不影响一期 structured 批次）、
 停用订阅不删除历史 PDF、调度 Cron 注册与触发。
 """
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from sqlalchemy import select
 
@@ -50,12 +52,15 @@ def test_subscription_unique_key_and_idempotent_upsert(session_factory, db):
     assert len(rows) == 1
     assert rows[0].enabled is False
     assert rows[0].location_label == "杭州"
-    # 不同 report_type 可并存
-    upsert_template_subscription(
-        db, pid, template_code="competitive_periodic_v2", report_type="monthly", enabled=True
-    )
-    db.commit()
-    assert len(db.execute(select(GeoReportTemplateSubscription)).scalars().all()) == 2
+    # 二期已下线月报：monthly 订阅被模板校验拒绝
+    from app.core.exceptions import BusinessException
+
+    with pytest.raises(BusinessException) as excinfo:
+        upsert_template_subscription(
+            db, pid, template_code="competitive_periodic_v2", report_type="monthly", enabled=True
+        )
+    assert excinfo.value.code == 40060
+    assert len(db.execute(select(GeoReportTemplateSubscription)).scalars().all()) == 1
 
 
 def test_subscription_rejects_yearly_and_unknown_template(session_factory, db):
@@ -108,15 +113,16 @@ def test_subscription_api_enable_and_disable(client, session_factory):
     assert resp.json()["data"]["enabled"] is False
 
 
-def test_subscription_api_rejects_yearly(client, session_factory):
+@pytest.mark.parametrize("report_type", ["yearly", "monthly", "quarterly"])
+def test_subscription_api_rejects_non_weekly(client, session_factory, report_type):
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     resp = client.put(
         f"/api/geo-monitoring/projects/{seed['project_id']}/report-template-subscriptions/competitive_periodic_v2",
-        params={"report_type": "yearly"},
+        params={"report_type": report_type},
         json={"enabled": True},
     )
-    # Query 枚举与模板校验双层拒绝（422 或 40060 均拒绝）
-    assert resp.json()["code"] in (40060, 422)
+    # Query pattern 层拒绝：非 weekly 一律 422
+    assert resp.json()["code"] == 422
 
 
 def test_subscription_batch_defaults_to_all_projects_and_disabled_skipped(
