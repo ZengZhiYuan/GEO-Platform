@@ -17,12 +17,14 @@ from app.geo_generate.models import (
     KbLink,
     SkeletonAnalysisRun,
     SkeletonArticleGuide,
+    SkeletonTask,
 )
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import kb_items as kb_item_repo
 from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
-from app.geo_generate.services.article_generation_context import (
+from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.services.article_generation.context import (
     ArticleGenerationContextError,
     load_live_article_generation_context,
 )
@@ -100,15 +102,27 @@ def seed_usable_guide(
     )
     db.add(run)
     db.flush()
+    combo_tasks = tasks_repo.insert_combo_tasks(
+        db,
+        [
+            {
+                "run_id": run.id,
+                "tenant_id": tenant_id,
+                "kind": "combo",
+                "normalized_domain": domain,
+                "site_name": domain,
+                "article_type_code": article_type_code,
+                "article_type_name": article_type_name,
+                "input_snapshot": {"urls": []},
+                "status": status,
+            }
+        ],
+    )
     db.add(
         SkeletonArticleGuide(
+            skeleton_task_id=combo_tasks[0].id,
             run_id=run.id,
-            project_id=project_id,
             tenant_id=tenant_id,
-            normalized_domain=domain,
-            site_name=domain,
-            article_type_code=article_type_code,
-            article_type_name=article_type_name,
             status=status,
             citation_count=1,
             guide_markdown=guide_markdown,
@@ -421,12 +435,19 @@ def test_load_live_context_includes_all_current_text(
     assert context.brand_profile["brand_name"] == "实时目标品牌"
     assert context.brand_profile["aliases"] == ["目标别名"]
     assert "五视角当前内容" in context.knowledge_markdown
-    assert [item["name"] for item in context.materials] == ["ready.md", "used.pdf"]
-    assert context.materials[0]["parsed_content"] == "完整素材正文 A"
+    assert context.target_brand_id == generating_article.target_brand_id
     assert context.links == ({"name": "官网链接", "url": "https://brand.test"},)
-    assert context.competitors[0]["brand_name"] == "有效竞品"
-    assert "竞品当前知识" in context.competitors[0]["vector_content"]
+    assert context.competitors == (
+        {
+            "brand_id": seed_live_knowledge["active_competitor_id"],
+            "brand_name": "有效竞品",
+            "aliases": ["竞品别名"],
+        },
+    )
+    assert context.competitors[0].keys() == {"brand_id", "brand_name", "aliases"}
     assert context.guide["guide_markdown"] == "当前最新骨架"
+    # guide_json 不再注入生成上下文
+    assert "guide_json" not in context.guide
 
     serialized = repr(context)
     assert "OSS-SECRET" not in serialized
@@ -461,11 +482,29 @@ def test_empty_knowledge_still_returns_structure(db, live_target_brand):
     context = load_live_article_generation_context(db, article_id=article.id)
     assert context.brand_profile["brand_name"] == "实时目标品牌"
     assert context.brand_profile["aliases"] == []
-    assert context.materials == ()
+    assert context.target_brand_id == live_target_brand.id
     assert context.links == ()
     assert context.competitors == ()
     assert context.guide["guide_markdown"] == "空知识骨架"
     assert isinstance(context.knowledge_markdown, str)
+
+
+def test_context_accepts_guide_without_guide_json(db, generating_article, seed_live_knowledge):
+    """骨架单阶段化后 guide_json 不再产出：只有 guide_markdown 的骨架可用。"""
+    seed_usable_guide(
+        db,
+        project_id=generating_article.project_id,
+        domain="example.com",
+        article_type_code="form_howto",
+        guide_markdown="当前骨架（无 guide_json）",
+    )
+    db.commit()
+
+    context = load_live_article_generation_context(
+        db, article_id=generating_article.id
+    )
+    assert context.guide["guide_markdown"] == "当前骨架（无 guide_json）"
+    assert "guide_json" not in context.guide
 
 
 def test_rejects_non_generating_and_deleted_articles(db, live_target_brand):
@@ -526,7 +565,7 @@ def test_rejects_corrupted_snapshot_keys(db, live_target_brand):
 
 
 def test_readonly_knowledge_does_not_create_template_items(db, live_target_brand):
-    from app.geo_generate.services.knowledge import (
+    from app.geo_generate.services.knowledge.service import (
         get_current_knowledge_markdown_readonly,
     )
 

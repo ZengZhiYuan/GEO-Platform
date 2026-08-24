@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.id_generator_runtime import next_segment_ids
+from app.core.timezone import format_utc_datetime, to_store
 from app.geo_monitoring.agents.concurrency import gather_bounded
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
@@ -712,6 +713,23 @@ _SENTIMENT_QUERY_METRICS: tuple[str, ...] = (
 )
 
 
+def _require_aware_bound(value: datetime | None, *, name: str) -> datetime | None:
+    """校验时间入参必须带时区偏移，并归一化为 UTC aware。
+
+    裸时间（无 tzinfo）必须拒绝，防止被静默按项目本地时区解释；
+    带偏移时间（如 ``+08:00``）转为同一 UTC 绝对时刻后参与范围解析与回显。
+    """
+    from app.core.exceptions import BusinessException
+
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise BusinessException(
+            message=f"{name} 必须包含时区偏移（如 Z 或 +00:00）", code=422
+        )
+    return to_store(value)
+
+
 def _resolve_sentiment_observation_scope(
     db: Session,
     *,
@@ -722,6 +740,8 @@ def _resolve_sentiment_observation_scope(
     platform_codes: list[str] | None = None,
     prompt_ids: list[int] | None = None,
 ) -> tuple[Any, ObservationScope, dict[str, Any]]:
+    start_at = _require_aware_bound(start_at, name="start_at")
+    end_at = _require_aware_bound(end_at, name="end_at")
     platforms = _parse_platform_codes(platform_codes)
     prompts = _parse_prompt_ids(prompt_ids)
     project = require_active_project(db, project_id)
@@ -746,8 +766,8 @@ def _resolve_sentiment_observation_scope(
         scope,
         mode=mode,
         timezone=project.timezone,
-        start_at=start_at,
-        end_at=end_at,
+        start_at=format_utc_datetime(start_at) if start_at is not None else None,
+        end_at=format_utc_datetime(end_at) if end_at is not None else None,
     )
     return project, scope, data_scope
 
@@ -1069,7 +1089,11 @@ def list_brand_sentiment_phrases(
                     }
                     for code, ids in sorted(bucket["platforms"].items())
                 ],
-                "latest_seen_at": bucket["latest_seen_at"],
+                "latest_seen_at": (
+                    format_utc_datetime(bucket["latest_seen_at"])
+                    if bucket["latest_seen_at"] is not None
+                    else None
+                ),
             }
         )
     items.sort(
@@ -1241,7 +1265,11 @@ def list_brand_sentiment_phrase_answers(
             {
                 "run_id": obs.run_id,
                 "run_no": run.run_no if run else None,
-                "run_completed_at": run.completed_at if run else None,
+                "run_completed_at": (
+                    format_utc_datetime(run.completed_at)
+                    if run is not None and run.completed_at is not None
+                    else None
+                ),
                 "platform_code": obs.platform_code,
                 "platform_name": platform_names.get(obs.platform_code, obs.platform_code),
                 "prompt_id": obs.prompt_id,

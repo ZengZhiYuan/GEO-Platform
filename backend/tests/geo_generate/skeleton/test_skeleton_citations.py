@@ -9,7 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.id_generator_runtime import next_segment_id
-from app.geo_generate.services.skeleton_citations import load_top_source_groups
+from app.geo_generate.services.skeleton.citations import load_top_source_groups
+from app.geo_monitoring.services.source_analysis import get_project_source_urls
 from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -18,7 +19,10 @@ from app.geo_monitoring.observation_models import (
     Observation,
     ObservationCitation,
 )
-from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+from tests.geo_monitoring.observation_factories import (
+    ensure_fact_tables,
+    init_segment_ids,
+)
 
 START = datetime(2026, 7, 9)
 END = datetime(2026, 8, 9)
@@ -33,6 +37,7 @@ def _add_run(
     run_no: str,
     completed_at: datetime | None,
     is_deleted: bool = False,
+    fact_integrity_status: str | None = "passed",
 ) -> MonitorRun:
     run = MonitorRun(
         run_no=run_no,
@@ -53,6 +58,7 @@ def _add_run(
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status=fact_integrity_status,
         is_deleted=is_deleted,
     )
     db.add(run)
@@ -124,7 +130,9 @@ def _add_citation(
 def citation_seed(db):
     """装配窗口内外 / 软删 / 非法 Observation / 同 URL 多样本。"""
     ensure_fact_tables(db)
-    init_segment_ids(sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False))
+    init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
 
     project = MonitorProject(project_name="骨架引用聚合", status="active")
     db.add(project)
@@ -305,7 +313,11 @@ def citation_seed(db):
 
 def test_excludes_soft_deleted_and_window_end_runs(db, citation_seed):
     groups = load_top_source_groups(
-        db, project_id=1, window_start=START, window_end=END, top_n=30,
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        top_n=30,
     )
     assert [group.normalized_domain for group in groups] == ["inside.example"]
 
@@ -381,13 +393,17 @@ def test_top_n_tie_breaks_by_domain_asc(db, citation_seed):
     db.commit()
 
     groups = load_top_source_groups(
-        db, project_id=1, window_start=START, window_end=END, top_n=2,
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        top_n=2,
     )
     # 三者均 2 次：并列按域名升序 → alpha, beta（inside 被截断）
     assert [g.normalized_domain for g in groups] == ["alpha.example", "beta.example"]
 
 
-def test_domain_fallback_and_empty_domain_dropped(db, citation_seed):
+def test_domain_and_url_fallback_match_source_url_analysis(db, citation_seed):
     project_id = citation_seed["project_id"]
     prompt_set = db.execute(
         select(PromptSet).where(PromptSet.project_id == project_id)
@@ -423,21 +439,124 @@ def test_domain_fallback_and_empty_domain_dropped(db, citation_seed):
         db,
         observation_id=obs.id,
         citation_no=2,
-        url="https://nodomain.example/x",
+        url="https://nodomain.example:8443/x?from=test",
         domain="  ",
         normalized_domain=None,
-        title="应丢弃",
+        title="URL host 回退",
     )
     db.commit()
 
     groups = load_top_source_groups(
-        db, project_id=1, window_start=START, window_end=END, top_n=30,
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        top_n=30,
     )
     domains = [g.normalized_domain for g in groups]
     assert "fallback.example" in domains
-    assert "nodomain.example" not in domains
+    # source-urls 在 domain 缺失时从 URL host 推导域名；Stage A 必须同口径保留。
+    assert "nodomain.example" in domains
+    nodomain = next(group for group in groups if group.normalized_domain == "nodomain.example")
+    assert nodomain.urls[0].normalized_url == "https://nodomain.example:8443/x?from=test"
+    assert nodomain.urls[0].citation_count == 1
     fallback = next(g for g in groups if g.normalized_domain == "fallback.example")
     assert fallback.site_name == "fallback.example"
+
+
+def test_stage_a_excludes_ineligible_run_and_merges_urls_like_source_urls(
+    db, citation_seed
+):
+    """Stage A 的 Run 资格和 URL 归并必须与项目级 source-urls 一致。"""
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    merge_prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p-merge",
+        prompt_text="URL 归并",
+    )
+    db.add(merge_prompt)
+    db.flush()
+    eligible_run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    eligible_obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=eligible_run.id,
+        prompt_id=merge_prompt.id,
+        platform_code="qwen",
+    )
+    invalid_run = _add_run(
+        db,
+        project_id=project_id,
+        prompt_set_id=prompt_set.id,
+        run_no="RUN-INTEGRITY-FAILED",
+        completed_at=MID,
+        fact_integrity_status="failed",
+    )
+    invalid_obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=invalid_run.id,
+        prompt_id=merge_prompt.id,
+        platform_code="qwen",
+    )
+    # 原始 URL 的大小写和 fragment 不同；source-urls 会归并为同一个 URL。
+    _add_citation(
+        db,
+        observation_id=eligible_obs.id,
+        citation_no=1,
+        url="HTTPS://MERGE.EXAMPLE/a#part",
+        domain="merge.example",
+        normalized_domain="merge.example",
+        normalized_url="HTTPS://MERGE.EXAMPLE/a#part",
+        title="可用引用",
+    )
+    _add_citation(
+        db,
+        observation_id=eligible_obs.id,
+        citation_no=2,
+        url="https://merge.example/a",
+        domain="merge.example",
+        normalized_domain="merge.example",
+        normalized_url="https://merge.example/a",
+        title="可用引用",
+    )
+    _add_citation(
+        db,
+        observation_id=invalid_obs.id,
+        citation_no=1,
+        url="https://merge.example/a",
+        domain="merge.example",
+        normalized_domain="merge.example",
+        title="不应计入",
+    )
+    db.commit()
+
+    groups = load_top_source_groups(
+        db, project_id=project_id, window_start=START, window_end=END, top_n=30
+    )
+    merge_group = next(
+        group for group in groups if group.normalized_domain == "merge.example"
+    )
+    assert merge_group.citation_count == 2
+    assert len(merge_group.urls) == 1
+    assert merge_group.urls[0].normalized_url == "https://merge.example/a"
+    assert merge_group.urls[0].citation_count == 2
+    source_urls = get_project_source_urls(
+        db,
+        project_id,
+        domain="merge.example",
+        start_at=START,
+        end_at=END,
+        page_size=20,
+    )
+    assert source_urls["urls"]["total"] == 1
+    assert source_urls["urls"]["items"][0]["url"] == "https://merge.example/a"
+    assert source_urls["urls"]["items"][0]["citation_count"] == 2
 
 
 def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
@@ -484,7 +603,11 @@ def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
     db.commit()
 
     groups = load_top_source_groups(
-        db, project_id=1, window_start=START, window_end=END, top_n=30,
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        top_n=30,
     )
     quote_group = next(g for g in groups if g.normalized_domain == "quote.example")
     assert quote_group.urls[0].quoted_texts == ["片段A", "片段B", "Z" * 300]

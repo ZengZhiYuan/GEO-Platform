@@ -1,9 +1,9 @@
-"""信源文章骨架分析 Dramatiq Actor（批次扫描 + 单 run）。"""
+"""信源文章骨架分析 Dramatiq Actor（短 Planner + 分类/组合 task + 批次扫描）。"""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 
 from sqlalchemy.orm import Session
@@ -12,15 +12,25 @@ import dramatiq
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.geo_generate.services.skeleton_pipeline import (
-    enqueue_skeleton_batch,
-    run_skeleton_pipeline,
+from app.core.timezone import now_store
+from app.geo_generate.services.skeleton.classification_execution import (
+    execute_classification_task,
+)
+from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
+from app.geo_generate.services.skeleton.dispatch import dispatch_task_ids
+from app.geo_generate.services.skeleton.pipeline import enqueue_skeleton_batch
+from app.geo_generate.services.skeleton.preparation import (
+    prepare_skeleton_run as _prepare_skeleton_run_service,
+)
+from app.geo_generate.services.skeleton.reconciliation import (
+    reconcile_skeleton_tasks as _reconcile_skeleton_tasks_service,
 )
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
 _session_factory: Callable[[], Session] | None = None
+_PREPARE_ACTOR_TIME_LIMIT_MS = 240_000
 
 
 def configure_session_factory(factory: Callable[[], Session]) -> None:
@@ -39,23 +49,141 @@ def _open_session() -> Session:
     return SessionLocal()
 
 
-def skeleton_actor_time_limit_ms(settings: object | None = None) -> int:
-    """将秒级配置转为 Dramatiq time_limit（毫秒）。"""
+def skeleton_classify_actor_time_limit_ms(settings: object | None = None) -> int:
+    """将分类 Actor 秒级配置转为 Dramatiq time_limit（毫秒）。"""
     cfg = settings if settings is not None else get_settings()
-    seconds = int(getattr(cfg, "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS"))
+    seconds = int(
+        getattr(cfg, "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS", 900)
+    )
     return seconds * 1000
 
 
-def _dispatch_analyze(run_id: int) -> None:
-    analyze_skeleton_run.send(run_id)
+def skeleton_combo_actor_time_limit_ms(settings: object | None = None) -> int:
+    """将组合 Actor 秒级配置转为 Dramatiq time_limit（毫秒）。"""
+    cfg = settings if settings is not None else get_settings()
+    seconds = int(
+        getattr(cfg, "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS", 2400)
+    )
+    return seconds * 1000
+
+
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _dispatch_bound_tasks(task_ids: Sequence[int]) -> None:
+    dispatch_task_ids(
+        _open_session,
+        task_ids,
+        send_classification=classify_skeleton_source.send,
+        send_combo=analyze_skeleton_combo.send,
+    )
+
+
+def _dispatch_prepare(run_id: int) -> None:
+    prepare_skeleton_run.send(run_id)
+
+
+def _log_status(
+    queue: str, biz_id: int, status: str, exc_type: str = "-"
+) -> None:
+    log = logger.error if status == "failed" else logger.info
+    log(
+        "[geo-generate] queue=%s biz_id=%s stage=- status=%s exc_type=%s",
+        queue,
+        biz_id,
+        status,
+        exc_type,
+    )
+
+
+def _consume_outcome(queue: str, biz_id: int, invoke: Callable[[], str]) -> None:
+    try:
+        outcome = invoke()
+        if outcome in {"failed", "skipped"}:
+            _log_status(queue, biz_id, outcome)
+            return
+        _log_status(queue, biz_id, "succeeded")
+    except Exception as exc:
+        _log_status(queue, biz_id, "failed", type(exc).__name__)
+        raise
+    except BaseException as exc:
+        # TimeLimitExceeded 非 Exception；日志对齐 failed，落库由执行函数负责。
+        if type(exc).__name__ != "TimeLimitExceeded":
+            raise
+        _log_status(queue, biz_id, "failed", type(exc).__name__)
+        raise
+
+
+@dramatiq.actor(
+    queue_name="skeleton_analysis",
+    max_retries=0,
+    time_limit=_PREPARE_ACTOR_TIME_LIMIT_MS,
+)
+def prepare_skeleton_run(run_id: int) -> None:
+    """短 Planner：只跑 Stage A 初始化，不构建分类 LLM 或 Agent。"""
+    parsed = _positive_int(run_id)
+    if parsed is None:
+        return
+
+    def _invoke() -> str:
+        result = _prepare_skeleton_run_service(
+            _open_session,
+            parsed,
+            dispatch=_dispatch_bound_tasks,
+            trigger_type="scheduled",
+        )
+        return result.status
+
+    _consume_outcome("skeleton_analysis", parsed, _invoke)
+
+
+@dramatiq.actor(
+    queue_name="skeleton_task",
+    max_retries=0,
+    time_limit=skeleton_classify_actor_time_limit_ms(),
+)
+def classify_skeleton_source(task_id: int) -> None:
+    """消费单信源分类 task；成功后由执行函数回调分发 combo。"""
+    parsed = _positive_int(task_id)
+    if parsed is None:
+        return
+
+    def _invoke() -> str:
+        return execute_classification_task(
+            _open_session,
+            parsed,
+            dispatch_combos=_dispatch_bound_tasks,
+        )
+
+    _consume_outcome("skeleton_task", parsed, _invoke)
+
+
+@dramatiq.actor(
+    queue_name="skeleton_task",
+    max_retries=0,
+    time_limit=skeleton_combo_actor_time_limit_ms(),
+)
+def analyze_skeleton_combo(task_id: int) -> None:
+    """消费单组合 task；不重试，由执行函数负责状态收尾。"""
+    parsed = _positive_int(task_id)
+    if parsed is None:
+        return
+
+    def _invoke() -> str:
+        return execute_combo_task(_open_session, parsed)
+
+    _consume_outcome("skeleton_task", parsed, _invoke)
 
 
 @dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
 def run_skeleton_analysis_batch() -> dict:
-    """扫 active 项目：按间隔天数幂等建 pending run 并投递 analyze actor。"""
+    """扫 active 项目：按间隔天数幂等建 pending run 并投递短 Planner。"""
     db = _open_session()
     try:
-        counts = enqueue_skeleton_batch(db, dispatch=_dispatch_analyze)
+        counts = enqueue_skeleton_batch(db, dispatch=_dispatch_prepare)
         payload = asdict(counts)
         logger.info("[骨架分析] 批次调度完成 counts=%s", payload)
         return payload
@@ -63,46 +191,24 @@ def run_skeleton_analysis_batch() -> dict:
         db.close()
 
 
-@dramatiq.actor(
-    queue_name="skeleton_analysis",
-    max_retries=0,
-    time_limit=skeleton_actor_time_limit_ms(),
-)
-def analyze_skeleton_run(run_id: int) -> None:
-    """消费单次骨架分析 run；不重试，由 pipeline 负责状态收尾。"""
-    try:
-        outcome = run_skeleton_pipeline(
-            session_factory=_open_session, run_id=int(run_id)
-        )
-        if outcome == "failed":
-            # 业务失败已由流水线落库；勿误报 succeeded（对齐 FEATURE 2026-08-11）
-            logger.error(
-                "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
-                "status=failed exc_type=-",
-                run_id,
-            )
-            return
-        logger.info(
-            "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
-            "status=succeeded exc_type=-",
-            run_id,
-        )
-    except Exception as exc:
-        logger.error(
-            "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
-            "status=failed exc_type=%s",
-            run_id,
-            type(exc).__name__,
-        )
-        raise
-    except BaseException as exc:
-        # TimeLimitExceeded 非 Exception；日志对齐 failed，落库由 pipeline 负责。
-        if type(exc).__name__ != "TimeLimitExceeded":
-            raise
-        logger.error(
-            "[geo-generate] queue=skeleton_analysis biz_id=%s stage=- "
-            "status=failed exc_type=%s",
-            run_id,
-            type(exc).__name__,
-        )
-        raise
+@dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
+def reconcile_skeleton_tasks() -> dict:
+    """周期修复：补投、回收 lease、stale Planner、计数与遗漏 finalize。"""
+    cfg = get_settings()
+    task_limit = int(
+        getattr(cfg, "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE", 200) or 200
+    )
+    run_limit = int(
+        getattr(cfg, "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE", 50) or 50
+    )
+    result = _reconcile_skeleton_tasks_service(
+        _open_session,
+        now=now_store(),
+        dispatch_tasks=_dispatch_bound_tasks,
+        dispatch_planner=_dispatch_prepare,
+        task_limit=task_limit,
+        run_limit=run_limit,
+    )
+    payload = asdict(result)
+    logger.info("[骨架分析] reconciliation 完成 counts=%s", payload)
+    return payload

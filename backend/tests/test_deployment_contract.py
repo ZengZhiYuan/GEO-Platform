@@ -33,6 +33,7 @@ def assert_background_restarts_are_required(jenkinsfile: str, deploy_stage: str)
     assert "restartServices" in deploy_stage
     assert "worker-analytics-cache" in deploy_stage
     assert "worker-geo-generate" in deploy_stage
+    assert "worker-skeleton-task" in deploy_stage
     assert "RESTART_BACKGROUND_SERVICES" in deploy_stage
     assert "check_no_running_geo_tasks" in deploy_stage
     assert "docker compose stop $RESTART_BACKGROUND_SERVICES" in deploy_stage
@@ -73,6 +74,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         "api:",
         "worker-collection:",
         "worker-work-tracking:",
+        "worker-work-link-check:",
         "worker-analysis:",
         "worker-report:",
         "worker-analytics-cache:",
@@ -84,7 +86,8 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "  worker:" not in compose
     assert "worker-optimization-analysis:" not in compose
     assert "worker-skeleton-analysis:" not in compose
-    assert compose.count("image: geo-platform-backend") == 8
+    assert "worker-skeleton-task:" in compose
+    assert compose.count("image: geo-platform-backend") == 10
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -93,6 +96,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "uvicorn app.main:app" in compose
     assert "dramatiq app.worker.actors.collection" in compose
     assert "dramatiq app.worker.actors.work_tracking" in compose
+    assert "dramatiq app.worker.actors.work_link_check" in compose
     assert "dramatiq app.worker.actors.analysis" in compose
     assert "dramatiq app.worker.actors.report" in compose
     assert "dramatiq app.worker.actors.analytics_cache" in compose
@@ -101,14 +105,17 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "app.worker.actors.article_generation" in compose
     assert "-Q collection" in compose
     assert "-Q work_tracking" in compose
+    assert "-Q work_link_check" in compose
     assert "-Q analysis" in compose
     assert "-Q report" in compose
     assert "-Q analytics_cache" in compose
     assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
     assert "${COLLECTION_WORKER_PROCESSES:-4}" in compose
     assert "${COLLECTION_WORKER_THREADS:-2}" in compose
-    assert "${WORK_TRACKING_WORKER_PROCESSES:-1}" in compose
+    assert "${WORK_TRACKING_WORKER_PROCESSES:-2}" in compose
     assert "${WORK_TRACKING_WORKER_THREADS:-4}" in compose
+    assert "${WORK_LINK_CHECK_WORKER_PROCESSES:-1}" in compose
+    assert "${WORK_LINK_CHECK_WORKER_THREADS:-4}" in compose
     assert "${ANALYSIS_WORKER_PROCESSES:-1}" in compose
     assert "${ANALYSIS_WORKER_THREADS:-1}" in compose
     assert "${REPORT_WORKER_PROCESSES:-1}" in compose
@@ -117,6 +124,8 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "${ANALYTICS_CACHE_WORKER_THREADS:-1}" in compose
     assert "${GEO_GENERATE_WORKER_PROCESSES:-1}" in compose
     assert "${GEO_GENERATE_WORKER_THREADS:-1}" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}" in compose
     assert "python -m app.scheduler.main" in compose
     assert "REPORT_STORAGE_DIR=/app/backend/data/reports" in compose
     assert "reports_data:/app/backend/data/reports" in compose
@@ -129,14 +138,54 @@ def test_compose_enables_init_reaper_for_backend_services():
         "api",
         "worker-collection",
         "worker-work-tracking",
+        "worker-work-link-check",
         "worker-analysis",
         "worker-report",
         "worker-analytics-cache",
         "worker-geo-generate",
+        "worker-skeleton-task",
         "scheduler",
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
         assert re.search(pattern, compose), f"{service_name} must enable init: true"
+
+
+def test_projection_worker_queue_does_not_consume_link_check_actors():
+    """投影队列只消费 work_tracking；独立 link-check Worker 只消费 work_link_check。"""
+    compose = read_root_file("docker-compose.yml")
+    projection_block = compose.split("worker-work-tracking:", 1)[1].split(
+        "worker-work-link-check:", 1
+    )[0]
+    link_check_block = compose.split("worker-work-link-check:", 1)[1].split(
+        "worker-analysis:", 1
+    )[0]
+
+    assert "-Q work_tracking" in projection_block
+    assert "work_link_check" not in projection_block
+    assert "-Q work_link_check" in link_check_block
+    assert "work_tracking" not in link_check_block
+
+
+def test_env_example_documents_work_worker_defaults_and_drops_old_keys():
+    env_example = read_root_file(".env.example")
+
+    assert "WORK_TRACKING_WORKER_PROCESSES=2" in env_example
+    assert "WORK_TRACKING_WORKER_THREADS=4" in env_example
+    assert "WORK_LINK_CHECK_WORKER_PROCESSES=1" in env_example
+    assert "WORK_LINK_CHECK_WORKER_THREADS=4" in env_example
+    assert "WORK_CITATION_PROJECTION_LEASE_SECONDS" not in env_example
+    assert "WORK_TRACKING_LINK_CHECK_RECHECK_HOURS" not in env_example
+
+
+def test_readme_documents_link_check_worker_and_connection_budget():
+    readme = read_root_file("README.md")
+
+    assert "worker-work-link-check" in readme
+    assert "work_link_check" in readme
+    assert "默认 2 进程/4 线程" in readme
+    assert "默认 1 进程/4 线程" in readme
+    assert "pool_size + max_overflow" in readme
+    assert "max_connections" in readme
 
 
 def test_compose_uses_app_debug_instead_of_global_debug_variable():
@@ -484,6 +533,50 @@ def test_compose_has_geo_generate_worker():
     assert "app.worker.actors.skeleton_analysis" in compose
     assert "app.worker.actors.article_generation" in compose
     assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
+
+
+def test_compose_has_skeleton_task_worker():
+    compose = read_root_file("docker-compose.yml")
+    assert "worker-skeleton-task:" in compose
+    assert "-Q skeleton_task" in compose
+    assert "dramatiq app.worker.actors.skeleton_analysis" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}" in compose
+    assert "${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}" in compose
+    assert "-Q optimization_analysis skeleton_analysis article_generation" in compose
+    assert "DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}" in compose
+    assert "DRAMATIQ_BROKER=stub" not in compose
+    assert (
+        "-Q optimization_analysis skeleton_analysis article_generation skeleton_task"
+        not in compose
+    )
+
+
+def test_env_example_documents_skeleton_task_settings_and_compose_vars():
+    env_example = read_root_file(".env.example")
+    for name in (
+        "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900",
+        "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=1200",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=1800",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=2100",
+        "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS=2",
+        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS=60",
+        "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE=200",
+        "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE=50",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES=2",
+        "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS=1",
+    ):
+        assert name in env_example
+    assert "GEO_GENERATE_SKELETON_AGENT_CONCURRENCY" not in env_example
+    assert "GEO_GENERATE_SKELETON_ACTOR_TIME_LIMIT_SECONDS" not in env_example
+    assert "确定性" in env_example
+    assert "Playwright" in env_example
+
+
+def test_readme_starts_skeleton_workers_before_scheduler_and_api():
+    readme = read_root_file("README.md")
+    assert "worker-skeleton-task" in readme
+    assert "worker-geo-generate" in readme
+    assert "先 worker-geo-generate 与 worker-skeleton-task，再 Scheduler，最后切 API" in readme
 
 
 def test_runtime_does_not_download_playwright_browser():

@@ -7,16 +7,14 @@ from datetime import datetime
 
 import pytest
 
-from app.geo_generate.services.optimization_reason_evidence import (
+from app.geo_generate.services.optimization.reason_evidence import (
     ReasonBrandEvidence,
     ReasonCitationEvidence,
     ReasonObservationEvidence,
     ReasonSentimentEvidence,
 )
-from app.geo_generate.services.optimization_reason_prompt import (
+from app.geo_generate.services.optimization.reason_prompt import (
     OPTIMIZATION_REASON_MAX_INPUT_CHARS,
-    OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS,
-    OPTIMIZATION_REASON_PROMPT_VERSION,
     ReasonOutputValidationError,
     ReasonPromptBuildError,
     ReasonValidationError,
@@ -217,10 +215,8 @@ def _succeeded_output(
 def test_prompt_uses_natural_language_sections_not_json_input():
     ctx = _base_issue_context()
     prompt = build_reason_prompts(ctx)
-    assert OPTIMIZATION_REASON_PROMPT_VERSION == "optimization_reason_v2"
     assert OPTIMIZATION_REASON_MAX_INPUT_CHARS == 80_000
-    assert OPTIMIZATION_REASON_MAX_OUTPUT_TOKENS == 1_200
-    assert prompt.system.startswith("Prompt-Version: optimization_reason_v2")
+    assert "Prompt-Version:" not in prompt.system
     assert "最多 120 个字符" in prompt.system
     assert "下钻优先" in prompt.system
     assert "【分析对象】" in prompt.user
@@ -400,7 +396,7 @@ def test_prompt_fails_when_all_answer_text_is_missing():
 def test_prompt_accepts_total_length_exactly_80000(monkeypatch):
     limit = 5_000
     monkeypatch.setattr(
-        "app.geo_generate.services.prompts.OPTIMIZATION_REASON_MAX_INPUT_CHARS",
+        "app.geo_generate.services.optimization.reason_prompt.OPTIMIZATION_REASON_MAX_INPUT_CHARS",
         limit,
     )
     base = build_reason_prompts(_base_issue_context())
@@ -416,7 +412,7 @@ def test_prompt_accepts_total_length_exactly_80000(monkeypatch):
 def test_prompt_rejects_total_length_80001_without_truncating(monkeypatch):
     limit = 5_000
     monkeypatch.setattr(
-        "app.geo_generate.services.prompts.OPTIMIZATION_REASON_MAX_INPUT_CHARS",
+        "app.geo_generate.services.optimization.reason_prompt.OPTIMIZATION_REASON_MAX_INPUT_CHARS",
         limit,
     )
     base = build_reason_prompts(_base_issue_context())
@@ -434,7 +430,7 @@ def test_prompt_rejects_total_length_80001_without_truncating(monkeypatch):
 def test_retry_prompt_counts_full_invalid_output_toward_limit(monkeypatch):
     limit = 5_000
     monkeypatch.setattr(
-        "app.geo_generate.services.prompts.OPTIMIZATION_REASON_MAX_INPUT_CHARS",
+        "app.geo_generate.services.optimization.reason_prompt.OPTIMIZATION_REASON_MAX_INPUT_CHARS",
         limit,
     )
     first = build_reason_prompts(_base_issue_context())

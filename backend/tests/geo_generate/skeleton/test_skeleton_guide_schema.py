@@ -1,0 +1,259 @@
+"""guide_json v3 Pydantic schema 与 JSON Schema 导出专项测试（SPEC §6 / §10）。
+
+覆盖：合法 v3 roundtrip、H2/H3 层级、节级 guidance 要点、默认空 subsections
+精简序列化、拒绝 v1/v2 旧字段与低版本、空字符串 / 空 sections / H4 children、
+extra forbid、JSON Schema 只暴露 v3 字段。
+"""
+
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from app.geo_generate.services.skeleton.guide_schema import (
+    GuideJson,
+    dump_guide_json,
+    guide_json_schema_for_prompt,
+)
+
+
+def _valid_payload() -> dict:
+    return {
+        "schema_version": 3,
+        "title_pattern": "{主题}+{价值}",
+        "sections": [
+            {
+                "heading_pattern": "为什么选择{主题}",
+                "purpose": "概括核心价值",
+                "guidance": "开门见山给出结论，引用样本开头的写法",
+            },
+            {
+                "heading_pattern": "{主题}有哪些亮点",
+                "purpose": "概括核心亮点",
+                "guidance": "逐条列出亮点并用样本证据支撑",
+                "subsections": [
+                    {
+                        "heading_pattern": "技术呈现：{技术}+{效果}",
+                        "purpose": "说明技术和实现效果",
+                        "guidance": "用数据与样本中的效果描述，避免空泛形容",
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def test_valid_v3_roundtrip_and_compact_dump():
+    model = GuideJson.model_validate(_valid_payload())
+    payload = dump_guide_json(model)
+    assert payload["schema_version"] == 3
+    assert payload["title_pattern"] == "{主题}+{价值}"
+    # 叶子 H2 的默认空 subsections 不进入规范化 payload
+    assert "subsections" not in payload["sections"][0]
+    assert payload["sections"][1]["subsections"][0]["purpose"] == "说明技术和实现效果"
+    # 节级写作要点随 payload 保留
+    assert payload["sections"][0]["guidance"] == "开门见山给出结论，引用样本开头的写法"
+    assert payload["sections"][1]["subsections"][0]["guidance"].startswith("用数据")
+
+
+def test_valid_v3_single_level_without_h3():
+    """无 H3 的纯 H2 结构 roundtrip，空 subsections 不进入 payload。"""
+    payload = {
+        "schema_version": 3,
+        "title_pattern": "{事件}+{影响}",
+        "sections": [
+            {"heading_pattern": "事件概述", "purpose": "交代核心事实", "guidance": "交代核心事实与时间线"},
+            {"heading_pattern": "延伸影响", "purpose": "概括影响", "guidance": "给出影响范围与佐证"},
+        ],
+    }
+    model = GuideJson.model_validate(payload)
+    assert [s.heading_pattern for s in model.sections] == ["事件概述", "延伸影响"]
+    dumped = dump_guide_json(model)
+    assert all("subsections" not in s for s in dumped["sections"])
+    assert dumped["sections"][0]["guidance"] == "交代核心事实与时间线"
+
+
+@pytest.mark.parametrize("bad_version", [0, 1, 2, "2"])
+def test_schema_version_must_be_three(bad_version):
+    payload = _valid_payload()
+    payload["schema_version"] = bad_version
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "legacy_field",
+    ["order", "role", "fill", "citation_hotspot", "dropped_from_prior"],
+)
+def test_v1_section_fields_rejected(legacy_field):
+    payload = _valid_payload()
+    payload["sections"][0][legacy_field] = "legacy"
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+def test_v1_top_level_fields_rejected():
+    """v1 顶层字段（overall_fill_guidance / source_observations）必须被拒绝。"""
+    for legacy in ("overall_fill_guidance", "source_observations"):
+        payload = _valid_payload()
+        payload[legacy] = ["legacy"]
+        with pytest.raises(ValidationError):
+            GuideJson.model_validate(payload)
+
+
+def test_h4_children_rejected():
+    """H3 节点不允许再包含 subsections（extra forbid 拒绝递归 children）。"""
+    payload = _valid_payload()
+    payload["sections"][1]["subsections"][0]["subsections"] = []
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+@pytest.mark.parametrize("top_field", ["schema_version", "title_pattern", "sections"])
+def test_missing_required_top_field_rejected(top_field):
+    payload = _valid_payload()
+    del payload[top_field]
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+def test_empty_sections_rejected():
+    payload = _valid_payload()
+    payload["sections"] = []
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+def test_extra_field_forbidden():
+    payload = _valid_payload()
+    payload["extra_top_field"] = "x"
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][0]["extra"] = "x"
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][1]["subsections"][0]["extra"] = "x"
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p.update(title_pattern=""),
+        lambda p: p["sections"][0].update(heading_pattern=""),
+        lambda p: p["sections"][0].update(purpose=""),
+        lambda p: p["sections"][0].update(guidance=""),
+        lambda p: p["sections"][1]["subsections"][0].update(heading_pattern=""),
+        lambda p: p["sections"][1]["subsections"][0].update(purpose=""),
+        lambda p: p["sections"][1]["subsections"][0].update(guidance=""),
+    ],
+)
+def test_non_empty_constraints_rejected(mutate):
+    payload = _valid_payload()
+    mutate(payload)
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+@pytest.mark.parametrize("whitespace", ["   ", " \n\t ", "\t\t"])
+def test_blank_strings_rejected(whitespace):
+    payload = _valid_payload()
+    payload["title_pattern"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][0]["heading_pattern"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][0]["guidance"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][1]["subsections"][0]["purpose"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+    payload = _valid_payload()
+    payload["sections"][1]["subsections"][0]["guidance"] = whitespace
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+@pytest.mark.parametrize("section_path", ["sections[0]", "sections[1].subsections[0]"])
+def test_missing_guidance_rejected(section_path):
+    """H2 节与 H3 子节的 guidance 均为必填，缺失即拒绝。"""
+    payload = _valid_payload()
+    if section_path == "sections[0]":
+        del payload["sections"][0]["guidance"]
+    else:
+        del payload["sections"][1]["subsections"][0]["guidance"]
+    with pytest.raises(ValidationError):
+        GuideJson.model_validate(payload)
+
+
+def test_string_whitespace_normalized():
+    """字符串首尾空白被归一化：字段直接用于 prompt，应去除首尾空白。"""
+    payload = _valid_payload()
+    payload["title_pattern"] = "  {主题}+{价值}  "
+    payload["sections"][0]["heading_pattern"] = "\n为什么选择{主题}\t"
+    model = GuideJson.model_validate(payload)
+    assert model.title_pattern == "{主题}+{价值}"
+    assert model.sections[0].heading_pattern == "为什么选择{主题}"
+
+
+def _collect_json_keys(node: object) -> set[str]:
+    """递归收集 JSON 树中的全部键名。"""
+    keys: set[str] = set()
+    if isinstance(node, dict):
+        keys.update(node.keys())
+        for value in node.values():
+            keys.update(_collect_json_keys(value))
+    elif isinstance(node, list):
+        for item in node:
+            keys.update(_collect_json_keys(item))
+    return keys
+
+
+def test_guide_json_schema_for_prompt_exports_v3_only():
+    schema = guide_json_schema_for_prompt()
+    assert isinstance(schema, dict)
+    assert schema.get("type") == "object"
+    props = schema["properties"]
+    assert set(props) == {"schema_version", "title_pattern", "sections"}
+    assert props["schema_version"].get("const") == 3 or 3 in props["schema_version"].get("enum", [])
+    schema_text = json.dumps(schema, ensure_ascii=False)
+    assert "subsections" in schema_text
+    assert "heading_pattern" in schema_text
+    assert "purpose" in schema_text
+    assert "guidance" in schema_text
+    # v1/v2 阶段移除或未引入的字段不得以任何 JSON 键名形式出现在 schema 中
+    removed_keys = _collect_json_keys(schema) & {
+        "overall_fill_guidance",
+        "source_observations",
+        "citation_hotspot",
+        "dropped_from_prior",
+        "order",
+        "role",
+        "fill",
+    }
+    assert removed_keys == set()
+
+
+def test_dump_guide_json_excludes_nested_default_subsections():
+    """叶子 H2 与显式空 subsections 均不进入规范化 payload。"""
+    payload = _valid_payload()
+    payload["sections"][1]["subsections"] = []
+    model = GuideJson.model_validate(payload)
+    dumped = dump_guide_json(model)
+    assert all("subsections" not in s for s in dumped["sections"])
+    # 但模型内部为空列表（D7：模型内部按空列表处理）
+    assert model.sections[1].subsections == []

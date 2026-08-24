@@ -242,10 +242,12 @@ docker build \
                     def restartServices = [
                         'worker-collection',
                         'worker-work-tracking',
+                        'worker-work-link-check',
                         'worker-analysis',
                         'worker-report',
                         'worker-analytics-cache',
                         'worker-geo-generate',
+                        'worker-skeleton-task',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')

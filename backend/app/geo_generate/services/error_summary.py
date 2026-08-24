@@ -57,20 +57,6 @@ def build_error_summary(
     }
 
 
-def project_error_summary_message(value: Any) -> str | None:
-    """对外只投影 message 字符串；兼容未迁完的纯文本。"""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        message = value.get("message")
-        if isinstance(message, str):
-            return message
-        return None
-    return None
-
-
 def legacy_text_to_error_summary(text: str | None) -> dict[str, Any] | None:
     """旧 TEXT 失败摘要 → JSON 四键对象；空/空白保持 None。"""
     if text is None:

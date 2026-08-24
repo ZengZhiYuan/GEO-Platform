@@ -36,20 +36,25 @@ def get_generate_llm_factory():
 
 
 def get_knowledge_base_client():
-    """返回 KnowledgeBaseClient（Http）；测试可 dependency_overrides 为 Fake。
+    """返回可收口的深度依赖生成器：yield Http 客户端，finally 自动 close。
 
-    配置缺失时映射为 BusinessException(50340)，与生成域 LLM 懒工厂一致。
-    业务服务优先显式注入 ``kb_client=``，不必强制经 Depends。
+    配置缺失时映射为 BusinessException(50340)，与生成域 LLM 懒工厂一致；
+    客户端生命周期集中在本依赖收口，路由与业务服务不得手动 close。
     """
     from app.core.exceptions import BusinessException
-    from app.geo_generate.services.knowledge_base import (
+    from app.geo_generate.services.knowledge.client import (
         HttpKnowledgeBaseClient,
         KnowledgeBaseNotConfiguredError,
     )
 
     try:
-        return HttpKnowledgeBaseClient.from_settings()
+        client = HttpKnowledgeBaseClient.from_settings()
     except KnowledgeBaseNotConfiguredError as exc:
         raise BusinessException(
             message="知识库服务未配置", code=50340, status_code=503
         ) from exc
+
+    try:
+        yield client
+    finally:
+        client.close()

@@ -1,0 +1,850 @@
+"""作品引用投影读取层。
+
+仅在 ``WORK_CITATION_PROJECTION_READ_ENABLED=true`` 时由查询服务切换使用；
+关闭时完整保留旧实时实现作为灰度回滚路径。读取只用事件表与日表，不再对
+``geo_observation_citation`` 做全链路实时聚合。``eligible_*`` 等数据范围指标
+继续读取监测事实，不从命中事件反推。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import logging
+import time
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import and_, case, func, select
+from sqlalchemy.orm import Session
+
+from app.core.timezone import store_to_utc
+from app.geo_monitoring.models import (
+    AIPlatform,
+    MonitorProject,
+    MonitorRun,
+    Prompt,
+    TrackedWork,
+    WorkCitationDaily,
+    WorkCitationEvent,
+    WorkCitationProjectionState,
+    WorkCitationWorkProjectionState,
+)
+from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+from app.geo_monitoring.services.metadata import resolve_display_source_type
+from app.geo_monitoring.services.work_citation_projection import (
+    CURRENT_WORK_CITATION_PROJECTION_VERSION,
+    _PENDING,
+    _RUNNING,
+    _COMPLETED,
+    _STALE,
+    _FAILED,
+    _EMPTY,
+    _to_store_naive,
+    projection_state_is_current,
+)
+
+_UTC = ZoneInfo("UTC")
+logger = logging.getLogger(__name__)
+
+
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_UTC)
+    return value
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return _aware(value).isoformat()
+
+
+def _boundary_utc(value: datetime) -> datetime:
+    """把 _resolve_period 返回的 naive 存储边界转为 aware UTC（比较 TIMESTAMPTZ）。"""
+    return store_to_utc(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCitationQueryScope:
+    """项目级共享统计范围（内部不可变对象；设计 §6/§7.1）。
+
+    携带可直接用于 SQL 比较的 aware UTC 时间边界；``to_payload`` 是唯一的公共
+    序列化入口，产出 ``CitationQueryScope`` 响应契约。
+    """
+
+    requested_start: datetime
+    requested_end: datetime
+    calculated_start: datetime | None
+    calculated_end: datetime | None
+    status: str
+    reason: str | None
+    calculated_through: datetime | None
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status == "complete"
+
+    @property
+    def has_calculated_period(self) -> bool:
+        return self.calculated_start is not None and self.calculated_end is not None
+
+    def to_payload(self) -> dict:
+        return {
+            "requested_period": {
+                "start_at": _iso_utc(self.requested_start),
+                "end_at": _iso_utc(self.requested_end),
+            },
+            "calculated_period": (
+                {
+                    "start_at": _iso_utc(self.calculated_start),
+                    "end_at": _iso_utc(self.calculated_end),
+                }
+                if self.has_calculated_period
+                else None
+            ),
+            "status": self.status,
+            "is_complete": self.is_complete,
+            "reason": self.reason,
+            "calculated_through": _iso_utc(self.calculated_through),
+        }
+
+
+_RESOLVE_REASON_BY_RUN_STATUS = {
+    _PENDING: "projection_pending",
+    _STALE: "projection_stale",
+}
+
+
+def resolve_citation_query_scope(
+    db: Session,
+    project_id: int,
+    requested_start: datetime,
+    requested_end: datetime,
+) -> ResolvedCitationQueryScope:
+    """解析本次统计唯一的项目级共享范围（设计 §6.1）。
+
+    复用 ``get_projection_scope`` 的 Run 水位输入；判定顺序：
+    1. 请求范围内没有合格 Run（含全部未通过完整性门禁）→ ``complete`` 完整空集；
+    2. 连续水位覆盖请求结束点且无 pending/stale/版本失配 → ``complete``；
+    3. 水位落在请求区间内部 → ``partial``，实际区间为请求前缀；
+    4. 无水位或水位不超过请求开始点 → ``unavailable``，实际区间为 ``None``。
+
+    出口记录一次结构化范围事件（设计 §9）：只含项目/范围/状态字段与耗时，
+    不记录 URL、Prompt 正文、用户输入或凭证。
+    """
+    started_at = time.monotonic()
+    run_scope = get_projection_scope(
+        db, project_id, start_at=requested_start, end_at=requested_end
+    )
+    start_utc = _boundary_utc(requested_start)
+    end_utc = _boundary_utc(requested_end)
+    run_status = run_scope["status"]
+    calculated_through = run_scope["calculated_through"]
+    if calculated_through is not None:
+        calculated_through = _aware(calculated_through)
+
+    if run_status == _EMPTY:
+        # 完整空集是终态事实而非未计算：范围统计可安全为真实 0
+        resolved = ResolvedCitationQueryScope(
+            requested_start=start_utc,
+            requested_end=end_utc,
+            calculated_start=start_utc,
+            calculated_end=end_utc,
+            status="complete",
+            reason=None,
+            calculated_through=None,
+        )
+    elif calculated_through is None or calculated_through <= start_utc:
+        resolved = ResolvedCitationQueryScope(
+            requested_start=start_utc,
+            requested_end=end_utc,
+            calculated_start=None,
+            calculated_end=None,
+            status="unavailable",
+            reason="projection_unavailable",
+            calculated_through=calculated_through,
+        )
+    elif calculated_through >= end_utc and run_status == _COMPLETED:
+        resolved = ResolvedCitationQueryScope(
+            requested_start=start_utc,
+            requested_end=end_utc,
+            calculated_start=start_utc,
+            calculated_end=end_utc,
+            status="complete",
+            reason=None,
+            calculated_through=calculated_through,
+        )
+    else:
+        resolved = ResolvedCitationQueryScope(
+            requested_start=start_utc,
+            requested_end=end_utc,
+            calculated_start=start_utc,
+            calculated_end=calculated_through,
+            status="partial",
+            reason=_RESOLVE_REASON_BY_RUN_STATUS.get(
+                run_status, "projection_range_incomplete"
+            ),
+            calculated_through=calculated_through,
+        )
+    duration_ms = int((time.monotonic() - started_at) * 1000)
+    lag_seconds = (
+        max(0, int((resolved.requested_end - resolved.calculated_through).total_seconds()))
+        if resolved.calculated_through is not None
+        else None
+    )
+    logger.info(
+        "event=work_citation_query_scope_resolved project_id=%s "
+        "requested_start=%s requested_end=%s calculated_start=%s calculated_end=%s "
+        "status=%s reason=%s calculated_through=%s duration_ms=%s "
+        "watermark_lag_seconds=%s",
+        project_id,
+        _iso_utc(resolved.requested_start),
+        _iso_utc(resolved.requested_end),
+        _iso_utc(resolved.calculated_start),
+        _iso_utc(resolved.calculated_end),
+        resolved.status,
+        resolved.reason,
+        _iso_utc(resolved.calculated_through),
+        duration_ms,
+        lag_seconds,
+    )
+    return resolved
+
+
+def realtime_complete_scope(
+    requested_start: datetime,
+    requested_end: datetime,
+) -> ResolvedCitationQueryScope:
+    """投影读开关关闭时构造 complete 等效 scope（calculated=requested）。
+
+    保留实时读路径响应形状一致；``calculated_through`` 无 Run 水位，恒为 ``None``。
+    """
+    start_utc = _boundary_utc(requested_start)
+    end_utc = _boundary_utc(requested_end)
+    return ResolvedCitationQueryScope(
+        requested_start=start_utc,
+        requested_end=end_utc,
+        calculated_start=start_utc,
+        calculated_end=end_utc,
+        status="complete",
+        reason=None,
+        calculated_through=None,
+    )
+
+
+def _event_range_conditions(
+    project_id: int,
+    *,
+    scope: ResolvedCitationQueryScope,
+    platform_codes: list[str] | None,
+    work_ids: list[int] | None = None,
+) -> list:
+    """唯一的事件关系条件构造器；仅在 ``has_calculated_period`` 时调用。
+
+    禁止读取服务自行拼装 ``business_at`` 边界；``unavailable`` 由调用方显式跳过
+    聚合，绝不把无实际区间退化为请求全区间。
+    """
+    conditions = [
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.business_at >= scope.calculated_start,
+        WorkCitationEvent.business_at < scope.calculated_end,
+    ]
+    if platform_codes:
+        conditions.append(WorkCitationEvent.platform_code.in_(platform_codes))
+    if work_ids is not None:
+        if not work_ids:
+            return conditions + [WorkCitationEvent.id.is_(None)]
+        conditions.append(WorkCitationEvent.work_id.in_(work_ids))
+    return conditions
+
+
+def get_projection_scope(
+    db: Session,
+    project_id: int,
+    *,
+    start_at: datetime,
+    end_at: datetime,
+) -> dict:
+    """评估本次查询业务时间范围内可发布 Run 的投影状态与水位。
+
+    范围覆盖「分析就绪 + 当前事实版本 + 未删除」的 Run（不按完整性过滤），
+    这样完整性审计把 Run 从 passed 降级为 failed/stale 后，其 stale 状态仍能被
+    水位识别，避免返回 empty/completed 且 has_stale_projection=false。
+    """
+    start_store = _to_store_naive(start_at)
+    end_store = _to_store_naive(end_at)
+    range_runs = db.execute(
+        select(
+            MonitorRun.id,
+            MonitorRun.fact_integrity_status,
+            MonitorRun.fact_schema_version,
+            MonitorRun.fact_integrity_checked_at,
+        )
+        .where(
+            MonitorRun.project_id == project_id,
+            MonitorRun.is_deleted.is_(False),
+            MonitorRun.completed_at.is_not(None),
+            MonitorRun.completed_at >= start_store,
+            MonitorRun.completed_at < end_store,
+            MonitorRun.analysis_status.in_(("completed", "partial_success")),
+            MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        )
+        .order_by(MonitorRun.completed_at, MonitorRun.id)
+    ).all()
+    if not range_runs:
+        return {
+            "status": "empty",
+            "version": CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            "updated_at": None,
+            "calculated_through": None,
+            "has_stale_projection": False,
+        }
+    run_meta = {
+        int(row[0]): {
+            "integrity_status": row[1],
+            "fact_schema_version": row[2],
+            "fact_integrity_checked_at": row[3],
+        }
+        for row in range_runs
+    }
+    run_ids = list(run_meta.keys())
+    passed_ids = {
+        run_id
+        for run_id, meta in run_meta.items()
+        if meta["integrity_status"] == "passed"
+    }
+    states = db.execute(
+        select(WorkCitationProjectionState).where(
+            WorkCitationProjectionState.run_id.in_(run_ids)
+        )
+    ).scalars().all()
+    state_by_run = {state.run_id: state for state in states}
+
+    # 项目当前时区；与投影快照不一致时按 stale 处理，禁止静默混用两种日桶
+    current_timezone = db.scalar(
+        select(MonitorProject.timezone).where(MonitorProject.id == project_id)
+    )
+
+    stale_run_ids: set[int] = set()
+    pending_run_ids: set[int] = set()
+    completed_processed: list[datetime] = []
+
+    for state in state_by_run.values():
+        meta = run_meta.get(state.run_id)
+        if state.status in (_STALE, _FAILED):
+            stale_run_ids.add(state.run_id)
+        elif state.status == _COMPLETED:
+            if not _completed_state_is_current(state, meta, current_timezone):
+                # 旧投影（版本/来源事实版本/完整性时间/时区不一致）视为需重建
+                stale_run_ids.add(state.run_id)
+            elif meta is not None and meta["integrity_status"] != "passed":
+                stale_run_ids.add(state.run_id)
+            else:
+                if state.processed_at is not None:
+                    completed_processed.append(_aware(state.processed_at))
+        elif state.status in (_PENDING, _RUNNING):
+            pending_run_ids.add(state.run_id)
+
+    # 可发布但无状态行的 Run 视为 pending（等待 Scheduler 补建）
+    for run_id in passed_ids:
+        if run_id not in state_by_run:
+            pending_run_ids.add(run_id)
+
+    has_stale = bool(stale_run_ids)
+    if has_stale:
+        status = _STALE
+    elif pending_run_ids:
+        status = _PENDING
+    elif not passed_ids:
+        status = _EMPTY
+    else:
+        status = _COMPLETED
+
+    updated_at = max(completed_processed) if completed_processed else None
+
+    # 连续完成水位：按 Run 顺序，遇到非当前 completed 或无状态即停止
+    calculated_through = None
+    for row in range_runs:
+        run_id = int(row[0])
+        state = state_by_run.get(run_id)
+        if state is None or state.status != _COMPLETED:
+            break
+        meta = run_meta[run_id]
+        if not _completed_state_is_current(state, meta, current_timezone):
+            break
+        if meta["integrity_status"] != "passed":
+            break
+        processed = _aware(state.processed_at) if state.processed_at else None
+        if processed is None:
+            break
+        if calculated_through is None or processed > calculated_through:
+            calculated_through = processed
+
+    return {
+        "status": status,
+        "version": CURRENT_WORK_CITATION_PROJECTION_VERSION,
+        "updated_at": updated_at,
+        "calculated_through": calculated_through,
+        "has_stale_projection": has_stale,
+    }
+
+
+def _completed_state_is_current(state, meta, current_timezone: str | None) -> bool:
+    """completed 状态是否对应当前投影算法版本、来源事实版本与完整性水位。"""
+    if meta is None:
+        return False
+    return projection_state_is_current(
+        state,
+        fact_schema_version=meta["fact_schema_version"],
+        fact_integrity_checked_at=meta["fact_integrity_checked_at"],
+        project_timezone=current_timezone,
+    )
+
+
+def _map_work_projection_status(
+    state: WorkCitationWorkProjectionState, has_snapshot: bool
+) -> str:
+    """设计 §13.1 状态映射：当前代完成→completed；失败区分 failed/failed_stale；
+    其余未完成状态有旧快照→stale，无快照→processing。"""
+    if state.completed_generation == state.requested_generation:
+        return _COMPLETED
+    if state.status == _FAILED:
+        return "failed_stale" if has_snapshot else "failed"
+    return _STALE if has_snapshot else "processing"
+
+
+def resolve_projection_coverage(
+    state: WorkCitationWorkProjectionState | None,
+    *,
+    period_start: datetime,
+    period_end: datetime,
+    query_scope: ResolvedCitationQueryScope,
+) -> dict:
+    """作品级投影读状态（设计 §13.1）；只序列化行级诊断，不再裁剪共享统计。
+
+    - ``has_snapshot`` 只看 ``completed_generation > 0``，绝不从事件行反推；
+    - ``coverage_start_at`` 来自最近成功 Work 初始化；
+    - ``coverage_through_at`` 取作品初始化完成上界与共享范围连续水位共同确认
+      的上界；``window_start_at`` 不替代它；
+    - ``is_current`` 同时要求作品当前代完成且项目范围内无 pending/stale/失配；
+    - 统计数字一律由调用方按共享 ``query_scope`` 计算；本函数不再产出
+      ``summary_mode`` / ``calculated_period``，也不允许覆盖 ``citation_summary``。
+    """
+    if state is None:
+        return {
+            "status": "processing",
+            "operation": "rebuild",
+            "has_snapshot": False,
+            "is_current": False,
+            "is_complete": False,
+            "window_start_at": None,
+            "coverage_start_at": None,
+            "coverage_through_at": None,
+            "requested_at": None,
+            "completed_at": None,
+            "projected_event_count": None,
+            "error_code": None,
+        }
+
+    has_snapshot = state.completed_generation > 0
+    status = _map_work_projection_status(state, has_snapshot)
+    is_current = (
+        state.completed_generation == state.requested_generation
+        and (query_scope.is_complete or query_scope.reason == "projection_range_incomplete")
+    )
+
+    start_utc = _boundary_utc(period_start)
+    end_utc = _boundary_utc(period_end)
+    coverage_start_at = (
+        _aware(state.coverage_start_at)
+        if has_snapshot and state.coverage_start_at is not None
+        else None
+    )
+    work_completed_at = (
+        _aware(state.completed_at) if state.completed_at is not None else None
+    )
+    if coverage_start_at is not None and work_completed_at is not None:
+        bounds = [work_completed_at]
+        if query_scope.calculated_through is not None:
+            bounds.append(query_scope.calculated_through)
+        coverage_through_at = min(bounds)
+    else:
+        coverage_through_at = None
+
+    range_incomplete = False
+    if has_snapshot:
+        range_incomplete = (
+            start_utc < coverage_start_at
+            or (coverage_through_at is not None and end_utc > coverage_through_at)
+            or query_scope.status == "partial"
+        )
+    error_code = state.error_code
+    if range_incomplete:
+        error_code = "projection_range_incomplete"
+
+    return {
+        "status": status,
+        "operation": state.operation,
+        "has_snapshot": has_snapshot,
+        "is_current": is_current,
+        "is_complete": not range_incomplete and has_snapshot,
+        "window_start_at": _iso_utc(state.window_start_at),
+        "coverage_start_at": _iso_utc(coverage_start_at),
+        "coverage_through_at": _iso_utc(coverage_through_at),
+        "requested_at": _iso_utc(state.requested_at),
+        "completed_at": (
+            _iso_utc(state.completed_at) if has_snapshot else None
+        ),
+        "projected_event_count": (
+            state.projected_event_count if has_snapshot else None
+        ),
+        "error_code": error_code,
+    }
+
+
+def serialize_work_projection_read(coverage: dict) -> dict:
+    """WorkProjectionRead 序列化；coverage 内部字段（summary_mode/calculated_period）不输出。"""
+    return {
+        "status": coverage["status"],
+        "operation": coverage["operation"],
+        "has_snapshot": coverage["has_snapshot"],
+        "is_current": coverage["is_current"],
+        "is_complete": coverage["is_complete"],
+        "window_start_at": coverage["window_start_at"],
+        "coverage_start_at": coverage["coverage_start_at"],
+        "coverage_through_at": coverage["coverage_through_at"],
+        "requested_at": coverage["requested_at"],
+        "completed_at": coverage["completed_at"],
+        "projected_event_count": coverage["projected_event_count"],
+        "error_code": coverage["error_code"],
+    }
+
+
+def serialize_projection_scope(scope: dict) -> dict:
+    return {
+        "projection_status": scope["status"],
+        "projection_version": scope["version"],
+        "projection_updated_at": (
+            scope["updated_at"].isoformat() if scope["updated_at"] else None
+        ),
+        "calculated_through": (
+            scope["calculated_through"].isoformat()
+            if scope["calculated_through"]
+            else None
+        ),
+        "has_stale_projection": scope["has_stale_projection"],
+    }
+
+
+def get_projected_summary(
+    db: Session,
+    project_id: int,
+    *,
+    scope: ResolvedCitationQueryScope,
+    platform_codes: list[str] | None,
+) -> dict:
+    """投影读路径概览：仅聚合共享 scope 实际区间内的事件关系 E。
+
+    ``scope`` 为 ``unavailable`` 时范围统计统一为 ``null``（不查询、不伪造零值），
+    信源排行仍按作品库存输出，仅范围计数为空。
+    """
+    if scope.has_calculated_period:
+        conditions = _event_range_conditions(
+            project_id,
+            scope=scope,
+            platform_codes=platform_codes,
+        )
+        # 概览计数必须排除已软删除作品的残留事件（异步 purge 完成前的窗口）
+        citation_count, cited_work_count, citing_prompt_count = db.execute(
+            select(
+                func.count(WorkCitationEvent.id),
+                func.count(func.distinct(WorkCitationEvent.work_id)),
+                func.count(func.distinct(WorkCitationEvent.prompt_id)),
+            )
+            .select_from(WorkCitationEvent)
+            .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
+            .where(*conditions, TrackedWork.is_deleted.is_(False))
+        ).one()
+
+        event_source_rows = db.execute(
+            select(
+                TrackedWork.normalized_domain,
+                func.count(WorkCitationEvent.id),
+                func.count(func.distinct(WorkCitationEvent.work_id)),
+            )
+            .select_from(WorkCitationEvent)
+            .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
+            .where(*conditions, TrackedWork.is_deleted.is_(False))
+            .group_by(TrackedWork.normalized_domain)
+        ).all()
+        event_by_domain = {
+            str(domain): (int(events), int(cited_works))
+            for domain, events, cited_works in event_source_rows
+        }
+    else:
+        citation_count = None
+        cited_work_count = None
+        citing_prompt_count = None
+        event_by_domain = {}
+
+    work_conditions = [
+        TrackedWork.project_id == project_id,
+        TrackedWork.is_deleted.is_(False),
+    ]
+    ranked_source = (
+        select(
+            TrackedWork.normalized_domain.label("normalized_domain"),
+            TrackedWork.source_name.label("source_name"),
+            TrackedWork.source_type.label("source_type"),
+            func.row_number()
+            .over(
+                partition_by=TrackedWork.normalized_domain,
+                order_by=(
+                    case(
+                        (
+                            and_(
+                                TrackedWork.source_name.is_not(None),
+                                TrackedWork.source_name
+                                != TrackedWork.normalized_domain,
+                            ),
+                            0,
+                        ),
+                        else_=1,
+                    ),
+                    TrackedWork.last_checked_at.desc().nullslast(),
+                    TrackedWork.id.asc(),
+                ),
+            )
+            .label("row_no"),
+        )
+        .where(*work_conditions)
+        .subquery()
+    )
+    inventory_rows = db.execute(
+        select(
+            TrackedWork.normalized_domain,
+            ranked_source.c.source_name,
+            ranked_source.c.source_type,
+            func.count(TrackedWork.id),
+        )
+        .join(
+            ranked_source,
+            and_(
+                ranked_source.c.normalized_domain == TrackedWork.normalized_domain,
+                ranked_source.c.row_no == 1,
+            ),
+        )
+        .where(*work_conditions)
+        .group_by(
+            TrackedWork.normalized_domain,
+            ranked_source.c.source_name,
+            ranked_source.c.source_type,
+        )
+    ).all()
+    by_domain: dict[str, dict] = {}
+    for domain, source_name, source_type, published_works in inventory_rows:
+        display_type, display_type_label = resolve_display_source_type(source_type)
+        domain_key = str(domain)
+        if scope.has_calculated_period:
+            domain_events, domain_cited_works = event_by_domain.get(
+                domain_key, (0, 0)
+            )
+        else:
+            domain_events = None
+            domain_cited_works = None
+        by_domain[domain_key] = {
+            "source_name": source_name or domain_key,
+            "normalized_domain": domain_key,
+            "source_type": display_type,
+            "source_type_label": display_type_label,
+            "published_work_count": int(published_works),
+            "cited_work_count": domain_cited_works,
+            "citation_count": domain_events,
+        }
+    if scope.has_calculated_period:
+        sources = sorted(
+            by_domain.values(),
+            key=lambda item: (
+                -item["citation_count"],
+                -item["cited_work_count"],
+                -item["published_work_count"],
+                item["normalized_domain"],
+            ),
+        )
+    else:
+        # unavailable：范围计数为空，排行按库存排序
+        sources = sorted(
+            by_domain.values(),
+            key=lambda item: (
+                -item["published_work_count"],
+                item["normalized_domain"],
+            ),
+        )
+    for rank_no, item in enumerate(sources, start=1):
+        item["rank_no"] = rank_no
+        item["source_domain"] = item["normalized_domain"]
+        item["source_type_name"] = item["source_type_label"]
+
+    return {
+        "overview": {
+            "cited_work_count": cited_work_count,
+            "citation_count": citation_count,
+            "citing_prompt_count": citing_prompt_count,
+        },
+        "source_performance": sources,
+    }
+
+
+def load_projected_work_analytics(
+    db: Session,
+    works: list[TrackedWork],
+    *,
+    project_id: int,
+    scope: ResolvedCitationQueryScope,
+    platform_codes: list[str] | None,
+) -> dict[int, dict]:
+    """投影读路径作品页批量统计：一次查询，不按作品逐行。
+
+    仅对共享 ``scope`` 的实际区间聚合事件关系 E；调用方必须在
+    ``has_calculated_period`` 时使用，``unavailable`` 由调用方跳过聚合。
+    """
+    work_ids = [work.id for work in works]
+    summaries = {
+        work_id: {
+            "citation_count": 0,
+            "citing_prompt_count": 0,
+            "first_cited_at": None,
+            "last_cited_at": None,
+            "platforms": [],
+            "citing_prompts_preview": [],
+            "remaining_prompt_count": 0,
+        }
+        for work_id in work_ids
+    }
+    if not work_ids:
+        return summaries
+    conditions = _event_range_conditions(
+        project_id,
+        scope=scope,
+        platform_codes=platform_codes,
+        work_ids=work_ids,
+    )
+    aggregate_rows = db.execute(
+        select(
+            WorkCitationEvent.work_id,
+            func.count(WorkCitationEvent.id).label("citation_count"),
+            func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
+                "citing_prompt_count"
+            ),
+            func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+            func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+        )
+        .where(*conditions)
+        .group_by(WorkCitationEvent.work_id)
+    ).all()
+    for row in aggregate_rows:
+        summaries[int(row.work_id)].update(
+            {
+                "citation_count": int(row.citation_count),
+                "citing_prompt_count": int(row.citing_prompt_count),
+                "first_cited_at": _iso_utc(row.first_cited_at),
+                "last_cited_at": _iso_utc(row.last_cited_at),
+                "remaining_prompt_count": int(row.citing_prompt_count),
+            }
+        )
+
+    platform_rows = db.execute(
+        select(
+            WorkCitationEvent.work_id,
+            WorkCitationEvent.platform_code,
+            func.count(WorkCitationEvent.id).label("citation_count"),
+        )
+        .where(*conditions)
+        .group_by(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
+        .order_by(
+            WorkCitationEvent.work_id,
+            func.count().desc(),
+            WorkCitationEvent.platform_code,
+        )
+    ).all()
+    codes = {str(row.platform_code) for row in platform_rows}
+    platform_map: dict[str, dict] = {}
+    if codes:
+        for platform in db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code.in_(codes))
+        ).scalars():
+            extra = platform.extra_config or {}
+            platform_map[platform.platform_code] = {
+                "platform_code": platform.platform_code,
+                "platform_name": platform.platform_name,
+                "base_platform": extra.get("base_platform") or platform.platform_code,
+                "base_platform_label": extra.get("base_platform_label")
+                or platform.platform_name,
+                "endpoint_type": extra.get("endpoint_type"),
+                "endpoint_label": extra.get("endpoint_label"),
+                "logo_url": extra.get("logo_url"),
+            }
+    for code in codes - platform_map.keys():
+        platform_map[code] = {
+            "platform_code": code,
+            "platform_name": code,
+            "base_platform": code,
+            "base_platform_label": code,
+            "endpoint_type": None,
+            "endpoint_label": None,
+            "logo_url": None,
+        }
+    for row in platform_rows:
+        work_id = int(row.work_id)
+        code = str(row.platform_code)
+        summaries[work_id]["platforms"].append(
+            {**platform_map[code], "citation_count": int(row.citation_count)}
+        )
+
+    prompt_first = (
+        select(
+            WorkCitationEvent.work_id,
+            WorkCitationEvent.prompt_id,
+            func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+        )
+        .where(*conditions)
+        .group_by(WorkCitationEvent.work_id, WorkCitationEvent.prompt_id)
+        .subquery()
+    )
+    ranked_prompts = (
+        select(
+            prompt_first.c.work_id,
+            prompt_first.c.prompt_id,
+            func.row_number()
+            .over(
+                partition_by=prompt_first.c.work_id,
+                order_by=(prompt_first.c.first_cited_at, prompt_first.c.prompt_id),
+            )
+            .label("row_no"),
+        )
+        .subquery()
+    )
+    preview_rows = db.execute(
+        select(ranked_prompts.c.work_id, ranked_prompts.c.prompt_id).where(
+            ranked_prompts.c.row_no == 1
+        )
+    ).all()
+    prompt_ids = {int(row.prompt_id) for row in preview_rows}
+    prompt_map: dict[int, str] = {}
+    if prompt_ids:
+        prompt_map = {
+            int(prompt_id): prompt_text
+            for prompt_id, prompt_text in db.execute(
+                select(Prompt.id, Prompt.prompt_text).where(Prompt.id.in_(prompt_ids))
+            ).all()
+        }
+    for row in preview_rows:
+        work_id = int(row.work_id)
+        prompt_id = int(row.prompt_id)
+        summaries[work_id]["citing_prompts_preview"] = [
+            {"prompt_id": prompt_id, "prompt_text": prompt_map.get(prompt_id, "")}
+        ]
+        summaries[work_id]["remaining_prompt_count"] = max(
+            0, summaries[work_id]["citing_prompt_count"] - 1
+        )
+    return summaries

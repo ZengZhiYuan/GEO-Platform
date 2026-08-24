@@ -305,8 +305,38 @@ def publish_run_after_integrity_check(db: Session, run_id: int) -> MonitorRun:
     run.fact_integrity_status = "passed" if report.passed else "failed"
     run.fact_integrity_checked_at = report.checked_at
     run.fact_integrity_report_json = report.to_json()
+    if report.passed:
+        from app.core.config import get_settings
+        from app.geo_monitoring.services.work_citation_projection import (
+            mark_run_projection_pending,
+        )
+        from app.geo_monitoring.services.work_citation_projection_state import (
+            bump_project_source_generation,
+        )
+
+        if get_settings().WORK_CITATION_PROJECTION_ENABLED:
+            # passed、RunState pending 与项目 source_generation 递增同事务提交
+            # （设计 §5.2/§6.4）；Scheduler 负责投递，不在此同步重建或发消息。
+            mark_run_projection_pending(db, run)
+            bump_project_source_generation(db, run.project_id)
     db.commit()
     invalidate_project_scope_cache(run.project_id)
+    if report.passed:
+        from app.core.config import get_settings
+        from app.geo_monitoring.services.work_citation_projection_dispatch import (
+            kick_work_citation_projection_dispatch,
+        )
+
+        if get_settings().WORK_CITATION_PROJECTION_ENABLED:
+            # 数据已提交后即时补位；异常只记日志，由 60 秒扫描兜底，不回滚发布。
+            try:
+                kick_work_citation_projection_dispatch()
+            except Exception:
+                logger.exception(
+                    "failed to kick work citation projection dispatch after "
+                    "integrity publish run_id=%s",
+                    run_id,
+                )
     return run
 
 
@@ -350,6 +380,19 @@ def audit_recent_eligible_run_integrity(
         locked.fact_integrity_status = "failed"
         locked.fact_integrity_checked_at = report.checked_at
         locked.fact_integrity_report_json = report.to_json()
+        from app.core.config import get_settings
+        from app.geo_monitoring.services.work_citation_projection import (
+            mark_run_projection_stale,
+        )
+        from app.geo_monitoring.services.work_citation_projection_state import (
+            bump_project_source_generation,
+        )
+
+        if get_settings().WORK_CITATION_PROJECTION_ENABLED:
+            # 审计把 passed 改 failed 时，既有 completed 投影状态改 stale，
+            # 并同事务递增项目 source_generation（设计 §6.4：退出可发布状态）
+            mark_run_projection_stale(db, locked.id)
+            bump_project_source_generation(db, locked.project_id)
         db.commit()
         invalidate_project_scope_cache(locked.project_id)
         failed_ids.append(locked.id)

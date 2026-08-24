@@ -10,7 +10,7 @@ import pytest
 from docx import Document
 from sqlalchemy import func, select
 
-from app.core.timezone import now_store
+from app.core.timezone import from_store, now_store
 from app.geo_generate.models import BrandKbTask, BrandMaterial
 
 
@@ -438,7 +438,7 @@ def test_parse_stale_reclaim_refreshes_updated_at_blocks_second(
     assert body["code"] == 0
     assert body["data"]["status"] == "ready"
     assert seen["status"] == "parsing"
-    assert seen["updated_at"] > stale_updated_at
+    assert from_store(seen["updated_at"]) > stale_updated_at
     assert seen["second_code"] == 40941
     get_settings.cache_clear()
 

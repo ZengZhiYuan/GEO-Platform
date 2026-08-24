@@ -11,8 +11,6 @@ from app.geo_generate.models import (
     GenerateArticle,
     KbImage,
     KbImageGroup,
-    OptimizationAnalysis,
-    OptimizationIssue,
 )
 from app.geo_generate.repositories import articles as article_repo
 from app.geo_generate.repositories import images as image_repo
@@ -66,7 +64,7 @@ def _create_article(
         adapted_platform=[{"platform_code": "deepseek", "platform_name": "DeepSeek"}],
         article_type=article_type
         if article_type is not None
-        else {"code": "guide", "name": "攻略"},
+        else {"article_type_code": "guide", "article_type_name": "攻略"},
         image=image if image is not None else [],
         status=status,
         title=title,
@@ -84,232 +82,6 @@ def _create_article(
         article_repo.soft_delete_article(db, row)
     return row
 
-
-def _platform(
-    *,
-    code: str,
-    name: str,
-    needs_optimization: bool,
-) -> dict:
-    return {
-        "platform_code": code,
-        "platform_name": name,
-        "evaluation_type": "mention_rate",
-        "evaluation_status": "evaluated",
-        "valid_sample_count": 10,
-        "excluded_sample_count": 0,
-        "needs_optimization": needs_optimization,
-        "exclusion_reason": None,
-        "metrics": {"mention_rate": "0.4000" if needs_optimization else "0.8000"},
-    }
-
-
-def _create_analysis(
-    db,
-    *,
-    project_id: int,
-    target_brand_id: int,
-    period_end: datetime,
-    monitor_run_ids: list[int],
-    status: str = "succeeded",
-    completed_at: datetime | None = None,
-    tenant_id: int = 100,
-) -> OptimizationAnalysis:
-    period_start = period_end - timedelta(days=7)
-    row = OptimizationAnalysis(
-        project_id=project_id,
-        target_brand_id=target_brand_id,
-        period_start=period_start,
-        period_end=period_end,
-        monitor_run_ids=monitor_run_ids,
-        status=status,
-        started_at=period_end,
-        completed_at=completed_at if completed_at is not None else period_end,
-        tenant_id=tenant_id,
-    )
-    db.add(row)
-    db.flush()
-    return row
-
-
-def _create_issue(
-    db,
-    *,
-    analysis_id: int,
-    project_id: int,
-    prompt_id: int,
-    platform_results: list[dict],
-    tenant_id: int = 100,
-) -> OptimizationIssue:
-    row = OptimizationIssue(
-        analysis_id=analysis_id,
-        project_id=project_id,
-        prompt_id=prompt_id,
-        prompt_text=f"问题 Prompt {prompt_id}",
-        prompt_type="category_recommendation",
-        prompt_type_label="品类推荐",
-        core_keyword_id=21,
-        core_keyword="亲子游",
-        contains_brand=False,
-        platform_results=platform_results,
-        reason_prompt={"system": "s", "user": "u"},
-        optimization_reason="需要补充权威信源",
-        priority="high",
-        analyzed_at=now_store(),
-        tenant_id=tenant_id,
-    )
-    db.add(row)
-    db.flush()
-    return row
-
-
-@pytest.fixture
-def succeeded_analysis_with_issues(db, target_brand):
-    """一个 succeeded 批次 + 2 条问题（platform_results 含 true/false）。"""
-    end = now_store()
-    analysis = _create_analysis(
-        db,
-        project_id=target_brand.project_id,
-        target_brand_id=target_brand.id,
-        period_end=end,
-        monitor_run_ids=[1001, 1002],
-    )
-    issue_a = _create_issue(
-        db,
-        analysis_id=analysis.id,
-        project_id=target_brand.project_id,
-        prompt_id=301,
-        platform_results=[
-            _platform(code="deepseek", name="DeepSeek", needs_optimization=True),
-            _platform(code="doubao", name="豆包", needs_optimization=False),
-        ],
-    )
-    issue_b = _create_issue(
-        db,
-        analysis_id=analysis.id,
-        project_id=target_brand.project_id,
-        prompt_id=302,
-        platform_results=[
-            _platform(code="wenxin", name="文心一言", needs_optimization=True),
-            _platform(code="kimi", name="Kimi", needs_optimization=False),
-        ],
-    )
-    db.commit()
-    db.refresh(analysis)
-    db.refresh(issue_a)
-    db.refresh(issue_b)
-    return analysis, [issue_a, issue_b]
-
-
-def test_optimization_issues_cold_start_returns_pending(client, target_brand, monkeypatch):
-    sent: list[int] = []
-    monkeypatch.setattr(
-        "app.worker.actors.optimization_analysis.analyze_optimization_analysis.send",
-        lambda analysis_id: sent.append(analysis_id),
-    )
-    response = client.get(_issues_url(target_brand.project_id))
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["analysis"] is None
-    assert data["issues"] == []
-    assert data["total"] == 0
-    assert data["analysis_run_status"] == "pending"
-    assert len(sent) == 1
-
-    response2 = client.get(_issues_url(target_brand.project_id))
-    data2 = response2.json()["data"]
-    assert data2["analysis_run_status"] == "pending"
-    assert len(sent) == 1
-
-
-def test_optimization_issues_returns_latest_batch_and_derives_platforms(
-    client, succeeded_analysis_with_issues, target_brand
-):
-    analysis, issues = succeeded_analysis_with_issues
-    response = client.get(_issues_url(target_brand.project_id))
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-
-    assert data["analysis"]["id"] == analysis.id
-    assert data["analysis"]["monitor_run_ids"] == [1001, 1002]
-    assert data["analysis"]["analyzed_range_count"] == 2
-    assert data["analysis_run_status"] == "succeeded"
-    assert data["total"] == 2
-    assert len(data["issues"]) == 2
-    assert [item["id"] for item in data["issues"]] == [issues[0].id, issues[1].id]
-
-    first = data["issues"][0]
-    assert first["optimization_platforms"] == [
-        {"platform_code": "deepseek", "platform_name": "DeepSeek"}
-    ]
-    second = data["issues"][1]
-    assert second["optimization_platforms"] == [
-        {"platform_code": "wenxin", "platform_name": "文心一言"}
-    ]
-
-    for item in data["issues"]:
-        assert "platform_results" not in item
-        assert "reason_prompt" not in item
-        assert item["prompt_type"] == "category_recommendation"
-        assert item["prompt_type_label"] == "品类推荐"
-        assert item["priority"] == "high"
-        assert item["optimization_reason"]
-
-
-def test_optimization_issues_prefers_newer_succeeded_batch(client, db, target_brand):
-    older_end = now_store() - timedelta(days=14)
-    newer_end = now_store() - timedelta(days=7)
-
-    older = _create_analysis(
-        db,
-        project_id=target_brand.project_id,
-        target_brand_id=target_brand.id,
-        period_end=older_end,
-        monitor_run_ids=[1],
-    )
-    _create_issue(
-        db,
-        analysis_id=older.id,
-        project_id=target_brand.project_id,
-        prompt_id=401,
-        platform_results=[
-            _platform(code="deepseek", name="DeepSeek", needs_optimization=True),
-        ],
-    )
-    newer = _create_analysis(
-        db,
-        project_id=target_brand.project_id,
-        target_brand_id=target_brand.id,
-        period_end=newer_end,
-        monitor_run_ids=[2, 3],
-        completed_at=newer_end + timedelta(minutes=1),
-    )
-    newer_issue = _create_issue(
-        db,
-        analysis_id=newer.id,
-        project_id=target_brand.project_id,
-        prompt_id=402,
-        platform_results=[
-            _platform(code="doubao", name="豆包", needs_optimization=True),
-        ],
-    )
-    db.commit()
-
-    response = client.get(_issues_url(target_brand.project_id))
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["analysis"]["id"] == newer.id
-    assert data["analysis"]["analyzed_range_count"] == 2
-    assert data["analysis_run_status"] == "succeeded"
-    assert data["total"] == 1
-    assert len(data["issues"]) == 1
-    assert data["issues"][0]["id"] == newer_issue.id
-    assert data["issues"][0]["optimization_platforms"] == [
-        {"platform_code": "doubao", "platform_name": "豆包"}
-    ]
 
 
 @pytest.fixture
@@ -466,10 +238,12 @@ def test_list_articles_items_omit_heavy_fields(
     for item in body["data"]["items"]:
         assert "content_markdown" not in item
         assert "optimization_snapshot" not in item
-        assert "article_type" not in item
         assert "image" not in item
         assert "publication_source" in item
         assert "adapted_platform" in item
+        # 列表项现返回文章类型（体裁）：{name, type}
+        assert "article_type" in item
+        assert item["article_type"] == {"name": "攻略", "type": "guide"}
         assert "created_at" in item
         assert "updated_at" in item
 
@@ -516,7 +290,7 @@ def test_get_article_detail_returns_edit_fields_only(
         optimization_issue_ids=[101, 102],
         optimization_snapshot=snapshot,
         publication_source={"id": "src-1", "name": "示例信源"},
-        article_type={"code": "guide", "name": "攻略"},
+        article_type={"article_type_code": "guide", "article_type_name": "攻略"},
         image=[{"id": img2.id}, {"id": img1.id}],
         generation_started_at=started,
         generation_completed_at=completed,
@@ -1037,26 +811,3 @@ def test_put_without_placeholder_keeps_snapshot(client, db, target_brand):
 
     db.refresh(article)
     assert article.image == before_snapshot
-
-
-def test_put_rejects_oss_ids_in_body(client, db, target_brand):
-    article = _create_article(
-        db,
-        project_id=target_brand.project_id,
-        target_brand_id=target_brand.id,
-        title="forbid",
-        status="completed",
-        content_markdown="# body",
-    )
-    db.commit()
-    db.refresh(article)
-
-    body = client.put(
-        _article_url(target_brand.project_id, article.id),
-        json={
-            "title": "标题",
-            "content_markdown": "# ok",
-            "oss_ids": ["OSS-SHOULD-FAIL"],
-        },
-    ).json()
-    assert body["code"] == 422

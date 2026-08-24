@@ -1,8 +1,8 @@
-"""ORM 写入层上海时间存储测试。"""
+"""ORM 写入层 UTC 存储测试。"""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -21,7 +21,7 @@ from app.geo_monitoring.services import collection as collection_service
 
 @pytest.fixture
 def fixed_store_now() -> datetime:
-    return datetime(2026, 7, 2, 15, 30, 45)
+    return datetime(2026, 7, 2, 7, 30, 45, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def patch_now_store(monkeypatch, fixed_store_now):
     )
 
 
-def test_basemodel_persists_shanghai_naive_timestamps(
+def test_basemodel_persists_utc_aware_timestamps(
     db, patch_now_store, fixed_store_now
 ):
     project = MonitorProject(
@@ -45,10 +45,10 @@ def test_basemodel_persists_shanghai_naive_timestamps(
     db.commit()
     db.refresh(project)
 
-    assert project.created_at == fixed_store_now
-    assert project.updated_at == fixed_store_now
-    assert project.created_at.tzinfo is None
-    assert project.updated_at.tzinfo is None
+    assert project.created_at.replace(tzinfo=timezone.utc) == fixed_store_now
+    assert project.updated_at.replace(tzinfo=timezone.utc) == fixed_store_now
+    assert MonitorProject.created_at.type.timezone is True
+    assert MonitorProject.updated_at.type.timezone is True
 
 
 def test_basemodel_updated_at_uses_store_timezone_on_update(
@@ -63,14 +63,14 @@ def test_basemodel_updated_at_uses_store_timezone_on_update(
     db.commit()
     db.refresh(project)
 
-    updated_at = datetime(2026, 7, 2, 18, 0, 0)
+    updated_at = datetime(2026, 7, 2, 10, 0, 0, tzinfo=timezone.utc)
     monkeypatch.setattr("app.core.timezone.now_store", lambda: updated_at)
     project.industry = "更新"
     db.commit()
     db.refresh(project)
 
-    assert project.created_at == fixed_store_now
-    assert project.updated_at == updated_at
+    assert project.created_at.replace(tzinfo=timezone.utc) == fixed_store_now
+    assert project.updated_at.replace(tzinfo=timezone.utc) == updated_at
 
 
 def test_write_observation_success_sets_collected_at_explicitly(
@@ -123,10 +123,11 @@ def test_write_observation_success_sets_collected_at_explicitly(
 
         observation = verify_db.get(Observation, seeded["observation_id"])
     assert observation is not None
-    assert observation.collected_at == fixed_store_now
-    assert observation.collected_at.tzinfo is None
+    assert observation.collected_at is not None
+    assert observation.collected_at.replace(tzinfo=timezone.utc) == fixed_store_now
+    assert Observation.collected_at.type.timezone is True
 
 
-def test_store_timezone_constant_is_shanghai():
-    assert STORE_TIMEZONE == "Asia/Shanghai"
-    assert now_store().tzinfo is None
+def test_store_timezone_constant_is_utc():
+    assert STORE_TIMEZONE == "UTC"
+    assert now_store().tzinfo == timezone.utc

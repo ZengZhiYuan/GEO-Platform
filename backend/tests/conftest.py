@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 os.environ["APP_DEBUG"] = "false"
 os.environ["APP_ENV"] = "test"
+os.environ["APP_TIMEZONE"] = "UTC"
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
 os.environ["REDIS_URL"] = "redis://test-redis.invalid:6379/15"
 os.environ["DRAMATIQ_BROKER"] = "stub"
@@ -49,6 +50,8 @@ for _env_key, _env_value in {
     "AGENT_LLM_MODEL": "test-agent-model",
     "API_AUTH_ENABLED": "false",
     "WORK_CITATION_TRACKING_ENABLED": "true",
+    # 测试默认关闭作品新增 LLM 域名分类，保护既有创建测试行为；新功能测试显式开启
+    "WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED": "false",
     "API_AUTH_TOKEN_MAP_JSON": "[]",
     "NACOS_PASSWORD": "",
     "NACOS_ACCESS_TOKEN": "",
@@ -216,7 +219,7 @@ def auth_enabled_client(session_factory, monkeypatch):
     get_settings.cache_clear()
     from app.core.database import get_db
     from app.geo_generate.api.deps import get_knowledge_base_client
-    from app.geo_generate.services.knowledge_base import FakeKnowledgeBaseClient
+    from app.geo_generate.services.knowledge.client import FakeKnowledgeBaseClient
     from app.geo_monitoring.services import collection as collection_service
     from app.main import create_app
 

@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -21,7 +22,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import BaseModel
+from app.models.base import BaseModel, TimestamptzBaseModel
 
 
 JSON_VALUE = JSONB().with_variant(JSON(), "sqlite")
@@ -181,7 +182,7 @@ class PromptSet(BaseModel):
     # 核心词）。NULL 表示未记录（存量版本），判定时按"已变化"处理，保持旧行为。
     schema_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     activated_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
 
 
@@ -446,13 +447,13 @@ class MonitorRun(BaseModel):
     )
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     completed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     # Expand：新事实 schema 版本与完整性门禁（旧 Run 可空）
     brand_scope_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -461,7 +462,7 @@ class MonitorRun(BaseModel):
     metric_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fact_integrity_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     fact_integrity_checked_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     fact_integrity_report_json: Mapped[dict | None] = mapped_column(
         JSON_VALUE, nullable=True
@@ -512,10 +513,10 @@ class ProviderBatch(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     submitted_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     completed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     raw_submit_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     raw_status_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
@@ -545,7 +546,9 @@ class DomainSourceType(BaseModel):
     classification_source: Mapped[str] = mapped_column(String(20), nullable=False)
     classifier_version: Mapped[str] = mapped_column(String(50), nullable=False)
     model_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    classified_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    classified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
 
 
 # 监测计划：按 cron 表达式定时触发项目监测运行。
@@ -582,10 +585,10 @@ class MonitorSchedule(BaseModel):
         Boolean, default=True, server_default=text("true"), nullable=False
     )
     next_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     last_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(), nullable=True
+        DateTime(timezone=True), nullable=True
     )
     misfire_policy: Mapped[str] = mapped_column(
         String(20), default="fire_once", server_default="fire_once", nullable=False
@@ -627,9 +630,15 @@ class MonitorScheduleExecutionLog(BaseModel):
         ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
         nullable=False,
     )
-    planned_fire_time: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
-    actual_fire_time: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    planned_fire_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    actual_fire_time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         default="started",
@@ -749,7 +758,7 @@ class TrackedWork(BaseModel):
     )
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
     normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
     url_match_version: Mapped[int] = mapped_column(
@@ -758,20 +767,27 @@ class TrackedWork(BaseModel):
     url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    author: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_type: Mapped[str] = mapped_column(
         String(50), default="other", server_default="other", nullable=False
     )
     source_classifier_version: Mapped[str | None] = mapped_column(
         String(50), nullable=True
     )
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     published_at_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
     link_status: Mapped[str] = mapped_column(
         String(20), default="checking", server_default="checking", nullable=False
     )
     last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
-    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_check_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     link_check_dispatch_token: Mapped[str | None] = mapped_column(
         String(32), nullable=True
     )
@@ -831,4 +847,346 @@ class TrackedWorkUrlAlias(BaseModel):
         Integer, default=1, server_default="1", nullable=False
     )
     url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    discovered_at: Mapped[datetime] = mapped_column(DateTime(), nullable=False)
+    discovered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+
+# 作品引用事件：work_id + observation_id 唯一引用事件（投影读模型）。
+class WorkCitationEvent(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_event"
+    __table_args__ = (
+        UniqueConstraint(
+            "work_id",
+            "observation_id",
+            name="uq_geo_work_citation_event_work_observation",
+        ),
+        CheckConstraint(
+            "matched_citation_count > 0",
+            name="ck_geo_work_citation_event_matched_count",
+        ),
+        CheckConstraint(
+            "projection_version > 0",
+            name="ck_geo_work_citation_event_projection_version",
+        ),
+        CheckConstraint(
+            "source_fact_schema_version > 0",
+            name="ck_geo_work_citation_event_source_fact_version",
+        ),
+        Index("ix_geo_work_citation_event_project_run", "project_id", "run_id"),
+        Index(
+            "ix_geo_work_citation_event_project_date_platform_work",
+            "project_id",
+            "stat_date",
+            "platform_code",
+            "work_id",
+        ),
+        Index(
+            "ix_geo_work_citation_event_work_date_platform_business",
+            "work_id",
+            "stat_date",
+            "platform_code",
+            "business_at",
+        ),
+        Index(
+            "ix_geo_work_citation_event_work_prompt_date",
+            "work_id",
+            "prompt_id",
+            "stat_date",
+        ),
+        Index("ix_geo_work_citation_event_observation", "observation_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    work_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    prompt_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    platform_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    business_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    stat_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    source_collected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    matched_citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_fact_schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+# 作品引用日汇总：work_id + stat_date + platform_code 稀疏日桶（投影读模型）。
+class WorkCitationDaily(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "work_id",
+            "stat_date",
+            "platform_code",
+            name="uq_geo_work_citation_daily_work_date_platform",
+        ),
+        CheckConstraint(
+            "citation_count > 0", name="ck_geo_work_citation_daily_citation_count"
+        ),
+        CheckConstraint(
+            "matched_citation_count >= citation_count",
+            name="ck_geo_work_citation_daily_matched_ge_citation",
+        ),
+        CheckConstraint(
+            "daily_citing_prompt_count > 0",
+            name="ck_geo_work_citation_daily_prompt_count",
+        ),
+        CheckConstraint(
+            "first_cited_at <= last_cited_at",
+            name="ck_geo_work_citation_daily_first_le_last",
+        ),
+        Index(
+            "ix_geo_work_citation_daily_project_date_platform_work",
+            "project_id",
+            "stat_date",
+            "platform_code",
+            "work_id",
+        ),
+        Index(
+            "ix_geo_work_citation_daily_work_date_platform",
+            "work_id",
+            "stat_date",
+            "platform_code",
+        ),
+        Index(
+            "ix_geo_work_citation_daily_project_platform_date",
+            "project_id",
+            "platform_code",
+            "stat_date",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    work_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stat_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    platform_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    matched_citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    daily_citing_prompt_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    first_cited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_cited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    rebuilt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# 作品引用投影运行状态：Run 级发布水位、租约与重试（投影控制面）。
+class WorkCitationProjectionState(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_projection_state"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_id", name="uq_geo_work_citation_projection_state_run"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'dispatched', 'running', 'completed', "
+            "'stale', 'failed')",
+            name="ck_geo_work_citation_projection_state_status",
+        ),
+        CheckConstraint(
+            "projection_version > 0",
+            name="ck_geo_work_citation_projection_state_version",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_geo_work_citation_projection_state_attempt_count",
+        ),
+        CheckConstraint(
+            "projected_event_count >= 0",
+            name="ck_geo_work_citation_projection_state_projected_events",
+        ),
+        Index(
+            "ix_geo_work_citation_projection_state_scan",
+            "status",
+            "lease_until",
+            "id",
+        ),
+        Index(
+            "ix_geo_work_citation_projection_state_project",
+            "project_id",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), default="pending", server_default="pending", nullable=False
+    )
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_fact_schema_version: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    source_integrity_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    project_timezone_snapshot: Mapped[str] = mapped_column(String(64), nullable=False)
+    dispatch_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    projected_event_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+# 作品引用投影作品级状态：一行一件作品当前最新一代投影/清理请求（并发控制面）。
+class WorkCitationWorkProjectionState(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_work_projection_state"
+    __table_args__ = (
+        UniqueConstraint(
+            "work_id", name="uq_geo_work_citation_work_projection_state_work"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'dispatched', 'running', 'completed', "
+            "'stale', 'failed')",
+            name="ck_geo_work_citation_work_projection_state_status",
+        ),
+        CheckConstraint(
+            "requested_generation >= 1",
+            name="ck_geo_work_citation_work_projection_state_requested_generation",
+        ),
+        CheckConstraint(
+            "completed_generation >= 0",
+            name="ck_geo_work_citation_work_projection_state_completed_generation",
+        ),
+        CheckConstraint(
+            "completed_generation <= requested_generation",
+            name="ck_geo_work_citation_work_projection_state_completed_le_req",
+        ),
+        CheckConstraint(
+            "operation IN ('rebuild', 'purge')",
+            name="ck_geo_work_citation_work_projection_state_operation",
+        ),
+        CheckConstraint(
+            "operation = 'purge' OR window_start_at < requested_at",
+            name="ck_geo_work_citation_work_projection_state_window",
+        ),
+        CheckConstraint(
+            "priority IN (1, 2, 3)",
+            name="ck_geo_work_citation_work_projection_state_priority",
+        ),
+        Index(
+            "ix_geo_work_citation_work_projection_state_scan",
+            "status",
+            "priority",
+            "next_retry_at",
+            "requested_at",
+        ),
+        Index(
+            "ix_geo_work_citation_work_projection_state_lease",
+            "lease_until",
+            postgresql_where=text("status IN ('dispatched', 'running')"),
+            sqlite_where=text("status IN ('dispatched', 'running')"),
+        ),
+        Index(
+            "ix_geo_work_citation_work_projection_state_project_status",
+            "project_id",
+            "status",
+            "requested_at",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    work_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_tracked_work.id"),
+        nullable=False,
+    )
+    operation: Mapped[str] = mapped_column(String(20), nullable=False)
+    request_reason: Mapped[str] = mapped_column(String(32), nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), default="pending", server_default="pending", nullable=False
+    )
+    requested_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    completed_generation: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    window_start_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    dispatch_not_before: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dispatch_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    projected_event_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    coverage_start_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    source_generation_snapshot: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+# 作品引用投影项目级控制状态：一项目一行，承载输入校验代际、P0 屏障与维护断点。
+class WorkCitationProjectProjectionState(TimestamptzBaseModel):
+    __tablename__ = "geo_work_citation_project_projection_state"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            name="uq_geo_work_citation_project_projection_state_project",
+        ),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_generation: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    run_barrier_active: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    run_barrier_run_state_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    run_barrier_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    run_barrier_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_maintenance_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    maintenance_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    maintenance_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    run_cursor_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    run_cursor_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    work_cursor_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reconcile_watermark_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

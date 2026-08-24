@@ -36,7 +36,10 @@ from app.geo_monitoring.services.metadata import (
 )
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.observation_models import RunBrandScope
-from app.geo_monitoring.services.brand_ranking_engine import build_comprehensive_ranking
+from app.geo_monitoring.services.brand_ranking_engine import (
+    build_comprehensive_ranking,
+    ranking_scope_for_collection_source,
+)
 from app.geo_monitoring.services.metric_engine import MetricAggregate, aggregate_brand_metrics
 from app.geo_monitoring.services.observation_readers import (
     decimal_str,
@@ -710,7 +713,9 @@ def get_competitor_analysis(
     ranks = build_comprehensive_ranking(
         db,
         scope,
-        ranking_scope="all" if is_molizhishu else "configured",
+        ranking_scope=ranking_scope_for_collection_source(
+            run.collection_source if run is not None else None
+        ),
     )
     rank_by_brand_id = {
         row.brand_id: row.comprehensive_rank
@@ -1063,9 +1068,6 @@ def get_competitor_metric_table(
         start_at=None,
         end_at=None,
     )
-    is_molizhishu = (
-        run is not None and run.collection_source == _COLLECTION_SOURCE_MOLIZHISHU
-    )
 
     def _metric_for_prompts(prompt_id_list: list[int]) -> dict[str, Any]:
         scoped = ObservationScope(
@@ -1079,7 +1081,9 @@ def get_competitor_metric_table(
             ranks = build_comprehensive_ranking(
                 db,
                 scoped,
-                ranking_scope="all" if is_molizhishu else "configured",
+                ranking_scope=ranking_scope_for_collection_source(
+                    run.collection_source if run is not None else None
+                ),
             )
             by_id = {row.brand_id: row for row in ranks if row.brand_id is not None}
             brand_rows = []

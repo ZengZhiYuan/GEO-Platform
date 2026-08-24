@@ -11,12 +11,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
-from app.core.timezone import now_store
+from app.core.timezone import from_store, now_store
 from app.geo_generate.models import BrandKbTask, BrandMaterial, CompetitorKb
 from app.geo_generate.repositories import competitor_kb as competitor_kb_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.repositories import materials as material_repo
-from app.geo_generate.services.knowledge_base import (
+from app.geo_generate.services.knowledge.client import (
     DocumentRef,
     KbDocument,
     KnowledgeBaseClient,
@@ -139,7 +139,7 @@ def _claim_or_create_vectorize_task(
             pass
         elif existing.status in ("pending", "vectorizing"):
             stale_seconds = get_settings().GEO_GENERATE_VECTORIZE_STALE_SECONDS
-            age = now_store() - existing.updated_at
+            age = now_store() - from_store(existing.updated_at)
             if existing.status == "vectorizing" and age < timedelta(
                 seconds=stale_seconds
             ):

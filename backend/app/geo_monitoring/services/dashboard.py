@@ -362,6 +362,17 @@ def _empty_competitor_preview() -> dict[str, Any]:
     return {"boards": {"mention_rate": []}}
 
 
+def _comprehensive_rank_from_competitor_preview(
+    competitor_data: dict[str, Any],
+) -> int | None:
+    boards = competitor_data.get("boards") or {}
+    for row in boards.get("mention_rate") or []:
+        if row.get("is_target"):
+            return row.get("comprehensive_rank")
+    kpis = competitor_data.get("kpis") or {}
+    return kpis.get("comprehensive_rank")
+
+
 def _competitor_preview_payload(
     competitor_data: dict[str, Any],
 ) -> dict[str, Any]:
@@ -471,7 +482,7 @@ def build_dashboard_overview(
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
     )
-    params: dict[str, Any] = {"shape": "overview_preview_v2"}
+    params: dict[str, Any] = {"shape": "overview_preview_v3"}
     if platform_codes or normalize_id_list(prompt_ids) is not None:
         params.update(
             {
@@ -572,6 +583,11 @@ def _build_dashboard_overview_from_scope(
         )
     except Exception:  # noqa: BLE001
         competitor_data = {"boards": {"mention_rate": []}, "kpis": {}}
+        kpis["comprehensive_rank"] = None
+    else:
+        kpis["comprehensive_rank"] = _comprehensive_rank_from_competitor_preview(
+            competitor_data
+        )
 
     try:
         source_data = source_analysis_service.get_source_analysis(

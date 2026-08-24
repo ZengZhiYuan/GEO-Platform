@@ -132,40 +132,49 @@ def _project_sources(
         return []
 
     grouped: dict[str, list[Any]] = defaultdict(list)
-    for guide in guides:
+    for record in guides:
+        guide = record.guide
+        task = record.task
         counts = guide.ai_platform_counts or {}
         if not isinstance(counts, dict):
             continue
         if not (set(counts) & need_platforms):
             continue
-        grouped[guide.normalized_domain].append(guide)
+        grouped[task.normalized_domain].append(record)
 
     result: list[tuple[int, str, PublicationSourceCandidate]] = []
     for domain, rows in grouped.items():
-        site_name = next((r.site_name for r in rows if r.site_name), None) or domain
-        total_citations = sum(int(r.citation_count or 0) for r in rows)
+        site_name = (
+            next((r.task.site_name for r in rows if r.task.site_name), None) or domain
+        )
+        total_citations = sum(int(r.guide.citation_count or 0) for r in rows)
         adapted_codes = sorted(
             {
                 code
                 for r in rows
-                for code, count in (r.ai_platform_counts or {}).items()
+                for code, count in (r.guide.ai_platform_counts or {}).items()
                 if code in need_platforms and int(count or 0) > 0
             }
         )
-        # 类型：按 citation_count 降序去重
+        # 类型：按 citation_count 降序去重；code/name 从 task 投影读取
         type_best: dict[str, Any] = {}
         for r in rows:
-            prev = type_best.get(r.article_type_code)
-            if prev is None or int(r.citation_count or 0) > int(prev.citation_count or 0):
-                type_best[r.article_type_code] = r
+            prev = type_best.get(r.task.article_type_code)
+            if prev is None or int(r.guide.citation_count or 0) > int(
+                prev.guide.citation_count or 0
+            ):
+                type_best[r.task.article_type_code] = r
         article_types = [
             PublicationArticleType(
                 article_type_code=code,
-                article_type_name=row.article_type_name,
+                article_type_name=row.task.article_type_name or code,
             )
             for code, row in sorted(
                 type_best.items(),
-                key=lambda item: (-int(item[1].citation_count or 0), item[0]),
+                key=lambda item: (
+                    -int(item[1].guide.citation_count or 0),
+                    item[0],
+                ),
             )
         ]
         result.append(
