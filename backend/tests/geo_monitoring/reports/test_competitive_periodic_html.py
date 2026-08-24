@@ -60,7 +60,7 @@ def test_html_contains_target_layout_elements(session_factory):
     assert "class=\"kpi-grid\"" in html and html.count("class=\"kpi-card\"") == 4  # 封面 4 KPI
     assert "最强" in html and "最弱" in html        # 平台结论句
     assert "上周" in html and "本周" in html        # 趋势图例/分隔说明
-    assert html.count("class=\"legend\"") >= 0     # 图例容器（可能为 0 时换 span 断言）
+    assert 'class="legend"' in html              # 图例容器（trend_series.series 存在时渲染）
     assert "GEO 品牌竞争分析周报" in html
     assert "2026 年第 33 周" in html
 

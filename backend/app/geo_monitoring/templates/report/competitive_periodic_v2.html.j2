@@ -144,7 +144,7 @@
   <!-- 数据窗口说明 -->
   <div class="note">
     <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ data_scope.period_start }} ～ {{ data_scope.period_end }}，对比窗口 {{ data_scope.previous_period_start }} ～ {{ data_scope.previous_period_end }}，时区 {{ data_scope.timezone }}）。
-    第 2 章信源与优化分析来自同一监测窗口与生成域投影。第 3 章作品按发布窗口（{{ data_scope.period_start }} ～ {{ data_scope.period_end }}）统计，引用按计算窗口 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}（引用范围 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
+    第 2 章信源与优化分析来自同一监测窗口与生成域投影。第 3 章作品按发布窗口（{{ data_scope.period_start }} ～ {{ data_scope.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
     生成时间：{{ report_meta.generated_at }}。
   </div>
 
