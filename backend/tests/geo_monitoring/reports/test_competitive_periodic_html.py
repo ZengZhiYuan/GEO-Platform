@@ -1,7 +1,7 @@
-"""二期竞争周期报告 HTML 渲染测试。
+"""二期竞争周期报告 HTML 渲染测试（改版：文章流 + 蓝色高端风）。
 
-断言：章节标题 / 表头 / 状态提示 / 动态周期标签齐全；空章节不消失；普通文本转义；
-无外网资源引用。
+断言：章节标题 / 封面与目标版式元素 / 蓝色设计令牌 / 状态提示 / 空章节不消失 /
+普通文本转义 / 无外网资源引用 / 内联 SVG / 动态周期标签。
 """
 
 from __future__ import annotations
@@ -33,42 +33,58 @@ def _render_weekly(session_factory, **kwargs) -> str:
 def test_html_contains_core_section_headers(session_factory):
     html = _render_weekly(session_factory)
     for expected in (
-        "01 数据概览",
+        "GEO 运营周报",
+        "1 数据概览",
         "1.1 核心指标环比",
         "1.2 趋势图",
-        "1.3 平台快照",
-        "1.4 品牌与竞品对比",
-        "1.5 监测数据概览说明",
-        "02 指标分析与优化信源",
-        "03 作品引用追踪",
-        "3.2 作品引用明细",
-        "3.3 有效引用样例",
-        "3.4 作品引用总结与行动建议",
+        "1.3 分平台快照",
+        "1.4 竞品对比",
+        "1.5 样本规模",
+        "2 指标分析（优化哪个信源）",
+        "2.1 优化优先级",
+        "2.2 分级优化策略",
+        "3 文章引用追踪（GEO 作品）",
+        "3.1 作品引用概览",
+        "3.2 发布来源统计",
+        "3.3 作品引用明细",
+        "3.4 有效引用样例",
+        "3.5 作品引用总结与行动建议",
     ):
         assert expected in html, f"缺少章节标题: {expected}"
 
 
-def test_html_contains_dynamic_labels_and_values(session_factory):
+def test_html_contains_target_layout_elements(session_factory):
     html = _render_weekly(session_factory)
+    assert "数据窗口" in html                      # 数据窗口 note
+    assert "目录" in html                          # 目录
+    assert "class=\"kpi-grid\"" in html and html.count("class=\"kpi-card\"") == 4  # 封面 4 KPI
+    assert "最强" in html and "最弱" in html        # 平台结论句
+    assert "上周" in html and "本周" in html        # 趋势图例/分隔说明
+    assert 'class="legend"' in html              # 图例容器（trend_series.series 存在时渲染）
     assert "GEO 品牌竞争分析周报" in html
     assert "2026 年第 33 周" in html
-    assert "目标品牌" in html
-    assert "竞品A" in html
-    assert "通义千问" in html
-    assert "DeepSeek" in html
-    assert "提及率" in html
-    assert "Top10 提及率" in html
 
 
-def test_html_contains_status_pills(session_factory):
+def test_html_styles_blue_design(session_factory):
     html = _render_weekly(session_factory)
-    # 未接入/无数据章节必须显示状态提示，不能消失
-    assert 'class="status-pill status-not_configured"' in html
+    assert "#14508C" in html or "var(--accent)" in html
+    assert "--accent-soft" in html
+    assert "#D7E6F6" in html                        # 浅蓝表头
+    assert "border-radius" in html                  # 圆角（表格/卡片）
+    assert "break-after: avoid" in html             # 打印：小节标题不孤悬（h3 紧随内容）
+
+
+def test_html_no_status_pills_under_titles(session_factory):
+    """模块标题下不再渲染状态胶囊（complete 等）；非完整状态以正文说明行提示。"""
+    html = _render_weekly(session_factory)
+    assert "status-" not in html, "模块标题下不得再出现状态胶囊"
+    # 章节状态信息不再以胶囊/原因行重复出现
+    assert "数据完整" not in html
+    assert "两期口径一致，环比有效" not in html
+    # 未接入/无数据章节仍必须提示（状态理由文本保留在章节内）
     assert "未生成优化分析" in html
     assert "尚未登记作品" in html
-    # 完整章节状态
-    assert 'class="status-pill status-complete"' in html
-    # 3.4 自动总结标注（非人工录入）
+    assert "自动得出" in html or "非人工录入" in html
     assert "作品引用追踪计算数据" in html
 
 
@@ -78,8 +94,24 @@ def test_html_not_comparable_renders_reason(session_factory):
     assert "上期无有效观测数据" in html
 
 
+def test_html_dates_are_local_compact(session_factory):
+    """时间显示：上海时区 'YYYY-MM-DD HH:MM:SS'，无 T/时区偏移/毫秒。"""
+    import re
+
+    html = _render_weekly(session_factory)
+    # 封面本期/对比窗口与数据窗口 note 使用上海本地时间
+    assert "2026-08-10 00:00:00" in html
+    assert "2026-08-03 00:00:00" in html
+    # 左闭右开：结束时刻展示为 (end - 1s)
+    assert "2026-08-16 23:59:59" in html
+    # 不允许出现 ISO 带 T 的日期、时区偏移或微秒
+    assert not re.search(r"\d{4}-\d{2}-\d{2}T", html)
+    assert "+00:00" not in html and "+08:00" not in html
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", html)
+
+
 def test_html_escapes_user_content(session_factory):
-    # 恶意内容注入：品牌名/理由等必须转义
+    # 恶意内容注入：KPI 当前值等必须转义
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as db:
         context = build_competitive_periodic_context(
@@ -101,17 +133,17 @@ def test_html_has_no_external_resources(session_factory):
 
 def test_html_trend_svg_inline(session_factory):
     html = _render_weekly(session_factory)
-    assert "<svg" in html
-    assert "xmlns" in html
+    assert "<svg" in html and "xmlns" in html
+    assert "stroke-dasharray" in html
 
 
 def test_html_handles_monthly_and_quarterly_titles(session_factory):
     from zoneinfo import ZoneInfo
 
     sh = ZoneInfo("Asia/Shanghai")
-    for report_type, start, end, expected in (
-        ("monthly", datetime(2026, 8, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 9, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析月报"),
-        ("quarterly", datetime(2026, 7, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 10, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析季报"),
+    for report_type, start, end, expected, period_word in (
+        ("monthly", datetime(2026, 8, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 9, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析月报", "本月"),
+        ("quarterly", datetime(2026, 7, 1, 0, 0, 0, tzinfo=sh), datetime(2026, 10, 1, 0, 0, 0, tzinfo=sh), "GEO 品牌竞争分析季报", "本季"),
     ):
         seed = seed_competitive_periodic_project(
             session_factory, report_type=report_type, current_start=start
@@ -122,3 +154,18 @@ def test_html_handles_monthly_and_quarterly_titles(session_factory):
             )
         html = render_competitive_html(context)
         assert expected in html
+        # 封面日期行周期感知：月报「本月」、季报「本季」，不再出现「本周」
+        assert period_word in html
+        assert "本周" not in html
+
+
+def test_html_contains_dynamic_labels_and_values(session_factory):
+    html = _render_weekly(session_factory)
+    assert "GEO 品牌竞争分析周报" in html
+    assert "2026 年第 33 周" in html
+    assert "目标品牌" in html
+    assert "竞品A" in html
+    assert "通义千问" in html
+    assert "DeepSeek" in html
+    assert "提及率" in html
+    assert "Top10 提及率" in html

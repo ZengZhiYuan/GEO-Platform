@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.geo_monitoring.reports.competitive_periodic_model import (
+    format_local_datetime,
     SECTION_STATUS_COMPLETE,
     SECTION_STATUS_NOT_CONFIGURED,
     SECTION_STATUS_PARTIAL,
@@ -75,6 +76,8 @@ def _adapted_platform_text(adapted_platform: Any) -> str:
 def _article_cards_from_projections(
     article_snapshots: list[dict[str, Any]],
     issue_by_issue_id: dict[int, dict[str, Any]],
+    *,
+    timezone: str = "Asia/Shanghai",
 ) -> list[dict[str, Any]]:
     """策略卡：已生成文章 + 关联优化问题（来源/适配平台/文章类型）。
 
@@ -118,7 +121,9 @@ def _article_cards_from_projections(
                     if isinstance(snapshot.get("article_type"), dict)
                     else "—"
                 ),
-                "generation_completed_at": snapshot.get("generation_completed_at"),
+                "generation_completed_at": format_local_datetime(
+                    snapshot.get("generation_completed_at"), timezone
+                ),
             }
         )
     cards.sort(key=lambda c: _PRIORITY_ORDER.get(str(c["priority"]), 9))
@@ -161,6 +166,7 @@ def build_source_optimization_section(
     project_id: int,
     period_start,
     period_end,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """第 2 章 context：优化投影（只读监测域投影表，按报告周期过滤）。
 
@@ -248,7 +254,7 @@ def build_source_optimization_section(
         (p.snapshot_json or {}) for p in article_projections
     ]
     strategy_cards = _article_cards_from_projections(
-        article_snapshots, issue_by_issue_id
+        article_snapshots, issue_by_issue_id, timezone=timezone
     )
     priority_rows.sort(
         key=lambda r: _PRIORITY_ORDER.get(str(r["priority"]), 9)

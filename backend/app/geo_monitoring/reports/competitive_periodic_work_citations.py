@@ -27,6 +27,7 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
     SECTION_STATUS_NOT_CONFIGURED,
     SECTION_STATUS_PARTIAL,
     SECTION_STATUS_UNAVAILABLE,
+    format_local_datetime,
     section_status,
 )
 from app.geo_monitoring.services.work_citation_projection_read import (
@@ -78,15 +79,132 @@ def _load_platform_names(db: Session, codes: set[str]) -> dict[str, str]:
     return {row.platform_code: row.platform_name for row in rows}
 
 
+def _load_sample_facts(
+    db: Session, work_ids: list[int], *, scope, project_id: int
+) -> dict[int, dict[str, Any]]:
+    """样例作品的引用事实聚合：事件数 / 关联 Prompt 数 / 平台名 / 首末引用时间。
+
+    事件口径与样例一致（business_at 计算窗口内）；平台名同样限定
+    business_at 计算窗口（采样前 work_ids 一次性查询，转平台名），
+    保证「覆盖平台」与 event_count 同口径。
+    """
+    if not scope.has_calculated_period or not work_ids:
+        return {}
+    rows = db.execute(
+        select(
+            WorkCitationEvent.work_id,
+            func.count(WorkCitationEvent.id),
+            func.count(func.distinct(WorkCitationEvent.prompt_id)),
+            func.min(WorkCitationEvent.business_at),
+            func.max(WorkCitationEvent.business_at),
+        )
+        .where(
+            WorkCitationEvent.project_id == project_id,
+            WorkCitationEvent.work_id.in_(work_ids),
+            WorkCitationEvent.business_at >= scope.calculated_start,
+            WorkCitationEvent.business_at < scope.calculated_end,
+        )
+        .group_by(WorkCitationEvent.work_id)
+    ).all()
+    facts: dict[int, dict[str, Any]] = {}
+    for work_id, event_count, prompt_count, first_at, last_at in rows:
+        facts[int(work_id)] = {
+            "event_count": int(event_count),
+            "prompt_count": int(prompt_count),
+            "first_cited_at": first_at.isoformat() if first_at is not None else None,
+            "last_cited_at": last_at.isoformat() if last_at is not None else None,
+        }
+    platform_codes = {
+        str(code)
+        for code in db.execute(
+            select(func.distinct(WorkCitationEvent.platform_code)).where(
+                WorkCitationEvent.project_id == project_id,
+                WorkCitationEvent.work_id.in_(work_ids),
+                WorkCitationEvent.business_at >= scope.calculated_start,
+                WorkCitationEvent.business_at < scope.calculated_end,
+            )
+        ).scalars().all()
+        if code is not None
+    }
+    platform_map = _load_platform_names(db, platform_codes)
+    for work_id, code in db.execute(
+        select(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
+        .where(
+            WorkCitationEvent.project_id == project_id,
+            WorkCitationEvent.work_id.in_(work_ids),
+            WorkCitationEvent.business_at >= scope.calculated_start,
+            WorkCitationEvent.business_at < scope.calculated_end,
+        )
+        .distinct()
+    ).all():
+        if code is None:
+            continue
+        work_facts = facts.setdefault(int(work_id), {})
+        names = work_facts.setdefault("platform_names", [])
+        name = platform_map.get(str(code), str(code))
+        if name not in names:
+            names.append(name)
+    for work_facts in facts.values():
+        work_facts["platform_names"] = sorted(work_facts.get("platform_names") or [])
+    return facts
+
+
+def _build_sample_insight(
+    db: Session,
+    work_id: int,
+    facts: dict[str, Any],
+    *,
+    scope,
+    project_id: int,
+    timezone: str = "Asia/Shanghai",
+) -> dict[str, Any]:
+    """样例结论：作品事实聚合 + 单作品趋势方向（固定可审计句式，不调用 LLM）。"""
+    insight_facts = dict(facts)
+    if scope.has_calculated_period:
+        day_counts = _citation_day_counts_for_work(
+            db,
+            project_id=project_id,
+            work_id=work_id,
+            calculated_start=scope.calculated_start,
+            calculated_end=scope.calculated_end,
+        )
+        trend = _trend_from_day_counts(
+            day_counts,
+            window_start=scope.calculated_start,
+            window_end=scope.calculated_end,
+        )
+        insight_facts["trend_label"] = trend["label"]
+    else:
+        insight_facts["trend_label"] = "引用数据不足或无引用，暂无趋势"
+    platforms = insight_facts.get("platform_names") or []
+    last_cited = (
+        format_local_datetime(insight_facts["last_cited_at"], timezone)
+        if insight_facts.get("last_cited_at")
+        else "—"
+    )
+    text = (
+        f"本周期被引用 {insight_facts['event_count']} 次（关联 "
+        f"{insight_facts['prompt_count']} 个监测问题，覆盖平台："
+        f"{'、'.join(platforms) if platforms else '—'}）；"
+        f"最近引用 {last_cited}；趋势{insight_facts['trend_label']}。"
+    )
+    return {"insight": text, "insight_facts": insight_facts}
+
+
 def _load_citation_samples(
     db: Session,
     works: list[TrackedWork],
     *,
     scope,
     project_id: int,
+    timezone: str = "Asia/Shanghai",
     limit: int = _SAMPLE_LIMIT,
 ) -> list[dict[str, Any]]:
-    """有效引用样例：作品/来源/引用时间/URL/平台/Prompt 均来自作品与事件事实。"""
+    """有效引用样例：作品/来源/引用时间/URL/平台/Prompt 均来自作品与事件事实。
+
+    每条样例附带作品级数据推导 insight（insight_facts 聚合 + 单作品趋势）；
+    同一作品的多条样例共享同一份 insight（避免重复查询）。
+    """
     if not scope.has_calculated_period or not works:
         return []
     work_ids = [w.id for w in works]
@@ -102,34 +220,39 @@ def _load_citation_samples(
         .limit(limit)
     ).scalars().all()
     work_by_id = {w.id: w for w in works}
-    prompt_ids = {int(r.prompt_id) for r in rows}
-    platform_map = _load_platform_names(db, {str(r.platform_code) for r in rows})
-    prompt_rows = db.execute(
-        select(func.distinct(WorkCitationEvent.prompt_id)).where(
-            WorkCitationEvent.project_id == project_id,
-            WorkCitationEvent.work_id.in_(work_ids),
-        )
-    ).scalars().all()
-    # Prompt 显示为 ID（不落完整提示词），引用范围提示由 query_scope 覆盖
-    _ = prompt_rows
+    facts = _load_sample_facts(db, work_ids, scope=scope, project_id=project_id)
+    event_platform_map = _load_platform_names(db, {str(r.platform_code) for r in rows})
+    insight_cache: dict[int, dict[str, Any]] = {}
     samples: list[dict[str, Any]] = []
     for row in rows:
         work = work_by_id.get(int(row.work_id))
         if work is None:
             continue
+        work_id = int(row.work_id)
+        if work_id not in insight_cache:
+            insight_cache[work_id] = _build_sample_insight(
+                db,
+                work_id,
+                facts.get(work_id) or {},
+                scope=scope,
+                project_id=project_id,
+                timezone=timezone,
+            )
         samples.append(
             {
                 "work_title": work.title,
                 "source": work.source_name or work.normalized_domain,
-                "cited_at": row.business_at.isoformat(),
+                "cited_at": format_local_datetime(row.business_at, timezone),
                 "url": work.source_url,
-                "platforms": platform_map.get(str(row.platform_code), row.platform_code),
+                "platforms": event_platform_map.get(
+                    str(row.platform_code), row.platform_code
+                ),
                 "prompts": f"Prompt #{int(row.prompt_id)}",
                 "query_scope": scope.status,
-                "operational_note": None,  # 运营备注由台账章节维护
+                "insight": insight_cache[work_id]["insight"],
+                "insight_facts": insight_cache[work_id]["insight_facts"],
             }
         )
-    _ = prompt_ids
     return samples
 
 
@@ -138,6 +261,7 @@ def build_work_citation_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """第 3 章 context 构建：发布窗口 + 引用窗口 + query_scope 传播。"""
     if not _project_has_any_work(db, project_id):
@@ -179,7 +303,7 @@ def build_work_citation_section(
             SECTION_STATUS_PARTIAL,
             "projection_range_incomplete",
             f"引用查询范围部分可用（截至 "
-            f"{scope.calculated_through.isoformat() if scope.calculated_through else '—'}），"
+            f"{format_local_datetime(scope.calculated_through, timezone)}），"
             f"统计仅覆盖已计算前缀",
         )
     else:
@@ -207,7 +331,9 @@ def build_work_citation_section(
                 "title": work.title,
                 "source": work.source_name or work.normalized_domain,
                 "published_at": (
-                    work.published_at.isoformat() if work.published_at else None
+                    format_local_datetime(work.published_at, timezone)
+                    if work.published_at
+                    else None
                 ),
                 "citation_count": stat.get("citation_count", 0),
                 "platforms": ", ".join(
@@ -249,11 +375,21 @@ def build_work_citation_section(
         )
     ]
 
+    cited_work_count = sum(
+        1
+        for w in works
+        if int((analytics.get(w.id) or {}).get("citation_count") or 0) > 0
+    )
     overview = {
         "work_count": len(works),
+        "cited_work_count": cited_work_count,
         "citation_count": sum(
             int((analytics.get(w.id) or {}).get("citation_count") or 0)
             for w in works
+        ),
+        # 零作品时引用率为 None（无分母不显示为 0%）
+        "citation_rate": (
+            f"{cited_work_count / len(works):.0%}" if len(works) > 0 else None
         ),
         "query_scope": scope.to_payload(),
         "related_prompt_count": None,  # Prompt 级事实由作品明细覆盖
@@ -268,7 +404,7 @@ def build_work_citation_section(
         "source_stats": source_stats,
         "works": work_rows,
         "samples": _load_citation_samples(
-            db, works, scope=scope, project_id=project_id
+            db, works, scope=scope, project_id=project_id, timezone=timezone
         ),
         "query_scope": scope.to_payload(),
     }
@@ -301,6 +437,24 @@ def _citation_day_counts(
         .order_by(WorkCitationEvent.stat_date)
     ).all()
     return [(row[0], int(row[1])) for row in rows]
+
+
+def _citation_day_counts_for_work(
+    db: Session,
+    *,
+    project_id: int,
+    work_id: int,
+    calculated_start: datetime,
+    calculated_end: datetime,
+) -> list[tuple[Any, int]]:
+    """单作品引用事件按日聚合（趋势推导），复用多作品实现。"""
+    return _citation_day_counts(
+        db,
+        project_id=project_id,
+        work_ids=[work_id],
+        calculated_start=calculated_start,
+        calculated_end=calculated_end,
+    )
 
 
 def _trend_from_day_counts(
@@ -429,6 +583,7 @@ def build_work_citation_summary_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据。
 
@@ -436,7 +591,9 @@ def build_work_citation_summary_section(
     引用事件日聚合；建议为规则化固定句式，每条可追溯到对应事实。
     LLM 自由文本总结为可选异步扩展（文档记录），不进入本渲染链路。
     """
-    section = build_work_citation_section(db, project_id, period_start, period_end)
+    section = build_work_citation_section(
+        db, project_id, period_start, period_end, timezone
+    )
     section_status_obj = section["status"]
     if section_status_obj["status"] == SECTION_STATUS_NOT_CONFIGURED:
         return {

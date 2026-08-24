@@ -4,243 +4,198 @@
 <meta charset="utf-8">
 <title>{{ report_meta.title }}</title>
 <style>
-  /* 二期品牌竞争分析报告：A4 打印样式。
-     不加载外部 JS / 字体 / 图片；所有数据来自受控 context；普通文本默认转义。
-     页面边距由 PDF 渲染器以打印边距传入（页眉/页脚占用）；屏幕预览使用等价内边距。 */
+  /* 二期品牌竞争分析报告：参考样稿文章流 + 蓝色高端风。
+     不加载外部资源；普通文本由 autoescape 转义；SVG 内联。
+     页面边距由 PDF 渲染器以打印边距传入（页眉/页脚占用）；
+     正文内边距由 .paper 承担（屏幕 48px/56px，打印 4mm/6mm）。 */
+  :root {
+    --navy: #16324F; --accent: #14508C; --accent-soft: #E6F0FA;
+    --accent-soft-2: #F2F7FC; --ok: #168A3F; --bad: #C64C4C;
+    --bg: #F5F7FA; --paper: #ffffff; --muted: #5E6B7A;
+    --line: #D9E3EF; --th: #D7E6F6;
+  }
   @page { size: A4; }
-  @media screen { body { padding: 16mm 13mm; } }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
+    background: var(--bg); color: var(--navy); line-height: 1.65;
     font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei",
       "PingFang SC", sans-serif;
-    font-size: 10.5pt; line-height: 1.55; color: #1f2430;
     -webkit-print-color-adjust: exact; print-color-adjust: exact;
   }
-  .page { break-after: page; }
-  .page:last-child { break-after: auto; }
-
-  /* 页眉 */
-  .page-header {
-    display: flex; justify-content: space-between; align-items: baseline;
-    border-bottom: 2px solid #14508c; padding-bottom: 4px; margin-bottom: 8px;
+  .paper {
+    max-width: 1080px; margin: 24px auto 64px; background: var(--paper);
+    padding: 48px 56px 64px; border-radius: 12px;
+    box-shadow: 0 12px 40px rgba(22, 50, 79, 0.08);
   }
-  .page-header .brand { font-size: 13pt; font-weight: 700; color: #14508c; }
-  .page-header .chapter { font-size: 9pt; color: #5a6478; }
+  header.cover { text-align: center; padding: 8px 0; border-bottom: 3px solid var(--accent); margin-bottom: 20px; }
+  .org { color: var(--accent); letter-spacing: .08em; font-size: 13px; font-weight: 600; }
+  h1 { font-size: 32px; margin: 12px 0 8px; color: var(--navy); }
+  .sub { color: var(--muted); font-size: 14px; }
+  .src { font-size: 12px; color: var(--muted); }
 
-  /* 封面头部 */
-  .cover-band {
-    background: #14508c; color: #ffffff; border-radius: 8px;
-    padding: 10px 16px; margin-bottom: 10px;
-  }
-  .cover-band h1 { margin: 0 0 4px; font-size: 15pt; }
-  .cover-band .meta-line { font-size: 9.5pt; opacity: .92; }
-  .cover-band .meta-line strong { font-weight: 700; }
+  /* 封面 KPI */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 22px 0 8px; }
+  .kpi-card { background: var(--accent-soft); border: 1px solid #BBD7F0; border-radius: 12px; padding: 12px 10px; text-align: center; }
+  .kpi-card .kpi-value { display: block; font-size: 26px; font-weight: 700; color: var(--accent); }
+  .kpi-card .kpi-label { font-size: 12px; color: var(--muted); }
+  .delta { font-size: 13px; font-weight: 700; margin-top: 4px; }
+  .delta-up { color: var(--ok); } .delta-down { color: var(--bad); } .delta-flat { color: var(--muted); } .delta-nc { color: var(--bad); }
+  .kpi-reason { font-size: 11px; color: var(--bad); }
 
-  h2.section-title {
-    font-size: 12.5pt; color: #14508c; margin: 10px 0 6px;
-    padding-left: 8px; border-left: 4px solid #14508c;
-  }
-  h3.sub-title { font-size: 10.5pt; margin: 8px 0 4px; color: #2b3648; }
+  /* 数据窗口 note + 目录 */
+  .note { background: #FFF8E7; border: 1px solid #F0D9A0; border-radius: 8px; padding: 10px 14px; font-size: 13px; color: #5C4813; margin: 16px 0 20px; }
+  .sec-note { background: var(--accent-soft-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12px; color: var(--navy); margin: 8px 0 12px; }
+  nav.toc h3 { margin-bottom: 6px; }
+  nav.toc ol { margin: 4px 0 0; font-size: 14px; }
+  nav.toc a { color: var(--accent); text-decoration: none; }
 
-  /* 状态胶囊 */
-  .status-pill {
-    display: inline-block; padding: 1px 8px; border-radius: 10px;
-    font-size: 8.5pt; font-weight: 600;
-  }
-  .status-complete { background: #e3f3e6; color: #1c7a34; }
-  .status-partial { background: #fff3dc; color: #a05a00; }
-  .status-unavailable { background: #fdeaea; color: #b02a2a; }
-  .status-not_configured { background: #eceff4; color: #5a6478; }
-  .status-not_applicable { background: #eceff4; color: #5a6478; }
-  .status-reason { font-size: 9pt; color: #5a6478; margin-left: 6px; }
-  .section-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  /* 模块标题：显眼（背景底 + 字号大于正文） */
+  h2 { font-size: 20px; font-weight: 700; color: var(--accent); background: var(--accent-soft); border-left: 5px solid var(--accent); border-radius: 8px; padding: 10px 14px; margin: 36px 0 14px; }
+  h2.h2-first { break-before: auto; }
+  h3 { font-size: 16px; font-weight: 700; color: #1D4F86; background: var(--accent-soft-2); border-left: 3px solid #6FA5D8; border-radius: 6px; padding: 7px 12px; margin: 20px 0 10px; }
+  body { font-size: 14px; }
 
-  /* 提示条 */
-  .notice {
-    background: #f4f7fb; border: 1px solid #dbe4f0; border-radius: 6px;
-    padding: 5px 10px; font-size: 9pt; color: #44506a; margin: 5px 0;
-  }
-
-  /* KPI 卡 */
-  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
-  .kpi-card {
-    border: 1px solid #dbe4f0; border-radius: 8px; padding: 7px 10px;
-    background: #fbfcfe;
-  }
-  .kpi-card .kpi-label { font-size: 9pt; color: #5a6478; }
-  .kpi-card .kpi-value { font-size: 13.5pt; font-weight: 700; color: #14508c; margin: 1px 0; }
-  .kpi-card .kpi-sub { font-size: 8.5pt; color: #5a6478; }
-  .kpi-card .kpi-change-up { color: #c0392b; font-weight: 600; }
-  .kpi-card .kpi-change-down { color: #1c7a34; font-weight: 600; }
-  .kpi-card .kpi-change-flat { color: #5a6478; }
-  .kpi-card .kpi-nc { color: #b02a2a; }
-
-  /* 表格 */
-  table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 6px 0; }
-  th, td {
-    border: 1px solid #d5dce8; padding: 4px 7px; font-size: 9pt;
-    vertical-align: top; word-break: break-all;
-  }
-  th { background: #eef3fa; color: #2b3648; font-weight: 600; text-align: left; }
+  /* 表格：圆角 + 浅蓝表头 */
+  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; }
+  th { background: var(--th); color: var(--navy); font-weight: 600; }
+  tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
+  tr:nth-child(even) td { background: #FAFCFE; }
+  tr.best td { background: var(--accent-soft); }
+  tr.weak td { background: #FDEBEB; }
   td.num, th.num { text-align: right; }
-  tr.target-row td { background: #f0f6ff; }
-  .tag {
-    display: inline-block; padding: 0 6px; border-radius: 4px;
-    font-size: 8pt; font-weight: 600;
-  }
-  .tag-target { background: #14508c; color: #fff; }
-  .tag-competitor { background: #eef3fa; color: #14508c; }
-  .tag-target-metric { background: #fff3dc; color: #a05a00; }
+  .v-up { color: var(--ok); font-weight: 600; } .v-down { color: var(--bad); font-weight: 600; } .v-flat { color: var(--muted); }
 
-  /* 趋势图 */
-  .trend-chart { margin: 6px 0; border: 1px solid #dbe4f0; border-radius: 8px; padding: 6px; }
-  .trend-chart svg { width: 100%; height: auto; }
-  .trend-empty { color: #8a93a6; text-align: center; padding: 24px 0; font-size: 9.5pt; }
+  /* 标签与徽章 */
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; }
+  .tag-target { background: var(--accent); color: #fff; }
+  .tag-competitor { background: var(--accent-soft); color: var(--accent); }
+  .tag-metric { background: #FFF3DC; color: #A05A00; }
+  .prio { display: inline-block; background: var(--accent); color: #fff; border-radius: 4px; padding: 1px 8px; font-size: 12px; margin-right: 6px; }
+  /* 章节状态提示：不再以标题下胶囊展示；非完整状态以小字说明行提示（.sec-note） */
+
+  /* 趋势图卡 */
+  .chart { width: 100%; margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 8px; }
+  .chart svg { width: 100%; height: auto; }
+  .legend { font-size: 12px; color: var(--muted); margin: -4px 0 14px; }
+  .legend i { display: inline-block; width: 18px; height: 3px; margin: 0 6px 0 12px; vertical-align: middle; }
+  .chart-empty { color: #8A93A6; text-align: center; padding: 32px 0; font-size: 13px; }
 
   /* 策略卡 */
-  .strategy-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  .strategy-card {
-    border: 1px solid #dbe4f0; border-radius: 8px; padding: 10px 12px;
-    background: #fbfcfe;
+  .card { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 12px 0; background: #fff; }
+  .card h4 { margin: 0 0 8px; font-size: 15px; color: var(--navy); }
+  .card table { margin: 6px 0 0; }
+
+  ul.narration { margin: 6px 0 10px 18px; padding: 0; font-size: 13px; }
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; text-align: center; }
+
+  @media print {
+    body { background: #fff; }
+    .paper { box-shadow: none; margin: 0; max-width: none; padding: 4mm 6mm; border-radius: 0; }
+    h2 { break-before: page; }
+    h2.h2-first { break-before: auto; }
+    /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
+    h3 { break-after: avoid; page-break-after: avoid; }
+    object, .chart { break-inside: avoid; }
   }
-  .strategy-card .pri { font-size: 11pt; font-weight: 700; color: #14508c; }
-  .strategy-card .row { font-size: 8.5pt; color: #44506a; margin-top: 4px; }
-  .strategy-card .row b { color: #2b3648; }
-
-  ul.summary-list { margin: 4px 0 4px 18px; padding: 0; font-size: 9.5pt; }
-  ul.summary-list li { margin: 2px 0; }
-
-  .sample-strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .sample-item { border: 1px solid #dbe4f0; border-radius: 6px; padding: 6px 10px; }
-  .sample-item .n { font-size: 13pt; font-weight: 700; color: #14508c; }
-  .sample-item .l { font-size: 8.5pt; color: #5a6478; }
+  @media (max-width: 800px) {
+    .paper { padding: 20px 16px; margin: 0; }
+    .kpi-grid { grid-template-columns: 1fr 1fr; }
+  }
 </style>
 </head>
 <body>
-
-{# ===================== 第 1 页：封面 + 01 数据概览 ===================== #}
-<section class="page">
-  <div class="page-header">
-    <span class="brand">GEO 品牌竞争分析</span>
-    <span class="chapter">{{ report_meta.report_type_label }} · 数据概览</span>
-  </div>
-
-  <div class="cover-band">
+<article class="paper">
+  <!-- 封面 -->
+  <header class="cover">
+    <div class="org">GEO 运营{{ report_meta.report_type_label }}</div>
     <h1>{{ report_meta.title }}</h1>
-    {% if report_meta.location_label %}<div class="meta-line"><strong>{{ report_meta.location_label }}</strong></div>{% endif %}
-    {% if report_meta.subtitle %}<div class="meta-line">{{ report_meta.subtitle }}</div>{% endif %}
-    <div class="meta-line">
-      <strong>{{ report_meta.period_label }}</strong>
-      &nbsp;·&nbsp; 本期 {{ report_meta.period_start }} 至 {{ report_meta.period_end }}
-      &nbsp;·&nbsp; 时区 {{ report_meta.timezone }}
-    </div>
-    <div class="meta-line">
-      对比基线：{{ report_meta.previous_period_label if report_meta.previous_period_label else '上期' }}
-      | 数据完整度：{{ data_scope.data_completeness }}
-      | 生成时间：{{ report_meta.generated_at }}
-    </div>
-  </div>
-
-  <h2 class="section-title">01 数据概览</h2>
-  <p class="notice">全部指标来自同一 Prompt 范围与平台范围；环比仅在可比条件下显示变化。</p>
-
-  <div class="kpi-grid">
-    {% for kpi in overview.kpis %}
-    <div class="kpi-card">
-      <div class="kpi-label">{{ kpi.label }}</div>
-      <div class="kpi-value">{{ kpi.current if kpi.current is not none else '—' }}</div>
-      <div class="kpi-sub">
-        {% if kpi.comparable %}
-          上期 {{ kpi.previous or '—' }}
-          {% if kpi.change %}
-            ·
-            <span class="{{ 'kpi-change-up' if kpi.change.startswith('+') or '下降' in kpi.change or '提升' in kpi.change and kpi.key == 'average_rank' else 'kpi-change-flat' }}">{{ kpi.change }}</span>
-          {% endif %}
+    <p class="sub">
+      {% if report_meta.location_label %}<strong>{{ report_meta.location_label }}</strong>{% endif %}
+      {% if report_meta.subtitle %}· {{ report_meta.subtitle }}{% endif %}
+    </p>
+    <p class="sub">{{ report_meta.period_label }}　·　{{ '本周' if report_meta.report_type == 'weekly' else ('本月' if report_meta.report_type == 'monthly' else '本季') }} {{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比{{ report_meta.previous_period_label if report_meta.previous_period_label else '上期' }}</p>
+    <div class="kpi-grid">
+      {% for kpi in overview.kpis %}
+      <div class="kpi-card">
+        <span class="kpi-value">{{ kpi.current or '—' }}</span>
+        <span class="kpi-label">{{ kpi.label }}</span>
+        {% if kpi.comparable and kpi.change %}
+          <div class="delta delta-{{ 'up' if kpi.change.startswith('+') or '提升' in kpi.change and kpi.key == 'average_rank' else ('down' if '下降' in kpi.change else 'flat') }}">{{ kpi.change }}</div>
+        {% elif kpi.comparable %}
+          <div class="delta delta-flat">持平</div>
         {% else %}
-          <span class="kpi-nc">不可比</span>
+          <div class="delta delta-nc">不可比</div>
+          {% if kpi.reason %}<div class="kpi-reason">{{ kpi.reason }}</div>{% endif %}
         {% endif %}
       </div>
-      {% if kpi.reason %}<div class="kpi-sub kpi-nc">{{ kpi.reason }}</div>{% endif %}
+      {% endfor %}
     </div>
-    {% endfor %}
+    <p class="src">平台：{{ sample_coverage.platform_count }} 个平台端点　·　Prompt 集：{{ sample_coverage.prompt_set_count }}　·　{{ data_scope.selection_rule }}</p>
+  </header>
+
+  <!-- 数据窗口说明 -->
+  <div class="note">
+    <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}，对比窗口 {{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}，时区 {{ report_meta.timezone }}）。
+    第 2 章信源与优化分析来自同一监测窗口与生成域投影。第 3 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
+    生成时间：{{ report_meta.generated_at }}。
   </div>
 
+  <!-- 目录 -->
+  <nav class="toc">
+    <h3>目录</h3>
+    <ol>
+      <li><a href="#s1">1 数据概览</a></li>
+      <li><a href="#s2">2 指标分析（优化哪个信源）</a></li>
+      <li><a href="#s3">3 文章引用追踪（GEO 作品）</a></li>
+    </ol>
+  </nav>
+
+  <!-- 1 数据概览 -->
+  <h2 id="s1" class="h2-first">1 数据概览</h2>
+  <p class="note">全部指标来自同一 Prompt 范围与平台范围；环比仅在可比条件下显示变化。</p>
   {% if overview.summary %}
-  <ul class="summary-list">
-    {% for sentence in overview.summary %}<li>{{ sentence }}</li>{% endfor %}
-  </ul>
+  <ul class="narration">{% for s in overview.summary %}<li>{{ s }}</li>{% endfor %}</ul>
   {% endif %}
 
-  <h3 class="sub-title">1.1 核心指标环比</h3>
-  <div class="section-head">
-    {% if periodic_comparison.comparable %}
-      <span class="status-pill status-complete">可比</span>
-      <span class="status-reason">两期口径一致，环比有效</span>
-    {% else %}
-      <span class="status-pill status-partial">不可比</span>
-      <span class="status-reason">{{ periodic_comparison.reason }}</span>
-    {% endif %}
-  </div>
+  <h3>1.1 核心指标环比</h3>
+  {% if not periodic_comparison.comparable %}<p class="sec-note">{{ periodic_comparison.reason or '两期口径不一致，无法环比' }}</p>{% endif %}
   <table>
-    <thead>
-      <tr><th style="width:26%">指标</th><th>本期</th><th>上期</th><th>变化</th><th>口径状态</th></tr>
-    </thead>
+    <thead><tr><th style="width:26%">指标</th><th>本期</th><th>上期</th><th>变化</th><th>方向</th></tr></thead>
     <tbody>
       {% for row in periodic_comparison.rows %}
       <tr>
         <td>{{ row.label }}</td>
         <td class="num">{{ row.current or '—' }}</td>
         <td class="num">{{ row.previous or '—' }}</td>
-        <td class="num">
-          {% if row.comparable and row.change %}{{ row.change }}{% else %}—{% endif %}
-        </td>
-        <td>{{ row.reason or '同 Prompt/平台范围' }}</td>
+        <td class="num">{% if row.comparable and row.change %}<span class="{{ 'v-up' if row.change.startswith('+') else ('v-down' if '下降' in row.change else 'v-flat') }}">{{ row.change }}</span>{% else %}—{% endif %}</td>
+        <td>{% if row.comparable %}{{ '改善' if '提升' in (row.change or '') else ('下降' if '下降' in (row.change or '') else ('上升' if (row.change or '').startswith('+') else '持平')) }}{% else %}不可比{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
 
-  <h3 class="sub-title">1.2 趋势图（{{ '14 日' if report_meta.report_type == 'weekly' else ('周粒度' if report_meta.report_type == 'monthly' else '月粒度') }} · 提及率）</h3>
-  <div class="section-head">
-    <span class="status-pill status-{{ trend_series.status.status }}">{{ trend_series.status.status }}</span>
-    <span class="status-reason">{{ trend_series.status.reason }}</span>
+  <h3>1.2 趋势图（{{ '14 日' if report_meta.report_type == 'weekly' else ('周粒度' if report_meta.report_type == 'monthly' else '月粒度') }}）</h3>
+  {% if trend_series.status.status != 'complete' %}<p class="sec-note">{{ trend_series.status.reason }}</p>{% endif %}
+  <div class="chart">
+    {% if trend_series.svg %}{{ trend_series.svg | safe }}
+    {% else %}<div class="chart-empty">暂无足够趋势数据绘制曲线</div>{% endif %}
   </div>
-  <div class="trend-chart">
-    {% if trend_series.svg %}
-      {{ trend_series.svg | safe }}
-    {% else %}
-      <div class="trend-empty">暂无足够趋势数据绘制曲线</div>
-    {% endif %}
-  </div>
-  {% if trend_series.gaps > 0 %}
-  <p class="notice">趋势存在 {{ trend_series.gaps }} 处数据缺口，缺口不补零。</p>
+  {% if trend_series.series %}
+  <p class="legend">
+    {% for s in trend_series.series %}<i style="background: {{ s.color }}"></i>{{ s.label }}{% endfor %}
+  </p>
   {% endif %}
-</section>
-
-{# ===================== 第 2 页：平台 / 竞品 / 样本 ===================== #}
-<section class="page">
-  <div class="page-header">
-    <span class="brand">GEO 品牌竞争分析</span>
-    <span class="chapter">{{ report_meta.report_type_label }} · 平台与竞品</span>
-  </div>
-
-  <h2 class="section-title">1.3 平台快照</h2>
-  <div class="section-head">
-    <span class="status-pill status-{{ platform_snapshots.status.status }}">{{ platform_snapshots.status.status }}</span>
-    <span class="status-reason">{{ platform_snapshots.status.reason }}</span>
-  </div>
+  <h3>1.3 分平台快照</h3>
+  {% if platform_snapshots.status.status != 'complete' %}<p class="sec-note">{{ platform_snapshots.status.reason }}</p>{% endif %}
   {% if platform_snapshots.platforms %}
   <table>
-    <thead>
-      <tr>
-        <th style="width:18%">平台</th><th>提及率</th><th>首位</th><th>Top3</th><th>Top10</th>
-        <th>SOV</th><th>综合排名</th><th>覆盖样本</th>
-      </tr>
-    </thead>
+    <thead><tr><th style="width:16%">平台</th><th>提及率</th><th>首位</th><th>Top3</th><th>Top10</th><th>SOV</th><th>综合排名</th><th>覆盖样本</th></tr></thead>
     <tbody>
       {% for p in platform_snapshots.platforms %}
-      <tr>
+      {% set pcls = 'best' if p.best else ('weak' if p.weak else '') %}
+      <tr class="{{ pcls }}">
         <td>{{ p.platform_name }}</td>
         <td class="num">{{ p.analysis.brand_mention_rate or '—' }}</td>
         <td class="num">{{ p.analysis.brand_top1_mention_rate or '—' }}</td>
@@ -253,34 +208,22 @@
       {% endfor %}
     </tbody>
   </table>
-  {% else %}
-  <p class="notice">当前监测窗口内无平台数据。</p>
-  {% endif %}
+  {% if platform_snapshots.summary %}<p>{{ platform_snapshots.summary }}</p>{% endif %}
+  {% else %}<p class="sec-note">当前监测窗口内无平台数据。</p>{% endif %}
 
-  <h2 class="section-title">1.4 品牌与竞品对比</h2>
-  <div class="section-head">
-    <span class="status-pill status-{{ competitor_board.status.status }}">{{ competitor_board.status.status }}</span>
-    <span class="status-reason">{{ competitor_board.status.reason }}</span>
-  </div>
+  <h3>1.4 竞品对比</h3>
+  {% if competitor_board.status.status != 'complete' %}<p class="sec-note">{{ competitor_board.status.reason }}</p>{% endif %}
   {% if competitor_board.target %}
   <table>
-    <thead>
-      <tr>
-        <th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th>
-        <th>提及率</th><th>综合排名</th><th>平均排名</th><th>状态</th>
-      </tr>
-    </thead>
+    <thead><tr><th style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th>提及率</th><th>综合排名</th><th>平均排名</th><th>状态</th></tr></thead>
     <tbody>
       {% set ns = namespace(i=0) %}
       {% for row in [competitor_board.target] + competitor_board.competitors %}
       {% set ns.i = ns.i + 1 %}
-      <tr class="{{ 'target-row' if row.is_target }}">
+      <tr class="{{ 'best' if row.is_target }}">
         <td class="num">{{ ns.i }}</td>
         <td>{{ row.brand_name }}</td>
-        <td>
-          {% if row.is_target %}<span class="tag tag-target">目标品牌</span>
-          {% else %}<span class="tag tag-competitor">关注竞品</span>{% endif %}
-        </td>
+        <td>{% if row.is_target %}<span class="tag tag-target">目标品牌</span>{% else %}<span class="tag tag-competitor">关注竞品</span>{% endif %}</td>
         <td class="num">{{ row.mention_rate or '—' }}</td>
         <td class="num">{{ row.comprehensive_rank if row.comprehensive_rank is not none else '—' }}</td>
         <td class="num">{{ row.average_rank or '—' }}</td>
@@ -289,220 +232,161 @@
       {% endfor %}
     </tbody>
   </table>
-  {% else %}
-  <p class="notice">暂无竞品榜单数据。</p>
-  {% endif %}
+  {% if competitor_board.summary %}<p>{{ competitor_board.summary }}</p>{% endif %}
+  {% else %}<p class="sec-note">暂无竞品榜单数据。</p>{% endif %}
 
-  <h2 class="section-title">1.5 监测数据概览说明</h2>
-  <div class="section-head">
-    <span class="status-pill status-{{ sample_coverage.status.status }}">{{ sample_coverage.status.status }}</span>
-    <span class="status-reason">{{ sample_coverage.status.reason }}</span>
-  </div>
-  <div class="sample-strip">
-    <div class="sample-item"><div class="n">{{ sample_coverage.valid_answer_count if sample_coverage.valid_answer_count is not none else '—' }}</div><div class="l">有效回答</div></div>
-    <div class="sample-item"><div class="n">{{ sample_coverage.days_without_data }}</div><div class="l">无数据日</div></div>
-    <div class="sample-item"><div class="n">{{ sample_coverage.run_count }}</div><div class="l">有效监测批次</div></div>
-    <div class="sample-item"><div class="n">{{ sample_coverage.platform_count }}</div><div class="l">平台端点</div></div>
-  </div>
-  <div class="sample-strip" style="margin-top:8px">
-    <div class="sample-item"><div class="n">{{ sample_coverage.prompt_set_count }}</div><div class="l">Prompt 集</div></div>
-    <div class="sample-item"><div class="n">{{ sample_coverage.days_with_data }}</div><div class="l">有数据日</div></div>
-    <div class="sample-item"><div class="n">{{ sample_coverage.exclusions.incompatible }}</div><div class="l">排除批次</div></div>
-    <div class="sample-item"><div class="n">{{ sample_coverage.citation_source_count if sample_coverage.citation_source_count is not none else '—' }}</div><div class="l">引用来源</div></div>
-  </div>
-  <p class="notice">样本口径与监测窗口一致；无数据不显示为零。</p>
+  <h3>1.5 样本规模</h3>
+  <table>
+    <thead><tr><th style="width:40%">指标</th><th>数值</th></tr></thead>
+    <tbody>
+      <tr><td>有效回答</td><td class="num">{{ sample_coverage.valid_answer_count if sample_coverage.valid_answer_count is not none else '—' }}</td></tr>
+      <tr><td>有数据日 / 无数据日</td><td class="num">{{ sample_coverage.days_with_data }} / {{ sample_coverage.days_without_data }}</td></tr>
+      <tr><td>有效监测批次</td><td class="num">{{ sample_coverage.run_count }}</td></tr>
+      <tr><td>平台端点</td><td class="num">{{ sample_coverage.platform_count }}</td></tr>
+      <tr><td>Prompt 集</td><td class="num">{{ sample_coverage.prompt_set_count }}</td></tr>
+      <tr><td>排除批次（进行中 / 不兼容）</td><td class="num">{{ sample_coverage.exclusions.in_progress }} / {{ sample_coverage.exclusions.incompatible }}</td></tr>
+      <tr><td>引用来源</td><td class="num">{{ sample_coverage.citation_source_count if sample_coverage.citation_source_count is not none else '—' }}</td></tr>
+    </tbody>
+  </table>
+  <p class="sec-note">样本口径与监测窗口一致；无数据不显示为零。</p>
 
   {% if platform_insights.insight_items %}
-  <h2 class="section-title">1.6 平台洞察（非确定性分析）</h2>
-  <div class="section-head">
-    <span class="status-pill status-{{ platform_insights.status.status }}">{{ platform_insights.status.status }}</span>
-    <span class="status-reason">锚点 Run #{{ platform_insights.anchor_run_id }} · 生成时间 {{ platform_insights.generated_at or '—' }}</span>
-  </div>
+  <h3>1.6 平台洞察（非确定性分析）</h3>
+  <p class="src">锚点 Run #{{ platform_insights.anchor_run_id }} · 生成时间 {{ platform_insights.generated_at or '—' }}</p>
   {% for item in platform_insights.insight_items %}
-  <div class="notice">
-    <b>{{ item.platform_name }}</b>
-    {% if item.risk %}&nbsp;·&nbsp; 风险等级：{{ item.risk }}{% endif %}
-    {% if item.generated_at %}&nbsp;·&nbsp; 生成时间：{{ item.generated_at }}{% endif %}
-    {% if item.summary %}<br>{{ item.summary }}{% endif %}
-    {% for s in item.suggestions %}
-    <br>· {{ s.title }}{% if s.detail %}：{{ s.detail }}{% endif %}
-    {% endfor %}
-  </div>
+  <div class="sec-note"><b>{{ item.platform_name }}</b>{% if item.risk %} · 风险等级：{{ item.risk }}{% endif %}
+  {% if item.generated_at %} · 生成时间：{{ item.generated_at }}{% endif %}
+  {% if item.summary %}<br>{{ item.summary }}{% endif %}
+  {% for s in item.suggestions %}<br>· {{ s.title }}{% if s.detail %}：{{ s.detail }}{% endif %}{% endfor %}</div>
   {% endfor %}
-  <p class="notice">平台洞察由分析 Agent 生成，属非确定性分析，仅作锚点 Run 参考；不构成周期结论，不影响确定性指标。</p>
+  <p class="sec-note">平台洞察由分析 Agent 生成，属非确定性分析，仅作锚点 Run 参考；不影响确定性指标。</p>
   {% endif %}
-</section>
 
-{# ===================== 第 3 页：02 指标分析与优化信源 ===================== #}
-<section class="page">
-  <div class="page-header">
-    <span class="brand">GEO 品牌竞争分析</span>
-    <span class="chapter">{{ report_meta.report_type_label }} · 指标分析与优化信源</span>
-  </div>
+  <!-- 2 指标分析 -->
+  <h2 id="s2">2 指标分析（优化哪个信源）</h2>
+  <p class="note">信源事实 + 带证据的优化分析；「预期指标」仅显示人工维护的运营目标，不代表已实现结果。</p>
+  {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
 
-  <h2 class="section-title">02 指标分析与优化信源</h2>
-  <p class="notice">信源事实 + 带证据的优化分析；「预期指标」仅显示人工维护的运营目标，不代表已实现结果。</p>
-
-  <div class="section-head">
-    <span class="status-pill status-{{ source_optimization.status.status }}">{{ source_optimization.status.status }}</span>
-    <span class="status-reason">{{ source_optimization.status.reason }}</span>
-  </div>
+  <h3>2.1 优化优先级</h3>
   {% if source_optimization.priority_rows %}
-  <h3 class="sub-title">2.1 优先级与信源机会</h3>
   <table>
-    <thead>
-      <tr>
-        <th style="width:9%">优先级</th><th style="width:22%">信源</th><th>理由</th>
-        <th style="width:12%">当前引用数</th><th style="width:18%">目标平台</th><th style="width:13%">预期指标</th>
-      </tr>
-    </thead>
+    <thead><tr><th style="width:9%">优先级</th><th style="width:20%">信源</th><th>核心问题</th><th style="width:11%">当前引用数</th><th style="width:16%">目标平台</th><th style="width:16%">预期指标</th></tr></thead>
     <tbody>
       {% for row in source_optimization.priority_rows %}
       <tr>
-        <td><span class="tag {{ 'tag-target' if row.priority == '高' else 'tag-competitor' }}">{{ row.priority }}</span></td>
+        <td><span class="prio">{{ row.priority }}</span></td>
         <td>{{ row.source }}</td>
         <td>{{ row.reason }}</td>
         <td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td>
         <td>{{ row.target_platforms or '—' }}</td>
-        <td>{{ row.expected_metric or '暂无运营目标' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% endif %}
-
-  {% if source_optimization.strategy_cards %}
-  <h3 class="sub-title">2.2 分级优化策略</h3>
-  <div class="strategy-cards">
-    {% for card in source_optimization.strategy_cards %}
-    <div class="strategy-card">
-      <div class="pri">{{ card.priority }}</div>
-      <div class="row"><b>行动：</b>{{ card.title }}</div>
-      <div class="row"><b>来源：</b>{{ card.source }}</div>
-      <div class="row"><b>影响平台：</b>{{ card.target_platforms or '—' }}</div>
-      <div class="row"><b>预期指标：</b><span class="tag tag-target-metric">运营目标</span> {{ card.expected_metric or '暂无' }}</div>
-    </div>
-    {% endfor %}
-  </div>
-  {% endif %}
-
-  {% if source_optimization.status.status == 'not_configured' %}
-  <p class="notice">未生成优化分析：本报告周期暂无已完成的生成域优化投影。</p>
-  {% endif %}
-</section>
-
-{# ===================== 第 4 页：03 作品引用追踪（2.3 内容排期本期不上线） ===================== #}
-<section class="page">
-  <div class="page-header">
-    <span class="brand">GEO 品牌竞争分析</span>
-    <span class="chapter">{{ report_meta.report_type_label }} · 作品引用追踪</span>
-  </div>
-
-  <h2 class="section-title">03 作品引用追踪（GEO 作品）</h2>
-  <div class="section-head">
-    <span class="status-pill status-{{ work_citation_tracking.status.status }}">{{ work_citation_tracking.status.status }}</span>
-    <span class="status-reason">{{ work_citation_tracking.status.reason }}</span>
-  </div>
-  {% if work_citation_tracking.overview %}
-  <div class="sample-strip">
-    <div class="sample-item"><div class="n">{{ work_citation_tracking.overview.work_count }}</div><div class="l">作品总数</div></div>
-    <div class="sample-item"><div class="n">{{ work_citation_tracking.overview.citation_count }}</div><div class="l">引用总数</div></div>
-    <div class="sample-item"><div class="n">{{ work_citation_tracking.overview.query_scope.status }}</div><div class="l">query_scope</div></div>
-    <div class="sample-item"><div class="n">{{ work_citation_tracking.overview.related_prompt_count if work_citation_tracking.overview.related_prompt_count is not none else '—' }}</div><div class="l">关联 Prompt</div></div>
-  </div>
-  {% endif %}
-
-  {% if work_citation_tracking.source_stats %}
-  <h3 class="sub-title">3.1 发布来源统计</h3>
-  <table>
-    <thead>
-      <tr>
-        <th style="width:26%">发布来源</th><th>作品数</th><th>被引作品</th><th>引用次数</th><th>数据范围</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for row in work_citation_tracking.source_stats %}
-      <tr>
-        <td>{{ row.source }}</td>
-        <td class="num">{{ row.work_count }}</td>
-        <td class="num">{{ row.cited_work_count }}</td>
-        <td class="num">{{ row.citation_count }}</td>
-        <td>{{ row.data_scope or '—' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% endif %}
-  {% if work_citation_tracking.status.status == 'not_configured' %}
-  <p class="notice">作品引用追踪尚未配置或功能关闭，暂无可展示数据。</p>
-  {% endif %}
-</section>
-
-{# ===================== 第 5 页：3.2 明细 + 3.3 样例 + 3.4 行动闭环 ===================== #}
-<section class="page">
-  <div class="page-header">
-    <span class="brand">GEO 品牌竞争分析</span>
-    <span class="chapter">{{ report_meta.report_type_label }} · 引用明细与行动闭环</span>
-  </div>
-
-  <h2 class="section-title">3.2 作品引用明细</h2>
-  {% if work_citation_tracking.works %}
-  <table>
-    <thead>
-      <tr>
-        <th style="width:22%">作品</th><th style="width:14%">发布来源</th><th style="width:16%">发布时间</th>
-        <th>引用次数</th><th>覆盖平台</th><th>关联 Prompt</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for w in work_citation_tracking.works %}
-      <tr>
-        <td>{{ w.title }}</td>
-        <td>{{ w.source or '—' }}</td>
-        <td>{{ w.published_at or '—' }}</td>
-        <td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td>
-        <td>{{ w.platforms or '—' }}</td>
-        <td>{{ w.prompts or '—' }}</td>
+        <td><span class="tag tag-metric">运营目标</span> {{ row.expected_metric or '暂无' }}</td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
   {% else %}
-  <p class="notice">本报告周期内无已发布作品或作品未被引用。</p>
+  <p class="sec-note">本报告周期暂无已完成的优化分析投影，暂无可展示的优先级数据。</p>
   {% endif %}
 
-  <h3 class="sub-title">3.3 有效引用样例</h3>
-  {% if work_citation_tracking.samples %}
-  {% for s in work_citation_tracking.samples %}
-  <div class="notice">
-    <b>作品：</b>{{ s.work_title }} &nbsp;|&nbsp; <b>来源：</b>{{ s.source }} &nbsp;|&nbsp; <b>引用时间：</b>{{ s.cited_at }}<br>
-    <b>URL：</b>{{ s.url }}<br>
-    <b>覆盖平台 / Prompt：</b>{{ s.platforms }} / {{ s.prompts }} &nbsp;|&nbsp; <b>引用范围：</b>{{ s.query_scope }}<br>
-    <b>运营心得：</b>{{ s.operational_note or '（人工运营备注，未维护）' }}
+  <h3>2.2 分级优化策略</h3>
+  {% if source_optimization.strategy_cards %}
+  {% for card in source_optimization.strategy_cards %}
+  <div class="card">
+    <h4><span class="prio">{{ card.priority }}</span>{{ card.title }}</h4>
+    <table>
+      <thead><tr><th style="width:22%">项</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td>文章类型</td><td>{{ card.article_type or '—' }}</td></tr>
+        <tr><td>候选投放来源</td><td>{{ card.source or '—' }}</td></tr>
+        <tr><td>适配平台</td><td>{{ card.target_platforms or '—' }}</td></tr>
+        <tr><td>生成时间</td><td>{{ card.generation_completed_at or '—' }}</td></tr>
+        <tr><td>预期指标</td><td><span class="tag tag-metric">运营目标</span> {{ card.expected_metric or '暂无' }}</td></tr>
+      </tbody>
+    </table>
   </div>
   {% endfor %}
   {% else %}
-  <p class="notice">暂无有效引用样例。</p>
+  <p class="sec-note">本报告周期暂无已生成文章与分级优化策略。</p>
   {% endif %}
 
-  <h3 class="sub-title">3.4 作品引用总结与行动建议</h3>
-  <div class="section-head">
-    <span class="status-pill status-{{ work_citation_summary.status.status }}">{{ work_citation_summary.status.status }}</span>
-    <span class="status-reason">{{ work_citation_summary.status.reason }}</span>
+  <!-- 3 文章引用追踪 -->
+  <h2 id="s3">3 文章引用追踪（GEO 作品）</h2>
+  {% if work_citation_tracking.status.status != 'complete' %}<p class="sec-note">{{ work_citation_tracking.status.reason }}</p>{% endif %}
+
+  <h3>3.1 作品引用概览</h3>
+  {% if work_citation_tracking.overview %}
+  <table>
+    <thead><tr><th style="width:40%">指标</th><th>数值</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>追踪作品（本周期发布）</td><td class="num">{{ work_citation_tracking.overview.work_count }}</td><td>发布窗口内作品</td></tr>
+      <tr><td>被引用作品</td><td class="num">{{ work_citation_tracking.overview.cited_work_count }}</td><td>至少 1 次引用</td></tr>
+      <tr><td>作品引用次数</td><td class="num">{{ work_citation_tracking.overview.citation_count }}</td><td>引用事件总数</td></tr>
+      <tr><td>引用率</td><td class="num">{{ work_citation_tracking.overview.citation_rate if work_citation_tracking.overview.citation_rate is not none else '—' }}</td><td>被引作品 / 追踪作品</td></tr>
+      <tr><td>关联 Prompt</td><td class="num">{{ work_citation_tracking.overview.related_prompt_count if work_citation_tracking.overview.related_prompt_count is not none else '—' }}</td><td>由作品明细覆盖</td></tr>
+      <tr><td>引用范围</td><td class="num">{{ work_citation_tracking.overview.query_scope.status }}</td><td>complete / partial / unavailable</td></tr>
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">作品引用追踪尚未配置或无有效数据，暂无可展示的概览指标。</p>
+  {% endif %}
+
+  <h3>3.2 发布来源统计</h3>
+  {% if work_citation_tracking.source_stats %}
+  <table>
+    <thead><tr><th style="width:26%">发布来源</th><th>作品数</th><th>被引作品</th><th>引用次数</th><th>数据范围</th></tr></thead>
+    <tbody>
+      {% for row in work_citation_tracking.source_stats %}
+      <tr><td>{{ row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count }}</td><td class="num">{{ row.citation_count }}</td><td>{{ row.data_scope or '—' }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">暂无可统计的发布来源数据。</p>
+  {% endif %}
+
+  <h3>3.3 作品引用明细</h3>
+  {% if work_citation_tracking.works %}
+  <table>
+    <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th>引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
+    <tbody>
+      {% for w in work_citation_tracking.works %}
+      <tr><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">本报告周期内无已发布作品或作品未被引用。</p>
+  {% endif %}
+
+  <h3>3.4 有效引用样例</h3>
+  {% if work_citation_tracking.samples %}
+  {% for s in work_citation_tracking.samples %}
+  <div class="card">
+    <p><strong>{{ s.work_title }}</strong><br />{{ s.source }} · {{ s.cited_at }} · <span class="src">{{ s.url }}</span></p>
+    <p>覆盖平台：{{ s.platforms }} ｜ 关联 Prompt：{{ s.prompts }} ｜ 引用范围：{{ s.query_scope }}</p>
+    {% if s.insight %}<p class="src">{{ s.insight }}</p>{% endif %}
   </div>
+  {% endfor %}
+  {% else %}
+  <p class="sec-note">暂无有效引用样例。</p>
+  {% endif %}
+
+  <h3>3.5 作品引用总结与行动建议</h3>
+  {% if work_citation_summary.status.status != 'complete' %}<p class="sec-note">{{ work_citation_summary.status.reason }}</p>{% endif %}
   {% if work_citation_summary.summary %}
-  <ul class="summary-list">
-    {% for sentence in work_citation_summary.summary %}<li>{{ sentence }}</li>{% endfor %}
-  </ul>
+  <ul class="narration">{% for sentence in work_citation_summary.summary %}<li>{{ sentence }}</li>{% endfor %}</ul>
   {% endif %}
   {% if work_citation_summary.suggestions %}
-  <h3 class="sub-title">行动建议（基于引用事实）</h3>
-  <ul class="summary-list">
-    {% for s in work_citation_summary.suggestions %}<li>{{ s }}</li>{% endfor %}
-  </ul>
+  <ul class="narration">{% for s in work_citation_summary.suggestions %}<li>{{ s }}</li>{% endfor %}</ul>
   {% endif %}
-  <p class="notice">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出，非人工录入。</p>
-</section>
+  <p class="note">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出。</p>
 
+  <footer>
+    {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
+    数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
+    作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}（引用范围 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）<br />
+    来源：监测数据大盘、信源引用分析、生成域优化投影、作品引用追踪　·　模板：competitive_periodic_v2
+  </footer>
+</article>
 </body>
 </html>

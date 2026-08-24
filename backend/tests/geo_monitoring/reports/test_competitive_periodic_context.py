@@ -7,7 +7,10 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
+from decimal import Decimal
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -16,13 +19,16 @@ from sqlalchemy import select
 
 from app.geo_monitoring.reports.competitive_periodic_context import (
     _build_trend_svg,
+    _competitor_summary,
+    _fmt_percent,
+    _platform_section,
     build_competitive_periodic_context,
 )
 from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_html,
 )
 from app.geo_monitoring.reports.renderer import PeriodicReportNoData
-from app.geo_monitoring.services.report_operations import upsert_template_subscription
+from app.geo_monitoring.services.template_subscription import upsert_template_subscription
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
     seed_competitive_periodic_project,
 )
@@ -98,15 +104,16 @@ def test_weekly_trend_has_day_granularity_points(session_factory):
     _seed, context = _weekly_context(session_factory)
     trend = context["trend_series"]
     assert trend["granularity"] == "weekly"
-    labels = [p["label"] for p in trend["points"]]
+    primary = trend["points"]["mention_rate"]
+    labels = [p["label"] for p in primary]
     # 日粒度 label 为 ISO 日期，覆盖完整 14 日窗口
     assert all("-" in label for label in labels)
-    assert len(trend["points"]) == 14
-    assert any(p["period"] == "current" for p in trend["points"])
-    assert any(p["period"] == "previous" for p in trend["points"])
+    assert len(primary) == 14
+    assert any(p["period"] == "current" for p in primary)
+    assert any(p["period"] == "previous" for p in primary)
     # 默认种子只有两天有数据 → 其余为空点（gap），不补零
     assert trend["gaps"] == 12
-    assert all(p["gap"] is (p["value"] is None) for p in trend["points"])
+    assert all(p["gap"] is (p["value"] is None) for p in primary)
     assert trend["svg"] is not None
     assert trend["svg"].startswith("<svg")
 
@@ -121,9 +128,10 @@ def test_monthly_trend_weekly_buckets(session_factory):
         )
     trend = context["trend_series"]
     assert trend["granularity"] == "monthly"
-    labels = [p["label"] for p in trend["points"]]
+    primary = trend["points"]["mention_rate"]
+    labels = [p["label"] for p in primary]
     assert all("W" in label for label in labels)  # 周粒度标签
-    assert any(p["period"] == "previous" for p in trend["points"])
+    assert any(p["period"] == "previous" for p in primary)
 
 
 def test_quarterly_trend_monthly_buckets(session_factory):
@@ -136,7 +144,8 @@ def test_quarterly_trend_monthly_buckets(session_factory):
         )
     trend = context["trend_series"]
     assert trend["granularity"] == "quarterly"
-    labels = [p["label"] for p in trend["points"]]
+    primary = trend["points"]["mention_rate"]
+    labels = [p["label"] for p in primary]
     assert all("-" in label and "W" not in label for label in labels)  # 月粒度标签
 
 
@@ -160,6 +169,8 @@ def test_no_competitor_marks_partial_status(session_factory):
     assert board["competitors"] == []
     assert board["status"]["status"] == "partial"
     assert board["status"]["reason_code"] == "no_competitors"
+    # P2-1：无竞品数据时 summary 显式为 None（与无 scope / 无 target 分支一致）
+    assert board.get("summary") is None
 
 
 def test_previous_period_missing_gives_not_comparable_partial(session_factory):
@@ -361,18 +372,163 @@ def test_p13_subscription_cover_config_reaches_context(session_factory):
     assert "杭州" in html
 
 
-def test_p14_svg_breaks_at_gaps():
-    """缺口断线：gap 两侧必须拆分为多条 polyline（P1-4 修复验证）。"""
-    points = [
-        {"label": "a", "value": 0.1, "gap": False},
-        {"label": "b", "value": 0.2, "gap": True},   # 缺口
-        {"label": "c", "value": 0.3, "gap": False},
-        {"label": "d", "value": 0.4, "gap": False},
+def _svg_points(period: str, values: list[float | None]) -> list[dict[str, Any]]:
+    return [
+        {"label": f"2026-08-{10 + i:02d}", "value": v, "period": period, "gap": v is None}
+        for i, v in enumerate(values)
     ]
-    svg = _build_trend_svg(points)
+
+
+def test_p14_svg_breaks_at_gaps():
+    points = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, None, 0.7])
+    svg = _build_trend_svg({"mention_rate": points})
     assert svg is not None
     assert svg.count("<polyline") == 2  # 两段，不跨缺口连线
-    # 全部连续 → 单条 polyline
-    contiguous = [{"label": "a", "value": 0.1, "gap": False},
-                  {"label": "b", "value": 0.2, "gap": False}]
-    assert _build_trend_svg(contiguous).count("<polyline") == 1
+
+
+def test_svg_renders_three_series_and_split():
+    full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
+    svg = _build_trend_svg(
+        {"mention_rate": full, "top1_rate": full, "share_of_voice": full}
+    )
+    assert svg.count("<polyline") == 3
+    assert "#14508C" in svg and "#4777E6" in svg and "#B7791F" in svg
+    assert 'stroke-dasharray="4 4"' in svg
+    # P2-6：上周/本周分隔虚线只输出一条（以 mention_rate 首个 current 点计算）
+    assert svg.count("stroke-dasharray") == 1
+    assert "上周" in svg and "本周" in svg
+
+
+def test_svg_flat_series_centered_not_bottom_aligned():
+    """P2-3：全部同值点（span==0）时折线画在绘图区垂直中点，不贴底边。
+
+    绘图区垂直中点 y = height - pad - 0.5 * (height - 2*pad) = 220-40-70 = 110.0；
+    旧实现把同值线画在 y = height - pad = 180.0（底边）且与四条网格线混淆。
+    """
+    full = _svg_points("previous", [0.5, 0.5]) + _svg_points("current", [0.5, 0.5])
+    svg = _build_trend_svg({"mention_rate": full})
+    assert svg is not None
+    match = re.search(r'<polyline[^>]*points="([^"]+)"', svg)
+    assert match is not None, "同值点也应画出折线"
+    y_vals = [float(pair.split(",")[1]) for pair in match.group(1).split()]
+    assert y_vals and all(abs(y - 110.0) < 1e-9 for y in y_vals), y_vals
+    # 网格线标签按该常数输出（四线同值 50%，不再与底边混淆）
+    assert svg.count("50%") == 4
+
+
+def test_svg_returns_none_when_all_gaps():
+    assert _build_trend_svg({"mention_rate": []}) is None
+
+
+def test_trend_section_series_contract(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    trend = context["trend_series"]
+    assert [s["code"] for s in trend["series"]] == [
+        "mention_rate", "top1_rate", "share_of_voice"
+    ]
+    assert "svg" in trend and trend["svg"]  # 富数据夹具下应有图
+    assert "metric_label" not in trend
+
+
+def test_platform_summary_strongest_weakest(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    summary = context["platform_snapshots"]["summary"]
+    assert summary is not None
+    assert "最强" in summary and "最弱" in summary
+
+
+def test_platform_rows_carry_best_weak_flags(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    platforms = context["platform_snapshots"]["platforms"]
+    assert platforms
+    assert sum(1 for p in platforms if p["best"]) == 1
+    assert sum(1 for p in platforms if p["weak"]) == 1
+
+
+def test_competitor_summary_gap(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    summary = context["competitor_board"]["summary"]
+    assert summary is not None
+    assert "竞品A" in summary or "百分点" in summary
+
+
+def _platform_row(code: str, rate: str) -> dict[str, Any]:
+    return {
+        "platform_code": code,
+        "platform_name": code,
+        "analysis": {"brand_mention_rate": rate},
+    }
+
+
+def test_fmt_percent_full_round():
+    """整百比率必须为普通十进制（100%），不得出现科学计数法（1E+2%）。"""
+    assert _fmt_percent(Decimal("1.00")) == "100%"
+    assert _fmt_percent(Decimal("0.1234")) == "12.34%"
+    assert _fmt_percent(None) is None
+
+
+def test_platform_summary_tied_rate_qualifier():
+    """最强与最弱提及率并列时，最弱句附加「与最强并列」限定，避免误导。"""
+    section = _platform_section(
+        [_platform_row("qwen", "1.0000"), _platform_row("deepseek", "1.0000")]
+    )
+    summary = section["summary"]
+    assert "最强" in summary and "最弱" in summary
+    assert "与最强并列" in summary
+
+
+def test_platform_summary_distinct_rates_no_qualifier():
+    """提及率不同时，最强/最弱句按实际差距输出，不附加并列限定。"""
+    section = _platform_section(
+        [_platform_row("qwen", "0.9000"), _platform_row("deepseek", "0.8000")]
+    )
+    summary = section["summary"]
+    assert "最强：qwen（提及率 90%）" in summary
+    assert "最弱：deepseek（提及率 80%）" in summary
+    assert "与最强并列" not in summary
+
+
+def test_platform_summary_single_platform_keeps_similar_note():
+    """仅一个有效平台：输出「各平台表现相近」，不标最弱。"""
+    section = _platform_section([_platform_row("qwen", "1.0000")])
+    summary = section["summary"]
+    assert "各平台表现相近" in summary
+    assert "最弱" not in summary
+    assert section["platforms"][0]["best"] is True
+    assert section["platforms"][0]["weak"] is False
+
+
+def test_competitor_summary_leading_gap_is_delta():
+    """本品牌领先竞品：领先量为差距百分点（|target-leader|×100），非竞品提及率百分比。"""
+    summary = _competitor_summary(
+        {"brand_name": "目标品牌", "mention_rate": "0.9000"},
+        [{"brand_name": "竞品A", "mention_rate": "0.8000"}],
+    )
+    assert "本品牌提及率 90%" in summary
+    assert "领先竞品「竞品A」10.0 个百分点" in summary
+
+
+def test_competitor_summary_tie_outputs_flat_sentence():
+    """P1-3：本品牌与最强竞品提及率相同（target==leader）：输出持平句，不再输出「落后 0.0 个百分点」。"""
+    summary = _competitor_summary(
+        {"brand_name": "目标品牌", "mention_rate": "0.8000"},
+        [{"brand_name": "竞品A", "mention_rate": "0.8000"}],
+    )
+    assert "本品牌与竞品「竞品A」提及率持平（80%）" in summary
+    assert "落后" not in summary

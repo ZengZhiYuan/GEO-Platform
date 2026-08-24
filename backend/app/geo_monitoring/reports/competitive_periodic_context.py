@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.reports.competitive_periodic_model import (
+    format_local_datetime,
     NO_DATA_STATUS,
     NOT_CONFIGURED_STATUS,
     SECTION_STATUS_COMPLETE,
@@ -92,12 +93,16 @@ def _parse_decimal(value: Any) -> Decimal | None:
 
 
 def _fmt_percent(value: Decimal | None) -> str | None:
-    """比率小数 -> '12.34%'；None 保持 None（无分母不是 0）。"""
+    """比率小数 -> '12.34%'；None 保持 None（无分母不是 0）。
+
+    ``normalize()`` 后整百值会呈现为科学计数（1E+2），固定用 ``'f'`` 格式
+    还原为普通十进制（100%）。
+    """
     if value is None:
         return None
     percent = value * 100
     text = percent.quantize(_PERCENT_QUANT).normalize()
-    return f"{text}%"
+    return f"{format(text, 'f')}%"
 
 
 def _fmt_rank(value: Decimal | None, *, precision: int = 2) -> str | None:
@@ -263,90 +268,171 @@ def _reaggregate(aggs: list[MetricAggregate | None]) -> Decimal | None:
     return numerator / denominator
 
 
+_TREND_METRIC_CODES = ("mention_rate", "top1_rate", "share_of_voice")
+
+
 def _trend_points(
     by_day: dict[date, dict[str, MetricAggregate]],
     snapshot: CompetitiveScopeSnapshot,
     report_type: str,
     timezone: str,
-) -> list[dict[str, Any]]:
-    """生成趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
+) -> dict[str, list[dict[str, Any]]]:
+    """生成三序列趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
 
     缺失时点保留为空点（gap），不补零；``by_day`` 的 key 为项目本地日期。
+    多指标调用下内层 key 为 ``{metric_code}:target``（目标品牌 cohort 固定
+    key "target"），各序列独立归并聚合。
     """
     zone = ZoneInfo(timezone)
     start_date = snapshot.previous_start.astimezone(zone).date()
     end_date = snapshot.period_end.astimezone(zone).date()
     current_start_local = snapshot.period_start.astimezone(zone).date()
 
-    daily: list[tuple[date, MetricAggregate | None]] = []
+    days: list[date] = []
     day = start_date
     while day < end_date:
-        aggs = by_day.get(day)
-        daily.append((day, aggs.get("target") if aggs else None))
+        days.append(day)
         day += timedelta(days=1)
 
-    buckets: dict[tuple[Any, ...], list[MetricAggregate | None]] = {}
+    buckets: dict[tuple[Any, ...], list[date]] = {}
     bucket_days: dict[tuple[Any, ...], date] = {}
     bucket_labels: dict[tuple[Any, ...], str] = {}
-    for d, agg in daily:
+    for d in days:
         key, label = _bucket_key(d, report_type)
-        buckets.setdefault(key, []).append(agg)
+        buckets.setdefault(key, []).append(d)
         bucket_days.setdefault(key, d)
         bucket_labels[key] = label
 
-    points: list[dict[str, Any]] = []
-    for key in buckets:
-        value = _reaggregate(buckets[key])
-        anchor_day = bucket_days[key]
-        points.append(
-            {
-                "label": bucket_labels[key],
-                "value": value,
-                "period": (
-                    "current" if anchor_day >= current_start_local else "previous"
-                ),
-                "gap": value is None,
-            }
-        )
-    points.sort(key=lambda p: p["label"])
-    return points
+    series: dict[str, list[dict[str, Any]]] = {}
+    for code in _TREND_METRIC_CODES:
+        points: list[dict[str, Any]] = []
+        for key in buckets:
+            aggs = [by_day.get(d, {}).get(f"{code}:target") for d in buckets[key]]
+            value = _reaggregate(aggs)
+            anchor_day = bucket_days[key]
+            points.append(
+                {
+                    "label": bucket_labels[key],
+                    "value": value,
+                    "period": (
+                        "current" if anchor_day >= current_start_local else "previous"
+                    ),
+                    "gap": value is None,
+                }
+            )
+        points.sort(key=lambda p: p["label"])
+        series[code] = points
+    return series
 
 
-def _build_trend_svg(points: list[dict[str, Any]]) -> str | None:
-    """从已计算趋势点生成内联 SVG 路径（纯函数，不访问数据库）。
+_SERIES_SPECS = [
+    ("mention_rate", "提及率", "#14508C", 3.0),
+    ("top1_rate", "首位提及率", "#4777E6", 2.0),
+    ("share_of_voice", "SOV", "#B7791F", 2.0),
+]
 
-    空点（gap）断线；无任何可绘制点时返回 None，由模板渲染空状态。
+
+def _build_trend_svg(
+    series: dict[str, list[dict[str, Any]]], report_type: str = "weekly"
+) -> str | None:
+    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；缺口断线；上下期虚线分隔。
+
+    平坦序列（span==0）：折线画在绘图区垂直中点，网格标签按该常数输出，
+    不再让同值线贴底边并与四条网格线混淆。底部周期词随报告类型输出
+    （周报上周/本周、月报上月/本月、季报上季/本季）。
     """
-    drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
-    if len(drawable) < 2:
+    width, height = 1000.0, 220.0
+    pad = 40.0  # 左 y 轴刻度与底 x 轴说明预留
+    drawable_any = [
+        (code, [(i, p) for i, p in enumerate(points) if not p["gap"]])
+        for code, points in series.items()
+    ]
+    if not any(len(d) >= 2 for _, d in drawable_any):
         return None
-    width, height = 560.0, 140.0
-    pad = 8.0
-    values = [float(p["value"]) for _, p in drawable]
-    vmin, vmax = min(values), max(values)
+    all_values = [
+        float(p["value"])
+        for _, drawable in drawable_any
+        for _, p in drawable
+        if p["value"] is not None
+    ]
+    if not all_values:
+        return None
+    vmin, vmax = min(all_values), max(all_values)
+    flat = vmax == vmin
     span = (vmax - vmin) or 1.0
-    coords: list[tuple[float, float]] = []
-    for index, point in drawable:
-        x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
-        y = height - pad - ((float(point["value"]) - vmin) / span) * (height - 2 * pad)
-        coords.append((x, y))
-    # 缺口断线：按连续可绘制段拆分，每段一条 polyline，避免跨缺口连线
-    segments: list[list[tuple[float, float]]] = []
-    for index, coord in enumerate(coords):
-        if index == 0 or drawable[index - 1][0] + 1 != drawable[index][0]:
-            segments.append([])
-        segments[-1].append(coord)
-    polylines = "".join(
-        f'<polyline fill="none" stroke="currentColor" stroke-width="1.6" '
-        f'points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in seg)}"/>'
-        for seg in segments
-    )
-    return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="趋势图">'
-        f"{polylines}"
-        f"</svg>"
-    )
+    if flat:
+        mid_y = height - pad - 0.5 * (height - 2 * pad)
+        def y_of(value: float) -> float:
+            return mid_y
+    else:
+        def y_of(value: float) -> float:
+            return height - pad - ((value - vmin) / span) * (height - 2 * pad)
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(width)} {int(height)}" '
+        f'role="img" aria-label="趋势图">',
+        f'<rect x="0" y="0" width="{int(width)}" height="{int(height)}" fill="#ffffff"/>',
+    ]
+    for frac in (0.25, 0.5, 0.75, 1.0):
+        gy = height - pad - frac * (height - 2 * pad)
+        label_val = vmax if flat else vmin + frac * span
+        parts.append(
+            f'<line x1="{pad}" y1="{gy:.1f}" x2="{width - pad}" y2="{gy:.1f}" stroke="#E4E9E6"/>'
+        )
+        parts.append(
+            f'<text x="{pad - 6.0}" y="{gy + 3.5:.1f}" font-size="11" text-anchor="end" '
+            f'fill="#5E6B7A">{label_val * 100:.0f}%</text>'
+        )
+    # 上下期分界线：取 mention_rate 序列首个 current 点索引（只输出一条）
+    mention_points = series.get("mention_rate") or []
+    for i, p in enumerate(mention_points):
+        if p["period"] == "current":
+            split_x = pad + i * (width - 2 * pad) / max(len(mention_points) - 1, 1)
+            parts.append(
+                f'<line x1="{split_x:.1f}" y1="{pad}" x2="{split_x:.1f}" '
+                f'y2="{height - pad}" stroke="#CFD8D3" stroke-dasharray="4 4"/>'
+            )
+            break
+    for code, label, color, sw in _SERIES_SPECS:
+        points = series.get(code) or []
+        drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
+        if len(drawable) < 2:
+            continue
+        coords: list[tuple[float, float]] = []
+        for index, point in drawable:
+            x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
+            y = y_of(float(point["value"]))
+            coords.append((x, y))
+        segments: list[list[tuple[float, float]]] = []
+        for index, coord in enumerate(coords):
+            if index == 0 or drawable[index - 1][0] + 1 != drawable[index][0]:
+                segments.append([])
+            segments[-1].append(coord)
+        for seg in segments:
+            pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
+            parts.append(
+                f'<polyline fill="none" stroke="{color}" stroke-width="{sw}" '
+                f'points="{pts}"/>'
+            )
+    prev_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "previous"]
+    cur_labels = [p["label"] for p in series.get("mention_rate", []) if p["period"] == "current"]
+    if report_type == "weekly":
+        prev_word, cur_word = "上周", "本周"
+    elif report_type == "monthly":
+        prev_word, cur_word = "上月", "本月"
+    else:
+        prev_word, cur_word = "上季", "本季"
+    if prev_labels:
+        parts.append(
+            f'<text x="{pad + (width - 2 * pad) * 0.25}" y="{height - 4.0}" font-size="11" '
+            f'text-anchor="middle" fill="#5E6B7A">{prev_word} {prev_labels[0]}～{prev_labels[-1]}</text>'
+        )
+    if cur_labels:
+        parts.append(
+            f'<text x="{pad + (width - 2 * pad) * 0.75}" y="{height - 4.0}" font-size="11" '
+            f'text-anchor="middle" fill="#5E6B7A">{cur_word} {cur_labels[0]}～{cur_labels[-1]}</text>'
+        )
+    parts.append("</svg>")
+    return "".join(parts)
 
 
 def _trend_section(
@@ -375,17 +461,21 @@ def _trend_section(
         return {
             "status": NO_DATA_STATUS.to_dict(),
             "granularity": report_type,
-            "points": [],
+            "series": [
+                {"code": code, "label": label, "color": color}
+                for code, label, color, _sw in _SERIES_SPECS
+            ],
+            "points": {code: [] for code, _label, _color, _sw in _SERIES_SPECS},
             "svg": None,
             "gaps": 0,
-            "metric_label": "提及率",
         }
     by_day = aggregate_brand_metrics_by_day(
-        db, combined_scope, ["mention_rate"]
+        db, combined_scope, ["mention_rate", "top1_rate", "share_of_voice"]
     )
     timezone = _project_timezone(db, project_id)
-    points = _trend_points(by_day, snapshot, report_type, timezone)
-    gaps = sum(1 for p in points if p["gap"])
+    points_by_code = _trend_points(by_day, snapshot, report_type, timezone)
+    primary = points_by_code["mention_rate"]
+    gaps = sum(1 for p in primary if p["gap"])
     status = (
         section_status(SECTION_STATUS_COMPLETE, "complete", "趋势数据完整")
         if not gaps
@@ -394,11 +484,74 @@ def _trend_section(
     return {
         "status": status.to_dict(),
         "granularity": report_type,
-        "points": points,
-        "svg": _build_trend_svg(points),
+        "series": [
+            {"code": code, "label": label, "color": color}
+            for code, label, color, _sw in _SERIES_SPECS
+        ],
+        "points": points_by_code,
+        "svg": _build_trend_svg(points_by_code, report_type),
         "gaps": gaps,
-        "metric_label": "提及率",
     }
+
+
+def _platform_rank_extremes(
+    platforms: list[dict[str, Any]],
+) -> tuple[
+    dict[str, Any] | None, Decimal | None, dict[str, Any] | None, Decimal | None
+]:
+    """单处计算最强/最弱平台（含值）：仅使用非空提及率平台（无分母不补零）。
+
+    并列时按平台顺序确定性取位：最强取并列首位、最弱取并列末位，保证
+    多平台并列时两个极端仍可同时给出；仅一个有效平台时最弱为 None
+    （best 标记、weak 不标记）。
+    """
+    rates = [
+        (p, _parse_decimal((p.get("analysis") or {}).get("brand_mention_rate")))
+        for p in platforms
+    ]
+    rates = [(p, r) for p, r in rates if r is not None]
+    if not rates:
+        return None, None, None, None
+    best_platform, best_rate = max(rates, key=lambda item: item[1])
+    if len(rates) > 1:
+        worst_platform, worst_rate = min(rates[::-1], key=lambda item: item[1])
+    else:
+        worst_platform, worst_rate = None, None
+    return best_platform, best_rate, worst_platform, worst_rate
+
+
+def _platform_summary(
+    best_platform: dict[str, Any] | None,
+    best_rate: Decimal | None,
+    worst_platform: dict[str, Any] | None,
+    worst_rate: Decimal | None,
+) -> str | None:
+    """规则化最强/最弱句：由 ``_platform_section`` 单次计算结果组句（不再重算）。
+
+    仅一个有效平台时输出“各平台表现相近”；并列最优时最弱句附加
+    「与最强并列」限定，避免误导。
+    """
+    if best_platform is None:
+        return None
+    text = f"最强：{best_platform['platform_name']}（提及率 {_fmt_percent(best_rate)}）；"
+    if (
+        worst_platform is not None
+        and worst_platform["platform_name"] != best_platform["platform_name"]
+    ):
+        if worst_rate == best_rate:
+            # 并列最优的平台不应被误导性标为「最弱」：附加并列限定
+            text += (
+                f"最弱：{worst_platform['platform_name']}（提及率 "
+                f"{_fmt_percent(worst_rate)}，与最强并列）。"
+            )
+        else:
+            text += (
+                f"最弱：{worst_platform['platform_name']}（提及率 "
+                f"{_fmt_percent(worst_rate)}）。"
+            )
+    else:
+        text += "各平台表现相近。"
+    return text
 
 
 def _platform_section(
@@ -409,7 +562,11 @@ def _platform_section(
         return {
             "status": NO_DATA_STATUS.to_dict(),
             "platforms": [],
+            "summary": None,
         }
+    best_platform, best_rate, worst_platform, worst_rate = _platform_rank_extremes(
+        platforms
+    )
     return {
         "status": section_status(
             SECTION_STATUS_COMPLETE, "complete", "平台快照数据完整"
@@ -419,10 +576,40 @@ def _platform_section(
                 "platform_code": item["platform_code"],
                 "platform_name": item["platform_name"],
                 "analysis": item.get("analysis") or {},
+                "best": best_platform is not None and item is best_platform,
+                "weak": worst_platform is not None and item is worst_platform,
             }
             for item in platforms
         ],
+        "summary": _platform_summary(
+            best_platform, best_rate, worst_platform, worst_rate
+        ),
     }
+
+
+def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
+    """领先/落后差距句：仅使用提及率（确定性，任一缺失返回 None）。
+
+    delta == 0（本品牌与最强竞品持平）输出持平句；delta > 0（落后）与
+    delta < 0（领先）维持既有差距措辞。
+    """
+    target_rate = _parse_decimal(target.get("mention_rate"))
+    if target_rate is None:
+        return None
+    peers = [(c, _parse_decimal(c.get("mention_rate"))) for c in competitors]
+    peers = [(c, r) for c, r in peers if r is not None]
+    if not peers:
+        return None
+    leader = max(peers, key=lambda item: item[1])
+    leader_rate = leader[1]
+    delta = leader_rate - target_rate
+    if delta == 0:
+        text = f"本品牌与竞品「{leader[0]['brand_name']}」提及率持平（{_fmt_percent(leader_rate)}）。"
+    elif delta > 0:
+        text = f"领先竞品「{leader[0]['brand_name']}」提及率 {_fmt_percent(leader_rate)}，本品牌 {_fmt_percent(target_rate)}，落后 {abs(delta) * 100:.1f} 个百分点。"
+    else:
+        text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{abs(delta) * 100:.1f} 个百分点。"
+    return text
 
 
 def _competitor_section(
@@ -436,6 +623,7 @@ def _competitor_section(
             "target": None,
             "competitors": [],
             "note": None,
+            "summary": None,
         }
     run_ids = tuple(snapshot.current.run_ids) if snapshot.current else ()
     payload = get_competitor_analysis(
@@ -455,6 +643,7 @@ def _competitor_section(
             "target": None,
             "competitors": [],
             "note": None,
+            "summary": None,
         }
     if not competitors:
         status = section_status(
@@ -471,6 +660,10 @@ def _competitor_section(
         "target": target_row,
         "competitors": competitors,
         "note": None if competitors else "未配置关注竞品",
+        # 无竞品时 summary 显式为 None（与早退分支一致）
+        "summary": (
+            _competitor_summary(target_row, competitors) if competitors else None
+        ),
         "rank_source": payload.get("rank_source"),
         "comprehensive_rank_scope": payload.get("comprehensive_rank_scope"),
     }
@@ -717,7 +910,7 @@ def build_competitive_periodic_context(
         ),
         "trend_series": _trend_section(db, snapshot, report_type, project_id, prompt_ids),
         "platform_snapshots": _platform_section(current_platforms),
-        "platform_insights": _platform_insights_section(db, snapshot),
+        "platform_insights": _platform_insights_section(db, snapshot, timezone),
         "competitor_board": _competitor_section(db, snapshot, project_id),
         "sample_coverage": _sample_section(
             db,
@@ -729,12 +922,14 @@ def build_competitive_periodic_context(
             period_end,
         ),
         # 阶段 B/C：信源优化、作品引用追踪与 3.4 自动总结（只读监测域事实）
-        "source_optimization": _source_optimization_section(db, project_id, period_start, period_end),
+        "source_optimization": _source_optimization_section(
+            db, project_id, period_start, period_end, timezone
+        ),
         "work_citation_tracking": _work_citation_section(
-            db, project_id, period_start, period_end
+            db, project_id, period_start, period_end, timezone
         ),
         "work_citation_summary": _work_citation_summary_section(
-            db, project_id, period_start, period_end
+            db, project_id, period_start, period_end, timezone
         ),
         "section_statuses": section_statuses,
     }
@@ -759,6 +954,7 @@ def _work_citation_summary_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据（非人工录入）。"""
     from app.geo_monitoring.reports.competitive_periodic_work_citations import (
@@ -766,7 +962,7 @@ def _work_citation_summary_section(
     )
 
     return build_work_citation_summary_section(
-        db, project_id, period_start, period_end
+        db, project_id, period_start, period_end, timezone
     )
 
 
@@ -774,6 +970,7 @@ def _work_citation_summary_section(
 def _platform_insights_section(
     db: Session,
     snapshot: CompetitiveScopeSnapshot,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     """锚点 Run 平台洞察（assess_risk / generate_insights 已落库结果）。
 
@@ -853,7 +1050,7 @@ def _platform_insights_section(
                     }
                     for s in suggestions
                 ],
-                "generated_at": generated.isoformat() if generated else None,
+                "generated_at": format_local_datetime(generated, timezone),
                 "analysis_version": row.analysis_version,
             }
         )
@@ -884,12 +1081,15 @@ def _source_optimization_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     from app.geo_monitoring.reports.competitive_periodic_sources import (
         build_source_optimization_section,
     )
 
-    return build_source_optimization_section(db, project_id, period_start, period_end)
+    return build_source_optimization_section(
+        db, project_id, period_start, period_end, timezone
+    )
 
 
 def _work_citation_section(
@@ -897,12 +1097,15 @@ def _work_citation_section(
     project_id: int,
     period_start: datetime,
     period_end: datetime,
+    timezone: str = "Asia/Shanghai",
 ) -> dict[str, Any]:
     from app.geo_monitoring.reports.competitive_periodic_work_citations import (
         build_work_citation_section,
     )
 
-    return build_work_citation_section(db, project_id, period_start, period_end)
+    return build_work_citation_section(
+        db, project_id, period_start, period_end, timezone
+    )
 
 
 def _build_report_meta(
@@ -962,10 +1165,21 @@ def _build_report_meta(
         "current_period_label": (
             f"本期 {local_start.strftime('%Y.%m.%d')} 至 {end_display.strftime('%Y.%m.%d')}"
         ),
-        "period_start": local_start.isoformat(),
-        "period_end": local_end.isoformat(),
+        # 时间显示：上海/项目时区 'YYYY-MM-DD HH:MM:SS'（快照仍持久化 ISO 边界）
+        "period_start": local_start.strftime("%Y-%m-%d %H:%M:%S"),
+        "period_end": end_display.strftime("%Y-%m-%d %H:%M:%S"),
+        "previous_period_start": (
+            previous_start.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
+            if previous_start.tzinfo
+            else previous_start.strftime("%Y-%m-%d %H:%M:%S")
+        ),
+        "previous_period_end": (
+            (period_start - timedelta(seconds=1)).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S")
+            if period_start.tzinfo
+            else (period_start - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+        ),
         "timezone": timezone,
-        "generated_at": datetime.now(ZoneInfo(timezone)).isoformat(),
+        "generated_at": datetime.now(ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 
