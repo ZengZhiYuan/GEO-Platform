@@ -40,7 +40,7 @@
 - 样本规模表：移除「Prompt 集」「排除批次」「引用来源」3 行；新增每核心词有效对话数（口径 = 有效回答，`{核心词名}总对话数`），未关联核心词的 prompt 归「未分组总对话数」（仅计数 > 0 展示）。
 - 移除「1.6 平台洞察（非确定性分析）」模块（含 context 字段与 `section_statuses` 项；`PlatformInsight` 落库数据不受影响，仅报告不再展示）。
 - API 影响：`GET /competitor-analysis` 的 board 行新增 `top1_rate` 字段（纯新增，无破坏）。
-- 表格表头行距/垂直错位修复（2026-08-24 复诊）：`table` 统一 font-family，`th/td` 统一 `line-height: 1.5` 与 padding，并显式重置 `th { font-weight: 400 }`（此前未覆盖 Chromium UA 默认 `th { font-weight: bold }`，Windows 下雅黑粗体独立字体文件的行盒度量（ascent/descent）与常规体不同，同一 line-height 内表头文字基线偏移与数据行不一致，观感即「表头行距不一样/文字错位」；表头视觉区分保留浅蓝背景色）。
+- 表格表头行距/对位修复（2026-08-24 复诊）：`table` 统一 font-family，`th/td` 统一 `line-height: 1.5` 与 padding，并显式重置 `th { font-weight: 400 }`（此前未覆盖 Chromium UA 默认 `th { font-weight: bold }`，Windows 下雅黑粗体独立字体文件的行盒度量（ascent/descent）与常规体不同，同一 line-height 内表头文字基线偏移与数据行不一致，观感即「表头行距不一样/文字错位」；表头视觉区分保留浅蓝背景色）。全部数值列表头补 `class="num"`（右对齐）与 `td.num` 数据列对位，消除「表头左对齐/数据右对齐」的水平错位；文字列表头（指标/平台/品牌/角色/方向等）仍左对齐。
 - 模板：仅 `competitive_periodic_v2`（一期 structured 不受影响）。
 
 ## 数据表与迁移
