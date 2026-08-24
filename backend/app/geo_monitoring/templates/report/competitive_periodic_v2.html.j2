@@ -59,7 +59,9 @@
   /* 表格：圆角 + 浅蓝表头（th/td 统一字体族与行距，避免表头粗体行盒变高导致文字垂直错位） */
   table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", sans-serif; }
   th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; line-height: 1.5; }
-  th { background: var(--th); color: var(--navy); }
+  /* 显式重置 UA 默认 th{font-weight:bold}：雅黑等粗体独立字体文件的行盒度量
+     与常规体不同，会在同一 line-height 下产生表头文字垂直错位（视觉区分靠背景色） */
+  th { background: var(--th); color: var(--navy); font-weight: 400; }
   tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
   tr:nth-child(even) td { background: #FAFCFE; }
   tr.best td { background: var(--accent-soft); }
