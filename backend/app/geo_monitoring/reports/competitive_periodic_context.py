@@ -471,6 +471,29 @@ def _trend_section(
     }
 
 
+def _platform_summary(platforms: list[dict[str, Any]]) -> str | None:
+    """规则化最强/最弱句：仅使用非空提及率平台（无分母不补零）。
+
+    并列时按平台顺序确定性取位：最强取并列首位、最弱取并列末位，保证
+    多平台并列时两个极端仍可同时给出；仅一个有效平台时输出“各平台表现相近”。
+    """
+    rates = [
+        (p, _parse_decimal((p.get("analysis") or {}).get("brand_mention_rate")))
+        for p in platforms
+    ]
+    rates = [(p, r) for p, r in rates if r is not None]
+    if not rates:
+        return None
+    best = max(rates, key=lambda item: item[1])
+    worst = min(rates[::-1], key=lambda item: item[1])
+    text = f"最强：{best[0]['platform_name']}（提及率 {_fmt_percent(best[1])}）；"
+    if worst[0]["platform_name"] != best[0]["platform_name"]:
+        text += f"最弱：{worst[0]['platform_name']}（提及率 {_fmt_percent(worst[1])}）。"
+    else:
+        text += "各平台表现相近。"
+    return text
+
+
 def _platform_section(
     current_platforms: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
@@ -479,7 +502,20 @@ def _platform_section(
         return {
             "status": NO_DATA_STATUS.to_dict(),
             "platforms": [],
+            "summary": None,
         }
+    rated = [
+        (p, _parse_decimal((p.get("analysis") or {}).get("brand_mention_rate")))
+        for p in platforms
+    ]
+    rated = [(p, r) for p, r in rated if r is not None]
+    best_platform = max(rated, key=lambda item: item[1])[0] if rated else None
+    weak_platform = (
+        # 并列时取末位，与 _platform_summary 的最弱选择保持一致
+        min(rated[::-1], key=lambda item: item[1])[0]
+        if len(rated) > 1
+        else None  # 仅一个非空提及率平台时：best 标记、weak 不标记
+    )
     return {
         "status": section_status(
             SECTION_STATUS_COMPLETE, "complete", "平台快照数据完整"
@@ -489,10 +525,32 @@ def _platform_section(
                 "platform_code": item["platform_code"],
                 "platform_name": item["platform_name"],
                 "analysis": item.get("analysis") or {},
+                "best": best_platform is not None and item is best_platform,
+                "weak": weak_platform is not None and item is weak_platform,
             }
             for item in platforms
         ],
+        "summary": _platform_summary(platforms),
     }
+
+
+def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
+    """领先/落后差距句：仅使用提及率（确定性，任一缺失返回 None）。"""
+    target_rate = _parse_decimal(target.get("mention_rate"))
+    if target_rate is None:
+        return None
+    peers = [(c, _parse_decimal(c.get("mention_rate"))) for c in competitors]
+    peers = [(c, r) for c, r in peers if r is not None]
+    if not peers:
+        return None
+    leader = max(peers, key=lambda item: item[1])
+    leader_rate = leader[1]
+    delta = leader_rate - target_rate
+    if delta >= 0:
+        text = f"领先竞品「{leader[0]['brand_name']}」提及率 {_fmt_percent(leader_rate)}，本品牌 {_fmt_percent(target_rate)}，落后 {abs(delta) * 100:.1f} 个百分点。"
+    else:
+        text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{_fmt_percent(leader_rate)} 个百分点。"
+    return text
 
 
 def _competitor_section(
@@ -541,6 +599,7 @@ def _competitor_section(
         "target": target_row,
         "competitors": competitors,
         "note": None if competitors else "未配置关注竞品",
+        "summary": _competitor_summary(target_row, competitors),
         "rank_source": payload.get("rank_source"),
         "comprehensive_rank_scope": payload.get("comprehensive_rank_scope"),
     }

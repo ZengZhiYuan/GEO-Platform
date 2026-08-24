@@ -406,3 +406,37 @@ def test_trend_section_series_contract(session_factory):
     ]
     assert "svg" in trend and trend["svg"]  # 富数据夹具下应有图
     assert "metric_label" not in trend
+
+
+def test_platform_summary_strongest_weakest(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    summary = context["platform_snapshots"]["summary"]
+    assert summary is not None
+    assert "最强" in summary and "最弱" in summary
+
+
+def test_platform_rows_carry_best_weak_flags(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    platforms = context["platform_snapshots"]["platforms"]
+    assert platforms
+    assert sum(1 for p in platforms if p["best"]) == 1
+    assert sum(1 for p in platforms if p["weak"]) == 1
+
+
+def test_competitor_summary_gap(session_factory):
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    summary = context["competitor_board"]["summary"]
+    assert summary is not None
+    assert "竞品A" in summary or "百分点" in summary
