@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -593,3 +593,111 @@ def test_sample_insight_is_data_derived(session_factory, monkeypatch):
     assert sample["insight"]
     assert sample["insight_facts"]["event_count"] >= 1
     assert "平台" in sample["insight"]
+
+
+def _seed_works_with_citation_scale(
+    session_factory, project_id: int, *, with_daily: bool = False
+) -> None:
+    """三篇本期作品 + 引用差异：A 2 条事件、B 1 条事件、C 无事件；可选补 daily 行。"""
+    from app.geo_monitoring.models import WorkCitationDaily
+
+    def work(title: str, days_ago: int) -> TrackedWork:
+        return TrackedWork(
+            project_id=project_id,
+            title=title,
+            source_url=f"https://example.com/{title}",
+            normalized_url=f"https://example.com/{title}",
+            url_match_version=1,
+            url_match_hash=f"hash-{title}",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI)
+            - timedelta(days=days_ago),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+
+    def event(work_id: int, prompt_id: int, when: datetime) -> None:
+        db.add(
+            WorkCitationEvent(
+                project_id=project_id,
+                work_id=work_id,
+                observation_id=work_id * 1000 + prompt_id,
+                run_id=1,
+                prompt_id=prompt_id,
+                platform_code="qwen",
+                business_at=when,
+                stat_date=when.date(),
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=1,
+            )
+        )
+
+    def daily(work_id: int, count: int, stat_date: datetime.date) -> None:
+        when = datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI)
+        db.add(
+            WorkCitationDaily(
+                project_id=project_id,
+                work_id=work_id,
+                stat_date=stat_date,
+                platform_code="qwen",
+                citation_count=count,
+                matched_citation_count=count,
+                daily_citing_prompt_count=1,
+                first_cited_at=when,
+                last_cited_at=when,
+                projection_version=1,
+                rebuilt_at=when,
+            )
+        )
+
+    with session_factory() as db:
+        # 故意乱序插入（C、A、B），保证排序断言真正由排序逻辑产生
+        work_c = work("作品C", days_ago=0)
+        work_a = work("作品A", days_ago=2)
+        work_b = work("作品B", days_ago=1)
+        db.add_all([work_c, work_a, work_b])
+        db.flush()
+        event(work_a.id, 1, datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI))
+        event(work_a.id, 2, datetime(2026, 8, 14, 9, 0, 0, tzinfo=SHANGHAI))
+        event(work_b.id, 3, datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI))
+        if with_daily:
+            # A：事件 2 条 + daily 3 条 → 取较大值 3；B：事件 1 条 + daily 0 → 1；
+            # C：无事件 + daily 2 条 → 2（仅日汇总表有数据）
+            daily(work_a.id, 3, date(2026, 8, 13))
+            daily(work_c.id, 2, date(2026, 8, 14))
+        db.commit()
+
+
+def test_work_rows_sorted_by_citation_count_desc(session_factory, monkeypatch):
+    """2.3 作品明细按引用次数降序：有引用次数的作品排在前面。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_with_citation_scale(session_factory, seed["project_id"])
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert [w["title"] for w in section["works"]] == ["作品A", "作品B", "作品C"]
+    assert [w["citation_count"] for w in section["works"]] == [2, 1, 0]
+
+
+def test_work_citation_daily_rows_merged(session_factory, monkeypatch):
+    """作品引用计数合并日汇总表：daily 与 event 取较大值，无事件作品也能拿到 daily 计数。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_works_with_citation_scale(session_factory, seed["project_id"], with_daily=True)
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    by_title = {w["title"]: w for w in section["works"]}
+    assert by_title["作品A"]["citation_count"] == 3   # max(事件 2, daily 3)
+    assert by_title["作品B"]["citation_count"] == 1   # max(事件 1, daily 0)
+    assert by_title["作品C"]["citation_count"] == 2   # 仅 daily 有数据
+    assert section["overview"]["citation_count"] == 6
+    assert section["overview"]["cited_work_count"] == 3
+    # 排序仍按合并后引用次数降序
+    assert [w["title"] for w in section["works"]] == ["作品A", "作品C", "作品B"]

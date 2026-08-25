@@ -124,7 +124,7 @@
         <span class="kpi-value">{{ kpi.current or '—' }}</span>
         <span class="kpi-label">{{ kpi.label }}</span>
         {% if kpi.comparable and kpi.change %}
-          <div class="delta delta-{{ 'up' if kpi.change.startswith('+') or '提升' in kpi.change and kpi.key == 'average_rank' else ('down' if '下降' in kpi.change else 'flat') }}">{{ kpi.change }}</div>
+          <div class="delta delta-{{ 'up' if (kpi.change or '').startswith('+') or '提升' in (kpi.change or '') else ('down' if '下降' in (kpi.change or '') or (kpi.change or '').startswith('-') else 'flat') }}">{{ kpi.change }}</div>
         {% elif kpi.comparable %}
           <div class="delta delta-flat">持平</div>
         {% else %}
@@ -134,7 +134,6 @@
       </div>
       {% endfor %}
     </div>
-    <p class="src">平台：{{ sample_coverage.platform_count }} 个平台端点　·　Prompt 集：{{ sample_coverage.prompt_set_count }}　·　{{ data_scope.selection_rule }}</p>
   </header>
 
   <!-- 数据窗口说明 -->
@@ -172,8 +171,8 @@
         <td>{{ row.label }}</td>
         <td class="num">{{ row.current or '—' }}</td>
         <td class="num">{{ row.previous or '—' }}</td>
-        <td class="num">{% if row.comparable and row.change %}<span class="{{ 'v-up' if row.change.startswith('+') else ('v-down' if '下降' in row.change else 'v-flat') }}">{{ row.change }}</span>{% else %}—{% endif %}</td>
-        <td>{% if row.comparable %}{{ '改善' if '提升' in (row.change or '') else ('下降' if '下降' in (row.change or '') else ('上升' if (row.change or '').startswith('+') else '持平')) }}{% else %}不可比{% endif %}</td>
+        <td class="num">{% if row.comparable and row.change %}<span class="{{ 'v-up' if (row.change or '').startswith('+') else ('v-down' if '下降' in (row.change or '') or (row.change or '').startswith('-') else 'v-flat') }}">{{ row.change }}</span>{% else %}—{% endif %}</td>
+        <td>{% if row.comparable %}{{ '改善' if '提升' in (row.change or '') else ('下降' if '下降' in (row.change or '') or (row.change or '').startswith('-') else ('上升' if (row.change or '').startswith('+') else '持平')) }}{% else %}不可比{% endif %}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -200,11 +199,11 @@
       {% set pcls = 'best' if p.best else ('weak' if p.weak else '') %}
       <tr class="{{ pcls }}">
         <td>{{ p.platform_name }}</td>
-        <td class="num">{{ p.analysis.brand_mention_rate or '—' }}</td>
-        <td class="num">{{ p.analysis.brand_top1_mention_rate or '—' }}</td>
-        <td class="num">{{ p.analysis.brand_top3_mention_rate or '—' }}</td>
-        <td class="num">{{ p.analysis.brand_top10_mention_rate or '—' }}</td>
-        <td class="num">{{ p.analysis.share_of_voice or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_top1_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_top3_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_top10_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.share_of_voice | pct or '—' }}</td>
         <td class="num">{{ p.analysis.comprehensive_rank if p.analysis.comprehensive_rank is not none else '—' }}</td>
         <td class="num">{{ p.analysis.valid_answer_count if p.analysis.valid_answer_count is not none else '—' }}</td>
       </tr>
@@ -225,8 +224,8 @@
         <td class="num">{{ loop.index }}</td>
         <td>{{ row.brand_name }}</td>
         <td>{% if row.is_target %}<span class="tag tag-target">目标品牌</span>{% else %}<span class="tag tag-competitor">关注竞品</span>{% endif %}</td>
-        <td class="num">{{ row.mention_rate or '—' }}</td>
-        <td class="num">{{ row.top1_rate or '—' }}</td>
+        <td class="num">{{ row.mention_rate | pct or '—' }}</td>
+        <td class="num">{{ row.top1_rate | pct or '—' }}</td>
         <td class="num">{{ row.comprehensive_rank if row.comprehensive_rank is not none else '—' }}</td>
       </tr>
       {% endfor %}

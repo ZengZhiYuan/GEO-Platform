@@ -126,7 +126,7 @@ def _change_text(
         rounded = diff.quantize(quant)
         if rounded == 0:
             return "持平"
-        return f"{'+' if rounded > 0 else ''}{rounded} 个百分点"
+        return f"{'+' if rounded > 0 else ''}{rounded}%"
     if kind == "rank":
         diff = current - previous
         if diff == 0:
@@ -605,9 +605,9 @@ def _competitor_summary(target: dict, competitors: list[dict]) -> str | None:
     if delta == 0:
         text = f"本品牌与竞品「{leader[0]['brand_name']}」提及率持平（{_fmt_percent(leader_rate)}）。"
     elif delta > 0:
-        text = f"领先竞品「{leader[0]['brand_name']}」提及率 {_fmt_percent(leader_rate)}，本品牌 {_fmt_percent(target_rate)}，落后 {abs(delta) * 100:.1f} 个百分点。"
+        text = f"领先竞品「{leader[0]['brand_name']}」提及率 {_fmt_percent(leader_rate)}，本品牌 {_fmt_percent(target_rate)}，落后 {abs(delta) * 100:.1f}%。"
     else:
-        text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{abs(delta) * 100:.1f} 个百分点。"
+        text = f"本品牌提及率 {_fmt_percent(target_rate)}，领先竞品「{leader[0]['brand_name']}」{abs(delta) * 100:.1f}%。"
     return text
 
 
@@ -772,9 +772,16 @@ def _assemble_narration(
     mention = next((k for k in kpis if k["key"] == "brand_mention_rate"), None)
     if mention is not None:
         if mention["comparable"]:
+            change = mention["change"] or ""
+            if change.startswith("-"):
+                change_text = f"下降 {change[1:]}"
+            elif change.startswith("+"):
+                change_text = f"上升 {change[1:]}"
+            else:
+                change_text = change  # 持平 / 排名提升 / 排名下降等既有句式
             sentences.append(
                 f"本期目标品牌提及率为 {mention['current']}，上期为 "
-                f"{mention['previous']}，环比{mention['change']}。"
+                f"{mention['previous']}，环比{change_text}。"
             )
         else:
             sentences.append(

@@ -179,3 +179,49 @@ def test_html_contains_dynamic_labels_and_values(session_factory):
     assert "DeepSeek" in html
     assert "提及率" in html
     assert "Top10 提及率" in html
+
+
+def test_html_cover_removes_debug_scope_line(session_factory):
+    """封面不再输出「平台：N 个平台端点 · Prompt 集：M · selection_rule」调试口径行。"""
+    html = _render_weekly(session_factory)
+    assert "time-window compatible" not in html
+    assert "个平台端点" not in html
+    assert "Prompt 集：" not in html
+
+
+def test_html_rate_cells_rendered_percent(session_factory):
+    """1.3 分平台快照与 1.4 竞品对比中的率指标以百分比展示（50% 而非 0.5）。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    platform = context["platform_snapshots"]["platforms"][0]["analysis"]
+    platform["brand_mention_rate"] = "0.4528"
+    platform["share_of_voice"] = "0.1234"
+    board = context["competitor_board"]
+    board["target"]["mention_rate"] = "0.8765"
+    board["target"]["top1_rate"] = "0.0500"
+    html = render_competitive_html(context)
+    assert "45.28%" in html
+    assert "12.34%" in html
+    assert "87.65%" in html
+    assert "5%" in html  # 0.0500 → 5%
+    for raw in ("0.4528", "0.1234", "0.8765", "0.0500"):
+        assert raw not in html
+
+
+def test_html_negative_rate_change_direction(session_factory):
+    """率指标环比为负（-6.72%）时：变化列降类显示，方向列「下降」，封面 KPI 徽章 delta-down。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    context["periodic_comparison"]["rows"][0]["change"] = "-6.72%"
+    context["overview"]["kpis"][0]["change"] = "-2.68%"
+    html = render_competitive_html(context)
+    assert "-6.72%" in html
+    assert "v-down" in html                       # 1.1 变化列：负值降类
+    assert "<td>下降</td>" in html                # 1.1 方向列
+    assert "delta-down" in html                   # 封面 KPI 徽章

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.geo_monitoring.models import (
     AIPlatform,
     TrackedWork,
+    WorkCitationDaily,
     WorkCitationEvent,
 )
 from app.geo_monitoring.reports.competitive_periodic_model import (
@@ -257,6 +259,88 @@ def _load_citation_samples(
     return samples
 
 
+def _load_daily_citation_analytics(
+    db: Session,
+    works: list[TrackedWork],
+    *,
+    project_id: int,
+    scope,
+    timezone: str,
+) -> dict[int, dict]:
+    """日汇总表引用事实聚合（stat_date 落在计算窗口内，项目本地日期）。
+
+    daily 与 event 由同一投影写入、口径一致；双表查询用于防御单表数据缺失
+    （如事件行被重建清理而日桶仍在）。合并时取两者较大值，绝不累加，避免
+    同一引用事实被重复计数。
+    """
+    if not scope.has_calculated_period or not works:
+        return {}
+    zone = ZoneInfo(timezone)
+    start_date = scope.calculated_start.astimezone(zone).date()
+    end_date = scope.calculated_end.astimezone(zone).date()
+    conditions = [
+        WorkCitationDaily.project_id == project_id,
+        WorkCitationDaily.work_id.in_([w.id for w in works]),
+        WorkCitationDaily.stat_date >= start_date,
+        WorkCitationDaily.stat_date < end_date,
+    ]
+    rows = db.execute(
+        select(
+            WorkCitationDaily.work_id,
+            func.sum(WorkCitationDaily.citation_count),
+        )
+        .where(*conditions)
+        .group_by(WorkCitationDaily.work_id)
+    ).all()
+    result: dict[int, dict] = {
+        int(work_id): {"citation_count": int(count or 0), "platform_codes": []}
+        for work_id, count in rows
+    }
+    platform_rows = db.execute(
+        select(WorkCitationDaily.work_id, WorkCitationDaily.platform_code)
+        .where(*conditions)
+        .distinct()
+    ).all()
+    for work_id, platform_code in platform_rows:
+        if platform_code is None:
+            continue
+        result.setdefault(
+            int(work_id), {"citation_count": 0, "platform_codes": []}
+        )["platform_codes"].append(str(platform_code))
+    return result
+
+
+def _merge_daily_into_analytics(
+    analytics: dict[int, dict],
+    daily_analytics: dict[int, dict],
+    *,
+    db: Session,
+) -> None:
+    """把日汇总表事实并入事件分析（原地修改）：计数取较大值、平台并集去重。"""
+    all_codes = {
+        code
+        for daily in daily_analytics.values()
+        for code in daily["platform_codes"]
+    }
+    name_map = _load_platform_names(db, all_codes)
+    for work_id, daily in daily_analytics.items():
+        stat = analytics.setdefault(
+            int(work_id),
+            {"citation_count": 0, "citing_prompt_count": 0, "platforms": []},
+        )
+        stat["citation_count"] = max(
+            int(stat.get("citation_count") or 0), daily["citation_count"]
+        )
+        existing = {
+            p.get("platform_code") for p in (stat.get("platforms") or [])
+        }
+        for code in daily["platform_codes"]:
+            if code not in existing:
+                stat.setdefault("platforms", []).append(
+                    {"platform_code": code, "platform_name": name_map.get(code, code)}
+                )
+
+
 def build_work_citation_section(
     db: Session,
     project_id: int,
@@ -322,6 +406,14 @@ def build_work_citation_section(
         analytics = load_projected_work_analytics(
             db, works, project_id=project_id, scope=scope, platform_codes=None
         )
+        # 合并日汇总表引用事实（事件表与日表取较大值，防御单表数据缺失）
+        _merge_daily_into_analytics(
+            analytics,
+            _load_daily_citation_analytics(
+                db, works, project_id=project_id, scope=scope, timezone=timezone
+            ),
+            db=db,
+        )
 
     work_rows: list[dict[str, Any]] = []
     for work in works:
@@ -349,6 +441,14 @@ def build_work_citation_section(
                 ),
             }
         )
+    # 作品明细按引用次数降序：有引用次数的作品排在前面（并列按发布时间降序、id 升序）
+    work_rows.sort(
+        key=lambda w: (
+            -int(w.get("citation_count") or 0),
+            w.get("published_at") or "",
+            w.get("id") or 0,
+        )
+    )
 
     # 发布来源统计：按域名聚合（source_key 固定 = TrackedWork.normalized_domain）。
     # 同域多作品合并；展示名取首个非空 source_name；类型经 resolve_display_source_type
