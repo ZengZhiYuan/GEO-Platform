@@ -14,6 +14,10 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.core.config import get_settings
+from app.geo_monitoring.reports.competitive_periodic_context import (
+    _fmt_percent,
+    _parse_decimal,
+)
 from app.geo_monitoring.reports.html_to_pdf import render_pdf_from_html
 
 _TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates" / "report"
@@ -21,6 +25,18 @@ _COMPETITIVE_JINJA_ENV = Environment(
     loader=FileSystemLoader(str(_TEMPLATE_DIR)),
     autoescape=select_autoescape(enabled_extensions=("html", "j2")),
 )
+
+
+def _pct_filter(value: Any) -> str | None:
+    """模板率指标 filter：比率小数 -> '12.34%'；None/空保持 None（由模板以「—」兜底）。
+
+    与 context 的 ``_fmt_percent`` 同格式（整百为 100% 而非 1E+2%），复用其解析与
+    归一逻辑，避免两处展示口径漂移。
+    """
+    return _fmt_percent(_parse_decimal(value))
+
+
+_COMPETITIVE_JINJA_ENV.filters["pct"] = _pct_filter
 
 TEMPLATE_NAME = "competitive_periodic_v2.html.j2"
 

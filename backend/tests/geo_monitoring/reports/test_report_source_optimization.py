@@ -407,7 +407,7 @@ def _sample_context() -> dict:
                     "label": "提及率",
                     "current": "50%",
                     "previous": "40%",
-                    "change": "+10 个百分点",
+                    "change": "+10%",
                     "comparable": True,
                     "reason": None,
                 }
@@ -422,7 +422,7 @@ def _sample_context() -> dict:
                     "label": "声量占比 SOV",
                     "current": "20%",
                     "previous": "15%",
-                    "change": "+5 个百分点",
+                    "change": "+5%",
                     "comparable": True,
                 }
             ],
