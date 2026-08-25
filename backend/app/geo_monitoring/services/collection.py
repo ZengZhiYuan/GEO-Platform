@@ -1654,12 +1654,100 @@ def route_provider_result(
     return apply_observation_provider_result(db, resolved, payload)
 
 
+def recover_failed_observation_from_manual_recheck(
+    db: Session,
+    *,
+    observation_id: int,
+    attempt_id: int,
+    provider_task_id: str,
+    provider_subtask_id: str,
+    provider_mode: str,
+    payload: dict[str, Any],
+) -> MolizhishuCallbackResult:
+    """可信内部手工重查恢复入口（仅补录 Actor 调用，不对外暴露）。
+
+    在同一短事务内锁定 Observation 与 Attempt，重验失败事实、Run 可写性以及
+    candidate 中的 task/subtask/mode 与当前 Attempt 一致，之后以
+    allow_failed_recovery=True 复用共享成功写入链路。
+
+    授权依据是本入口的可信调用方（补录 Actor），而非可由外部构造的 payload
+    `_meta` 字段；公网 callback 路径不经过此入口，恢复权限不会放宽。
+    """
+    from app.geo_monitoring.adapters.molizhishu import (
+        molizhishu_callback_result_status,
+        parse_molizhishu_callback_payload,
+    )
+
+    observation = db.execute(
+        select(Observation)
+        .where(Observation.id == observation_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if observation is None:
+        return MolizhishuCallbackResult(outcome="task_not_found")
+    attempt = db.execute(
+        select(CollectionAttempt)
+        .where(CollectionAttempt.id == attempt_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if attempt is None:
+        return MolizhishuCallbackResult(outcome="task_not_found")
+    run = db.get(MonitorRun, observation.run_id)
+    if run is None or run.is_deleted or run.status == "cancelled":
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=observation.id,
+            message="run not writable",
+        )
+    if observation.status != "failed" or attempt.provider_status != "failed":
+        # 并发 callback 已成功恢复：按 duplicate 处理，不回写失败事实（设计 §6.5）
+        return MolizhishuCallbackResult(outcome="duplicate", task_id=observation.id)
+    if (
+        attempt.id != attempt_id
+        or attempt.provider_task_id != provider_task_id
+        or attempt.provider_subtask_id != provider_subtask_id
+        or attempt.provider_mode != provider_mode
+    ):
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=observation.id,
+            message="provider identifiers changed",
+        )
+    try:
+        _, _, result_data = parse_molizhishu_callback_payload(payload)
+    except ValueError as exc:
+        return MolizhishuCallbackResult(outcome="invalid_payload", message=str(exc))
+    if molizhishu_callback_result_status(result_data) != "completed":
+        # 只有 completed 允许恢复：pending/失败/stopped 一律保持原失败事实
+        return MolizhishuCallbackResult(
+            outcome="ignored",
+            task_id=observation.id,
+            message="subtask not completed",
+        )
+    resolved = ResolvedProviderTarget(
+        provider_task_id=provider_task_id,
+        provider_subtask_id=provider_subtask_id,
+        provider_mode=provider_mode,
+        observation_id=observation.id,
+        attempt_id=attempt.id,
+    )
+    return apply_observation_provider_result(
+        db, resolved, payload, allow_failed_recovery=True
+    )
+
+
 def apply_observation_provider_result(
     db: Session,
     resolved: ResolvedProviderTarget,
     payload: dict[str, Any],
+    *,
+    allow_failed_recovery: bool = False,
 ) -> MolizhishuCallbackResult:
-    """新 schema：把 provider 结果写入 Observation + Attempt。"""
+    """新 schema：把 provider 结果写入 Observation + Attempt。
+
+    allow_failed_recovery 仅限可信内部手工重查入口（补录 Actor）传入 True；
+    公网 callback / 轮询路径必须保持默认 False，维持 poll-limit 严格恢复边界。
+    """
     from app.geo_monitoring.adapters.molizhishu import (
         _PENDING_STATUSES,
         _TERMINAL_FAILURE_STATUSES,
@@ -1789,11 +1877,13 @@ def apply_observation_provider_result(
             message=exc.sanitized_message(),
         )
 
-    # late recovery：轮询上限误判 failed
-    recovered = (
-        observation.status == "failed"
-        and (attempt.error_code == ErrorCategory.PENDING.value)
-        and "batch poll limit exceeded" in (attempt.error_message or "")
+    # late recovery：仅可信内部手工重查（allow_failed_recovery）或 poll-limit 假失败
+    recovered = observation.status == "failed" and (
+        allow_failed_recovery
+        or (
+            attempt.error_code == ErrorCategory.PENDING.value
+            and "batch poll limit exceeded" in (attempt.error_message or "")
+        )
     )
     if observation.status not in {"running", "pending"} and not recovered:
         if observation.status == "success":
