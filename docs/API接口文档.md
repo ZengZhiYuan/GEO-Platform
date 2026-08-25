@@ -2897,6 +2897,49 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/123/stop-monitoring"
 
 ---
 
+### 11.10 手工补录失败采集数据（重查失败 Attempt）
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 手工补录失败采集数据 |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-monitoring/runs/{run_id}/backfill-failed-collections` |
+| **兼容前缀** | `/api/v1/geo-monitoring/runs/{run_id}/backfill-failed-collections` |
+| **请求体** | 无（无 Body） |
+
+**出参 `data`：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `run_id` | integer | 被补录的 run |
+| `job_id` | string \| null | 补录 job 标识；无候选或 Run 已 completed 时为 `null` |
+| `status` | string | `queued` / `running`（复用活动 job）/ `noop_completed` / `no_eligible_attempts` |
+| `eligible_attempt_count` | integer | 可查询失败 Attempt 数（具备完整且一致 provider task/subtask 标识） |
+| `queued` | boolean | 本次是否新入队 |
+| `deduplicated` | boolean | 是否复用既有活动 job |
+
+**前置条件与错误码：**
+
+- 仅 `collection_source=molizhishu`、Run 已终态、`collection_status=partial_success/failed`、未取消、分析未进行中（含已排队未消费的 `pending`）。
+- `40911`：分析进行中；`40912`：非模力指数；`40913`：Run 状态不允许；`40914`：补录运行中禁止手工分析（复用错误码，详见附录 A）。
+
+**候选与第三方查询行为：**
+
+- 候选为具备一致 task/subtask 标识、平台、模式和 molizhishu_platform 的失败 Attempt（Observation 与 Attempt 均为 `failed`、Batch 未软删除、Batch/Attempt task ID 非空且一致）。
+- 接口逐条查询 subtask 结果，不以 Provider 主任务状态作为门禁；仅有效 completed 结果补录，pending、第三方失败、请求异常和非法结果保持原失败事实，不重新提交第三方任务。
+- 实际恢复数 > 0 时失效完整性并重新排队分析（force）；无恢复时不动既有分析、报告与作品引用投影状态。
+
+**异步运行结果：** `result_json.collection_backfill_runtime` 记录 `job_id`/`status`/`queued_at`/`started_at`/`finished_at`/`error_summary` 与本次统计计数（`checked_attempt_count`、`recovered_attempt_count`、`duplicate_attempt_count`、`pending_attempt_count`、`provider_failed_attempt_count`、`request_failed_attempt_count`、`invalid_result_attempt_count`、`skipped_unqueryable_attempt_count`、`remaining_eligible_attempt_count`），供前端轮询展示。
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/137/backfill-failed-collections" \
+  -H "Authorization: Bearer <your-token>"
+```
+
+---
+
 ## 12. 调度
 
 新建项目会自动生成两个启用的默认监测调度：`默认周一零点监测`（`0 0 * * mon`，`Asia/Shanghai`）与 `默认周四零点监测`（`0 0 * * thu`，`Asia/Shanghai`）。通过 `POST /projects` 或 `POST /projects:setup` 创建的新项目均会生成；历史项目不会由 migration 自动补齐默认调度。
