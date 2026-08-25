@@ -18,7 +18,9 @@ import pytest
 from sqlalchemy import select
 
 from app.geo_monitoring.reports.competitive_periodic_context import (
+    _assemble_narration,
     _build_trend_svg,
+    _change_text,
     _competitor_summary,
     _fmt_percent,
     _platform_section,
@@ -525,6 +527,33 @@ def _platform_row(code: str, rate: str) -> dict[str, Any]:
     }
 
 
+def test_change_text_rate_uses_percent_sign():
+    """环比变化文本：率指标以 % 展示（不再是「个百分点」），持平与排名句式不变。"""
+    assert _change_text(Decimal("0.5672"), Decimal("0.6344"), "rate") == "-6.72%"
+    assert _change_text(Decimal("0.6344"), Decimal("0.5672"), "rate") == "+6.72%"
+    assert _change_text(Decimal("0.5"), Decimal("0.5"), "rate") == "持平"
+    assert _change_text(Decimal("2"), Decimal("1"), "rank") == "下降 1 位"
+    assert _change_text(Decimal("1"), Decimal("2"), "rank") == "提升 1 位"
+
+
+def test_assemble_narration_negative_change_uses_direction_word():
+    """叙述环比句不出现「环比-6.72%」式裸符号：负数变化输出「环比下降 6.72%」。"""
+    kpis = [
+        {
+            "key": "brand_mention_rate",
+            "label": "提及率",
+            "current": "45.28%",
+            "previous": "52.00%",
+            "change": "-6.72%",
+            "comparable": True,
+            "reason": None,
+        }
+    ]
+    sentences = _assemble_narration(kpis, None, "complete")
+    assert sentences and "环比下降 6.72%" in sentences[0]
+    assert "环比-" not in sentences[0]
+
+
 def test_fmt_percent_full_round():
     """整百比率必须为普通十进制（100%），不得出现科学计数法（1E+2%）。"""
     assert _fmt_percent(Decimal("1.00")) == "100%"
@@ -564,13 +593,13 @@ def test_platform_summary_single_platform_keeps_similar_note():
 
 
 def test_competitor_summary_leading_gap_is_delta():
-    """本品牌领先竞品：领先量为差距百分点（|target-leader|×100），非竞品提及率百分比。"""
+    """本品牌领先竞品：领先量为差距百分比（|target-leader|×100 加 %），非竞品提及率百分比。"""
     summary = _competitor_summary(
         {"brand_name": "目标品牌", "mention_rate": "0.9000"},
         [{"brand_name": "竞品A", "mention_rate": "0.8000"}],
     )
     assert "本品牌提及率 90%" in summary
-    assert "领先竞品「竞品A」10.0 个百分点" in summary
+    assert "领先竞品「竞品A」10.0%" in summary
 
 
 def test_competitor_summary_tie_outputs_flat_sentence():
