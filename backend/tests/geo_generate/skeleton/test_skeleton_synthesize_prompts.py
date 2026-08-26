@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlInput
 from app.geo_generate.services.skeleton.prompts import (
     SKELETON_SYNTHESIZE_PROMPT_VERSION,
     build_skeleton_synthesize_markdown_system_prompt,
+    build_skeleton_synthesize_markdown_user_prompt,
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_8():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 8
+def test_skeleton_synthesize_prompt_version_is_10():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 10
 
 
 def test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency():
@@ -22,3 +25,101 @@ def test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency():
     assert "反差" in system
     assert "盘点条目" in system
     assert "路线搭配" in system
+
+
+def test_skeleton_synthesize_system_prompt_has_downstream_hard_constraints():
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="多日游攻略",
+    )
+    assert "下游成稿硬约束" in system
+    assert "价格" in system
+    assert "金额" in system
+    assert "劝退" in system or "排雷" in system
+    assert "正文结构" in system
+    # 产出段：详略/要点不得导向价格金额
+    assert "不得要求价格或金额" in system
+    assert "禁止价格金额" in system
+
+
+def test_skeleton_synthesize_system_prompt_style_pool_not_script():
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="多日游攻略",
+    )
+    assert "风格参考池" in system or "风格池" in system
+    assert "选用子集" in system
+    assert "可轮换" in system
+
+
+def _combo(*, subtype: str = "") -> ComboInput:
+    article_type = get_skeleton_article_type("form_howto")
+    assert article_type is not None
+    return ComboInput(
+        normalized_domain="example.com",
+        site_name="示例站",
+        article_type=article_type,
+        article_subtype_code=subtype,
+        urls=[
+            ComboUrlInput(
+                url="https://example.com/a",
+                title="t",
+                citation_count=1,
+                ai_platform_counts={"deepseek": 1},
+                quoted_texts=["片段"],
+            )
+        ],
+    )
+
+
+def test_user_prompt_multi_day_injects_leaf_definition_and_constraints():
+    user = build_skeleton_synthesize_markdown_user_prompt(
+        combo=_combo(subtype="guide_multi_day"),
+        urls=_combo(subtype="guide_multi_day").urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    assert "类型定义：" in user
+    assert "2-5 日" in user or "2-5日" in user
+    assert "本叶子类型硬约束" in user
+    assert "Day1" in user and "DayN" in user
+    assert "核心景区深度拆解" in user
+    assert "guide_multi_day" in user
+    assert "多日游攻略" in user
+
+
+def test_user_prompt_single_spot_and_destination_and_default_constraints():
+    spot = build_skeleton_synthesize_markdown_user_prompt(
+        combo=_combo(subtype="guide_single_spot"),
+        urls=_combo(subtype="guide_single_spot").urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    assert "单景区" in spot or "单个景区" in spot
+    assert "价格" in spot
+
+    dest = build_skeleton_synthesize_markdown_user_prompt(
+        combo=_combo(subtype="guide_destination"),
+        urls=_combo(subtype="guide_destination").urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    assert "劝退" in dest or "排雷" in dest
+
+    # 无二级：用一级本身 + 默认硬约束
+    root = get_skeleton_article_type("form_review")
+    assert root is not None
+    review_combo = ComboInput(
+        normalized_domain="example.com",
+        site_name="示例站",
+        article_type=root,
+        article_subtype_code="",
+        urls=_combo().urls,
+    )
+    review = build_skeleton_synthesize_markdown_user_prompt(
+        combo=review_combo,
+        urls=review_combo.urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    assert "类型定义：" in review
+    assert "本叶子类型硬约束" in review
+    assert "类型为准" in review or "类型定义" in review

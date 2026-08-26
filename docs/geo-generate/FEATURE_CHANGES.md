@@ -1,5 +1,38 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-26 骨架写法参数改为风格池（降低成稿同质化）
+
+### 变更摘要
+
+- 骨架合成：写法参数改为「风格参考池」（组织主形态非唯一、句式可轮换、高频词选用子集），禁止把单一句式/整包词/固定 Emoji 清单写成必备要点；`SKELETON_SYNTHESIZE_PROMPT_VERSION` 9→10。
+- 文章生成 Agent 采样温度为 `0.7`（与既有实现一致；专项测试对齐该契约）。
+
+### 影响范围
+
+- 代码：`skeleton/prompts.py`；测试对齐 `article_generation/agent.py` 温度契约
+- 行为：新合成骨架减少写法锁；已落库骨架需重跑后更新
+
+### 验证方式
+
+- `skeleton/test_skeleton_synthesize_prompts.py`、`test_article_generation_agent.py`（温度契约）
+
+## 2026-08-26 骨架合成对齐叶子类型与下游禁价约束
+
+### 变更摘要
+
+- 骨架合成 system 增加「下游成稿硬约束」：禁止要求价格/金额、禁止劝退排雷必备栏目、禁止把单点深挖升格为不符叶子类型的主节、禁止空的「## 正文结构」。
+- user 注入叶子「类型定义」与按 code 的「本叶子类型硬约束」（多日游/单点/目的地有专条，其余走默认）；有二级时按二级叶子展示。
+- `SKELETON_SYNTHESIZE_PROMPT_VERSION` 8→9（已落库骨架需重跑后才更新）。
+
+### 影响范围
+
+- 代码：`skeleton/prompts.py`
+- 行为：仅影响新合成的 guide；文章生成禁价规则不变
+
+### 验证方式
+
+- `skeleton/test_skeleton_synthesize_prompts.py`
+
 ## 2026-08-25 标题反差与推荐清单一致性
 
 ### 变更摘要

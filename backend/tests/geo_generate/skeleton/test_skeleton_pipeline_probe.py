@@ -92,9 +92,355 @@ def test_stage_defaults_to_a_and_accepts_only_cumulative_stages() -> None:
     assert probe.parse_args(base).stage == "A"
     assert probe.parse_args([*base, "--stage", "AB"]).stage == "AB"
     assert probe.parse_args([*base, "--stage", "ABC"]).stage == "ABC"
+    assert probe.parse_args(
+        [
+            "--stage",
+            "C",
+            "--from-stage-b",
+            ".tmp/stage_b",
+            "--combo",
+            "form_howto__guide_destination",
+        ]
+    ).stage == "C"
 
     with pytest.raises(SystemExit):
         probe.parse_args([*base, "--stage", "B"])
+
+
+def test_parse_combo_key_accepts_type_and_subtype_or_root() -> None:
+    assert probe._parse_combo_key("form_howto__guide_destination") == (
+        "form_howto",
+        "guide_destination",
+    )
+    assert probe._parse_combo_key("form_review__root") == ("form_review", "")
+
+
+def test_validate_stage_c_requires_from_stage_b_without_db_combo_optional() -> None:
+    args = probe.parse_args(
+        [
+            "--stage",
+            "C",
+            "--from-stage-b",
+            ".tmp/stage_b",
+            "--db",
+            probe._DEFAULT_DB_URL,
+        ]
+    )
+    probe._validate_args(args)
+    assert args.combo == ""
+
+    with_combo = probe.parse_args(
+        [
+            "--stage",
+            "C",
+            "--from-stage-b",
+            ".tmp/stage_b",
+            "--combo",
+            "form_howto__guide_destination",
+            "--db",
+            probe._DEFAULT_DB_URL,
+        ]
+    )
+    probe._validate_args(with_combo)
+
+    missing_from = probe.parse_args(["--stage", "C"])
+    with pytest.raises(probe.ProbeConfigurationError):
+        probe._validate_args(missing_from)
+
+
+def test_filter_results_by_combo_empty_keeps_all_classified() -> None:
+    # 复用最小构造：两条不同 combo
+    keep = probe._ProbeUrl(
+        cited=probe.CitedUrl(
+            url="https://example.com/a",
+            normalized_url="https://example.com/a",
+            title="a",
+            citation_count=1,
+            ai_platform_counts={},
+            quoted_texts=[],
+        ),
+        body="a",
+        fetch_status="succeeded",
+        article_type_code="form_howto",
+        article_subtype_code="guide_destination",
+    )
+    other = probe._ProbeUrl(
+        cited=probe.CitedUrl(
+            url="https://example.com/b",
+            normalized_url="https://example.com/b",
+            title="b",
+            citation_count=1,
+            ai_platform_counts={},
+            quoted_texts=[],
+        ),
+        body="b",
+        fetch_status="succeeded",
+        article_type_code="form_howto",
+        article_subtype_code="guide_theme",
+    )
+    assert probe._filter_results_by_combo([keep, other], "") == [keep, other]
+    assert probe._filter_results_by_combo([keep, other], "form_howto__guide_destination") == [
+        keep
+    ]
+
+
+def test_load_stage_b_dir_rebuilds_probe_urls_and_filters_combo(
+    tmp_path: Path,
+) -> None:
+    stage_b = tmp_path / "stage_b"
+    contents = stage_b / "contents"
+    contents.mkdir(parents=True)
+    keep_url = "https://example.com/destination"
+    skip_url = "https://example.com/other"
+    (contents / f"001_{probe._safe_filename(keep_url)}.md").write_text(
+        "目的地正文", encoding="utf-8"
+    )
+    (contents / f"002_{probe._safe_filename(skip_url)}.md").write_text(
+        "其他正文", encoding="utf-8"
+    )
+    rows = [
+        {
+            "domain": "example.com",
+            "site_name": "示例站",
+            "url": keep_url,
+            "normalized_url": keep_url,
+            "title": "目的地攻略",
+            "citation_count": "3",
+            "ai_platform_counts": json.dumps({"deepseek": 3}, ensure_ascii=False),
+            "quoted_texts": json.dumps(["引用A"], ensure_ascii=False),
+            "fetch_status": "succeeded",
+            "fetch_method": "cache",
+            "fetch_error": "",
+            "body_chars": "5",
+            "article_type_code": "form_howto",
+            "article_subtype_code": "guide_destination",
+            "article_type_name": "攻略/目的地",
+            "classification_error": "",
+            "model_name": "m",
+            "reused": "True",
+            "reuse_source_run_id": "9",
+        },
+        {
+            "domain": "example.com",
+            "site_name": "示例站",
+            "url": skip_url,
+            "normalized_url": skip_url,
+            "title": "其他",
+            "citation_count": "1",
+            "ai_platform_counts": json.dumps({"deepseek": 1}, ensure_ascii=False),
+            "quoted_texts": json.dumps(["引用B"], ensure_ascii=False),
+            "fetch_status": "succeeded",
+            "fetch_method": "cache",
+            "fetch_error": "",
+            "body_chars": "4",
+            "article_type_code": "form_howto",
+            "article_subtype_code": "guide_theme",
+            "article_type_name": "攻略/主题",
+            "classification_error": "",
+            "model_name": "m",
+            "reused": "False",
+            "reuse_source_run_id": "",
+        },
+    ]
+    with (stage_b / "classifications.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = __import__("csv").DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    group, results = probe._load_stage_b_dir(stage_b)
+    assert group.normalized_domain == "example.com"
+    assert group.site_name == "示例站"
+    assert len(results) == 2
+    assert results[0].body == "目的地正文"
+
+    filtered = probe._filter_results_by_combo(
+        results, "form_howto__guide_destination"
+    )
+    assert len(filtered) == 1
+    assert filtered[0].cited.url == keep_url
+    assert filtered[0].article_subtype_code == "guide_destination"
+
+
+def test_stage_c_from_local_stage_b_skips_db_and_writes_out(
+    monkeypatch, tmp_path: Path
+) -> None:
+    stage_b = tmp_path / "stage_b"
+    contents = stage_b / "contents"
+    contents.mkdir(parents=True)
+    url = "https://example.com/destination"
+    (contents / f"001_{probe._safe_filename(url)}.md").write_text(
+        "目的地正文", encoding="utf-8"
+    )
+    row = {
+        "domain": "example.com",
+        "site_name": "示例站",
+        "url": url,
+        "normalized_url": url,
+        "title": "目的地攻略",
+        "citation_count": "2",
+        "ai_platform_counts": json.dumps({"deepseek": 2}, ensure_ascii=False),
+        "quoted_texts": json.dumps(["引用"], ensure_ascii=False),
+        "fetch_status": "succeeded",
+        "fetch_method": "cache",
+        "fetch_error": "",
+        "body_chars": "5",
+        "article_type_code": "form_howto",
+        "article_subtype_code": "guide_destination",
+        "article_type_name": "攻略/目的地",
+        "classification_error": "",
+        "model_name": "m",
+        "reused": "False",
+        "reuse_source_run_id": "",
+    }
+    with (stage_b / "classifications.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = __import__("csv").DictWriter(fh, fieldnames=list(row.keys()))
+        writer.writeheader()
+        writer.writerow(row)
+
+    out_dir = tmp_path / "resynth"
+    captured: dict[str, object] = {}
+
+    def fake_run_stage_c(*, group, results, args, settings, out_dir):
+        captured["domain"] = group.normalized_domain
+        captured["results"] = results
+        captured["out_dir"] = out_dir
+        return (
+            [
+                {
+                    "combo": "form_howto__guide_destination",
+                    "article_type_code": "form_howto",
+                    "article_subtype_code": "guide_destination",
+                    "article_type_name": "攻略/目的地",
+                    "url_count": 1,
+                    "citation_count": 2,
+                    "fetch_total": 1,
+                    "fetch_attempted": 1,
+                    "fetch_succeeded": 1,
+                    "fetch_skipped": 0,
+                    "fetch_method_counts": "{}",
+                    "status": "succeeded",
+                    "skip_reason": "",
+                    "model_name": "fake",
+                    "guide_path": "",
+                    "guide_json_path": "",
+                }
+            ],
+            {"total": 1, "status_counts": {"succeeded": 1}},
+        )
+
+    monkeypatch.setattr(
+        probe,
+        "_create_engine",
+        lambda *_args, **_kwargs: pytest.fail("Stage C 离线模式不应连库"),
+    )
+    monkeypatch.setattr(probe, "_run_stage_c", fake_run_stage_c)
+
+    exit_code = probe.main(
+        [
+            "--stage",
+            "C",
+            "--from-stage-b",
+            str(stage_b),
+            "--combo",
+            "form_howto__guide_destination",
+            "--out",
+            str(out_dir),
+            "--db",
+            probe._DEFAULT_DB_URL,
+        ]
+    )
+
+    assert exit_code == 0
+    assert captured["domain"] == "example.com"
+    assert len(captured["results"]) == 1
+    assert Path(captured["out_dir"]) == out_dir / "stage_c"
+    assert (out_dir / "stage_c" / "combos.csv").exists()
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stage"] == "C"
+
+
+def test_stage_c_inplace_writes_sibling_stage_c(
+    monkeypatch, tmp_path: Path
+) -> None:
+    stage_b = tmp_path / "stage_b"
+    contents = stage_b / "contents"
+    contents.mkdir(parents=True)
+    url = "https://example.com/destination"
+    (contents / f"001_{probe._safe_filename(url)}.md").write_text(
+        "正文", encoding="utf-8"
+    )
+    row = {
+        "domain": "example.com",
+        "site_name": "示例站",
+        "url": url,
+        "normalized_url": url,
+        "title": "目的地攻略",
+        "citation_count": "1",
+        "ai_platform_counts": "{}",
+        "quoted_texts": "[]",
+        "fetch_status": "succeeded",
+        "fetch_method": "cache",
+        "fetch_error": "",
+        "body_chars": "2",
+        "article_type_code": "form_howto",
+        "article_subtype_code": "guide_destination",
+        "article_type_name": "攻略/目的地",
+        "classification_error": "",
+        "model_name": "m",
+        "reused": "False",
+        "reuse_source_run_id": "",
+    }
+    with (stage_b / "classifications.csv").open("w", encoding="utf-8", newline="") as fh:
+        writer = __import__("csv").DictWriter(fh, fieldnames=list(row.keys()))
+        writer.writeheader()
+        writer.writerow(row)
+
+    captured: dict[str, object] = {}
+
+    def fake_run_stage_c(*, out_dir, **kwargs):
+        captured["out_dir"] = out_dir
+        return (
+            [
+                {
+                    "combo": "form_howto__guide_destination",
+                    "article_type_code": "form_howto",
+                    "article_subtype_code": "guide_destination",
+                    "article_type_name": "攻略/目的地",
+                    "url_count": 1,
+                    "citation_count": 1,
+                    "fetch_total": 1,
+                    "fetch_attempted": 1,
+                    "fetch_succeeded": 1,
+                    "fetch_skipped": 0,
+                    "fetch_method_counts": "{}",
+                    "status": "succeeded",
+                    "skip_reason": "",
+                    "model_name": "fake",
+                    "guide_path": "",
+                    "guide_json_path": "",
+                }
+            ],
+            {"total": 1, "status_counts": {"succeeded": 1}},
+        )
+
+    monkeypatch.setattr(probe, "_run_stage_c", fake_run_stage_c)
+
+    exit_code = probe.main(
+        [
+            "--stage",
+            "C",
+            "--from-stage-b",
+            str(stage_b),
+            "--combo",
+            "form_howto__guide_destination",
+            "--inplace",
+        ]
+    )
+
+    assert exit_code == 0
+    assert Path(captured["out_dir"]) == tmp_path / "stage_c"
+    assert (tmp_path / "stage_c" / "combos.csv").exists()
+    assert (tmp_path / "summary.json").exists()
 
 
 def test_invalid_database_configuration_returns_exit_code_two(monkeypatch) -> None:

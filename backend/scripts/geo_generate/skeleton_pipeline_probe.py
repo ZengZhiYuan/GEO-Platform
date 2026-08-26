@@ -12,6 +12,13 @@
    Markdown 合成核心，把结果写入本地文件。不会创建 skeleton run/task，
    不写正文缓存、分类记录、抓取台账或 guide 表。
 
+也可 ``--stage C`` 离线模式：从已有 ``--from-stage-b`` 目录加载
+``classifications.csv`` + ``contents/``，按 ``--combo``（如
+``form_howto__guide_destination``）重跑指定叶子类型的合成；省略 ``--combo``
+则重跑全部 combo。默认写到 ``--out``；``--inplace`` 时覆盖
+``from-stage-b`` 同级的 ``stage_c``。离线模式不连库、不抓取、不分类，
+但仍调用真实合成 LLM。
+
 真实抓取和 LLM 都可能产生外部费用或访问外部系统；由 --stage 明确选择。
 """
 
@@ -295,24 +302,49 @@ def _positive_int(value: str) -> int:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="按 project_id 下全部信源平台聚合指定 domain，探查骨架 Stage A → B → C。"
+        description=(
+            "按 project_id 下全部信源平台聚合指定 domain，探查骨架 Stage A → B → C；"
+            "或 --stage C 从本地 Stage B 产物离线重合成指定 combo。"
+        )
     )
     parser.add_argument(
         "--stage",
-        choices=("A", "AB", "ABC"),
+        choices=("A", "AB", "ABC", "C"),
         default="A",
-        help="执行阶段：A=聚合引用 URL，AB=追加抓取与分类，ABC=追加组合合成（默认 A）",
+        help=(
+            "执行阶段：A=聚合引用 URL，AB=追加抓取与分类，ABC=追加组合合成，"
+            "C=从 --from-stage-b 离线重合成（默认 A）"
+        ),
+    )
+    parser.add_argument(
+        "--from-stage-b",
+        type=Path,
+        default=None,
+        help="Stage C 离线模式：已有 stage_b 目录（含 classifications.csv 与 contents/）",
+    )
+    parser.add_argument(
+        "--combo",
+        default="",
+        help=(
+            "Stage C 离线模式：叶子组合键，如 form_howto__guide_destination "
+            "或 form_review__root；省略则重跑全部 combo"
+        ),
+    )
+    parser.add_argument(
+        "--inplace",
+        action="store_true",
+        help="Stage C 离线模式：覆盖 --from-stage-b 同级 stage_c（默认写到 --out）",
     )
     parser.add_argument(
         "--project-id",
         type=int,
         default=PROJECT_ID,
-        help="项目 ID；除 --list-projects 外必填",
+        help="项目 ID；Stage A/AB/ABC 与 --list-projects 以外必填；Stage C 可选（仅 LLM 失败日志）",
     )
     parser.add_argument(
         "--domain",
         default=DOMAIN,
-        help="信源域名（normalized domain），不是 AI 平台 code；除 --list-projects 外必填",
+        help="信源域名（normalized domain），不是 AI 平台 code；Stage A/AB/ABC 必填，Stage C 可从 CSV 推断",
     )
     parser.add_argument(
         "--days", type=_positive_int, default=DAYS, help="引用窗口天数（默认 30）"
@@ -403,12 +435,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    if args.list_projects:
+        if args.db == _DEFAULT_DB_URL:
+            raise ProbeConfigurationError(
+                "未配置有效数据库连接串，请设置 DB_URL / DATABASE_URL 或传入 --db"
+            )
+        return
+    if args.stage == "C":
+        if args.from_stage_b is None:
+            raise ProbeConfigurationError("Stage C 离线模式必须指定 --from-stage-b")
+        combo = str(args.combo or "").strip()
+        if combo:
+            # 提前校验 combo 格式，避免加载完 Stage B 才发现键非法。
+            _parse_combo_key(combo)
+        args.combo = combo
+        if args.limit < 0:
+            raise ProbeConfigurationError("--limit 不能小于 0")
+        return
     if args.db == _DEFAULT_DB_URL:
         raise ProbeConfigurationError(
             "未配置有效数据库连接串，请设置 DB_URL / DATABASE_URL 或传入 --db"
         )
-    if args.list_projects:
-        return
     if args.project_id is None:
         raise ProbeConfigurationError("未指定 --project-id；可先用 --list-projects")
     normalized = normalize_domain(args.domain)
@@ -778,6 +825,142 @@ def _safe_filename(value: str) -> str:
     return safe[:160] or "combo"
 
 
+def _parse_combo_key(combo: str) -> tuple[str, str]:
+    """解析 ``type__subtype`` / ``type__root`` 组合键。"""
+    raw = str(combo or "").strip()
+    if "__" not in raw:
+        raise ProbeConfigurationError(
+            "--combo 必须是 type__subtype 或 type__root，例如 form_howto__guide_destination"
+        )
+    type_code, subtype_part = raw.split("__", 1)
+    type_code = type_code.strip()
+    subtype_part = subtype_part.strip()
+    if not type_code or not subtype_part:
+        raise ProbeConfigurationError(
+            "--combo 必须是 type__subtype 或 type__root，例如 form_howto__guide_destination"
+        )
+    subtype_code = "" if subtype_part == "root" else subtype_part
+    return type_code, subtype_code
+
+
+def _filter_results_by_combo(
+    results: list[_ProbeUrl], combo: str
+) -> list[_ProbeUrl]:
+    """按 combo 过滤；``combo`` 为空时返回全部（由 Stage C 再按类型分组）。"""
+    raw = str(combo or "").strip()
+    if not raw:
+        return list(results)
+    type_code, subtype_code = _parse_combo_key(raw)
+    return [
+        item
+        for item in results
+        if item.article_type_code == type_code
+        and (item.article_subtype_code or "") == subtype_code
+    ]
+
+
+def _parse_json_field(raw: str, *, default: Any) -> Any:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return default
+
+
+def _content_by_normalized_url(contents_dir: Path) -> dict[str, str]:
+    """按正文文件名后缀匹配 normalized_url（写盘时为 ``NNN_<safe(url)>.md``）。"""
+    mapping: dict[str, str] = {}
+    if not contents_dir.is_dir():
+        return mapping
+    for path in contents_dir.glob("*.md"):
+        stem = path.stem
+        # 去掉写盘时的三位序号前缀；无前缀时整段当作 safe key。
+        if len(stem) > 4 and stem[3] == "_" and stem[:3].isdigit():
+            safe_key = stem[4:]
+        else:
+            safe_key = stem
+        mapping[safe_key] = path.read_text(encoding="utf-8")
+    return mapping
+
+
+def _load_stage_b_dir(stage_b_dir: Path) -> tuple[SourceGroup, list[_ProbeUrl]]:
+    """从本地 Stage B 产物重建 SourceGroup 与 _ProbeUrl 列表。"""
+    csv_path = stage_b_dir / "classifications.csv"
+    if not csv_path.is_file():
+        raise ProbeConfigurationError(f"未找到 Stage B 分类文件：{csv_path}")
+    contents_map = _content_by_normalized_url(stage_b_dir / "contents")
+    results: list[_ProbeUrl] = []
+    domain = ""
+    site_name = ""
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            if not domain:
+                domain = (row.get("domain") or "").strip()
+            if not site_name:
+                site_name = (row.get("site_name") or "").strip()
+            normalized_url = (row.get("normalized_url") or row.get("url") or "").strip()
+            url = (row.get("url") or normalized_url).strip()
+            if not normalized_url:
+                continue
+            safe_key = _safe_filename(normalized_url)
+            body = contents_map.get(safe_key)
+            platform_counts = _parse_json_field(
+                row.get("ai_platform_counts") or "", default={}
+            )
+            if not isinstance(platform_counts, dict):
+                platform_counts = {}
+            quoted_texts = _parse_json_field(row.get("quoted_texts") or "", default=[])
+            if not isinstance(quoted_texts, list):
+                quoted_texts = []
+            reuse_raw = (row.get("reuse_source_run_id") or "").strip()
+            reuse_source_run_id = int(reuse_raw) if reuse_raw.isdigit() else None
+            cited = CitedUrl(
+                url=url,
+                normalized_url=normalized_url,
+                title=(row.get("title") or "").strip() or None,
+                citation_count=int(row.get("citation_count") or 0),
+                ai_platform_counts={
+                    str(k): int(v) for k, v in platform_counts.items()
+                },
+                quoted_texts=[str(item) for item in quoted_texts],
+            )
+            fetch_status = (row.get("fetch_status") or "").strip() or "not_attempted"
+            item = _ProbeUrl(
+                cited=cited,
+                body=body,
+                fetch_status=fetch_status,
+                fetch_method=(row.get("fetch_method") or "").strip() or None,
+                fetch_error=(row.get("fetch_error") or "").strip() or None,
+                article_type_code=(row.get("article_type_code") or "").strip() or None,
+                article_subtype_code=(row.get("article_subtype_code") or "").strip()
+                or None,
+                model_name=(row.get("model_name") or "").strip() or None,
+                classification_error=(row.get("classification_error") or "").strip()
+                or None,
+                reused=(row.get("reused") or "").strip().lower() in {"1", "true", "yes"},
+                reuse_source_run_id=reuse_source_run_id,
+            )
+            # 有正文文件时，即便 CSV fetch_status 异常也按 succeeded 参与合成。
+            if body and item.fetch_status != "succeeded":
+                item.fetch_status = "succeeded"
+            results.append(item)
+    if not domain:
+        raise ProbeConfigurationError(
+            f"Stage B 分类文件缺少 domain：{csv_path}"
+        )
+    citation_count = sum(item.cited.citation_count for item in results)
+    group = SourceGroup(
+        normalized_domain=domain,
+        site_name=site_name or domain,
+        citation_count=citation_count,
+        urls=[item.cited for item in results],
+    )
+    return group, results
+
+
 def _combo_snapshot(items: list[_ProbeUrl]) -> dict[str, Any]:
     return {
         "urls": [
@@ -1071,10 +1254,106 @@ def _write_stage_b_outputs(
     return stage_b_dir
 
 
-def _write_stage_c_outputs(out_dir: Path, combo_rows: list[dict[str, Any]]) -> Path:
+def _write_stage_c_outputs(
+    out_dir: Path,
+    combo_rows: list[dict[str, Any]],
+    *,
+    merge: bool = False,
+) -> Path:
     stage_c_dir = out_dir / "stage_c"
-    _write_csv(stage_c_dir / "combos.csv", combo_rows, _COMBO_FIELDS)
+    csv_path = stage_c_dir / "combos.csv"
+    rows_to_write = list(combo_rows)
+    if merge and csv_path.is_file():
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            existing = list(csv.DictReader(fh))
+        by_combo = {str(row.get("combo") or ""): row for row in existing}
+        for row in combo_rows:
+            by_combo[str(row.get("combo") or "")] = row
+        # 保持原有顺序，新增 combo 追加在末尾。
+        ordered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in existing:
+            key = str(row.get("combo") or "")
+            ordered.append(by_combo[key])
+            seen.add(key)
+        for row in combo_rows:
+            key = str(row.get("combo") or "")
+            if key not in seen:
+                ordered.append(row)
+        rows_to_write = ordered
+    _write_csv(csv_path, rows_to_write, _COMBO_FIELDS)
     return stage_c_dir
+
+
+def _run_offline_stage_c(args: argparse.Namespace) -> int:
+    """从本地 Stage B 产物重跑 Stage C；``--combo`` 为空则全部 combo。"""
+    stage_b_dir = args.from_stage_b
+    assert stage_b_dir is not None
+    if not stage_b_dir.is_dir():
+        raise ProbeConfigurationError(f"--from-stage-b 不是目录：{stage_b_dir}")
+    group, all_results = _load_stage_b_dir(stage_b_dir)
+    filtered = _filter_results_by_combo(all_results, args.combo)
+    if not filtered:
+        if args.combo:
+            raise ProbeConfigurationError(
+                f"--combo {args.combo} 在 Stage B 中无匹配 URL（需已分类且有正文）"
+            )
+        raise ProbeConfigurationError(
+            "Stage B 中无可合成 URL（需已分类且有正文）"
+        )
+    # 离线模式 domain 以 CSV 为准；project_id 仅用于 LLM 失败日志。
+    if not args.domain:
+        args.domain = group.normalized_domain
+    if args.project_id is None:
+        args.project_id = 0
+
+    if args.inplace:
+        out_dir = stage_b_dir.parent
+    else:
+        out_dir = args.out
+        if out_dir.suffix.lower() in {".csv", ".json"}:
+            out_dir = out_dir.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    combo_label = args.combo or "ALL"
+    print(
+        f"[信息] stage=C offline from={stage_b_dir} combo={combo_label} "
+        f"urls={len(filtered)} out={out_dir} inplace={bool(args.inplace)}"
+    )
+    combo_rows, stage_c_summary = _run_stage_c(
+        group=group,
+        results=filtered,
+        args=args,
+        settings=None,
+        out_dir=out_dir / "stage_c",
+    )
+    # 指定 combo 时 merge 保留其他行；全部重跑时直接覆盖 combos.csv。
+    _write_stage_c_outputs(
+        out_dir,
+        combo_rows,
+        merge=bool(args.inplace and args.combo),
+    )
+    now = now_store()
+    summary = {
+        "read_only": True,
+        "stage": "C",
+        "mode": "offline_from_stage_b",
+        "from_stage_b": str(stage_b_dir),
+        "combo": args.combo or None,
+        "inplace": bool(args.inplace),
+        "project_id": args.project_id,
+        "domain": group.normalized_domain,
+        "url_count": len(filtered),
+        "stage_c": stage_c_summary,
+        "generated_at": now.isoformat(),
+    }
+    _write_json(out_dir / "stage_c" / "summary.json", stage_c_summary)
+    _write_json(out_dir / "summary.json", summary)
+    print(f"[Stage C] combos={len(combo_rows)} status={stage_c_summary}")
+    print(f"[完成] 结果目录：{out_dir}")
+    print(f"[完成] 组合结果：{out_dir / 'stage_c' / 'combos.csv'}")
+    print(f"[完成] 摘要：{out_dir / 'summary.json'}")
+    return 1 if _stage_c_has_failures(stage_c_summary) else 0
 
 
 def _mark_fetch_failures(
@@ -1126,6 +1405,12 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    if args.stage == "C":
+        try:
+            return _run_offline_stage_c(args)
+        except ProbeConfigurationError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 2
     print(
         f"[信息] db={_redact_db_url(args.db)} project_id={args.project_id} domain={args.domain} days={args.days} max_urls={args.max_urls}"
     )
