@@ -41,7 +41,12 @@ from tests.geo_monitoring.observation_factories import (
     init_segment_ids,
 )
 
-__all__ = ["seed_competitive_periodic_project", "shutdown_id_generator"]
+__all__ = [
+    "seed_competitive_periodic_project",
+    "append_competitive_periodic_run",
+    "build_v2_scope_snapshot",
+    "shutdown_id_generator",
+]
 
 
 def _ensure_platforms(db, codes: tuple[str, ...]) -> None:
@@ -363,3 +368,206 @@ def seed_competitive_periodic_project(
             "current_run_ids": current_run_ids,
             "previous_run_ids": previous_run_ids,
         }
+
+
+def append_competitive_periodic_run(
+    session_factory,
+    seed: dict[str, Any],
+    *,
+    period: str = "current",
+    completed_at: datetime | None = None,
+    platform_codes: tuple[str, ...] = ("qwen", "deepseek"),
+    prompt_set_version: str = "v1",
+    analysis_status: str = "completed",
+    target_rank: int = 3,
+    competitor_rank: int = 4,
+) -> int:
+    """向 seed_competitive_periodic_project 建好的项目追加一个合格 Run（含观测）。
+
+    冻结范围回归专用：实时 scope 解析会纳入该 Run，冻结解析必须忽略它。
+    返回新 Run 的 id。
+    """
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        project = db.get(MonitorProject, seed["project_id"])
+        prompts = sorted(
+            db.execute(
+                select(Prompt).where(
+                    Prompt.id.in_(tuple(seed["prompt_ids"]) or (-1,))
+                )
+            )
+            .scalars()
+            .all(),
+            key=lambda p: p.sort_order,
+        )
+        target = db.execute(
+            select(Brand).where(
+                Brand.project_id == project.id,
+                Brand.brand_type == "target",
+                Brand.is_deleted.is_(False),
+            )
+        ).scalars().first()
+        competitor = db.execute(
+            select(Brand).where(
+                Brand.project_id == project.id,
+                Brand.brand_type == "competitor",
+                Brand.is_deleted.is_(False),
+            )
+        ).scalars().first()
+        base = seed["current_start"] if period == "current" else seed["previous_start"]
+        if completed_at is None:
+            completed_at = base + timedelta(days=3, hours=6)
+        codes = tuple(platform_codes)
+        run = MonitorRun(
+            run_no=f"CP-append-{uuid.uuid4().hex[:8]}",
+            project_id=project.id,
+            prompt_set_id=seed["prompt_set_id"],
+            prompt_set_version=prompt_set_version,
+            brand_scope_version="bs-v1",
+            collection_source="official",
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            fact_integrity_status="passed",
+            platform_codes=list(codes),
+            status="completed",
+            collection_status="completed",
+            analysis_status=analysis_status,
+            completed_at=completed_at,
+            finished_at=completed_at,
+            total_tasks=len(codes),
+            expected_query_count=len(codes),
+            succeeded_tasks=len(codes),
+            valid_answer_count=len(codes),
+        )
+        db.add(run)
+        db.flush()
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        target_scope = next(s for s in scopes if s.brand_role == "target")
+        competitor_scope = None
+        if competitor is not None:
+            competitor_scope = next(
+                (
+                    s
+                    for s in scopes
+                    if s.configured_brand_id_snapshot == competitor.id
+                ),
+                None,
+            )
+        for prompt in prompts:
+            for platform_code in codes:
+                obs = Observation(
+                    id=next_segment_id(),
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code=platform_code,
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                    raw_text=f"{target.brand_name} 优于竞品",
+                    normalized_text=f"{target.brand_name} 优于竞品",
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                    collected_at=completed_at,
+                )
+                db.add(obs)
+                db.flush()
+                db.add(
+                    ObservationAnalysisState(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        observation_brand_id=None,
+                        analyzer_code="brand",
+                        status="success",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+                db.add(
+                    ObservationBrand(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        run_brand_scope_id=target_scope.id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=0,
+                        rank_no=target_rank,
+                        sentiment_label="positive",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+                if competitor_scope is not None:
+                    db.add(
+                        ObservationBrand(
+                            id=next_segment_id(),
+                            observation_id=obs.id,
+                            run_brand_scope_id=competitor_scope.id,
+                            is_mentioned=True,
+                            mention_count=1,
+                            first_position=10,
+                            rank_no=competitor_rank,
+                            sentiment_label="neutral",
+                            analysis_version=CURRENT_NORMALIZATION_VERSION,
+                        )
+                    )
+        db.commit()
+        return run.id
+
+
+def build_v2_scope_snapshot(
+    seed: dict[str, Any],
+    *,
+    scope_schema_version: int = 2,
+    template_code: str = "competitive_periodic_v2",
+    report_type: str = "weekly",
+    period_start: str | None = None,
+    period_end: str | None = None,
+    current_run_ids: list[int] | None = None,
+    previous_run_ids: list[int] | None = None,
+    current_completeness: str = "complete",
+    previous_completeness: str = "complete",
+    prompt_ids: list[int] | None = None,
+    platform_codes: list[str] | None = None,
+    comparison: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造与 seed 一致的可再生 schema v2 冻结快照（测试专用）。
+
+    快照中的 comparison 是冻结结论（再生时直接复用）；previous 为空时与
+    真实渲染一致地生成 ``no_previous_data`` 不可比结论。
+    """
+    final_previous = (
+        list(seed["previous_run_ids"])
+        if previous_run_ids is None
+        else previous_run_ids
+    )
+    if comparison is None:
+        comparison = (
+            {
+                "comparable": False,
+                "reason_code": "no_previous_data",
+                "reason_text": "上期无有效观测数据",
+            }
+            if not final_previous
+            else {"comparable": True, "reason_code": None, "reason_text": None}
+        )
+    return {
+        "scope_schema_version": scope_schema_version,
+        "template_code": template_code,
+        "report_type": report_type,
+        "period_start": period_start or seed["current_start"].isoformat(),
+        "period_end": period_end or seed["period_end"].isoformat(),
+        "current": {
+            "run_ids": (
+                list(seed["current_run_ids"])
+                if current_run_ids is None
+                else current_run_ids
+            ),
+            "data_completeness": current_completeness,
+        },
+        "previous": {
+            "run_ids": final_previous,
+            "data_completeness": previous_completeness,
+        },
+        "prompt_ids": prompt_ids,
+        "platform_codes": list(platform_codes) if platform_codes is not None else None,
+        "comparison": comparison,
+    }
