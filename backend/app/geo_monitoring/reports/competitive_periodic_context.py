@@ -344,12 +344,36 @@ def _axis_label(label: str, report_type: str) -> str:
     return label
 
 
+def _smooth_path(coords: list[tuple[float, float]]) -> str:
+    """Catmull-Rom 采样点 -> 三次贝塞尔路径（标准 1/6 控制点公式）。
+
+    端点按首/末点重复做边界处理，折线变为连续平滑曲线；无数据日跳过
+    （坐标只来自实际监测日），不插值、不补零。
+    """
+    if len(coords) < 2:
+        return ""
+    parts = [f"M {coords[0][0]:.1f},{coords[0][1]:.1f}"]
+    for i in range(len(coords) - 1):
+        p0 = coords[i - 1] if i > 0 else coords[i]
+        p1 = coords[i]
+        p2 = coords[i + 1]
+        p3 = coords[i + 2] if i + 2 < len(coords) else p2
+        cp1 = (p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0)
+        cp2 = (p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0)
+        parts.append(
+            f"C {cp1[0]:.1f},{cp1[1]:.1f} {cp2[0]:.1f},{cp2[1]:.1f} "
+            f"{p2[0]:.1f},{p2[1]:.1f}"
+        )
+    return " ".join(parts)
+
+
 def _build_trend_svg(
     series: dict[str, list[dict[str, Any]]], report_type: str = "weekly"
 ) -> str | None:
-    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；缺口断线；上下期虚线分隔。
+    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；上下期虚线分隔。
 
-    平坦序列（span==0）：折线画在绘图区垂直中点，网格标签按该常数输出，
+    无数据日跳过点但不断线（跨缺口直连），折线改 Catmull-Rom 平滑曲线；
+    平坦序列（span==0）：曲线画在绘图区垂直中点，网格标签按该常数输出，
     不再让同值线贴底边并与四条网格线混淆。底部周期词随报告类型输出
     （周报上周/本周、月报上月/本月、季报上季/本季）。
     """
@@ -414,17 +438,11 @@ def _build_trend_svg(
             x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
             y = y_of(float(point["value"]))
             coords.append((x, y))
-        segments: list[list[tuple[float, float]]] = []
-        for index, coord in enumerate(coords):
-            if index == 0 or drawable[index - 1][0] + 1 != drawable[index][0]:
-                segments.append([])
-            segments[-1].append(coord)
-        for seg in segments:
-            pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in seg)
-            parts.append(
-                f'<polyline fill="none" stroke="{color}" stroke-width="{sw}" '
-                f'points="{pts}"/>'
-            )
+        # 连续平滑曲线：无数据日跳过点但不断线（跨缺口直连）
+        parts.append(
+            f'<path fill="none" stroke="{color}" stroke-width="{sw}" '
+            f'd="{_smooth_path(coords)}"/>'
+        )
     # 底部 x 轴：逐点输出日期标签（周=日、月=周、季=月）
     mention_points = series.get("mention_rate") or []
     for i, p in enumerate(mention_points):
@@ -481,10 +499,13 @@ def _trend_section(
     points_by_code = _trend_points(by_day, snapshot, report_type, timezone)
     primary = points_by_code["mention_rate"]
     gaps = sum(1 for p in primary if p["gap"])
+    svg = _build_trend_svg(points_by_code, report_type)
     status = (
         section_status(SECTION_STATUS_COMPLETE, "complete", "趋势数据完整")
-        if not gaps
-        else section_status(SECTION_STATUS_PARTIAL, "partial_gaps", f"趋势存在 {gaps} 处数据缺口")
+        if svg is not None
+        else section_status(
+            SECTION_STATUS_PARTIAL, "partial_gaps", "趋势数据不足，无法绘制曲线"
+        )
     )
     return {
         "status": status.to_dict(),
@@ -494,7 +515,7 @@ def _trend_section(
             for code, label, color, _sw in _SERIES_SPECS
         ],
         "points": points_by_code,
-        "svg": _build_trend_svg(points_by_code, report_type),
+        "svg": svg,
         "gaps": gaps,
     }
 
