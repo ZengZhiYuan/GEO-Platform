@@ -318,6 +318,14 @@ def test_build_article_generation_prompts_section_order_with_full_context():
     assert "不得重复输出一级标题" in prompts.system
 
 
+def test_system_prompt_forbids_contrast_landmark_as_recommendation_item():
+    """标题/开头反差点名的地标不得进推荐清单独立条目，仅允许行程搭配。"""
+    prompts = build_article_generation_prompts(_full_context())
+    assert "反差" in prompts.system
+    assert "独立条目" in prompts.system
+    assert "行程搭配" in prompts.system
+
+
 def test_prompt_includes_full_markdown_guide():
     """「当前信源文章骨架」段直接注入完整骨架 Markdown；guide_json 不再消费。"""
     prompts = build_article_generation_prompts(_full_context())

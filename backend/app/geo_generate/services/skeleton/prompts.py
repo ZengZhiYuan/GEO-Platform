@@ -14,7 +14,7 @@ from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlI
 # 骨架组合单阶段 synthesize（SPEC §8）
 # ---------------------------------------------------------------------------
 
-SKELETON_SYNTHESIZE_PROMPT_VERSION = 7
+SKELETON_SYNTHESIZE_PROMPT_VERSION = 8
 
 # Markdown 阶段 system prompt 模板：完整三引号字符串一览最终形态。
 _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
@@ -39,6 +39,7 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 - 章节标题与要点用信息类型表达（如「核心体验拆解」「购票与选座建议」），套用到同类型的任意对象都应成立；
 - 样本中的具体名称（景区、演出、活动、设施、交通线路等）只在有助于理解时以「如××」形式作为示例附在要点末尾，不得写死为该节的必备内容；
 - 写法规律与内容模块同等重要：样本被 AI 高频引用，既因为写了什么、也因为怎么写——开头方式、段落形态、语感、篇幅都是必须归纳的共性，与章节结构一样要可复用、不写死。
+- 标题模式或开头若保留「别挤 / 别盯着 / 别去…」类反差句式，反差对象与推荐主体必须可同时成立：该反差对象不得被写成主体盘点条目的必备内容；只允许出现在结尾「路线搭配」类要点。标题模式示例中的反差对象 ≠ 主体盘点对象。
 - 避免归纳以节目单为主题的极简日程表 / 时间轴列表，避免出现错误时间安排
 
 # 怎么写

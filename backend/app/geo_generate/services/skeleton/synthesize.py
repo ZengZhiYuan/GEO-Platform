@@ -115,7 +115,7 @@ async def _markdown_stage(
             return llm.generate_text(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                temperature=0,
+                temperature=0.5,
             )
 
         try:
