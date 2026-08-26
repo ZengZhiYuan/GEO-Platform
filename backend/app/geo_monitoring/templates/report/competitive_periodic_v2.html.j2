@@ -300,13 +300,14 @@
   {% if work_citation_tracking.samples %}
   {% for s in work_citation_tracking.samples %}
   <div class="card">
-    <p><strong>{{ s.work_title }}</strong><br />{{ s.source }} · {{ s.cited_at }} · <span class="src">{{ s.url }}</span></p>
-    <p>覆盖平台：{{ s.platforms }} ｜ 关联 Prompt：{{ s.prompts }} ｜ 引用范围：{{ s.query_scope }}</p>
-    {% if s.insight %}<p class="src">{{ s.insight }}</p>{% endif %}
+    <p><strong>{{ s.work_title }}</strong>{% if s.not_published_this_period %} <span class="tag tag-competitor">非上周新发</span>{% endif %}</p>
+    <p>发布平台：{{ s.publish_platform }} ｜ 发布时间：{{ s.published_at }} ｜ 引用平台：{{ s.citing_platforms | join('、') if s.citing_platforms else '—' }}</p>
+    <p>文章链接：<span class="src">{{ s.url }}</span> ｜ 本周期引用 {{ s.citation_count }} 次，最近引用 {{ s.last_cited_at }}</p>
+    <p>涉及问题（{{ s.question_count }} 个）：{{ s.questions | join('；') if s.questions else '—' }}</p>
   </div>
   {% endfor %}
   {% else %}
-  <p class="sec-note">暂无有效引用样例。</p>
+  <p class="sec-note">本报告周期内无引用发生的作品。</p>
   {% endif %}
 
   <h3>2.5 作品引用总结与行动建议</h3>

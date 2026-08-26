@@ -243,3 +243,108 @@ def test_html_template_adjustments(session_factory):
     assert "数据范围" not in html
     # 打印不再强制每章分页
     assert "break-before: page" not in html
+
+
+def _set_projection_read(monkeypatch, enabled: bool) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_READ_ENABLED", str(enabled).lower()
+    )
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_ENABLED", str(enabled).lower()
+    )
+    get_settings.cache_clear()
+
+
+def _seed_cited_works(session_factory, project_id: int, prompt_id: int) -> None:
+    """7 篇作品：1 篇上周发布本周被引 6 次 + 6 篇本周发布（引用 5..0 次）。"""
+    from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
+    from zoneinfo import ZoneInfo
+
+    sh = ZoneInfo("Asia/Shanghai")
+    with session_factory() as db:
+        obs_seq = [0]
+
+        def work(title: str, published_at, url: str) -> TrackedWork:
+            w = TrackedWork(
+                project_id=project_id,
+                title=title,
+                source_url=url,
+                normalized_url=url,
+                url_match_version=1,
+                url_match_hash=f"hash-{title}",
+                normalized_domain="example.com",
+                source_name="示例站点",
+                source_type="news_media",
+                published_at=published_at,
+                published_at_source="article_record",
+                link_status="normal",
+            )
+            db.add(w)
+            return w
+
+        def event(w: TrackedWork, when) -> None:
+            obs_seq[0] += 1
+            db.add(
+                WorkCitationEvent(
+                    project_id=project_id,
+                    work_id=w.id,
+                    observation_id=w.id * 1000 + obs_seq[0],
+                    run_id=1,
+                    prompt_id=prompt_id,
+                    platform_code="qwen",
+                    business_at=when,
+                    stat_date=when.date(),
+                    matched_citation_count=1,
+                    projection_version=1,
+                    source_fact_schema_version=1,
+                )
+            )
+
+        old = work(
+            "上周发布作品",
+            datetime(2026, 8, 3, 10, 0, 0, tzinfo=sh),
+            "https://example.com/old",
+        )
+        db.flush()
+        for _ in range(6):
+            event(old, datetime(2026, 8, 13, 9, 0, 0, tzinfo=sh))
+        for i in range(5, -1, -1):  # 作品i 引用 (5-i) 次
+            w = work(
+                f"作品{i}",
+                datetime(2026, 8, 12, 10, 0, 0, tzinfo=sh),
+                f"https://example.com/w{i}",
+            )
+            db.flush()
+            for _ in range(5 - i):
+                event(w, datetime(2026, 8, 13, 9, 0, 0, tzinfo=sh))
+        db.commit()
+
+
+def test_html_work_details_limited_and_sample_cards(session_factory, monkeypatch):
+    """2.3 仅渲染 5 行 + 节选说明；2.4 卡片含非上周新发标记、发布平台、URL、问题清单。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_cited_works(session_factory, seed["project_id"], seed["prompt_ids"][0])
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    html = render_competitive_html(context)
+    # 2.3：6 篇本周发布作品只展示 5 行 + 说明（标题同时出现在 2.4 卡片 <strong>，
+    # 因此按 <td> 表格单元格精确计数）
+    assert "按引用次数展示前 5 篇作品" in html
+    assert html.count("<td>作品0</td>") == 1
+    assert html.count("<td>作品4</td>") == 1
+    assert "<td>作品5</td>" not in html
+    # 2.4：上周发布作品进入样本并标注非上周新发，字段齐全
+    assert "上周发布作品" in html
+    assert "非上周新发" in html
+    assert "https://example.com/old" in html
+    assert "发布平台：示例站点" in html
+    assert "哪个文旅品牌更值得推荐？" in html   # seed 的 Prompt 问题文本
+    assert "本周期引用 6 次" in html
+    # 范围相关文本不再出现
+    assert "query_scope" not in html
+    assert "引用范围" not in html
