@@ -1224,3 +1224,217 @@ def test_report_projection_retirement_sqlite_upgrade_accepts_canonical_schema():
     assert "geo_report_generation_projection" not in inspector.get_table_names()
     assert "geo_report_operational_action" not in inspector.get_table_names()
     assert "geo_report_template_subscription" in inspector.get_table_names()
+
+
+# ---------- geo_monitoring_0051 周期报告版本链（SQLite batch 迁移） ----------
+
+
+_GEO_REPORT_0050_BASE_COLUMNS = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted_at DATETIME,
+    is_deleted BOOLEAN NOT NULL DEFAULT 0,
+    tenant_id BIGINT,
+    created_by BIGINT,
+    updated_by BIGINT,
+    project_id BIGINT NOT NULL,
+    run_id BIGINT,
+    report_type VARCHAR(20) NOT NULL DEFAULT 'single_run',
+    template_code VARCHAR(64) NOT NULL DEFAULT 'structured',
+    period_start DATETIME,
+    period_end DATETIME,
+    data_scope_snapshot JSON,
+    data_completeness VARCHAR(16),
+    oss_id VARCHAR(128),
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    format VARCHAR(20) NOT NULL,
+    file_name VARCHAR(255) NOT NULL,
+    relative_storage_path VARCHAR(500),
+    file_size BIGINT,
+    checksum VARCHAR(128),
+    error_message TEXT,
+    completed_at DATETIME,
+    report_llm_input_snapshot JSON,
+    report_llm_input_hash VARCHAR(64),
+    report_llm_schema_version VARCHAR(32),
+    report_llm_result_json JSON,
+    report_llm_model VARCHAR(255),
+    report_llm_generated_at DATETIME
+"""
+
+
+def _seed_geo_report_0050_sqlite(engine) -> None:
+    """建 0050 基线 geo_report（六列周期唯一约束）+ 一行历史周期报告。
+
+    注意：SQLAlchemy 2.0.51 的 SQLite 唯一约束反射正则不支持 ``UNIQUE`` 与
+    ``(`` 之间的换行，约束必须与左括号保持同一行。
+    """
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE geo_report (
+                    {_GEO_REPORT_0050_BASE_COLUMNS},
+                    CONSTRAINT uq_geo_report_period UNIQUE (project_id, report_type, period_start, period_end, format, template_code)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_report (
+                    project_id, report_type, template_code, status, format,
+                    file_name, period_start, period_end
+                ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'completed',
+                          'pdf', '历史报告.pdf', '2026-08-10 00:00:00',
+                          '2026-08-17 00:00:00')
+                """
+            )
+        )
+
+
+_GEO_REPORT_REGENERATION_MIGRATION_NAME = (
+    "20260825_0051-geo_monitoring_0051_periodic_report_regeneration.py"
+)
+
+
+def _geo_report_regeneration_migration_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0051_periodic_report_regeneration",
+        VERSIONS_DIR / _GEO_REPORT_REGENERATION_MIGRATION_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_geo_report_0051(engine, mode: str) -> None:
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            getattr(_geo_report_regeneration_migration_module(), mode)()
+
+
+def test_geo_report_0051_sqlite_upgrade_and_downgrade_schema():
+    """0050 → 0051 的 SQLite batch 迁移：列/唯一键/外键/检查约束齐全，数据保留。"""
+    engine = create_engine("sqlite://")
+    _seed_geo_report_0050_sqlite(engine)
+
+    _run_geo_report_0051(engine, "upgrade")
+
+    inspector = inspect(engine)
+    columns = {
+        column["name"]
+        for column in inspector.get_columns("geo_report")
+    }
+    assert {"generation_no", "supersedes_report_id"} <= columns
+    # 历史行回填为第 1 代（server_default 生效），数据保留
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT generation_no, file_name FROM geo_report WHERE id = 1")
+        ).one()
+        assert row.generation_no == 1
+        assert row.file_name == "历史报告.pdf"
+    # 唯一约束已含 generation_no：同逻辑周期不同版本可并存、同版本被拒
+    unique_by_name = {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints("geo_report")
+    }
+    assert unique_by_name["uq_geo_report_period"] == [
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "format",
+        "template_code",
+        "generation_no",
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_report (
+                    project_id, report_type, template_code, status, format,
+                    file_name, period_start, period_end, generation_no
+                ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'pending',
+                          'pdf', '第2版.pdf', '2026-08-10 00:00:00',
+                          '2026-08-17 00:00:00', 2)
+                """
+            )
+        )
+    # 同六元组 + 同 generation_no → 唯一键拒绝
+    with pytest.raises(Exception):
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_report (
+                        project_id, report_type, template_code, status, format,
+                        file_name, period_start, period_end, generation_no
+                    ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'pending',
+                              'pdf', '重复版.pdf', '2026-08-10 00:00:00',
+                              '2026-08-17 00:00:00', 2)
+                    """
+                )
+            )
+    # generation_no < 1 违反检查约束
+    with pytest.raises(Exception):
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_report (
+                        project_id, report_type, template_code, status, format,
+                        file_name, period_start, period_end, generation_no
+                    ) VALUES (2, 'weekly', 'competitive_periodic_v2', 'pending',
+                              'pdf', '非法版.pdf', '2026-08-10 00:00:00',
+                              '2026-08-17 00:00:00', 0)
+                    """
+                )
+            )
+    # 外键与索引存在
+    fk_names = {
+        constraint["name"]
+        for constraint in inspector.get_foreign_keys("geo_report")
+    }
+    assert "fk_geo_report_supersedes_report" in fk_names
+    assert {
+        "ix_geo_report_supersedes"
+    } <= {
+        index["name"] for index in inspector.get_indexes("geo_report")
+    }
+
+    # downgrade 前置：清理多版本验证行，恢复单一版本（六列唯一约束不允许
+    # 同六元组多版本共存——生产升级后不回滚数据库，此处仅验证结构逆转）
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM geo_report WHERE file_name = '第2版.pdf'")
+        )
+
+    # downgrade：完整逆转，恢复六列唯一约束，数据保留
+    _run_geo_report_0051(engine, "downgrade")
+    inspector = inspect(engine)
+    columns_after = {
+        column["name"] for column in inspector.get_columns("geo_report")
+    }
+    assert "generation_no" not in columns_after
+    assert "supersedes_report_id" not in columns_after
+    unique_after = {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints("geo_report")
+    }
+    assert unique_after["uq_geo_report_period"] == [
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "format",
+        "template_code",
+    ]
+    with engine.connect() as conn:
+        count = conn.execute(
+            text("SELECT COUNT(*) FROM geo_report")
+        ).scalar_one()
+        assert count >= 1  # 历史行数据保留

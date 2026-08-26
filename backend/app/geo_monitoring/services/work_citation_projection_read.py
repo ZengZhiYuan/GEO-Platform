@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -238,17 +239,22 @@ def _event_range_conditions(
     scope: ResolvedCitationQueryScope,
     platform_codes: list[str] | None,
     work_ids: list[int] | None = None,
+    run_ids: Collection[int] | None = None,
 ) -> list:
     """唯一的事件关系条件构造器；仅在 ``has_calculated_period`` 时调用。
 
     禁止读取服务自行拼装 ``business_at`` 边界；``unavailable`` 由调用方显式跳过
     聚合，绝不把无实际区间退化为请求全区间。
+    ``run_ids`` 非空时（强制再生冻结模式）额外按来源 Run 集合过滤事件，
+    周期内新增 Run 的引用事实不会混入再生报告。
     """
     conditions = [
         WorkCitationEvent.project_id == project_id,
         WorkCitationEvent.business_at >= scope.calculated_start,
         WorkCitationEvent.business_at < scope.calculated_end,
     ]
+    if run_ids:
+        conditions.append(WorkCitationEvent.run_id.in_(tuple(run_ids)))
     if platform_codes:
         conditions.append(WorkCitationEvent.platform_code.in_(platform_codes))
     if work_ids is not None:
@@ -702,11 +708,13 @@ def load_projected_work_analytics(
     project_id: int,
     scope: ResolvedCitationQueryScope,
     platform_codes: list[str] | None,
+    run_ids: Collection[int] | None = None,
 ) -> dict[int, dict]:
     """投影读路径作品页批量统计：一次查询，不按作品逐行。
 
     仅对共享 ``scope`` 的实际区间聚合事件关系 E；调用方必须在
     ``has_calculated_period`` 时使用，``unavailable`` 由调用方跳过聚合。
+    ``run_ids`` 非空时（强制再生冻结模式）按来源 Run 集合过滤引用事件。
     """
     work_ids = [work.id for work in works]
     summaries = {
@@ -728,6 +736,7 @@ def load_projected_work_analytics(
         scope=scope,
         platform_codes=platform_codes,
         work_ids=work_ids,
+        run_ids=run_ids,
     )
     aggregate_rows = db.execute(
         select(

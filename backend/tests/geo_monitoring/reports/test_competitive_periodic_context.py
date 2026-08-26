@@ -17,6 +17,8 @@ import pytest
 
 from sqlalchemy import select
 
+from app.core.exceptions import BusinessException
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.competitive_periodic_context import (
     _assemble_narration,
     _build_trend_svg,
@@ -32,6 +34,8 @@ from app.geo_monitoring.reports.competitive_periodic_renderer import (
 from app.geo_monitoring.reports.renderer import PeriodicReportNoData
 from app.geo_monitoring.services.template_subscription import upsert_template_subscription
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    append_competitive_periodic_run,
+    build_v2_scope_snapshot,
     seed_competitive_periodic_project,
 )
 
@@ -322,6 +326,167 @@ def test_data_scope_snapshot_contract(session_factory):
     assert scope["comparison"]["comparable"] is True
     assert scope["data_completeness"] in {"complete", "partial"}
     assert "selection_rule" in scope
+
+
+def test_live_data_scope_snapshot_contains_v2_frozen_fields(session_factory):
+    """首次生成（实时路径）的快照必须写入 schema v2 双周期 Run 集合。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    scope = context["data_scope"]
+    assert scope["scope_schema_version"] == 2
+    assert scope["current"]["run_ids"] == list(seed["current_run_ids"])
+    assert scope["previous"]["run_ids"] == list(seed["previous_run_ids"])
+    assert scope["current"]["data_completeness"] in {"complete", "partial"}
+    assert scope["platform_codes"] == ["deepseek", "qwen"]  # 排序后
+    assert scope["prompt_ids"] is None
+    assert scope["comparison"]["comparable"] is True
+
+
+def test_frozen_context_ignores_new_run_and_rejects_deleted(session_factory):
+    """冻结 context 只查询冻结 Run：新 Run 不影响统计；软删除冻结 Run 报 40923。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed)
+
+    def _build_frozen(db):
+        return build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+
+    with session_factory() as db:
+        context = _build_frozen(db)
+        baseline_top1 = context["overview"]["kpis"][1]["current"]
+        baseline_trend = context["trend_series"]["points"]["mention_rate"]
+    # 插入新的合格 Run（非首位 rank）：冻结统计不变，实时统计变化
+    append_competitive_periodic_run(session_factory, seed, target_rank=5)
+    with session_factory() as db:
+        context2 = _build_frozen(db)
+        live_context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    assert context2["overview"]["kpis"][1]["current"] == baseline_top1
+    assert context2["trend_series"]["points"]["mention_rate"] == baseline_trend
+    # 实时路径把新 Run 纳入首位提及率（100% → 50%），冻结路径不受影响
+    assert live_context["overview"]["kpis"][1]["current"] != baseline_top1
+    assert context2["sample_coverage"]["run_count"] == len(seed["current_run_ids"])
+    assert live_context["sample_coverage"]["run_count"] == len(seed["current_run_ids"]) + 1
+    # 软删除冻结 Run（项目关联移除）→ 确定性领域错误，绝不回退实时数据
+    with session_factory() as db:
+        run = db.get(MonitorRun, seed["current_run_ids"][0])
+        run.is_deleted = True
+        db.commit()
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            _build_frozen(db)
+    assert exc.value.code == 40923
+    assert exc.value.status_code == 409
+
+
+def test_frozen_context_does_not_trigger_live_scope_resolution(
+    session_factory, monkeypatch
+):
+    """把实时 scope 解析与快照构建替换为抛异常后，冻结入口仍可渲染 context。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as ctx_module
+    import app.geo_monitoring.reports.competitive_periodic_scope as scope_module
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("冻结路径不得调用实时 scope 解析")
+
+    monkeypatch.setattr(ctx_module, "build_competitive_scope_snapshot", _forbid)
+    monkeypatch.setattr(ctx_module, "resolve_observation_scope", _forbid)
+    monkeypatch.setattr(scope_module, "resolve_observation_scope", _forbid)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+    assert context["overview"]["kpis"][0]["current"] is not None
+    assert context["trend_series"]["points"]["mention_rate"]
+    assert context["periodic_comparison"]["comparable"] is True
+
+
+def test_frozen_context_keeps_snapshot_comparison(session_factory):
+    """冻结路径直接复用快照持久化的 comparison，不按运行时元数据重算。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(
+        seed,
+        comparison={
+            "comparable": False,
+            "reason_code": "platform_endpoints_changed",
+            "reason_text": "两期平台端点集合不一致，无法环比",
+        },
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+    comparison = context["periodic_comparison"]
+    # 当前运行数据两期口径一致（实时重算会 comparable=True），冻结必须保持快照结论
+    assert comparison["comparable"] is False
+    assert comparison["reason_code"] == "platform_endpoints_changed"
+    assert comparison["reason"] is not None
+    assert context["overview"]["kpis"][0]["previous"] is None
+    assert context["overview"]["kpis"][0]["change"] is None
+    assert context["data_scope"]["comparison"]["comparable"] is False
+
+
+def test_frozen_context_metadata_mismatch_raises_40923(session_factory):
+    """快照元数据与报告逻辑周期不一致 → 40923。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed, period_end="2026-08-18T00:00:00+08:00")
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            build_competitive_periodic_context(
+                db,
+                seed["project_id"],
+                "weekly",
+                seed["current_start"],
+                seed["period_end"],
+                frozen_scope_snapshot=frozen,
+            )
+    assert exc.value.code == 40923
+
+
+def test_frozen_context_empty_previous_run_ids_gives_partial(session_factory):
+    """空 previous.run_ids：明确无对比样本，不出 partial 之外的意外行为。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed, previous_run_ids=[])
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+    comparison = context["periodic_comparison"]
+    assert comparison["comparable"] is False
+    assert comparison["reason_code"] == "no_previous_data"
+    assert comparison["reason"] is not None
+    assert context["overview"]["kpis"][0]["previous"] is None
+    assert context["overview"]["kpis"][0]["change"] is None
+    # 趋势仍覆盖当前周期（仅冻结当前 Run）
+    assert context["trend_series"]["points"]["mention_rate"]
+    assert context["section_statuses"]["periodic_comparison"]["status"] == "partial"
 
 
 def test_context_build_does_not_call_llm_or_agents(session_factory, monkeypatch):

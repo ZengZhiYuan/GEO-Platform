@@ -34,6 +34,7 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
 )
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.work_citation_projection_read import (
+    ResolvedCitationQueryScope,
     realtime_complete_scope,
     resolve_citation_query_scope,
 )
@@ -42,6 +43,33 @@ from app.geo_monitoring.services.work_citation_tracking import (
 )
 
 _SAMPLE_LIMIT = 5
+_UTC = ZoneInfo("UTC")
+
+
+def _frozen_citation_scope(
+    period_start: datetime, period_end: datetime
+) -> ResolvedCitationQueryScope:
+    """强制再生冻结模式：引用范围固定为请求周期（不解析实时投影水位）。
+
+    事件统计进一步按冻结 Run 集合过滤（见 ``run_ids`` 透传），周期内新增
+    Run / 引用事件 / 补投影都不会改变再生报告的作品引用章节。
+    """
+    def _utc(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=_UTC)
+        return value.astimezone(_UTC)
+
+    start_utc = _utc(period_start)
+    end_utc = _utc(period_end)
+    return ResolvedCitationQueryScope(
+        requested_start=start_utc,
+        requested_end=end_utc,
+        calculated_start=start_utc,
+        calculated_end=end_utc,
+        status="complete",
+        reason=None,
+        calculated_through=None,
+    )
 
 
 def _project_has_any_work(db: Session, project_id: int) -> bool:
@@ -83,7 +111,12 @@ def _load_platform_names(db: Session, codes: set[str]) -> dict[str, str]:
 
 
 def _load_sample_facts(
-    db: Session, work_ids: list[int], *, scope, project_id: int
+    db: Session,
+    work_ids: list[int],
+    *,
+    scope,
+    project_id: int,
+    run_ids: tuple[int, ...] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """样例作品的引用事实聚合：事件数 / 关联 Prompt 数 / 平台名 / 首末引用时间。
 
@@ -93,6 +126,14 @@ def _load_sample_facts(
     """
     if not scope.has_calculated_period or not work_ids:
         return {}
+    conditions = [
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.work_id.in_(work_ids),
+        WorkCitationEvent.business_at >= scope.calculated_start,
+        WorkCitationEvent.business_at < scope.calculated_end,
+    ]
+    if run_ids:
+        conditions.append(WorkCitationEvent.run_id.in_(tuple(run_ids)))
     rows = db.execute(
         select(
             WorkCitationEvent.work_id,
@@ -101,12 +142,7 @@ def _load_sample_facts(
             func.min(WorkCitationEvent.business_at),
             func.max(WorkCitationEvent.business_at),
         )
-        .where(
-            WorkCitationEvent.project_id == project_id,
-            WorkCitationEvent.work_id.in_(work_ids),
-            WorkCitationEvent.business_at >= scope.calculated_start,
-            WorkCitationEvent.business_at < scope.calculated_end,
-        )
+        .where(*conditions)
         .group_by(WorkCitationEvent.work_id)
     ).all()
     facts: dict[int, dict[str, Any]] = {}
@@ -120,24 +156,14 @@ def _load_sample_facts(
     platform_codes = {
         str(code)
         for code in db.execute(
-            select(func.distinct(WorkCitationEvent.platform_code)).where(
-                WorkCitationEvent.project_id == project_id,
-                WorkCitationEvent.work_id.in_(work_ids),
-                WorkCitationEvent.business_at >= scope.calculated_start,
-                WorkCitationEvent.business_at < scope.calculated_end,
-            )
+            select(func.distinct(WorkCitationEvent.platform_code)).where(*conditions)
         ).scalars().all()
         if code is not None
     }
     platform_map = _load_platform_names(db, platform_codes)
     for work_id, code in db.execute(
         select(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
-        .where(
-            WorkCitationEvent.project_id == project_id,
-            WorkCitationEvent.work_id.in_(work_ids),
-            WorkCitationEvent.business_at >= scope.calculated_start,
-            WorkCitationEvent.business_at < scope.calculated_end,
-        )
+        .where(*conditions)
         .distinct()
     ).all():
         if code is None:
@@ -160,6 +186,7 @@ def _build_sample_insight(
     scope,
     project_id: int,
     timezone: str = "Asia/Shanghai",
+    run_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """样例结论：作品事实聚合 + 单作品趋势方向（固定可审计句式，不调用 LLM）。"""
     insight_facts = dict(facts)
@@ -170,6 +197,7 @@ def _build_sample_insight(
             work_id=work_id,
             calculated_start=scope.calculated_start,
             calculated_end=scope.calculated_end,
+            run_ids=run_ids,
         )
         trend = _trend_from_day_counts(
             day_counts,
@@ -202,6 +230,7 @@ def _load_citation_samples(
     project_id: int,
     timezone: str = "Asia/Shanghai",
     limit: int = _SAMPLE_LIMIT,
+    run_ids: tuple[int, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """有效引用样例：作品/来源/引用时间/URL/平台/Prompt 均来自作品与事件事实。
 
@@ -211,19 +240,24 @@ def _load_citation_samples(
     if not scope.has_calculated_period or not works:
         return []
     work_ids = [w.id for w in works]
+    conditions = [
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.work_id.in_(work_ids),
+        WorkCitationEvent.business_at >= scope.calculated_start,
+        WorkCitationEvent.business_at < scope.calculated_end,
+    ]
+    if run_ids:
+        conditions.append(WorkCitationEvent.run_id.in_(tuple(run_ids)))
     rows = db.execute(
         select(WorkCitationEvent)
-        .where(
-            WorkCitationEvent.project_id == project_id,
-            WorkCitationEvent.work_id.in_(work_ids),
-            WorkCitationEvent.business_at >= scope.calculated_start,
-            WorkCitationEvent.business_at < scope.calculated_end,
-        )
+        .where(*conditions)
         .order_by(WorkCitationEvent.business_at.desc())
         .limit(limit)
     ).scalars().all()
     work_by_id = {w.id: w for w in works}
-    facts = _load_sample_facts(db, work_ids, scope=scope, project_id=project_id)
+    facts = _load_sample_facts(
+        db, work_ids, scope=scope, project_id=project_id, run_ids=run_ids
+    )
     event_platform_map = _load_platform_names(db, {str(r.platform_code) for r in rows})
     insight_cache: dict[int, dict[str, Any]] = {}
     samples: list[dict[str, Any]] = []
@@ -240,6 +274,7 @@ def _load_citation_samples(
                 scope=scope,
                 project_id=project_id,
                 timezone=timezone,
+                run_ids=run_ids,
             )
         samples.append(
             {
@@ -347,8 +382,16 @@ def build_work_citation_section(
     period_start: datetime,
     period_end: datetime,
     timezone: str = "Asia/Shanghai",
+    *,
+    run_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """第 3 章 context 构建：发布窗口 + 引用窗口 + query_scope 传播。"""
+    """第 3 章 context 构建：发布窗口 + 引用窗口 + query_scope 传播。
+
+    ``run_ids`` 非空（强制再生冻结模式）时引用范围固定为请求周期，且所有
+    引用事件按来源 Run 集合过滤；日汇总表无 Run 维度，冻结模式跳过其防御
+    合并，避免周期内新增 Run 的引用事实混入再生报告。
+    """
+    frozen = run_ids is not None
     if not _project_has_any_work(db, project_id):
         return {
             "status": section_status(
@@ -364,11 +407,15 @@ def build_work_citation_section(
         }
 
     works = _load_published_works(db, project_id, period_start, period_end)
-    scope = (
-        realtime_complete_scope(period_start, period_end)
-        if not _projection_read_enabled()
-        else resolve_citation_query_scope(db, project_id, period_start, period_end)
-    )
+    if frozen:
+        # 冻结模式：不解析实时投影水位，引用区间固定为请求周期
+        scope = _frozen_citation_scope(period_start, period_end)
+    else:
+        scope = (
+            realtime_complete_scope(period_start, period_end)
+            if not _projection_read_enabled()
+            else resolve_citation_query_scope(db, project_id, period_start, period_end)
+        )
 
     if scope.status == "unavailable":
         return {
@@ -404,16 +451,23 @@ def build_work_citation_section(
         )
 
         analytics = load_projected_work_analytics(
-            db, works, project_id=project_id, scope=scope, platform_codes=None
+            db,
+            works,
+            project_id=project_id,
+            scope=scope,
+            platform_codes=None,
+            run_ids=run_ids,
         )
-        # 合并日汇总表引用事实（事件表与日表取较大值，防御单表数据缺失）
-        _merge_daily_into_analytics(
-            analytics,
-            _load_daily_citation_analytics(
-                db, works, project_id=project_id, scope=scope, timezone=timezone
-            ),
-            db=db,
-        )
+        if not frozen:
+            # 合并日汇总表引用事实（事件表与日表取较大值，防御单表数据缺失）；
+            # 日表无 Run 维度，冻结模式跳过，避免新增 Run 的日汇总混入
+            _merge_daily_into_analytics(
+                analytics,
+                _load_daily_citation_analytics(
+                    db, works, project_id=project_id, scope=scope, timezone=timezone
+                ),
+                db=db,
+            )
 
     work_rows: list[dict[str, Any]] = []
     for work in works:
@@ -554,7 +608,12 @@ def build_work_citation_section(
         "source_stats": source_stats,
         "works": work_rows,
         "samples": _load_citation_samples(
-            db, works, scope=scope, project_id=project_id, timezone=timezone
+            db,
+            works,
+            scope=scope,
+            project_id=project_id,
+            timezone=timezone,
+            run_ids=run_ids,
         ),
         "query_scope": scope.to_payload(),
     }
@@ -570,19 +629,23 @@ def _citation_day_counts(
     work_ids: list[int],
     calculated_start: datetime,
     calculated_end: datetime,
+    run_ids: tuple[int, ...] | None = None,
 ) -> list[tuple[Any, int]]:
     """引用事件按日聚合（business_at 计算窗口内），供趋势推导。"""
+    conditions = [
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.work_id.in_(work_ids),
+        WorkCitationEvent.business_at >= calculated_start,
+        WorkCitationEvent.business_at < calculated_end,
+    ]
+    if run_ids:
+        conditions.append(WorkCitationEvent.run_id.in_(tuple(run_ids)))
     rows = db.execute(
         select(
             WorkCitationEvent.stat_date,
             func.count(WorkCitationEvent.id),
         )
-        .where(
-            WorkCitationEvent.project_id == project_id,
-            WorkCitationEvent.work_id.in_(work_ids),
-            WorkCitationEvent.business_at >= calculated_start,
-            WorkCitationEvent.business_at < calculated_end,
-        )
+        .where(*conditions)
         .group_by(WorkCitationEvent.stat_date)
         .order_by(WorkCitationEvent.stat_date)
     ).all()
@@ -596,6 +659,7 @@ def _citation_day_counts_for_work(
     work_id: int,
     calculated_start: datetime,
     calculated_end: datetime,
+    run_ids: tuple[int, ...] | None = None,
 ) -> list[tuple[Any, int]]:
     """单作品引用事件按日聚合（趋势推导），复用多作品实现。"""
     return _citation_day_counts(
@@ -604,6 +668,7 @@ def _citation_day_counts_for_work(
         work_ids=[work_id],
         calculated_start=calculated_start,
         calculated_end=calculated_end,
+        run_ids=run_ids,
     )
 
 
@@ -734,6 +799,8 @@ def build_work_citation_summary_section(
     period_start: datetime,
     period_end: datetime,
     timezone: str = "Asia/Shanghai",
+    *,
+    run_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据。
 
@@ -742,7 +809,7 @@ def build_work_citation_summary_section(
     LLM 自由文本总结为可选异步扩展（文档记录），不进入本渲染链路。
     """
     section = build_work_citation_section(
-        db, project_id, period_start, period_end, timezone
+        db, project_id, period_start, period_end, timezone, run_ids=run_ids
     )
     section_status_obj = section["status"]
     if section_status_obj["status"] == SECTION_STATUS_NOT_CONFIGURED:
