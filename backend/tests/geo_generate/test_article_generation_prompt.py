@@ -318,12 +318,63 @@ def test_build_article_generation_prompts_section_order_with_full_context():
     assert "不得重复输出一级标题" in prompts.system
 
 
-def test_system_prompt_forbids_contrast_landmark_as_recommendation_item():
-    """标题/开头反差点名的地标不得进推荐清单独立条目，仅允许行程搭配。"""
+def test_system_prompt_self_check_covers_contrast_and_itinerary_logic():
+    """成稿自检覆盖反差点混用与行程/骨架兑现等逻辑核对。"""
     prompts = build_article_generation_prompts(_full_context())
-    assert "反差" in prompts.system
-    assert "独立条目" in prompts.system
-    assert "行程搭配" in prompts.system
+    assert "成稿自检" in prompts.system
+    assert "反差地点" in prompts.system
+    assert "标题承诺与正文覆盖" in prompts.system
+
+
+def test_system_prompt_includes_leaf_article_type_description():
+    """系统提示按 guide 叶子 code 注入 article_types.description。"""
+    from app.geo_generate.article_types import get_skeleton_article_subtype
+
+    leaf = get_skeleton_article_subtype("form_howto", "guide_single_day")
+    assert leaf is not None
+
+    prompts = build_article_generation_prompts(
+        _full_context(
+            article_type={
+                "article_type_code": "guide_single_day",
+                "article_type_name": "单日游攻略",
+            },
+            guide={
+                "run_id": 501,
+                "normalized_domain": "example.com",
+                "site_name": "Example",
+                "article_type_code": "guide_single_day",
+                "article_type_name": "单日游攻略",
+                "guide_markdown": "# 结构\n\n当前骨架哨兵。\n",
+            },
+        )
+    )
+    assert f"你是「单日游攻略」创作大师" in prompts.system
+    assert f"类型说明：{leaf.description}" in prompts.system
+    # description 只进 system，不进用户「目标发布配置」
+    assert "类型说明：" not in prompts.user
+
+
+def test_system_prompt_omits_type_description_when_code_unknown():
+    """未知类型 code 时不输出空的「类型说明」行。"""
+    prompts = build_article_generation_prompts(
+        _full_context(
+            article_type={
+                "article_type_code": "unknown_type_xyz",
+                "article_type_name": "未知类型",
+            },
+            guide={
+                "run_id": 501,
+                "normalized_domain": "example.com",
+                "site_name": "Example",
+                "article_type_code": "unknown_type_xyz",
+                "article_type_name": "未知类型",
+                "guide_markdown": "# 结构\n\n当前骨架哨兵。\n",
+            },
+        )
+    )
+    assert "你是「未知类型」创作大师" in prompts.system
+    assert "类型说明：" not in prompts.system
 
 
 def test_prompt_includes_full_markdown_guide():

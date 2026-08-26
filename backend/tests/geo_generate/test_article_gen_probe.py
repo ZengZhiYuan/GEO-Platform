@@ -32,7 +32,7 @@ sys.modules[_SPEC.name] = probe
 _SPEC.loader.exec_module(probe)
 
 
-def _seed_article(db):
+def _seed_article(db, *, article_type: dict | None = None):
     project = MonitorProject(
         project_name="自定义骨架探查项目",
         status="active",
@@ -72,7 +72,8 @@ def _seed_article(db):
             "source_category_name": "媒体",
         },
         adapted_platform=[{"platform_code": "deepseek", "platform_name": "DeepSeek"}],
-        article_type={
+        article_type=article_type
+        or {
             "article_type_code": "form_howto",
             "article_type_name": "攻略类",
         },
@@ -215,6 +216,58 @@ def test_custom_skeleton_builds_real_prompt_without_database_guide(db) -> None:
     assert context.guide["run_id"] is None
     assert context.guide["guide_markdown"] == custom_skeleton
     assert custom_skeleton in prompts.user
+
+
+def test_custom_skeleton_path_syncs_article_type_from_filename(db) -> None:
+    """Stage C 文件名携带叶子类型时，覆盖骨架须同步 article_type / guide 类型字段。"""
+    article = _seed_article(
+        db,
+        article_type={
+            "article_type_code": "form_news",
+            "article_type_name": "资讯报道类",
+        },
+    )
+    custom_skeleton = "# 单日游骨架哨兵\n\n## 上午\n\n第一站。\n"
+    skeleton_path = Path(".tmp/stage_c/guides/form_howto__guide_single_day.md")
+
+    context = probe.load_article_context_for_probe(
+        db,
+        article_id=article.id,
+        guide_markdown_override=custom_skeleton,
+        skeleton_md_path=skeleton_path,
+    )
+    prompts = build_article_generation_prompts(context)
+
+    assert context.article_type["article_type_code"] == "guide_single_day"
+    assert context.article_type["article_type_name"] == "单日游攻略"
+    assert context.guide["article_type_code"] == "guide_single_day"
+    assert context.guide["article_type_name"] == "单日游攻略"
+    assert context.guide["guide_markdown"] == custom_skeleton
+    assert "你是「单日游攻略」创作大师" in prompts.system
+    assert "类型说明：" in prompts.system
+    assert "支持多个景点" in prompts.system
+    assert "资讯报道类" not in prompts.system
+    assert "- 文章类型：单日游攻略" in prompts.user
+
+
+def test_custom_skeleton_without_typed_filename_keeps_article_type(db) -> None:
+    """非 Stage C 命名的自定义骨架不改文章类型。"""
+    article = _seed_article(
+        db,
+        article_type={
+            "article_type_code": "form_news",
+            "article_type_name": "资讯报道类",
+        },
+    )
+    context = probe.load_article_context_for_probe(
+        db,
+        article_id=article.id,
+        guide_markdown_override="# 无类型文件名骨架\n",
+        skeleton_md_path=Path("/tmp/custom.md"),
+    )
+    assert context.article_type["article_type_code"] == "form_news"
+    assert context.article_type["article_type_name"] == "资讯报道类"
+    assert context.guide["article_type_code"] == "form_news"
 
 
 def test_database_skeleton_remains_the_default(db) -> None:

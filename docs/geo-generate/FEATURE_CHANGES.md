@@ -1,5 +1,38 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-26 探查脚本自定义骨架同步叶子文章类型
+
+### 变更摘要
+
+- `article_gen_probe`：`--skeleton-md` 使用 Stage C 命名（如 `form_howto__guide_single_day.md`）时，除覆盖 `guide_markdown` 外，同步将 `article_type` / `guide.article_type_*` 改为对应叶子类型名与 code。
+- 非约定文件名的自定义骨架仍保留文章快照类型，行为不变。
+
+### 影响范围
+
+- 代码：`backend/scripts/geo_generate/article_gen_probe.py`
+- 行为：仅影响本地探查批次；线上文章生成仍按文章快照类型
+
+### 验证方式
+
+- `test_article_gen_probe.py`
+
+## 2026-08-26 文章生成系统提示注入叶子类型说明
+
+### 变更摘要
+
+- 文章生成 system prompt 在角色句后注入 `article_types` 叶子类型的 `description`（「类型说明：…」）。
+- 按 guide / 文章快照的 `article_type_code` 经 `get_skeleton_leaf_type` 解析；未知 code 不输出空说明行。
+- 用户提示「目标发布配置」仍只渲染类型名称，不附 description。
+
+### 影响范围
+
+- 代码：`article_types.py`、`article_generation/prompt.py`
+- 行为：新文章生成立即带上类型语义约束；不改骨架合成
+
+### 验证方式
+
+- `test_article_generation_prompt.py`、`skeleton/test_article_types.py`
+
 ## 2026-08-26 骨架写法参数改为风格池（降低成稿同质化）
 
 ### 变更摘要

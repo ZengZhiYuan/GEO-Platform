@@ -10,9 +10,12 @@
 用法（必须在 backend/.venv 下运行，需 APP_TIMEZONE=UTC）：
   APP_TIMEZONE=UTC GEO_PROBE_DB_URL=postgresql://<user>:<password>@<host>:5432/<db> \
       .venv/bin/python scripts/geo_generate/article_gen_probe.py \
-      --article-id 123 [--skeleton-md /path/to/custom.md] \
+      --article-id 123 [--skeleton-md /path/to/form_howto__guide_single_day.md] \
       [--out <repo>/.tmp/article_123_form_howto_guide_single_day] \
       [--max-steps 12] [--no-trace]
+
+--skeleton-md 若使用 Stage C 约定文件名（一级__二级.md），会同步覆盖文章类型
+与类型说明，而不仅替换骨架 Markdown。
 
 连接串通过环境变量 GEO_PROBE_DB_URL 或 --db 传入，禁止写入仓库。
 """
@@ -40,6 +43,7 @@ from app.core.config import get_settings  # noqa: E402
 from app.core.timezone import STORE_TIMEZONE, now_store  # noqa: E402
 from app.geo_generate.article_types import (  # noqa: E402
     SKELETON_ARTICLE_TYPES,
+    SkeletonArticleType,
     get_skeleton_article_type,
     get_skeleton_article_subtype,
 )
@@ -100,6 +104,16 @@ def _skeleton_type_codes_from_path(path: Path) -> tuple[str, ...] | None:
     if get_skeleton_article_subtype(parent_code, subtype_code) is None:
         return None
     return parent_code, subtype_code
+
+
+def _leaf_type_from_skeleton_path(path: Path) -> SkeletonArticleType | None:
+    """从 Stage C 骨架路径解析叶子类型；无法解析时返回 None。"""
+    codes = _skeleton_type_codes_from_path(path)
+    if codes is None:
+        return None
+    if len(codes) == 1:
+        return get_skeleton_article_type(codes[0])
+    return get_skeleton_article_subtype(codes[0], codes[1])
 
 
 def _output_dir_from_type_codes(article_id: int, type_codes: tuple[str, ...]) -> Path:
@@ -206,8 +220,15 @@ def load_article_context_for_probe(
     *,
     article_id: int,
     guide_markdown_override: str | None = None,
+    skeleton_md_path: Path | None = None,
 ) -> ArticleGenerationContext:
-    """加载探查上下文；可用自定义 Markdown 覆盖数据库骨架。"""
+    """加载探查上下文；可用自定义 Markdown 覆盖数据库骨架。
+
+    若同时传入 Stage C 命名的 ``skeleton_md_path``（如
+    ``form_howto__guide_single_day.md``），则同步覆盖
+    ``article_type`` 与 ``guide.article_type_*`` 为该叶子类型，避免只换骨架、
+    角色/类型说明仍停留在文章快照类型。
+    """
     article = article_repo.get_by_id(db, article_id)
     if article is None:
         raise ArticleGenerationContextError("文章不存在")
@@ -233,12 +254,26 @@ def load_article_context_for_probe(
     if guide_markdown_override is not None:
         if not guide_markdown_override.strip():
             raise ArticleProbeInputError("自定义骨架内容不能为空")
+        leaf = (
+            _leaf_type_from_skeleton_path(skeleton_md_path)
+            if skeleton_md_path is not None
+            else None
+        )
+        if leaf is not None:
+            article_type = {
+                "article_type_code": leaf.code,
+                "article_type_name": leaf.name,
+            }
+            article_type_code = leaf.code
+            article_type_name = leaf.name
+        else:
+            article_type_name = article_type.get("article_type_name") or ""
         guide_context = {
             "run_id": None,
             "normalized_domain": source_id,
             "site_name": publication_source.get("source_name") or source_id,
             "article_type_code": article_type_code,
-            "article_type_name": article_type.get("article_type_name") or "",
+            "article_type_name": article_type_name,
             "guide_markdown": guide_markdown_override,
         }
     else:
@@ -257,7 +292,9 @@ def load_article_context_for_probe(
             "run_id": run.id,
             "normalized_domain": task.normalized_domain,
             "site_name": task.site_name,
-            "article_type_code": task.article_type_code,
+            "article_type_code": (
+                guide.article_subtype_code or guide.article_type_code
+            ),
             "article_type_name": task.article_type_name,
             "guide_markdown": guide.guide_markdown,
         }
@@ -429,7 +466,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--skeleton-md",
         type=Path,
         default=None,
-        help="可选自定义骨架 Markdown；传入时覆盖数据库当前骨架",
+        help=(
+            "可选自定义骨架 Markdown；传入时覆盖数据库当前骨架。"
+            "若文件名符合 Stage C 约定（如 form_howto__guide_single_day.md），"
+            "同时按该叶子类型覆盖文章类型与类型说明"
+        ),
     )
     parser.add_argument(
         "--max-steps",
@@ -489,6 +530,7 @@ def main(argv: list[str] | None = None) -> int:
             db,
             article_id=args.article_id,
             guide_markdown_override=custom_skeleton,
+            skeleton_md_path=args.skeleton_md if custom_skeleton is not None else None,
         )
         print(
             f"[信息] 上下文已加载: project_id={context.project_id} "

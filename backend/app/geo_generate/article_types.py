@@ -22,11 +22,11 @@ SKELETON_ARTICLE_TYPES: tuple[SkeletonArticleType, ...] = (
         "攻略类",
         "面向「怎么玩 / 怎么安排」的实操指引，含单日游、多日游、单景点游玩、目的地综合与特色主题玩法，以行程路线、步骤、实用贴士为主",
         children=(
-            SkeletonArticleType("guide_single_day", "单日游攻略", "以一天为周期的行程安排，当天往返，如「一日游路线」「一天怎么玩」"),
+            SkeletonArticleType("guide_single_day", "单日游攻略", "以一天为周期的行程安排,支持多个景点，当天往返，如「一日游路线」「一天怎么玩」"),
             SkeletonArticleType("guide_multi_day", "多日游攻略", "2-5 日行程，按天分块的多日路线与住宿衔接"),
             SkeletonArticleType("guide_single_spot", "单点攻略", "围绕单个景区/景点的深度游玩指南：怎么玩、值不值、避坑"),
             SkeletonArticleType("guide_destination", "目的地综合攻略", "以城市/目的地为单位的综合指引，吃住行游购全覆盖"),
-            SkeletonArticleType("guide_theme", "特色主题攻略", "围绕特定主题玩法的攻略，如亲子、夜游、徒步、美食"),
+            SkeletonArticleType("guide_theme", "特色主题攻略", "围绕特定主题玩法的攻略，如亲子、夜游、情侣、研学"),
         ),
     ),
     SkeletonArticleType("form_review", "游玩体验评价", "基于亲身游玩经历对景区、项目或服务的评价与体验分享，如体验记、游记式记录、好评 / 差评、避坑反馈等"),
@@ -73,6 +73,23 @@ def get_skeleton_article_subtype(
         if child.code == subtype_code:
             return child
     return None
+
+
+def get_skeleton_leaf_type(code: str) -> SkeletonArticleType | None:
+    """按业务 code 解析类型定义：二级 code 返回子类型；一级 code 返回该一级。
+
+    文章生成等下游只持有叶子或一级 code，不携带 parent/subtype 二元组时用此查询。
+    """
+    normalized = (code or "").strip()
+    if not normalized:
+        return None
+    if normalized in SKELETON_ARTICLE_SUBTYPE_CODES:
+        for parent in SKELETON_ARTICLE_TYPES:
+            for child in parent.children:
+                if child.code == normalized:
+                    return child
+        return None
+    return get_skeleton_article_type(normalized)
 
 
 def iter_leaf_types() -> Iterator[SkeletonArticleType]:

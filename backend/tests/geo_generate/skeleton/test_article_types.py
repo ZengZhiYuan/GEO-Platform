@@ -6,6 +6,7 @@ from app.geo_generate.article_types import (
     SKELETON_ARTICLE_TYPES,
     get_skeleton_article_subtype,
     get_skeleton_article_type,
+    get_skeleton_leaf_type,
     iter_leaf_types,
 )
 
@@ -109,6 +110,26 @@ def test_iter_leaf_types():
         "news_city",
         "news_brand",
     ]
+
+
+def test_get_skeleton_leaf_type():
+    """按叶子 code 解析：二级优先；无子类一级本身；有子类的一级返回一级本体。"""
+    leaf = get_skeleton_leaf_type("guide_single_day")
+    assert leaf is not None
+    assert leaf.name == "单日游攻略"
+    assert "一天" in leaf.description
+
+    review = get_skeleton_leaf_type("form_review")
+    assert review is not None
+    assert review.name == "游玩体验评价"
+
+    parent = get_skeleton_leaf_type("form_howto")
+    assert parent is not None
+    assert parent.name == "攻略类"
+
+    assert get_skeleton_leaf_type("unknown") is None
+    assert get_skeleton_leaf_type("") is None
+    assert get_skeleton_leaf_type("  ") is None
 
 
 def test_prior_roles_removed():
