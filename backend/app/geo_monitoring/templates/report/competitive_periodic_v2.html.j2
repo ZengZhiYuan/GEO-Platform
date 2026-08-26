@@ -95,7 +95,6 @@
   @media print {
     body { background: #fff; }
     .paper { box-shadow: none; margin: 0; max-width: none; padding: 4mm 6mm; border-radius: 0; }
-    h2 { break-before: page; }
     h2.h2-first { break-before: auto; }
     /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
     h3 { break-after: avoid; page-break-after: avoid; }
@@ -139,7 +138,7 @@
   <!-- 数据窗口说明 -->
   <div class="note">
     <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}，对比窗口 {{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}，时区 {{ report_meta.timezone }}）。
-    第 2 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开，query_scope 状态 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）。
+    第 2 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开）。
     第 3 章信源优化分析由报告 LLM 基于第 1、2 章监测事实生成。
     生成时间：{{ report_meta.generated_at }}。
   </div>
@@ -148,14 +147,14 @@
   <nav class="toc">
     <h3>目录</h3>
     <ol>
-      <li><a href="#s1">1 数据概览</a></li>
-      <li><a href="#s2">2 文章引用追踪（GEO 作品）</a></li>
-      <li><a href="#s3">3 指标分析（优化哪个信源）</a></li>
+      <li><a href="#s1">数据概览</a></li>
+      <li><a href="#s2">文章引用追踪（GEO 作品）</a></li>
+      <li><a href="#s3">指标分析（优化哪个信源）</a></li>
     </ol>
   </nav>
 
   <!-- 1 数据概览 -->
-  <h2 id="s1" class="h2-first">1 数据概览</h2>
+  <h2 id="s1" class="h2-first">1. 数据概览</h2>
   <p class="note">全部指标来自同一 Prompt 范围与平台范围；环比仅在可比条件下显示变化。</p>
   {% if overview.summary %}
   <ul class="narration">{% for s in overview.summary %}<li>{{ s }}</li>{% endfor %}</ul>
@@ -239,7 +238,6 @@
     <thead><tr><th style="width:40%">指标</th><th class="num">数值</th></tr></thead>
     <tbody>
       <tr><td>有效回答</td><td class="num">{{ sample_coverage.valid_answer_count if sample_coverage.valid_answer_count is not none else '—' }}</td></tr>
-      <tr><td>有数据日 / 无数据日</td><td class="num">{{ sample_coverage.days_with_data }} / {{ sample_coverage.days_without_data }}</td></tr>
       <tr><td>有效监测批次</td><td class="num">{{ sample_coverage.run_count }}</td></tr>
       <tr><td>平台端点</td><td class="num">{{ sample_coverage.platform_count }}</td></tr>
       {% for item in sample_coverage.core_keyword_dialogs %}
@@ -250,10 +248,10 @@
   <p class="sec-note">样本口径与监测窗口一致；无数据不显示为零。</p>
 
   <!-- 2 文章引用追踪 -->
-  <h2 id="s2">2 文章引用追踪（GEO 作品）</h2>
+  <h2 id="s2">2. 文章引用追踪（GEO 作品）</h2>
   {% if work_citation_tracking.status.status != 'complete' %}<p class="sec-note">{{ work_citation_tracking.status.reason }}</p>{% endif %}
 
-  <h3>2.1 作品引用概览</h3>
+  <h3>2.1 上周作品效果概览</h3>
   {% if work_citation_tracking.overview %}
   <table>
     <thead><tr><th style="width:40%">指标</th><th class="num">数值</th><th>说明</th></tr></thead>
@@ -263,20 +261,19 @@
       <tr><td>作品引用次数</td><td class="num">{{ work_citation_tracking.overview.citation_count }}</td><td>引用事件总数</td></tr>
       <tr><td>引用率</td><td class="num">{{ work_citation_tracking.overview.citation_rate if work_citation_tracking.overview.citation_rate is not none else '—' }}</td><td>被引作品 / 追踪作品</td></tr>
       <tr><td>关联 Prompt</td><td class="num">{{ work_citation_tracking.overview.related_prompt_count if work_citation_tracking.overview.related_prompt_count is not none else '—' }}</td><td>由作品明细覆盖</td></tr>
-      <tr><td>引用范围</td><td class="num">{{ work_citation_tracking.overview.query_scope.status }}</td><td>complete / partial / unavailable</td></tr>
     </tbody>
   </table>
   {% else %}
   <p class="sec-note">作品引用追踪尚未配置或无有效数据，暂无可展示的概览指标。</p>
   {% endif %}
 
-  <h3>2.2 发布来源统计</h3>
+  <h3>2.2 发布信源引用表现（上周新发）</h3>
   {% if work_citation_tracking.source_stats %}
   <table>
-    <thead><tr><th style="width:26%">发布来源</th><th class="num">作品数</th><th class="num">被引作品</th><th class="num">引用次数</th><th>数据范围</th></tr></thead>
+    <thead><tr><th style="width:26%">发布来源</th><th class="num">作品数</th><th class="num">被引作品</th><th class="num">引用次数</th></tr></thead>
     <tbody>
       {% for row in work_citation_tracking.source_stats %}
-      <tr><td>{{ row.source_name or row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count if row.cited_work_count is not none else '—' }}</td><td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td><td>{{ row.data_scope or '—' }}</td></tr>
+      <tr><td>{{ row.source_name or row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count if row.cited_work_count is not none else '—' }}</td><td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -284,12 +281,13 @@
   <p class="sec-note">暂无可统计的发布来源数据。</p>
   {% endif %}
 
-  <h3>2.3 作品引用明细</h3>
+  <h3>2.3 上周作品明细（节选）</h3>
   {% if work_citation_tracking.works %}
+  {% if work_citation_tracking.works|length > 5 %}<p class="sec-note">按引用次数展示前 5 篇作品。</p>{% endif %}
   <table>
     <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th class="num">引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
     <tbody>
-      {% for w in work_citation_tracking.works %}
+      {% for w in work_citation_tracking.works[:5] %}
       <tr><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
       {% endfor %}
     </tbody>
@@ -298,7 +296,7 @@
   <p class="sec-note">本报告周期内无已发布作品或作品未被引用。</p>
   {% endif %}
 
-  <h3>2.4 有效引用样例</h3>
+  <h3>2.4 有效引用样本（含上周之前仍在生效的作品）</h3>
   {% if work_citation_tracking.samples %}
   {% for s in work_citation_tracking.samples %}
   <div class="card">
@@ -322,7 +320,7 @@
   <p class="note">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出。</p>
 
   <!-- 3 指标分析（优化哪个信源） -->
-  <h2 id="s3">3 指标分析（优化哪个信源）</h2>
+  <h2 id="s3">3. 指标分析（优化哪个信源）</h2>
   <p class="note">信源、类型与当前引用来自监测域确定性事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；「建议目标」不是已实现指标。</p>
   {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
   {% if source_optimization.overall_analysis %}
@@ -376,7 +374,7 @@
   <footer>
     {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
     数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
-    作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}（引用范围 {{ work_citation_tracking.query_scope.status if work_citation_tracking.query_scope else '—' }}）<br />
+    作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}<br />
     来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析　·　模板：competitive_periodic_v2
   </footer>
 </article>

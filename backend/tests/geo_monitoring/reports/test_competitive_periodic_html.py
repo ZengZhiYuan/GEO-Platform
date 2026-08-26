@@ -34,19 +34,19 @@ def test_html_contains_core_section_headers(session_factory):
     html = _render_weekly(session_factory)
     for expected in (
         "GEO 运营周报",
-        "1 数据概览",
+        "1. 数据概览",
         "1.1 核心指标环比",
         "1.2 趋势图",
         "1.3 分平台快照",
         "1.4 竞品对比",
         "1.5 样本规模",
-        "2 文章引用追踪（GEO 作品）",
-        "2.1 作品引用概览",
-        "2.2 发布来源统计",
-        "2.3 作品引用明细",
-        "2.4 有效引用样例",
+        "2. 文章引用追踪（GEO 作品）",
+        "2.1 上周作品效果概览",
+        "2.2 发布信源引用表现（上周新发）",
+        "2.3 上周作品明细（节选）",
+        "2.4 有效引用样本（含上周之前仍在生效的作品）",
         "2.5 作品引用总结与行动建议",
-        "3 指标分析（优化哪个信源）",
+        "3. 指标分析（优化哪个信源）",
         "3.1 本期优化优先级",
         "3.2 逐信源优化方案",
     ):
@@ -56,8 +56,8 @@ def test_html_contains_core_section_headers(session_factory):
 def test_html_chapter_order_and_footer_source(session_factory):
     """章节顺序固定：1 数据概览 → 2 文章引用追踪 → 3 指标分析；页脚不再出现生成域投影。"""
     html = _render_weekly(session_factory)
-    assert html.index("2 文章引用追踪（GEO 作品）") < html.index(
-        "3 指标分析（优化哪个信源）"
+    assert html.index("2. 文章引用追踪（GEO 作品）") < html.index(
+        "3. 指标分析（优化哪个信源）"
     )
     assert "生成域优化投影" not in html
     assert "报告 LLM 信源优化分析" in html
@@ -225,3 +225,21 @@ def test_html_negative_rate_change_direction(session_factory):
     assert "v-down" in html                       # 1.1 变化列：负值降类
     assert "<td>下降</td>" in html                # 1.1 方向列
     assert "delta-down" in html                   # 封面 KPI 徽章
+
+
+def test_html_template_adjustments(session_factory):
+    """模板调整：目录编号不叠加、无有数据日、无 query_scope/引用范围/数据范围、无章节分页。"""
+    html = _render_weekly(session_factory)
+    # 目录：<ol> 自动编号 + 文本无手写数字 → "1. 数据概览"
+    assert '<li><a href="#s1">数据概览</a></li>' in html
+    assert '<li><a href="#s2">文章引用追踪（GEO 作品）</a></li>' in html
+    assert '<li><a href="#s3">指标分析（优化哪个信源）</a></li>' in html
+    # 数据窗口 note 与页脚不再暴露 query_scope 状态
+    assert "query_scope" not in html
+    assert "引用范围" not in html
+    # 样本模块无「有数据日 / 无数据日」
+    assert "有数据日" not in html
+    # 2.2 无「数据范围」列
+    assert "数据范围" not in html
+    # 打印不再强制每章分页
+    assert "break-before: page" not in html

@@ -724,14 +724,6 @@ def _sample_section(
     if current is None or current_scope is None:
         return {"status": NO_DATA_STATUS.to_dict()}
     kpis = current_payload or {}
-    current_day_count = (
-        snapshot.period_end - snapshot.period_start
-    ).days
-    days_with_data = sum(
-        1
-        for _run_id, run_date in current_scope.eligible.run_dates
-        if snapshot.period_start.date() <= run_date < snapshot.period_end.date()
-    )
     return {
         "status": section_status(
             SECTION_STATUS_COMPLETE, "complete", "样本口径与监测窗口一致"
@@ -740,8 +732,6 @@ def _sample_section(
         "anchor_run_id": current_scope.eligible.anchor_run_id,
         "platform_count": len(current.platform_codes),
         "prompt_set_count": len(current.prompt_set_ids),
-        "days_with_data": days_with_data,
-        "days_without_data": max(current_day_count - days_with_data, 0),
         "valid_answer_count": kpis.get("valid_answer_count"),
         "brand_metric_answer_count": kpis.get("brand_metric_answer_count"),
         "excluded_brand_answer_count": kpis.get("excluded_brand_answer_count"),
