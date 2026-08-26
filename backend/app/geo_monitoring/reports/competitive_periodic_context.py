@@ -32,8 +32,11 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
     section_status,
 )
 from app.geo_monitoring.reports.competitive_periodic_scope import (
+    SCOPE_SCHEMA_VERSION,
     CompetitiveScopeSnapshot,
     build_competitive_scope_snapshot,
+    build_competitive_scope_snapshot_from_frozen,
+    validate_frozen_scope_snapshot,
 )
 from app.geo_monitoring.reports.period import PERIODIC_REPORT_TIMEZONE
 from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
@@ -441,21 +444,24 @@ def _trend_section(
     project_id: int,
     prompt_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    # 趋势窗口 = 当前周期 + 紧邻上期（同一版本兼容 cohort）
-    combined_scope = resolve_observation_scope(
-        db,
-        ObservationScopeRequest(
-            project_id=project_id,
-            start_at=snapshot.previous_start,
-            end_at=snapshot.period_end,
-            end_exclusive=True,
-            prompt_ids=(
-                tuple(int(pid) for pid in prompt_ids)
-                if prompt_ids
-                else None
+    # 趋势窗口 = 当前周期 + 紧邻上期；冻结路径直接使用快照内合并 Run 集，
+    # 实时路径保持原有解析（同一版本兼容 cohort）
+    combined_scope = snapshot.combined_scope
+    if combined_scope is None:
+        combined_scope = resolve_observation_scope(
+            db,
+            ObservationScopeRequest(
+                project_id=project_id,
+                start_at=snapshot.previous_start,
+                end_at=snapshot.period_end,
+                end_exclusive=True,
+                prompt_ids=(
+                    tuple(int(pid) for pid in prompt_ids)
+                    if prompt_ids
+                    else None
+                ),
             ),
-        ),
-    )
+        )
     if not combined_scope.eligible.run_ids:
         return {
             "status": NO_DATA_STATUS.to_dict(),
@@ -810,6 +816,7 @@ def build_data_scope_snapshot(
     """
     timezone = _project_timezone(db, project_id)
     current = snapshot.current
+    previous = snapshot.previous
     return {
         "template_code": "competitive_periodic_v2",
         "report_type": report_type,
@@ -818,6 +825,20 @@ def build_data_scope_snapshot(
         "period_end": period_end.isoformat(),
         "previous_period_start": snapshot.previous_start.isoformat(),
         "previous_period_end": snapshot.previous_end.isoformat(),
+        # 冻结范围 schema v2：双周期精确 Run 集合（强制再生必须复用的数据身份）
+        "scope_schema_version": SCOPE_SCHEMA_VERSION,
+        "current": {
+            "run_ids": list(current.run_ids) if current else [],
+            "data_completeness": completeness,
+        },
+        "previous": {
+            "run_ids": list(previous.run_ids) if previous else [],
+            "data_completeness": (
+                "complete"
+                if previous is not None and previous.analysis_complete
+                else ("partial" if previous is not None else "unavailable")
+            ),
+        },
         "run_ids": list(current.run_ids) if current else [],
         "prompt_set_ids": sorted(current.prompt_set_ids) if current else [],
         "platform_codes": sorted(current.platform_codes) if current else [],
@@ -825,6 +846,7 @@ def build_data_scope_snapshot(
         "comparison": {
             "comparable": snapshot.comparison.comparable,
             "reason_code": snapshot.comparison.reason_code,
+            "reason_text": snapshot.comparison.reason_text,
         },
         "data_completeness": completeness,
         "selection_rule": "time-window compatible cohort via resolve_observation_scope(end_exclusive=True)",
@@ -839,25 +861,43 @@ def build_competitive_periodic_context(
     period_end: datetime,
     *,
     options: dict[str, Any] | None = None,
+    frozen_scope_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构建二期竞争周期报告 context（第 1 章 + 章节占位）。
 
     当前周期无有效观测数据时抛出 PeriodicReportNoData（维持一期
     “无周期数据不创建空 PDF”规则）；上期无数据时生成 partial 报告并说明缺口。
+
+    ``frozen_scope_snapshot`` 非空（强制再生）时只使用冻结快照重建双周期范围，
+    快照元数据与传入报告身份不一致或结构不合格时抛出 40923；
+    未传入时沿用实时 ``build_competitive_scope_snapshot`` 路径。
     """
     from app.geo_monitoring.reports.renderer import PeriodicReportNoData
 
     prompt_ids = None
     if options and options.get("prompt_ids"):
         prompt_ids = tuple(int(pid) for pid in options["prompt_ids"])
-    snapshot = build_competitive_scope_snapshot(
-        db,
-        project_id,
-        report_type,
-        period_start,
-        period_end,
-        prompt_ids=prompt_ids,
-    )
+    if frozen_scope_snapshot is not None:
+        validate_frozen_scope_snapshot(
+            frozen_scope_snapshot,
+            report_type=report_type,
+            period_start=period_start,
+            period_end=period_end,
+        )
+        snapshot = build_competitive_scope_snapshot_from_frozen(
+            db,
+            project_id=project_id,
+            data_scope_snapshot=frozen_scope_snapshot,
+        )
+    else:
+        snapshot = build_competitive_scope_snapshot(
+            db,
+            project_id,
+            report_type,
+            period_start,
+            period_end,
+            prompt_ids=prompt_ids,
+        )
     if snapshot.current is None:
         raise PeriodicReportNoData(
             f"project_id={project_id} no eligible runs in current period"
@@ -879,37 +919,40 @@ def build_competitive_periodic_context(
     )
     completeness = "complete" if analysis_complete else "partial"
 
-    # 完整度纳入可比性判定（设计 §5.2 条件 4）
-    from app.geo_monitoring.reports.competitive_periodic_scope import (
-        evaluate_scope_comparability,
-    )
+    if frozen_scope_snapshot is None:
+        # 完整度纳入可比性判定（设计 §5.2 条件 4）；冻结路径直接复用快照
+        # 中持久化的 comparison 结论，不按运行时 Run 元数据重算
+        from app.geo_monitoring.reports.competitive_periodic_scope import (
+            evaluate_scope_comparability,
+        )
 
-    refined = evaluate_scope_comparability(
-        snapshot.current,
-        snapshot.previous,
-        current_data_status=completeness,
-        previous_data_status=(
-            "complete"
-            if snapshot.previous and snapshot.previous.analysis_complete
-            else (
-                "partial"
-                if snapshot.previous
-                else None
-            )
-        ),
-    )
-    snapshot = CompetitiveScopeSnapshot(
-        report_type=snapshot.report_type,
-        period_start=snapshot.period_start,
-        period_end=snapshot.period_end,
-        previous_start=snapshot.previous_start,
-        previous_end=snapshot.previous_end,
-        current=snapshot.current,
-        previous=snapshot.previous,
-        current_scope=snapshot.current_scope,
-        previous_scope=snapshot.previous_scope,
-        comparison=refined,
-    )
+        refined = evaluate_scope_comparability(
+            snapshot.current,
+            snapshot.previous,
+            current_data_status=completeness,
+            previous_data_status=(
+                "complete"
+                if snapshot.previous and snapshot.previous.analysis_complete
+                else (
+                    "partial"
+                    if snapshot.previous
+                    else None
+                )
+            ),
+        )
+        snapshot = CompetitiveScopeSnapshot(
+            report_type=snapshot.report_type,
+            period_start=snapshot.period_start,
+            period_end=snapshot.period_end,
+            previous_start=snapshot.previous_start,
+            previous_end=snapshot.previous_end,
+            current=snapshot.current,
+            previous=snapshot.previous,
+            current_scope=snapshot.current_scope,
+            previous_scope=snapshot.previous_scope,
+            comparison=refined,
+            combined_scope=snapshot.combined_scope,
+        )
 
     timezone = _project_timezone(db, project_id)
     report_meta = _build_report_meta(report_type, period_start, period_end, timezone)
@@ -957,10 +1000,20 @@ def build_competitive_periodic_context(
             else _source_optimization_placeholder()
         ),
         "work_citation_tracking": _work_citation_section(
-            db, project_id, period_start, period_end, timezone
+            db,
+            project_id,
+            period_start,
+            period_end,
+            timezone,
+            run_ids=_frozen_run_ids(snapshot),
         ),
         "work_citation_summary": _work_citation_summary_section(
-            db, project_id, period_start, period_end, timezone
+            db,
+            project_id,
+            period_start,
+            period_end,
+            timezone,
+            run_ids=_frozen_run_ids(snapshot),
         ),
         "section_statuses": section_statuses,
     }
@@ -979,12 +1032,24 @@ def build_competitive_periodic_context(
 
 
 
+def _frozen_run_ids(snapshot: CompetitiveScopeSnapshot) -> tuple[int, ...] | None:
+    """冻结路径的作品引用 Run 范围：当前 + 上一周期 Run 并集（供引用事件过滤）。
+
+    实时路径（快照为实时构建）返回 None，作品引用章节按既有实时范围查询。
+    """
+    if snapshot.combined_scope is None:
+        return None
+    return tuple(snapshot.combined_scope.eligible.run_ids)
+
+
 def _work_citation_summary_section(
     db: Session,
     project_id: int,
     period_start: datetime,
     period_end: datetime,
     timezone: str = "Asia/Shanghai",
+    *,
+    run_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """3.4 作品引用总结与行动建议：全部来自作品引用追踪计算数据（非人工录入）。"""
     from app.geo_monitoring.reports.competitive_periodic_work_citations import (
@@ -992,7 +1057,7 @@ def _work_citation_summary_section(
     )
 
     return build_work_citation_summary_section(
-        db, project_id, period_start, period_end, timezone
+        db, project_id, period_start, period_end, timezone, run_ids=run_ids
     )
 
 
@@ -1021,13 +1086,15 @@ def _work_citation_section(
     period_start: datetime,
     period_end: datetime,
     timezone: str = "Asia/Shanghai",
+    *,
+    run_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     from app.geo_monitoring.reports.competitive_periodic_work_citations import (
         build_work_citation_section,
     )
 
     return build_work_citation_section(
-        db, project_id, period_start, period_end, timezone
+        db, project_id, period_start, period_end, timezone, run_ids=run_ids
     )
 
 

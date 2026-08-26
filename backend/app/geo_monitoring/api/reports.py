@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -67,6 +69,8 @@ class PeriodicReportCreateRequest(BaseModel):
     enqueue: bool = True
     template_code: str = STRUCTURED
     prompt_ids: list[int] | None = None
+    # 显式强制再生：为最新已完成合格报告创建下一代版本（默认关闭，保持幂等）
+    force_regenerate: bool = False
 
     @field_validator("period_start", "period_end")
     @classmethod
@@ -88,7 +92,9 @@ class PeriodicReportPreviewRequest(BaseModel):
         return require_utc_datetime(value)
 
 
-# 将报告 ORM 行序列化为 API 响应字段
+# 将报告 ORM 行序列化为 API 响应字段。
+# 版本字段（generation_no / supersedes_report_id / is_latest）集中在此维护，
+# 确保单项、创建与列表响应不会各自漂移；LLM 内部审计字段继续排除。
 def _report_payload(report: GeoReport) -> dict:
     return {
         "id": report.id,
@@ -111,7 +117,30 @@ def _report_payload(report: GeoReport) -> dict:
         "completed_at": format_utc_datetime(report.completed_at) if report.completed_at else None,
         "created_at": format_utc_datetime(report.created_at),
         "updated_at": format_utc_datetime(report.updated_at),
+        # 强制再生版本链：generation_no（默认 1）、直接前驱 ID（第一代为 null）、
+        # is_latest 由调用方通过 ORM 瞬时标记提供（列表查询附带计算；单条为 null）
+        "generation_no": report.generation_no,
+        "supersedes_report_id": report.supersedes_report_id,
+        "is_latest": getattr(report, "_is_latest", None),
     }
+
+
+# 判断报告行是否为其逻辑周期内 generation_no 最大（创建响应 is_latest 用）。
+def _is_latest_report(db: Session, report: GeoReport | None) -> bool:
+    if report is None:
+        return False
+    latest = db.execute(
+        select(func.max(GeoReport.generation_no)).where(
+            GeoReport.project_id == report.project_id,
+            GeoReport.report_type == report.report_type,
+            GeoReport.period_start == report.period_start,
+            GeoReport.period_end == report.period_end,
+            GeoReport.format == report.format,
+            GeoReport.template_code == report.template_code,
+            GeoReport.is_deleted.is_(False),
+        )
+    ).scalar()
+    return latest == report.generation_no
 
 
 # 基于配置创建报告文件存储实例
@@ -226,16 +255,22 @@ def create_periodic_report_for_project(
             prompt_ids=(
                 tuple(payload.prompt_ids) if payload.prompt_ids else None
             ),
+            force_regenerate=payload.force_regenerate,
         ),
         dispatch_report=generate_report_task.send,
     )
+    report = result.report
+    if report is not None:
+        report._is_latest = _is_latest_report(db, report)  # noqa: SLF001
     return success(
         {
             "project_id": project_id,
             "action": result.action,
             "enqueue_failed": result.enqueue_failed,
             "error_message": result.error_message,
-            "report": _report_payload(result.report) if result.report is not None else None,
+            # 强制再生创建新版本时指向直接来源报告；无前驱时为 null
+            "source_report_id": result.source_report_id,
+            "report": _report_payload(report) if report is not None else None,
         }
     )
 
@@ -253,6 +288,9 @@ def list_reports_for_project(
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     keyword: str | None = Query(None, max_length=200, description="按报告名称 file_name 模糊搜索"),
+    version_scope: Literal["all", "latest"] = Query(
+        "all", description="all=全部版本；latest=每个逻辑周期只返回 generation_no 最大的未删除版本"
+    ),
     db: Session = Depends(get_db),
 ) -> dict:
     ensure_project_tenant_access(db, project_id)
@@ -267,6 +305,7 @@ def list_reports_for_project(
         start_at=start_at,
         end_at=end_at,
         keyword=keyword,
+        version_scope=version_scope,
     )
     data = [_report_payload(item) for item in items]
     return paginate(data, total=total, page=page, page_size=page_size)

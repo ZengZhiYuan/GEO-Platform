@@ -17,6 +17,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -26,7 +27,7 @@ from sqlalchemy import (
     select,
     update,
 )
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
@@ -94,6 +95,8 @@ class GeoReport(BaseModel):
             "report_type IN ('single_run', 'weekly', 'monthly', 'quarterly', 'yearly')",
             name="ck_geo_report_report_type",
         ),
+        # 强制再生版本链：generation_no 从 1 起，同逻辑周期内唯一
+        CheckConstraint("generation_no >= 1", name="ck_geo_report_generation_no"),
         # 报告类型组合契约（设计 §7.2）：
         # single_run 必须 run_id 非空且周期字段为空；
         # 周期报告必须 run_id 为空、周期字段非空、format='pdf'。
@@ -110,8 +113,9 @@ class GeoReport(BaseModel):
         ),
         # 周期唯一键：single_run 周期字段为 NULL，在 PG/SQLite 中均不参与唯一
         # （NULL 不冲突），故该约束只对周期报告生效；软删除行仍占用此键（不排除 is_deleted）。
-        # template_code 参与唯一：同一自然周期可并存一期 structured 与二期
-        # competitive_periodic_v2 报告，相同模板重复触发仍被拦截。
+        # template_code + generation_no 参与唯一：同一自然周期可并存一期 structured
+        # 与二期 competitive_periodic_v2 报告，同模板同版本重复触发仍被拦截，
+        # 强制再生可创建 generation_no 递增的新版本。
         UniqueConstraint(
             "project_id",
             "report_type",
@@ -119,11 +123,13 @@ class GeoReport(BaseModel):
             "period_end",
             "format",
             "template_code",
+            "generation_no",
             name="uq_geo_report_period",
         ),
         Index("uq_geo_report_relative_storage_path", "relative_storage_path", unique=True),
         Index("ix_geo_report_project_run", "project_id", "run_id"),
         Index("ix_geo_report_tenant", "tenant_id"),
+        Index("ix_geo_report_supersedes", "supersedes_report_id"),
     )
 
     project_id: Mapped[int] = mapped_column(
@@ -159,6 +165,20 @@ class GeoReport(BaseModel):
     )
     # 数据完整度：complete / partial / unavailable；供报告中心与 PDF 提示。
     data_completeness: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 强制再生版本链：同一逻辑周期内的版本号（默认 1）与直接前驱版本指针。
+    # 第一代 generation_no=1、supersedes_report_id=NULL；再生只创建下一代并
+    # 指向直接前驱，绝不跨代覆盖或回写祖先记录。
+    generation_no: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    supersedes_report_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_report.id"),
+        nullable=True,
+        default=None,
+    )
+    # 前驱版本关系（仅便于审计读取；不参与级联删除）
+    supersedes_report: Mapped[GeoReport | None] = relationship(
+        remote_side="GeoReport.id"
+    )
     # OSS 上传返回的 ossId；上传成功后立即落库
     oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(
@@ -402,6 +422,10 @@ def _ensure_competitive_report_llm_result(
     report: GeoReport,
     context: dict[str, Any] | None = None,
 ) -> None:
+    # 强制再生版本：LLM 输入与结果随来源完整复制，绝不再调用报告 LLM。
+    # 缺失结果（如来源无候选信源的合法场景）时渲染 not_configured 提示。
+    if report.supersedes_report_id is not None:
+        return
     if report.report_llm_result_json is not None:
         return
     if report.report_llm_input_snapshot is None:
@@ -459,7 +483,9 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
     # 封面配置来自建档时刻快照（不查可变订阅表），保证同一报告重跑结果稳定
     if snapshot.get("subscription"):
         options["subscription"] = snapshot["subscription"]
-    # 先构建一次第 1/2 章 context，供冻结事实包与渲染共用（避免重复聚合）
+    # 强制再生版本：context 只从复制的冻结快照重建双周期范围；不合格快照
+    # （如不可信任务意外进入 Worker）在此抛出 40923，绝不回退实时数据。
+    is_regenerated = report.supersedes_report_id is not None
     context = build_competitive_periodic_context(
         db,
         report.project_id,
@@ -467,8 +493,10 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
         report.period_start,
         report.period_end,
         options=options,
+        frozen_scope_snapshot=report.data_scope_snapshot if is_regenerated else None,
     )
-    # 报告 LLM 信源优化分析：冻结输入 → 事务外调用 → 校验结果；失败上抛进入 failed
+    # 报告 LLM 信源优化分析：冻结输入 → 事务外调用 → 校验结果；失败上抛进入 failed。
+    # 再生版本已有完整 LLM 审计复制，直接返回（绝不再次调用 LLM）。
     _ensure_competitive_report_llm_result(db, report, context=context)
     # 第 3 章由已保存的事实包与校验结果渲染（无候选时显示固定提示文案）
     if report.report_llm_input_snapshot is not None:
@@ -476,14 +504,15 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
             fact_snapshot=report.report_llm_input_snapshot,
             result_json=report.report_llm_result_json,
         )
-    # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。
-    # （prompt_ids 已由 build_data_scope_snapshot 保留；subscription 需在此合并）
-    new_snapshot = dict(context["data_scope"])
-    creation_subscription = (report.data_scope_snapshot or {}).get("subscription")
-    if creation_subscription:
-        new_snapshot["subscription"] = creation_subscription
-    report.data_scope_snapshot = new_snapshot
-    report.data_completeness = context["data_scope"].get("data_completeness")
+    if not is_regenerated:
+        # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。
+        # （prompt_ids 已由 build_data_scope_snapshot 保留；subscription 需在此合并）
+        new_snapshot = dict(context["data_scope"])
+        creation_subscription = (report.data_scope_snapshot or {}).get("subscription")
+        if creation_subscription:
+            new_snapshot["subscription"] = creation_subscription
+        report.data_scope_snapshot = new_snapshot
+        report.data_completeness = context["data_scope"].get("data_completeness")
     html = render_competitive_html(context)
     return render_competitive_periodic_pdf(html, context)
 
@@ -753,6 +782,18 @@ def _escape_like_literal(value: str) -> str:
     )
 
 
+# 报告逻辑周期身份：与 uq_geo_report_period 唯一键的六元组一致，
+# 用于 version_scope=latest 的分区归并与 is_latest 标记。
+_REPORT_LOGICAL_IDENTITY = (
+    GeoReport.project_id,
+    GeoReport.report_type,
+    GeoReport.period_start,
+    GeoReport.period_end,
+    GeoReport.format,
+    GeoReport.template_code,
+)
+
+
 def list_project_reports(
     db: Session,
     project_id: int,
@@ -765,7 +806,16 @@ def list_project_reports(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     keyword: str | None = None,
+    version_scope: str = "all",
 ) -> tuple[list[GeoReport], int]:
+    """分页查询项目报告中心。
+
+    ``version_scope="latest"`` 时，先应用项目、删除状态与调用方筛选条件，
+    再按逻辑周期身份（project_id + report_type + period_start + period_end +
+    format + template_code）分区、generation_no 逆序选择第一条；分页 total
+    与 items 同口径。默认 ``all`` 保持全量既有语义。
+    返回的每行带 ``_is_latest`` 瞬时标记（该逻辑周期内 generation_no 最大）。
+    """
     conditions = [
         GeoReport.project_id == project_id,
         GeoReport.is_deleted.is_(False),
@@ -787,18 +837,64 @@ def list_project_reports(
             conditions.append(GeoReport.period_end > start_at)
         if end_at is not None:
             conditions.append(GeoReport.period_start < end_at)
-    total = db.scalar(select(func.count()).select_from(GeoReport).where(*conditions)) or 0
-    items = list(
-        db.execute(
-            select(GeoReport)
-            .where(*conditions)
-            .order_by(GeoReport.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+
+    if version_scope == "latest":
+        # 窗口函数：同逻辑周期内按 generation_no 逆序编号，只保留第一条
+        row_num = (
+            func.row_number()
+            .over(
+                partition_by=_REPORT_LOGICAL_IDENTITY,
+                order_by=(GeoReport.generation_no.desc(), GeoReport.id.desc()),
+            )
+            .label("rn")
         )
-        .scalars()
-        .all()
+        latest_sub = (
+            select(GeoReport.id.label("report_id"), row_num)
+            .where(*conditions)
+            .subquery()
+        )
+        total = (
+            db.scalar(
+                select(func.count())
+                .select_from(latest_sub)
+                .where(latest_sub.c.rn == 1)
+            )
+            or 0
+        )
+        items = list(
+            db.execute(
+                select(GeoReport)
+                .join(latest_sub, GeoReport.id == latest_sub.c.report_id)
+                .where(latest_sub.c.rn == 1)
+                .order_by(GeoReport.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            .scalars()
+            .all()
+        )
+        for report in items:
+            report._is_latest = True  # noqa: SLF001（序列化瞬时标记）
+        return items, total
+
+    total = db.scalar(select(func.count()).select_from(GeoReport).where(*conditions)) or 0
+    # 同查询附加窗口列计算每行在其逻辑周期内的最大 generation_no，供 is_latest 标记
+    max_generation = (
+        func.max(GeoReport.generation_no)
+        .over(partition_by=_REPORT_LOGICAL_IDENTITY)
+        .label("max_generation")
     )
+    rows = db.execute(
+        select(GeoReport, max_generation)
+        .where(*conditions)
+        .order_by(GeoReport.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    items = []
+    for report, max_generation_value in rows:
+        report._is_latest = report.generation_no == max_generation_value  # noqa: SLF001
+        items.append(report)
     return items, total
 
 

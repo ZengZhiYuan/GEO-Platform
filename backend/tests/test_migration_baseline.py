@@ -213,6 +213,9 @@ EXPECTED_MIGRATIONS = [
     WORK_CITATION_IMPORT_DEDUP_NAME,
     WORK_AUTHOR_NAME,
     COMPETITIVE_REPORT_V2_NAME,
+    "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
+    "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
+    "20260825_0051-geo_monitoring_0051_periodic_report_regeneration.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -228,7 +231,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0048"]
+    assert script_directory.get_heads() == ["geo_monitoring_0051"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -356,6 +359,9 @@ def test_only_utc_migration_creates_timestamptz_columns():
             WORK_CITATION_PROJECTION_CONCURRENCY_NAME,
             # 竞争周期报告 V2：投影/行动项/订阅表审计时间列有意使用 TIMESTAMPTZ
             COMPETITIVE_REPORT_V2_NAME,
+            # 0049 报告 LLM 审计列 / 0050 投影表基线列沿用 TIMESTAMPTZ 约定
+            "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
+            "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")

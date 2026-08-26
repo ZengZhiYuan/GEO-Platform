@@ -33,6 +33,12 @@ _IN_PROGRESS_STATUSES = frozenset(
     {"pending", "collecting", "analyzing", "reporting"}
 )
 
+# 强制再生专用：冻结数据范围已不可用的统一业务错误码（HTTP 409）
+FROZEN_SCOPE_UNAVAILABLE_CODE = 40923
+_FROZEN_SCOPE_UNAVAILABLE_MESSAGE = (
+    "该历史报告没有可用于强制再生的完整冻结数据范围"
+)
+
 
 def _run_local_date(completed_at: datetime, timezone_name: str) -> date:
     return from_store(completed_at).astimezone(ZoneInfo(timezone_name)).date()
@@ -235,6 +241,88 @@ def resolve_observation_scope(
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         configured_brand_ids=brand_ids,
+    )
+
+
+def resolve_frozen_observation_scope(
+    db: Session,
+    *,
+    project_id: int,
+    run_ids: Sequence[int],
+    prompt_ids: Collection[int] | None = None,
+    platform_codes: Collection[str] | None = None,
+) -> ObservationScope:
+    """从精确 Run ID 集合构建 ObservationScope（强制再生专用，不触发实时解析）。
+
+    只按指定 Run ID 查询，并用项目归属与既有 Run 资格规则交叉校验；缺失、
+    不归属项目或已不再合格的 Run 产生确定性 40923 领域错误，绝不静默替换为
+    当前可用 Run。锚点取冻结集合内 (completed_at, id) 最大者，与实时路径
+    的锚点选择规则一致，保证同一批 Run 得到等价 scope。
+    """
+    project = require_active_project(db, project_id)
+    unique_ids = list(dict.fromkeys(int(rid) for rid in run_ids))
+    if not unique_ids:
+        raise BusinessException(
+            message=_FROZEN_SCOPE_UNAVAILABLE_MESSAGE,
+            code=FROZEN_SCOPE_UNAVAILABLE_CODE,
+            status_code=409,
+            data={"fields": ["run_ids"], "reason": "empty_run_ids"},
+        )
+    runs = list(
+        db.execute(
+            select(MonitorRun).where(MonitorRun.id.in_(tuple(unique_ids)))
+        )
+        .scalars()
+        .all()
+    )
+    by_id = {run.id: run for run in runs}
+    for run_id in unique_ids:
+        run = by_id.get(run_id)
+        # 错误详情不泄露 Run ID（安全边界）；缺失/越权/不合格统一 40923
+        if run is None or run.project_id != project.id:
+            raise BusinessException(
+                message=_FROZEN_SCOPE_UNAVAILABLE_MESSAGE,
+                code=FROZEN_SCOPE_UNAVAILABLE_CODE,
+                status_code=409,
+                data={"fields": ["run_ids"], "reason": "run_missing_or_not_in_project"},
+            )
+        if not _is_candidate_eligible(run):
+            raise BusinessException(
+                message=_FROZEN_SCOPE_UNAVAILABLE_MESSAGE,
+                code=FROZEN_SCOPE_UNAVAILABLE_CODE,
+                status_code=409,
+                data={"fields": ["run_ids"], "reason": "run_no_longer_eligible"},
+            )
+    ordered = sorted(runs, key=lambda run: (run.completed_at or datetime.min, run.id))
+    anchor = ordered[-1]
+    versions = _versions_from_run(anchor)
+    eligible = _build_eligible(
+        project=project,
+        anchor=anchor,
+        cohort=ordered,
+        versions=versions,
+        exclusions=RunExclusionCounts(in_progress=0, incompatible=0, integrity_failed=0),
+        prompt_ids=prompt_ids,
+        platform_codes=platform_codes,
+        brand_ids=None,
+        project_runs=ordered,
+    )
+    prompt_ids_resolved = _resolve_prompt_filter(db, project.id, prompt_ids)
+    platform_codes_resolved = _resolve_platform_filter(db, platform_codes)
+    brand_ids_resolved = _resolve_brand_filter(db, project.id, None)
+    eligible = _rebuild_with_filters(
+        eligible,
+        project=project,
+        prompt_ids=prompt_ids_resolved,
+        platform_codes=platform_codes_resolved,
+        brand_ids=brand_ids_resolved,
+    )
+    return ObservationScope(
+        project_id=project.id,
+        eligible=eligible,
+        prompt_ids=prompt_ids_resolved,
+        platform_codes=platform_codes_resolved,
+        configured_brand_ids=brand_ids_resolved,
     )
 
 
