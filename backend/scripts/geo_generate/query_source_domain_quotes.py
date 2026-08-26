@@ -13,9 +13,9 @@
 用法（在 backend 目录、backend/.venv 下运行）：
   连接串取环境变量 DB_URL（推荐）：
   DB_URL=postgresql+psycopg2://user:pass@host:5432/dbname \
-      .venv/bin/python scripts/query_source_domain_quotes.py
+      .venv/bin/python scripts/geo_generate/query_source_domain_quotes.py
   或直接修改脚本顶部「脚本配置区」的 DB_URL 后运行（仅本地使用，禁止提交真实凭证）：
-  .venv/bin/python scripts/query_source_domain_quotes.py
+  .venv/bin/python scripts/geo_generate/query_source_domain_quotes.py
   可选参数：
   [--project-id <ID>] [--domain ...] [--days 30] [--max-urls 10] \
   [--db <连接串>] [--quote-len 200] [--full-quote] [--limit 10] [--list-projects]
@@ -37,7 +37,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 # 确保 backend/ 在 sys.path，使 `import app` 在任何 cwd 下均可解析。
-_BACKEND_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_BACKEND_ROOT = pathlib.Path(__file__).resolve().parents[2]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 

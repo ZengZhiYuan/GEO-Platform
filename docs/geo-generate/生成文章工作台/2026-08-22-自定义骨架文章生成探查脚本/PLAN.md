@@ -10,7 +10,8 @@
 - [x] 验证自定义骨架覆盖数据库骨架，且进入生产 Prompt 构建器。
 - [x] 验证自定义模式不依赖数据库成功骨架。
 - [x] 验证缺失、目录、非 UTF-8 与空白文件受控失败。
-- [x] 验证默认输出指向仓库根目录 `.tmp/article_probe`。
+- [x] 验证默认输出按 `article_id`、一级类型和二级类型编码指向仓库根目录 `.tmp/article_<article_id>_<article_type_code>_<article_subtype_code>`，无二级类型时省略二级段。
+- [x] 验证 Stage C 骨架文件名 `一级类型__二级类型.md` 优先决定默认输出目录类型，普通文件名回退文章配置。
 
 ## Step 2：Green — 最小实现
 

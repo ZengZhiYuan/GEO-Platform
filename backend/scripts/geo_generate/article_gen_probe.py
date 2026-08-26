@@ -9,8 +9,10 @@
 
 用法（必须在 backend/.venv 下运行，需 APP_TIMEZONE=UTC）：
   APP_TIMEZONE=UTC GEO_PROBE_DB_URL=postgresql://<user>:<password>@<host>:5432/<db> \
-      .venv/bin/python scripts/article_gen_probe.py \
-      --article-id 123 [--out ../.tmp/article_probe] [--max-steps 12] [--no-trace]
+      .venv/bin/python scripts/geo_generate/article_gen_probe.py \
+      --article-id 123 [--skeleton-md /path/to/custom.md] \
+      [--out <repo>/.tmp/article_123_form_howto_guide_single_day] \
+      [--max-steps 12] [--no-trace]
 
 连接串通过环境变量 GEO_PROBE_DB_URL 或 --db 传入，禁止写入仓库。
 """
@@ -20,12 +22,14 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import sys
-from datetime import datetime
 from pathlib import Path
 
 # 允许从仓库根目录直接执行脚本
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND_ROOT.parent
+DEFAULT_OUT_ROOT = REPO_ROOT / ".tmp"
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
@@ -34,10 +38,14 @@ from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.timezone import STORE_TIMEZONE, now_store  # noqa: E402
+from app.geo_generate.article_types import (  # noqa: E402
+    SKELETON_ARTICLE_TYPES,
+    get_skeleton_article_type,
+    get_skeleton_article_subtype,
+)
 from app.geo_generate.repositories import articles as article_repo  # noqa: E402
 from app.geo_generate.repositories import competitor_kb as competitor_kb_repo  # noqa: E402
 from app.geo_generate.repositories import links as link_repo  # noqa: E402
-from app.geo_generate.repositories import skeleton as skeleton_repo  # noqa: E402
 from app.geo_generate.services.article_generation.agent import (  # noqa: E402
     build_article_chat_model,
     run_article_agent,
@@ -65,7 +73,91 @@ from app.geo_monitoring.repositories import brands as brand_repo  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
+class ArticleProbeInputError(ValueError):
+    """探查脚本输入错误；消息可直接输出给命令行用户。"""
+
+
+def _article_type_path_codes(article_type_code: str) -> tuple[str, ...]:
+    """将文章叶子类型解析为「一级、二级」路径编码。"""
+    normalized = article_type_code.strip()
+    if get_skeleton_article_type(normalized) is not None:
+        return (normalized,)
+    for parent in SKELETON_ARTICLE_TYPES:
+        if any(child.code == normalized for child in parent.children):
+            return parent.code, normalized
+    return (normalized,)
+
+
+def _skeleton_type_codes_from_path(path: Path) -> tuple[str, ...] | None:
+    """解析 Stage C 骨架文件名中的一级/二级类型编码。"""
+    parent_code, separator, subtype_code = path.stem.partition("__")
+    if not separator or not parent_code or not subtype_code:
+        return None
+    if get_skeleton_article_type(parent_code) is None:
+        return None
+    if subtype_code == "root":
+        return (parent_code,)
+    if get_skeleton_article_subtype(parent_code, subtype_code) is None:
+        return None
+    return parent_code, subtype_code
+
+
+def _output_dir_from_type_codes(article_id: int, type_codes: tuple[str, ...]) -> Path:
+    safe_type_codes = [
+        re.sub(r"[^A-Za-z0-9._-]+", "_", code).strip("._-") or "unknown"
+        for code in type_codes
+    ]
+    return DEFAULT_OUT_ROOT / f"article_{article_id}_{'_'.join(safe_type_codes)}"
+
+
+def default_output_dir(article_id: int, article_type_code: str) -> Path:
+    """按文章 ID 和完整类型层级隔离默认输出。"""
+    return _output_dir_from_type_codes(
+        article_id, _article_type_path_codes(article_type_code)
+    )
+
+
+def resolve_output_dir(
+    *,
+    article_id: int,
+    requested_out: Path | None,
+    skeleton_path: Path | None,
+    fallback_type_code: str,
+) -> Path:
+    """优先使用显式目录，其次使用骨架文件名，最后回退文章配置。"""
+    if requested_out is not None:
+        return requested_out
+    type_codes = (
+        _skeleton_type_codes_from_path(skeleton_path)
+        if skeleton_path is not None
+        else None
+    )
+    if type_codes is None:
+        type_codes = _article_type_path_codes(fallback_type_code)
+    return _output_dir_from_type_codes(article_id, type_codes)
+
+
+def read_skeleton_markdown(path: Path) -> str:
+    """读取并校验用户自定义骨架，保留合法文件原始内容。"""
+    if not path.exists():
+        raise ArticleProbeInputError(f"自定义骨架文件不存在: {path}")
+    if not path.is_file():
+        raise ArticleProbeInputError(f"自定义骨架路径不是普通文件: {path}")
+    try:
+        content = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ArticleProbeInputError(
+            f"自定义骨架文件必须为 UTF-8 编码: {path}"
+        ) from exc
+    except OSError as exc:
+        raise ArticleProbeInputError(f"无法读取自定义骨架文件: {path}") from exc
+    if not content.strip():
+        raise ArticleProbeInputError(f"自定义骨架文件内容不能为空: {path}")
+    return content
+
+
 # ── 上下文加载（跳过 status 检查） ───────────────────────────────────────────
+
 
 def _require_mapping(value, *, label: str) -> dict:
     if not isinstance(value, dict):
@@ -110,9 +202,12 @@ def _copy_platform_list(raw) -> tuple[dict, ...]:
 
 
 def load_article_context_for_probe(
-    db: Session, *, article_id: int
+    db: Session,
+    *,
+    article_id: int,
+    guide_markdown_override: str | None = None,
 ) -> ArticleGenerationContext:
-    """加载文章生成上下文，跳过 status 检查（探查脚本不限制状态）。"""
+    """加载探查上下文；可用自定义 Markdown 覆盖数据库骨架。"""
     article = article_repo.get_by_id(db, article_id)
     if article is None:
         raise ArticleGenerationContextError("文章不存在")
@@ -132,24 +227,40 @@ def load_article_context_for_probe(
         if target_brand_id is not None
         else None
     )
-    if (
-        brand is None
-        or brand.status != "active"
-        or brand.id != article.target_brand_id
-    ):
+    if brand is None or brand.status != "active" or brand.id != article.target_brand_id:
         raise ArticleGenerationContextError("目标品牌不存在或不可用")
 
-    guide_pair = get_current_succeeded_guide(
-        db,
-        project_id=article.project_id,
-        source_id=source_id,
-        article_type_code=article_type_code,
-    )
-    if guide_pair is None:
-        raise ArticleGenerationContextError("当前发布配置缺少可用文章骨架")
-    run, record = guide_pair
-    guide = record.guide
-    task = record.task
+    if guide_markdown_override is not None:
+        if not guide_markdown_override.strip():
+            raise ArticleProbeInputError("自定义骨架内容不能为空")
+        guide_context = {
+            "run_id": None,
+            "normalized_domain": source_id,
+            "site_name": publication_source.get("source_name") or source_id,
+            "article_type_code": article_type_code,
+            "article_type_name": article_type.get("article_type_name") or "",
+            "guide_markdown": guide_markdown_override,
+        }
+    else:
+        guide_pair = get_current_succeeded_guide(
+            db,
+            project_id=article.project_id,
+            source_id=source_id,
+            article_type_code=article_type_code,
+        )
+        if guide_pair is None:
+            raise ArticleGenerationContextError("当前发布配置缺少可用文章骨架")
+        run, record = guide_pair
+        guide = record.guide
+        task = record.task
+        guide_context = {
+            "run_id": run.id,
+            "normalized_domain": task.normalized_domain,
+            "site_name": task.site_name,
+            "article_type_code": task.article_type_code,
+            "article_type_name": task.article_type_name,
+            "guide_markdown": guide.guide_markdown,
+        }
 
     alias_map = brand_repo.list_enabled_alias_names_by_brand_ids(
         db, brand_ids=[brand.id]
@@ -201,18 +312,12 @@ def load_article_context_for_probe(
         knowledge_markdown=knowledge_markdown,
         links=links,
         competitors=tuple(competitors),
-        guide={
-            "run_id": run.id,
-            "normalized_domain": task.normalized_domain,
-            "site_name": task.site_name,
-            "article_type_code": task.article_type_code,
-            "article_type_name": task.article_type_name,
-            "guide_markdown": guide.guide_markdown,
-        },
+        guide=guide_context,
     )
 
 
 # ── 数据库会话工厂 ───────────────────────────────────────────────────────────
+
 
 def _build_session_factory(db_url: str) -> sessionmaker[Session]:
     """为探查脚本创建独立的 SQLAlchemy 会话工厂（不依赖 settings.DATABASE_URL）。"""
@@ -253,6 +358,7 @@ def _build_session_factory(db_url: str) -> sessionmaker[Session]:
 
 
 # ── 输出 ──────────────────────────────────────────────────────────────────────
+
 
 def _write_outputs(
     out_dir: Path,
@@ -302,13 +408,12 @@ def _redact_db_url(url: str) -> str:
 
 # ── 主入口 ────────────────────────────────────────────────────────────────────
 
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="文章生成探查：读库取上下文，跑 agentic RAG 生成，只输出本地文件。"
     )
-    parser.add_argument(
-        "--article-id", type=int, required=True, help="要生成的文章 ID"
-    )
+    parser.add_argument("--article-id", type=int, required=True, help="要生成的文章 ID")
     parser.add_argument(
         "--db",
         default=os.environ.get("GEO_PROBE_DB_URL"),
@@ -317,8 +422,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("../.tmp/article_probe"),
-        help="输出目录（默认 ../.tmp/article_probe）",
+        default=None,
+        help="输出目录（默认根据文章 ID、一级和二级类型写入 .tmp/article_<article_id>_<type>_<subtype>）",
+    )
+    parser.add_argument(
+        "--skeleton-md",
+        type=Path,
+        default=None,
+        help="可选自定义骨架 Markdown；传入时覆盖数据库当前骨架",
     )
     parser.add_argument(
         "--max-steps",
@@ -336,7 +447,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="启用 DEBUG 级别日志",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -348,6 +460,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    custom_skeleton: str | None = None
+    if args.skeleton_md is not None:
+        try:
+            custom_skeleton = read_skeleton_markdown(args.skeleton_md)
+        except ArticleProbeInputError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 2
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -357,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = get_settings()
     print(
         f"[信息] db={_redact_db_url(args.db)} article_id={args.article_id} "
-        f"out={args.out}"
+        f"skeleton_source={'custom_md' if custom_skeleton is not None else 'database'}"
     )
 
     SessionLocal = _build_session_factory(args.db)
@@ -365,7 +485,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # 1. 加载上下文
         print("[信息] 加载文章上下文…")
-        context = load_article_context_for_probe(db, article_id=args.article_id)
+        context = load_article_context_for_probe(
+            db,
+            article_id=args.article_id,
+            guide_markdown_override=custom_skeleton,
+        )
         print(
             f"[信息] 上下文已加载: project_id={context.project_id} "
             f"brand={context.brand_profile.get('brand_name')} "
@@ -373,6 +497,13 @@ def main(argv: list[str] | None = None) -> int:
             f"source={context.publication_source.get('source_name')} "
             f"guide_markdown={len(context.guide.get('guide_markdown') or '')} 字符"
         )
+        args.out = resolve_output_dir(
+            article_id=args.article_id,
+            requested_out=args.out,
+            skeleton_path=args.skeleton_md if custom_skeleton is not None else None,
+            fallback_type_code=context.guide["article_type_code"],
+        )
+        print(f"[信息] 输出目录: {args.out}")
 
         # 2. 构建 prompt
         prompts = build_article_generation_prompts(context)

@@ -148,7 +148,7 @@
 ## Task 10: 实证、文档与收尾
 
 **改动**：
-- probe 实证：复用 `skeleton_combo_probe.py` 模式跑真实域名，人工核对二级准确率（重点：单日/多日、区域/主题榜单），结论记录到 SPEC §13；
+- probe 实证：复用 `skeleton_pipeline_probe.py --stage ABC` 模式跑真实域名，人工核对二级准确率（重点：单日/多日、区域/主题榜单），结论记录到 SPEC §13；
 - `docs/geo-generate/FEATURE_CHANGES.md` 新增本主题变更条目（摘要/影响范围/验证方式）；
 - SPEC 状态改「已实施」，§13 开放项回填（两个时限值、缓存缺失错误码、二级描述逐字稿）；
 - README / `.env.example` 检查同步；监测侧文档不涉及；

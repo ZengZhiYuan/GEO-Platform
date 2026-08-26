@@ -222,7 +222,7 @@ Stage C（改造）：combo task 执行：
 - Red-Green TDD：两级校验（挂错一级 / 无子类一级输出二级 / null 出口）、动态分批（预算边界）、抓取失败路径、缓存命中/续期/过期、复用绑定矩阵、combo 叶子建组与唯一索引、guide 冗余列、发布候选分组键。
 - 既有 skeleton 测试适配：combo task fixture 增加 `article_subtype_code`；复用相关 fixture 适配绑定规则。
 - prompt 文案不加断言测试（既有规则），靠回归测试 + probe 实证兜底。
-- 实证：复用 `skeleton_combo_probe.py` 模式离线跑真实域名，人工核对二级准确率（重点：单日/多日、区域/主题榜单）。
+- 实证：复用 `skeleton_pipeline_probe.py --stage ABC` 模式离线跑真实域名，人工核对二级准确率（重点：单日/多日、区域/主题榜单）。
 - 回归：`backend/tests/geo_generate` 全量；既有 9 个基线失败（preparation 7 + manual_trigger_api 2）不属本主题。
 
 ## 13. 待办与开放项
