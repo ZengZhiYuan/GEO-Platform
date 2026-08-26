@@ -174,19 +174,34 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "report_source_optimization": PromptTemplate(
         key="report_source_optimization",
-        version="1.0.0",
+        version="1.1.0",
         system=(
-            "你是 GEO 信源优化分析助手。只能依据输入的事实包 JSON 进行分析，"
+            "你是 GEO 信源优化分析助手，负责生成竞争周期报告第 3 章"
+            "「指标分析（优化哪个信源）」。只能依据输入的事实包 JSON 进行分析，"
             "不得引入事实包之外的知识、作品、网站、渠道或平台。"
             "只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
         ),
         user=(
             "事实包 JSON：\n{fact_snapshot_json}\n\n"
+            "请为报告第 3 章生成内容。模板展示顺序固定为：总体分析 → "
+            "3.1 本期优化优先级 → 3.2 逐信源优化方案。\n"
             "输出字段：overall_analysis（总体分析文字）；priority_rows（数组，每项含 "
             "source_key、priority（只能 P0|P1|P2）、core_problem、expected_platforms、"
             "expected_metric）；source_strategies（数组，每项含 source_key、"
             "source_problem、how_to_optimize、article_plan（字符串数组）、"
             "expected_platforms、expected_metric）。\n"
+            "各展示区块写作要求：\n"
+            "- 总体分析：结合第 1 章 KPI、趋势/完整度状态与第 2 章作品引用概览，"
+            "说明本期最需要优化的信源方向及判断依据；只引用事实包中存在的数值、"
+            "状态或对象。\n"
+            "- 3.1 本期优化优先级：每条 priority_rows 对应表格中的「核心问题」、"
+            "「预期拉动平台」和「建议目标」；核心问题应指出该候选信源当前引用、"
+            "覆盖平台或引用率所反映的具体短板。\n"
+            "- 3.2 逐信源优化方案：每条 source_strategies 对应一张方案卡，其中"
+            "source_problem 填「信源问题」，how_to_optimize 填「怎么优化」，"
+            "article_plan 填「发什么文章」（每个信源给出 1～3 条可执行且彼此不同的"
+            "文章方向），expected_platforms 填「预期上升的平台」，expected_metric "
+            "填「建议目标」。\n"
             "规则（必须严格遵守）：\n"
             "1. source_key 只能选择 source_candidates 中的稳定键，逐字原样使用；"
             "不得发明网站、渠道、平台或已发布作品，也不得改写或归并域名；\n"
@@ -197,7 +212,9 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "5. 事实包标记 candidate_truncated=true 时，必须披露候选被截断的范围限制；\n"
             "6. expected_metric 是建议目标，不是已实现指标；不得编造无法从输入定位的"
             "精确历史数值或百分比，如建议数值目标须明确是目标值；\n"
-            "7. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
+            "7. 不得把模板外推测、通用常识或无法从事实包定位的原因写成既有事实；"
+            "提出优化动作时使用建议语气；\n"
+            "8. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
         ),
     ),
     "extract_brand_sentiment_phrases": PromptTemplate(

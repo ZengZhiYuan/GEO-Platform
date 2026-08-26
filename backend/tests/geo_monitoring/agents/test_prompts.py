@@ -137,7 +137,7 @@ def test_generate_competitors_prompt_requires_comparable_real_brands():
     assert "不得超过 5 个" in user_prompt
 
 
-def test_report_source_optimization_prompt_binds_fact_snapshot_and_candidates():
+def test_report_source_optimization_prompt_aligns_with_current_chapter_three_template():
     system_prompt, user_prompt, version = render_prompt(
         "report_source_optimization",
         {
@@ -152,9 +152,18 @@ def test_report_source_optimization_prompt_binds_fact_snapshot_and_candidates():
         },
     )
 
-    assert version == "1.0.0"
+    assert version == "1.1.0"
     assert "travel.example" in user_prompt
     assert "source_candidates" in user_prompt
+    assert "3.1 本期优化优先级" in user_prompt
+    assert "3.2 逐信源优化方案" in user_prompt
+    assert "总体分析" in user_prompt
+    assert "核心问题" in user_prompt
+    assert "怎么优化" in user_prompt
+    assert "发什么文章" in user_prompt
+    assert "预期上升的平台" in user_prompt
+    assert "建议目标" in user_prompt
+    assert "1～3 条" in user_prompt
     assert "不得发明网站、渠道、平台或已发布作品" in user_prompt
     assert "expected_platforms" in user_prompt
     assert "expected_metric" in user_prompt
