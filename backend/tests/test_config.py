@@ -77,7 +77,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_CITATION_FINE_GRAINED_LOCK_ENABLED",
         "WORK_CITATION_PROJECTION_READ_ENABLED",
         "WORK_CITATION_PROJECTION_BATCH_SIZE",
-        "WORK_CITATION_PROJECTION_SCAN_SECONDS",
         "WORK_CITATION_PROJECTION_MAX_IN_FLIGHT",
         "WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS",
         "WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS",
@@ -87,10 +86,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_CITATION_PROJECTION_RUN_BARRIER_LEASE_SECONDS",
         "WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS",
         "WORK_CITATION_RUN_MAX_AFFECTED_WORKS",
-        "WORK_CITATION_MAINTENANCE_ENABLED",
-        "WORK_CITATION_MAINTENANCE_HOUR",
-        "WORK_CITATION_MAINTENANCE_MINUTE",
-        "WORK_CITATION_MAINTENANCE_TIMEZONE",
         "WORK_CITATION_MAINTENANCE_BATCH_SIZE",
         "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES",
         "WORK_CITATION_PROJECTION_MAX_ATTEMPTS",
@@ -181,6 +176,9 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "SCHEDULER_ENABLED",
         "SCHEDULER_TIMEZONE",
         "SCHEDULER_POLL_SECONDS",
+        "SCHEDULE_EXECUTION_LEASE_SECONDS",
+        "SCHEDULE_EXECUTION_LOG_RETENTION_DAYS",
+        "SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE",
         "REPORT_STORAGE_DIR",
         "REPORT_PUBLIC_BASE_URL",
         "REPORT_RETENTION_DAYS",
@@ -230,7 +228,6 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
-        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
@@ -271,6 +268,8 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "GEO_GENERATE_WORKER_THREADS",
         "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES",
         "GEO_GENERATE_SKELETON_TASK_WORKER_THREADS",
+        "MAINTENANCE_WORKER_PROCESSES",
+        "MAINTENANCE_WORKER_THREADS",
     }
 )
 
@@ -390,6 +389,37 @@ def test_settings_no_longer_expose_fact_write_switch():
     assert not hasattr(make_settings(), "GEO_FACT_WRITE_ENABLED")
 
 
+_LEGACY_TRIGGER_SETTINGS_KEYS = (
+    "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+    "WORK_CITATION_PROJECTION_SCAN_SECONDS",
+    "WORK_CITATION_MAINTENANCE_ENABLED",
+    "WORK_CITATION_MAINTENANCE_HOUR",
+    "WORK_CITATION_MAINTENANCE_MINUTE",
+    "WORK_CITATION_MAINTENANCE_TIMEZONE",
+)
+
+
+def test_scheduler_legacy_trigger_settings_removed_but_internal_params_retained(
+    tmp_path,
+):
+    """Task 16：六个旧触发 Settings 键已从模型移除；调度系统参数与业务内部参数保留。"""
+    for key in _LEGACY_TRIGGER_SETTINGS_KEYS:
+        assert key not in Settings.model_fields
+        assert not hasattr(make_settings(REPORT_STORAGE_DIR=str(tmp_path)), key)
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    # 调度系统参数保留
+    assert settings.SCHEDULER_POLL_SECONDS == 30
+    assert settings.SCHEDULE_EXECUTION_LEASE_SECONDS == 60
+    assert settings.SCHEDULE_EXECUTION_LOG_RETENTION_DAYS == 90
+    # 业务内部执行参数保留
+    assert settings.WORK_CITATION_PROJECTION_ENABLED is False
+    assert settings.WORK_CITATION_PROJECTION_BATCH_SIZE == 100
+    assert settings.WORK_CITATION_MAINTENANCE_BATCH_SIZE == 100
+    assert settings.WORK_CITATION_MAINTENANCE_MAX_CANDIDATES == 5000
+    assert settings.GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE == 200
+    assert settings.GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE == 50
+
+
 def test_work_citation_projection_config_defaults(tmp_path):
     settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
 
@@ -397,7 +427,6 @@ def test_work_citation_projection_config_defaults(tmp_path):
     assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is False
     assert settings.WORK_CITATION_PROJECTION_BATCH_SIZE == 100
     assert settings.WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS == 120
-    assert settings.WORK_CITATION_PROJECTION_SCAN_SECONDS == 60
     assert settings.WORK_CITATION_PROJECTION_MAX_ATTEMPTS == 4
     assert settings.WORK_CITATION_PROJECTION_BACKFILL_DAYS == 180
 
@@ -468,8 +497,6 @@ def test_projection_p0_p1_reserved_slots_must_equal_max_in_flight(tmp_path):
         ("WORK_CITATION_PROJECTION_BATCH_SIZE", 0),
         ("WORK_CITATION_PROJECTION_BATCH_SIZE", 1001),
         ("WORK_CITATION_PROJECTION_DISPATCH_LEASE_SECONDS", 0),
-        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 29),
-        ("WORK_CITATION_PROJECTION_SCAN_SECONDS", 3601),
         ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 0),
         ("WORK_CITATION_PROJECTION_MAX_ATTEMPTS", 21),
         ("WORK_CITATION_PROJECTION_BACKFILL_DAYS", 0),
@@ -885,7 +912,6 @@ def test_geo_generate_kb_positive_int_settings_reject_non_positive(
         "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
-        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
     ],
@@ -1740,3 +1766,61 @@ def test_runtime_summary_report_llm_block_desensitized():
     assert report_llm["timeout_seconds"] > 0
     assert report_llm["max_attempts"] >= 1
     assert "api_key" not in repr(report_llm)
+
+
+# ---------------------------------------------------------------------------
+# 调度执行租约与执行日志保留（Task 5）：
+# SCHEDULE_EXECUTION_LEASE_SECONDS 10～600 默认 60；
+# SCHEDULE_EXECUTION_LOG_RETENTION_DAYS 必须大于 0 默认 90；
+# SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE 1～10000 默认 1000。
+# runtime_summary()["scheduler"] 只输出数值，不输出 payload 或执行日志正文。
+# ---------------------------------------------------------------------------
+
+
+def test_schedule_execution_settings_defaults(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.SCHEDULE_EXECUTION_LEASE_SECONDS == 60
+    assert settings.SCHEDULE_EXECUTION_LOG_RETENTION_DAYS == 90
+    assert settings.SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE == 1000
+
+
+def test_schedule_execution_lease_seconds_bounds(tmp_path):
+    make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LEASE_SECONDS=10)
+    make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LEASE_SECONDS=600)
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LEASE_SECONDS=9)
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LEASE_SECONDS=601)
+
+
+def test_schedule_execution_log_retention_days_must_be_positive(tmp_path):
+    make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LOG_RETENTION_DAYS=1)
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LOG_RETENTION_DAYS=0)
+
+
+def test_schedule_execution_log_purge_batch_size_bounds(tmp_path):
+    make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE=1)
+    make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE=10000)
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE=0)
+    with pytest.raises(ValidationError):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE=10001)
+
+
+def test_runtime_summary_scheduler_block_is_numeric_only(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    scheduler_summary = settings.runtime_summary()["scheduler"]
+    assert scheduler_summary == {
+        "enabled": settings.SCHEDULER_ENABLED,
+        "timezone": settings.SCHEDULER_TIMEZONE,
+        "poll_seconds": settings.SCHEDULER_POLL_SECONDS,
+        "execution_lease_seconds": 60,
+        "execution_log_retention_days": 90,
+        "execution_log_purge_batch_size": 1000,
+    }
+    assert all(
+        not isinstance(value, dict) for value in scheduler_summary.values()
+    )

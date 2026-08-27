@@ -2111,3 +2111,70 @@ def work_citation_projection_scan_callback(session_factory) -> int:
     )
 
     return kick_work_citation_projection_dispatch(session_factory)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionRecoveryBranchResult:
+    """投影恢复合并执行的独立分支计数与错误（设计 §13.2，Task 10）。
+
+    ``projection_branch`` 与 ``link_check_branch`` 分别执行、分别计数；
+    一分支失败只记录到 ``branch_errors``，不抹掉另一分支结果。
+    """
+
+    projection_dispatched: int = 0
+    link_checks_dispatched: int = 0
+    branch_errors: tuple[str, ...] = ()
+
+
+def execute_projection_recovery_branches(
+    session_factory,
+    settings,
+    *,
+    maintenance_timezone: str,
+) -> ProjectionRecoveryBranchResult:
+    """投影恢复合并执行（设计 §13.2 OR 语义，Task 10）。
+
+    ``projection_branch = WORK_CITATION_PROJECTION_ENABLED``；
+    ``link_check_branch = WORK_CITATION_TRACKING_ENABLED AND
+    WORK_TRACKING_LINK_CHECK_ENABLED``。两分支均开时分别执行、分别计数；
+    一分支失败不抹掉另一分支结果，错误以 ``branch_errors`` 单独记录。
+    ``maintenance_timezone`` 来自 Handler 读取的 daily maintenance 调度行
+    时区（显式透传，不回退 Settings）。
+    """
+    from app.geo_monitoring.services.work_link_checker import (
+        work_link_check_scan_callback,
+    )
+
+    projection_branch = bool(
+        getattr(settings, "WORK_CITATION_PROJECTION_ENABLED", False)
+    )
+    link_check_branch = bool(
+        getattr(settings, "WORK_CITATION_TRACKING_ENABLED", False)
+        and getattr(settings, "WORK_TRACKING_LINK_CHECK_ENABLED", False)
+    )
+
+    projection_dispatched = 0
+    link_checks_dispatched = 0
+    branch_errors: list[str] = []
+    if projection_branch:
+        try:
+            projection_dispatched = work_citation_projection_scan_callback(
+                session_factory
+            )
+        except Exception as exc:  # noqa: BLE001 分支隔离，错误单独记录
+            branch_errors.append(f"projection_branch: {exc}")
+            logger.exception("projection recovery branch failed: projection")
+    if link_check_branch:
+        try:
+            link_checks_dispatched = work_link_check_scan_callback(
+                session_factory=session_factory,
+                maintenance_timezone=maintenance_timezone,
+            )
+        except Exception as exc:  # noqa: BLE001 分支隔离，错误单独记录
+            branch_errors.append(f"link_check_branch: {exc}")
+            logger.exception("projection recovery branch failed: link_check")
+    return ProjectionRecoveryBranchResult(
+        projection_dispatched=projection_dispatched,
+        link_checks_dispatched=link_checks_dispatched,
+        branch_errors=tuple(branch_errors),
+    )

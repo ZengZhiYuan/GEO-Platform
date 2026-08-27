@@ -1,5 +1,25 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-26 优化分析 / 骨架日扫与调和迁入统一调度表控
+
+### 变更摘要
+
+优化分析（每周）、骨架分析日扫（每日 03:00）与确定性 Planner / reconciliation（调和）的**触发来源**从 `backend/app/scheduler/main.py` 静态注册迁入统一定时调度表 `geo_schedule`（平台行 code：`optimization_analysis.weekly`、`skeleton_analysis.daily`、`skeleton.reconciliation`）。Scheduler 进程不再静态注册任何领域任务，只做「同步 → 注册 Trigger → 按计划时刻投递」，Handler 仍只投递既有领域 Actor（优化分析 / 骨架分析 / 调和 Actor 与 Worker 队列不变）。
+
+### 影响范围
+
+- 调度时间来源变化：旧触发 Settings 键已删除——`GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS`（调和间隔改由 `skeleton.reconciliation` 平台行 interval 60 秒控制）；优化分析 / 骨架日扫时间改由对应平台行 cron 控制。业务内部执行参数保留：`GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE` / `GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE`、`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（项目级触发间隔与数据窗口）。
+- 领域幂等与 Actor 队列不变：优化分析批次、骨架批次扫描 / 分类 / 组合、调和任务仍由生成域 Actor 与 Worker（`worker-geo-generate` / `worker-skeleton-task`）消费，调度投递失败由 Worker 既有重试与领域幂等兜底，不改变生成结果语义。
+- 本主题是跨域调度基础设施改造（监测侧 change-note 见 `docs/change-notes/unified-geo-schedule.md`），不新建 GEO Generate 产品主题目录；历史归档的规格 / 计划（2026-08-08 优化分析执行、2026-08-10 骨架定时调度、2026-08-12/13 逐任务化等）不做批量改写。
+
+### 验证方式
+
+- `pytest -q backend/tests/scheduler`（同步器 / 执行器 / 观察语义全绿）
+- `pytest -q backend/tests/geo_generate/skeleton backend/tests/geo_generate/test_optimization_analysis_actors.py`（9 个日历漂移既有失败除外，见交付报告）
+- `pytest -q backend/tests/geo_monitoring/reports/test_competitive_periodic_subscription.py`
+- `pytest -q backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_deployment_contract.py`（六旧触发键删除与 maintenance Worker 部署契约）
+- `alembic heads` 单一 `geo_monitoring_0054`；`alembic upgrade head --sql` 离线渲染通过
+
 ## 2026-08-24 移除无消费者的报告投影发布
 
 ### 变更摘要

@@ -328,7 +328,6 @@ class Settings(BaseSettings):
     WORK_CITATION_FINE_GRAINED_LOCK_ENABLED: bool = False
     WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
     WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
-    WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
     # 全局活动上限与 P0/P1 保留槽位：三者必须满足 P0 + P1 == MAX_IN_FLIGHT
     WORK_CITATION_PROJECTION_MAX_IN_FLIGHT: int = Field(default=8, ge=1, le=64)
     WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS: int = Field(default=7, ge=0, le=64)
@@ -348,11 +347,8 @@ class Settings(BaseSettings):
         default=120, ge=1, le=86400
     )
     WORK_CITATION_RUN_MAX_AFFECTED_WORKS: int = Field(default=2000, ge=1)
-    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）
-    WORK_CITATION_MAINTENANCE_ENABLED: bool = True
-    WORK_CITATION_MAINTENANCE_HOUR: int = Field(default=4, ge=0, le=23)
-    WORK_CITATION_MAINTENANCE_MINUTE: int = Field(default=0, ge=0, le=59)
-    WORK_CITATION_MAINTENANCE_TIMEZONE: str = "Asia/Shanghai"
+    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）；
+    # 时间与启用由 geo_schedule 平台行控制（Task 16 已删除旧时刻 Settings 键）。
     WORK_CITATION_MAINTENANCE_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
     WORK_CITATION_MAINTENANCE_MAX_CANDIDATES: int = Field(default=5000, ge=1)
     WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=4, ge=1, le=20)
@@ -504,6 +500,13 @@ class Settings(BaseSettings):
     SCHEDULER_ENABLED: bool = False
     SCHEDULER_TIMEZONE: str = "Asia/Shanghai"
     SCHEDULER_POLL_SECONDS: int = 30
+    # 调度执行日志租约（秒）：started 日志写入 lease_expires_at = now + 该值；
+    # 到期后仅由恢复器收敛为 dispatch_outcome_unknown，迟到回调不得覆盖终态。
+    SCHEDULE_EXECUTION_LEASE_SECONDS: int = Field(default=60, ge=10, le=600)
+    # 执行日志物理保留天数：终态日志超过保留期后由维护任务分批清理。
+    SCHEDULE_EXECUTION_LOG_RETENTION_DAYS: int = Field(default=90, gt=0)
+    # 清理 Worker 单批物理删除的执行日志行数上限。
+    SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE: int = Field(default=1000, ge=1, le=10000)
 
     # 报告
     REPORT_STORAGE_DIR: str = "./data/reports"
@@ -583,7 +586,8 @@ class Settings(BaseSettings):
     )
     GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2700, gt=0)
     GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
-    GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
+    # 调和批次大小（业务内部执行参数）；调和触发时间由 geo_schedule 平台行
+    # skeleton.reconciliation 控制（Task 16 已删除旧间隔 Settings 键）。
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
 
@@ -810,7 +814,6 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
-        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
@@ -1217,6 +1220,14 @@ class Settings(BaseSettings):
                 "enabled": self.SCHEDULER_ENABLED,
                 "timezone": self.SCHEDULER_TIMEZONE,
                 "poll_seconds": self.SCHEDULER_POLL_SECONDS,
+                # 只输出数值，不输出任何 payload 或执行日志正文
+                "execution_lease_seconds": self.SCHEDULE_EXECUTION_LEASE_SECONDS,
+                "execution_log_retention_days": (
+                    self.SCHEDULE_EXECUTION_LOG_RETENTION_DAYS
+                ),
+                "execution_log_purge_batch_size": (
+                    self.SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE
+                ),
             },
             "report": {
                 "storage_dir": self.REPORT_STORAGE_DIR,

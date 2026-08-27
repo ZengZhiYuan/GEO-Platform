@@ -1,5 +1,7 @@
 """调度测试夹具。"""
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from app.core.config import get_settings
@@ -8,6 +10,46 @@ from app.geo_monitoring.services import collection as collection_service
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 
 MOLIZHISHU_SCHEDULE_PLATFORM = "molizhishu_doubao_web"
+
+#: interval_schedule 夹具的 anchor（test_schedule_bootstrap.NOW 前 5 分钟，
+#: 保证 ``get_next_fire_time(None, NOW)`` 恰好落在 NOW）。
+_INTERVAL_ANCHOR = datetime(2026, 8, 26, 11, 55, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def scheduler():
+    """未启动的 BackgroundScheduler（pending Job 仍可查询/增删）。"""
+    from apscheduler.schedulers.background import BackgroundScheduler
+
+    scheduler = BackgroundScheduler(timezone="UTC")
+    try:
+        yield scheduler
+    finally:
+        # 同步类测试在未 start 的 scheduler 上工作；未启动时 shutdown 抛错
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+
+
+@pytest.fixture
+def interval_schedule(session_factory):
+    """interval + global 的骨架调和行（TaskRegistry 内合法，60 秒）。"""
+    from app.models.schedule import GeoSchedule
+
+    with session_factory() as db:
+        row = GeoSchedule(
+            name="reconcile-every-60s",
+            task_type="skeleton_reconciliation",
+            scope_type="global",
+            managed_by="system",
+            trigger_type="interval",
+            interval_seconds=60,
+            anchor_at=_INTERVAL_ANCHOR,
+            enabled=True,
+            misfire_policy="fire_once",
+        )
+        db.add(row)
+        db.commit()
+        return row
 
 
 def seed_platforms(session_factory, disabled: set[str] | None = None) -> None:

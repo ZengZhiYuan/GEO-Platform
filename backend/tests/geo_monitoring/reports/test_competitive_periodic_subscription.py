@@ -2,13 +2,12 @@
 
 覆盖：订阅唯一键与幂等 upsert、二期仅周报、订阅 API（启用/停用/租户）、
 订阅批次只处理显式启用项目（不碰未订阅项目、不影响一期 structured 批次）、
-停用订阅不删除历史 PDF、调度 Cron 注册与触发。
+停用订阅不删除历史 PDF、调度 Handler 按计划时刻计算上一自然周投递。
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -27,7 +26,6 @@ from tests.geo_monitoring.reports._competitive_periodic_seeds import (
 
 WEEK_START = datetime(2026, 8, 9, 16, 0, 0, tzinfo=timezone.utc)
 WEEK_END = datetime(2026, 8, 16, 16, 0, 0, tzinfo=timezone.utc)
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def _seed_projects(session_factory, count: int) -> list[int]:
@@ -240,46 +238,26 @@ def test_subscription_batch_no_data_skipped(db, session_factory, monkeypatch):
     assert sent == []
 
 
-def test_subscription_scheduler_jobs_registered():
-    from apscheduler.schedulers.background import BackgroundScheduler
+def test_subscription_handler_dispatches_batch_with_planned_period(
+    monkeypatch, session_factory
+):
+    """调度 Handler 按计划触发时刻（非实际开始时间）计算上一自然周并投递。"""
+    from app.scheduler.handlers.reports import handle_competitive_subscription
+    from tests.scheduler.test_schedule_handlers import global_context, utc
 
-    from app.scheduler import jobs as scheduler_jobs
-
-    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-    scheduler.start()
-    try:
-        scheduler_jobs.register_competitive_subscription_jobs(scheduler)
-        ids = {j.id for j in scheduler.get_jobs()}
-        assert ids == {"competitive_subscription:weekly"}
-
-        weekly = scheduler.get_job("competitive_subscription:weekly")
-        nxt = weekly.next_run_time
-        assert nxt.hour == 7 and nxt.minute == 0 and nxt.weekday() == 0
-        assert scheduler.get_job("competitive_subscription:monthly") is None
-        assert scheduler.get_job("competitive_subscription:quarterly") is None
-    finally:
-        scheduler.shutdown()
-
-
-def test_subscription_fire_callback_dispatches_batch(monkeypatch):
-    from app.scheduler import jobs as scheduler_jobs
-
-    sent = []
-
-    def _fake_send(*args, **kwargs):
-        sent.append((args, kwargs))
-
+    sent: list[tuple] = []
     monkeypatch.setattr(
-        "app.worker.actors.report.run_competitive_subscription_batch.send", _fake_send
+        report_actor.run_competitive_subscription_batch,
+        "send",
+        lambda *args, **kwargs: sent.append(args),
     )
-    scheduler_jobs.competitive_subscription_fire_callback(
-        "weekly", now_func=lambda: datetime(2026, 8, 17, 0, 30, tzinfo=SHANGHAI)
+    context = global_context(
+        "competitive_subscription", planned=utc(2026, 8, 31, 23, 0)
     )
-    assert len(sent) == 1
-    args = sent[0][0]
-    assert args[0] == "weekly"
-    assert args[1] == WEEK_START.isoformat()
-    assert args[2] == WEEK_END.isoformat()
+    handle_competitive_subscription(context, session_factory=session_factory)
+    assert sent == [
+        ("weekly", "2026-08-24T00:00:00+08:00", "2026-08-31T00:00:00+08:00")
+    ]
 
 def test_p12_prompt_ids_precheck_skips_no_data(session_factory, monkeypatch):
     """选中 Prompt 无数据 → no_data 跳过，不建档投递（预检与渲染同口径）。"""
