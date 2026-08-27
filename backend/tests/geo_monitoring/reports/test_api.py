@@ -657,3 +657,143 @@ def test_manual_periodic_report_api_returns_completed_without_redispatch(
     assert body["data"]["enqueue_failed"] is False
     assert body["data"]["report"]["status"] == "completed"
     assert sent_report_ids == []
+
+
+# ---------- 周期报告强制再生（force_regenerate） ----------
+
+
+def _insert_completed_v2_periodic_report(db, *, project_id, generation_no=1, snapshot=None):
+    """插入一条 completed 的 V2 周报（默认带完整 v2 冻结快照）。"""
+    from datetime import datetime
+
+    if snapshot is None:
+        snapshot = {
+            "scope_schema_version": 2,
+            "template_code": "competitive_periodic_v2",
+            "report_type": "weekly",
+            "period_start": "2026-07-19T16:00:00+00:00",
+            "period_end": "2026-07-26T16:00:00+00:00",
+            "current": {"run_ids": [11], "data_completeness": "complete"},
+            "previous": {"run_ids": [9], "data_completeness": "complete"},
+            "prompt_ids": None,
+            "platform_codes": ["qwen"],
+            "comparison": {"comparable": True, "reason_code": None, "reason_text": None},
+        }
+    report = GeoReport(
+        project_id=project_id,
+        run_id=None,
+        status="completed",
+        format="pdf",
+        file_name=f"gen{generation_no}.pdf",
+        relative_storage_path=None,
+        report_type="weekly",
+        template_code="competitive_periodic_v2",
+        period_start=datetime(2026, 7, 19, 16, 0, 0),
+        period_end=datetime(2026, 7, 26, 16, 0, 0),
+        generation_no=generation_no,
+        data_scope_snapshot=snapshot,
+        data_completeness="complete",
+        oss_id="OSS-G1",
+        completed_at=datetime(2026, 7, 27, 2, 0, 0),
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return report
+
+
+def test_periodic_create_response_includes_version_fields(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """默认请求响应兼容既有键，report 含 generation_no / supersedes_report_id / is_latest。"""
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
+            "template_code": "competitive_periodic_v2",
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["action"] == "created"
+    assert data["source_report_id"] is None
+    report = data["report"]
+    assert report["generation_no"] == 1
+    assert report["supersedes_report_id"] is None
+    assert report["is_latest"] is True
+    # 既有键保持
+    for key in ("project_id", "enqueue_failed", "error_message", "report"):
+        assert key in data
+
+
+def test_periodic_force_regenerate_returns_regenerated_action(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """合格来源 force=true：action=regenerated、source_report_id=旧 ID、gen2 指向旧版。"""
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+    with session_factory() as db:
+        gen1 = _insert_completed_v2_periodic_report(
+            db, project_id=analyzed_run["project_id"]
+        )
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
+            "template_code": "competitive_periodic_v2",
+            "force_regenerate": True,
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert data["action"] == "regenerated"
+    assert data["source_report_id"] == gen1.id
+    report = data["report"]
+    assert report["generation_no"] == 2
+    assert report["supersedes_report_id"] == gen1.id
+    assert report["is_latest"] is True
+    assert sent_report_ids == [report["id"]]  # 只投递新版本
+
+
+def test_periodic_force_regenerate_invalid_source_returns_40923(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """schema v1 来源 force=true：HTTP 409 + code 40923 + 安全 details。"""
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+    with session_factory() as db:
+        _insert_completed_v2_periodic_report(
+            db,
+            project_id=analyzed_run["project_id"],
+            snapshot={
+                "scope_schema_version": 1,
+                "run_ids": [11],
+                "data_completeness": "complete",
+            },
+        )
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{analyzed_run['project_id']}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
+            "template_code": "competitive_periodic_v2",
+            "force_regenerate": True,
+        },
+    )
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["code"] == 40923
+    assert "冻结数据范围" in body["message"]
+    details = body.get("data") or {}
+    assert "report_id" in details
+    assert "scope_schema_version" in details
+    assert sent_report_ids == []

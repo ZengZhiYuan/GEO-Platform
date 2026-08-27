@@ -18,7 +18,7 @@
 - `pytest -q backend/tests/geo_generate/skeleton backend/tests/geo_generate/test_optimization_analysis_actors.py`（9 个日历漂移既有失败除外，见交付报告）
 - `pytest -q backend/tests/geo_monitoring/reports/test_competitive_periodic_subscription.py`
 - `pytest -q backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_deployment_contract.py`（六旧触发键删除与 maintenance Worker 部署契约）
-- `alembic heads` 单一 `geo_monitoring_0054`；`alembic upgrade head --sql` 离线渲染通过
+- `alembic heads` 单一 `geo_monitoring_0055`；`alembic upgrade head --sql` 离线渲染通过
 
 ## 2026-08-24 移除无消费者的报告投影发布
 

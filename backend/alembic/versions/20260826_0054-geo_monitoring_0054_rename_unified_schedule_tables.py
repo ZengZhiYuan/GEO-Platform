@@ -1,10 +1,10 @@
 """geo_monitoring: Release B 独立物理改名（geo_monitor_schedule* → geo_schedule*）。
 
-Revision ID: geo_monitoring_0053
-Revises: geo_monitoring_0052
+Revision ID: geo_monitoring_0054
+Revises: geo_monitoring_0053
 Create Date: 2026-08-27
 
-Release B 物理改名：0052 的契约（最终约束、规范索引、分类字段 NOT NULL）已在旧
+Release B 物理改名：0053 的契约（最终约束、规范索引、分类字段 NOT NULL）已在旧
 物理表名上建立，本迁移只做独立命名变更，与业务列/数据无关：
 
 - 固定顺序改名两张表：先 ``geo_monitor_schedule`` → ``geo_schedule``，
@@ -22,7 +22,7 @@ Release B 物理改名：0052 的契约（最终约束、规范索引、分类�
   序列），离线 ``--sql`` 渲染同样包含这些语句。
 
 downgrade 与升级完全对称地反向命名，只改表名与上述对象名，绝不删除或回填
-任何数据；0053 之后不再存在 ``geo_monitor_schedule*`` 物理表名（历史迁移文本
+任何数据；0054 之后不再存在 ``geo_monitor_schedule*`` 物理表名（历史迁移文本
 里仍保留，供升级链回溯使用）。
 """
 
@@ -30,12 +30,12 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision = "geo_monitoring_0053"
-down_revision = "geo_monitoring_0052"
+revision = "geo_monitoring_0054"
+down_revision = "geo_monitoring_0053"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# SQLite batch 反射命名约定（与 0051/0052 同文，保证换名可反复往返）
+# SQLite batch 反射命名约定（与 0052/0053 同文，保证换名可反复往返）
 _SQLITE_NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
 }
@@ -141,7 +141,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """0053 downgrade：与升级完全对称的反向命名，不删数据、不回填、不碰业务列。
+    """0054 downgrade：与升级完全对称的反向命名，不删数据、不回填、不碰业务列。
 
     SQLite：先改名 schedule（日志表 REFERENCES 目标随之回到旧名），再 batch 换
     日志 FK 约束名回 Release A 约定名（此时 schedule 已叫旧名，数据回拷时父表

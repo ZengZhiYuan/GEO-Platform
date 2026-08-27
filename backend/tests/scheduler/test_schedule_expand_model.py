@@ -1,7 +1,7 @@
 """统一定时调度公共 ORM 模型测试（Release A / B 演进基线）。
 
 断言公共调度模型映射最终物理表名、通用列齐全、默认值/租约正确，
-以及公共 metadata 注册；0054 后不再保留监测专用兼容列与旧索引。
+以及公共 metadata 注册；0055 后不再保留监测专用兼容列与旧索引。
 """
 
 from pathlib import Path
@@ -13,7 +13,7 @@ from app.models.schedule import GeoSchedule, GeoScheduleExecutionLog
 
 
 def test_release_b_schedule_model_maps_final_table_with_generic_columns():
-    # Release B（0053 物理改名后）：公共调度模型映射最终物理表名
+    # Release B（0054 物理改名后）：公共调度模型映射最终物理表名
     assert GeoSchedule.__tablename__ == "geo_schedule"
     assert GeoScheduleExecutionLog.__tablename__ == "geo_schedule_execution_log"
     assert {
@@ -47,8 +47,8 @@ def test_release_b_schedule_model_maps_final_table_with_generic_columns():
     } <= set(GeoScheduleExecutionLog.__table__.columns.keys())
 
 
-def test_schedule_model_columns_after_0054_cleanup():
-    # 0054 已删除监测专用兼容列：schedule 无 project_id，log 无
+def test_schedule_model_columns_after_0055_cleanup():
+    # 0055 已删除监测专用兼容列：schedule 无 project_id，log 无
     # project_id/run_id/blocking_run_id，其余通用列齐全
     assert "project_id" not in GeoSchedule.__table__.columns.keys()
     log_columns = set(GeoScheduleExecutionLog.__table__.columns.keys())
@@ -111,8 +111,8 @@ def test_release_a_execution_log_has_lease_and_attempt_count_default():
         assert table.c[column].nullable is True, column
 
 
-def test_schedule_models_keep_generic_indexes_after_0054():
-    # 0054 删除旧 project_id 索引（uq_geo_monitor_schedule_project_name /
+def test_schedule_models_keep_generic_indexes_after_0055():
+    # 0055 删除旧 project_id 索引（uq_geo_monitor_schedule_project_name /
     # ix_geo_monitor_schedule_project_enabled / ix_geo_schedule_execution_log_project_planned）
     schedule_indexes = {index.name for index in GeoSchedule.__table__.indexes}
     assert {
@@ -138,7 +138,7 @@ def test_schedule_models_keep_generic_indexes_after_0054():
 
 
 def test_geo_monitoring_models_no_longer_reexport_schedule_aliases():
-    # Task 16（0054）：geo_monitoring.models 不再 re-export 旧 MonitorSchedule* 别名
+    # Task 16（0055）：geo_monitoring.models 不再 re-export 旧 MonitorSchedule* 别名
     import app.geo_monitoring.models as monitoring_models
 
     assert not hasattr(monitoring_models, "MonitorSchedule")
@@ -149,13 +149,13 @@ def test_public_schedule_models_registered_on_base_metadata():
     # env.py 通过 import app.models.schedule 注册公共调度模型
     assert "geo_schedule" in Base.metadata.tables
     assert "geo_schedule_execution_log" in Base.metadata.tables
-    # Release B（0053 物理改名后）：metadata 不再出现旧物理表名
+    # Release B（0054 物理改名后）：metadata 不再出现旧物理表名
     assert "geo_monitor_schedule" not in Base.metadata.tables
     assert "geo_monitor_schedule_execution_log" not in Base.metadata.tables
 
 
 def test_contract_migration_pins_final_check_predicates():
-    """0052 最终 CHECK 谓词逐字锁定（brief Step 6 契约：misfire/status 枚举）。
+    """0053 最终 CHECK 谓词逐字锁定（brief Step 6 契约：misfire/status 枚举）。
 
     Release B 前旧 ck_geo_monitor_schedule_misfire_policy 的谓词与最终
     ck_geo_schedule_misfire_policy 一致；模型既有 CHECK 与迁移文本保持同步。
@@ -164,7 +164,7 @@ def test_contract_migration_pins_final_check_predicates():
         Path(__file__).resolve().parents[2]
         / "alembic"
         / "versions"
-        / "20260826_0052-geo_monitoring_0052_contract_schedule_constraints.py"
+        / "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py"
     ).read_text(encoding="utf-8")
 
     assert "misfire_policy IN ('fire_once', 'ignore')" in migration

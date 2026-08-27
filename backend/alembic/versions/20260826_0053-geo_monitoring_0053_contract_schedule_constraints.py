@@ -1,37 +1,37 @@
 """geo_monitoring: Release B contract 最终约束与规范索引（旧物理表名上）。
 
-Revision ID: geo_monitoring_0052
-Revises: geo_monitoring_0051
+Revision ID: geo_monitoring_0053
+Revises: geo_monitoring_0052
 Create Date: 2026-08-27
 
-Release B contract：在 0051 通用列已回填的基础上建立最终数据完整性：
+Release B contract：在 0052 通用列已回填的基础上建立最终数据完整性：
 
-- 先重复 0051 幂等回填（滚动窗口结束后数据已稳定，重复执行无害）；
+- 先重复 0052 幂等回填（滚动窗口结束后数据已稳定，重复执行无害）；
 - 逐项校验八类计数必须为 0（五分类字段 NULL / scope 不一致 / trigger 互斥 /
   platform code NULL / project 行分类不一致 / 日志快照 NULL / 重复 active code /
   重复 active project name），否则 ``RuntimeError`` 且升级事务整体回滚；
 - 删除五个分类字段临时 server defaults（保留 ``task_payload='{}'`` 最终默认），
   将 ``task_class/task_type/scope_type/managed_by/trigger_type``（及日志侧同名字段）
   设为 NOT NULL；
-- 创建并验证最终 CHECK 约束（§6.2）与规范部分索引（§6.3/§6.5，0051 已建，
+- 创建并验证最终 CHECK 约束（§6.2）与规范部分索引（§6.3/§6.5，0052 已建，
   此处按存在性验证，缺失才按同一规范补建——防御分支；离线 ``--sql`` 跳过，
-  0051 已渲染过这些 DDL，保证离线渲染链仍可直接套用）；
+  0052 已渲染过这些 DDL，保证离线渲染链仍可直接套用）；
 - 删除被替代的三个旧索引（``uq_geo_monitor_schedule_project_name``、
   ``ix_geo_monitor_schedule_project_enabled``、
   ``ix_geo_schedule_execution_log_project_planned``）与仍带监测语义的约束
   （``ck_geo_monitor_schedule_misfire_policy``），删除兼容 ``project_id/run_id``
-  外键但保留可空列（0051 已放宽）。物理表名保持不变（Release B 0053 再改名）。
+  外键但保留可空列（0052 已放宽）。物理表名保持不变（Release B 0054 再改名）。
 
 SQLite 测试路径：batch 重建。本仓库旧外键无名，先以命名约定
 ``fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s`` 在反射阶段命名
 （与 Task 14 实验结论一致），再按名删除；downgrade 以同一约定名重建（与升级
 drop 名完全对称，可反复往返）。PostgreSQL 在线模式经 information_schema 定位
 系统命名外键（``<table>_<column>_fkey``）后删除，离线 SQL 渲染直接使用该确定性
-系统名。索引未使用 CONCURRENTLY（表规模按项目数计为千级，见 0051 docstring）。
+系统名。索引未使用 CONCURRENTLY（表规模按项目数计为千级，见 0052 docstring）。
 
 downgrade 只放宽约束并恢复 Release A 所需旧索引/兼容外键/旧监测 CHECK，绝不
-删除通用数据或新列；0051 已允许平台数据，因此 0052 downgrade 不带 0051 那样的
-数据守卫——存在平台历史也可退回 0051。
+删除通用数据或新列；0052 已允许平台数据，因此 0053 downgrade 不带 0052 那样的
+数据守卫——存在平台历史也可退回 0052。
 """
 
 from collections.abc import Sequence
@@ -39,12 +39,12 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision = "geo_monitoring_0052"
-down_revision = "geo_monitoring_0051"
+revision = "geo_monitoring_0053"
+down_revision = "geo_monitoring_0052"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# 与 0051 同文的幂等回填（重复执行；SQLite 不支持 ::jsonb 强转，运行时替换字面量）
+# 与 0052 同文的幂等回填（重复执行；SQLite 不支持 ::jsonb 强转，运行时替换字面量）
 _SCHEDULE_BACKFILL_SQL = """
 UPDATE geo_monitor_schedule
 SET task_class = COALESCE(task_class, 'business'),
@@ -110,7 +110,7 @@ _SCHEDULE_CHECK_CONSTRAINTS = (
     ),
 )
 
-# 分类字段：长度（SQLite/PG alter_column 的 existing_type）与 0051 临时默认
+# 分类字段：长度（SQLite/PG alter_column 的 existing_type）与 0052 临时默认
 _CLASSIFICATION_LENGTHS = {
     "task_class": 20,
     "task_type": 64,
@@ -126,7 +126,7 @@ _CLASSIFICATION_DEFAULTS = {
     "trigger_type": "cron",
 }
 # 设 NOT NULL 的字段：调度五分类；日志 task/trigger/scope 分类（attempt_count
-# 在 0051 已 NOT NULL，仅参与校验）
+# 在 0052 已 NOT NULL，仅参与校验）
 _SCHEDULE_NOT_NULL_COLUMNS = (
     "task_class",
     "task_type",
@@ -213,7 +213,7 @@ _FINAL_VALIDATION_CHECKS = (
     ),
 )
 
-# 规范索引（§6.3/§6.5）：0051 已创建，此处在线验证存在性，缺失按同一规范补建。
+# 规范索引（§6.3/§6.5）：0052 已创建，此处在线验证存在性，缺失按同一规范补建。
 # ix_geo_schedule_execution_log_schedule_planned 为 0018 遗留，同样验证存在。
 _GENERIC_INDEX_SPECS = (
     {
@@ -307,7 +307,7 @@ def _validate_final_counts(bind) -> None:
             violations.append(f"{label}：{count} 行")
     if violations:
         raise RuntimeError(
-            "0052 契约校验未通过，升级中止（事务回滚）：" + "；".join(violations)
+            "0053 契约校验未通过，升级中止（事务回滚）：" + "；".join(violations)
         )
 
 
@@ -316,7 +316,7 @@ def _drop_fk_postgresql(table_name: str, column: str) -> None:
 
     表所在 schema 用 ``current_schema()``（与 0044 对 ``sc_geo`` search_path 的
     强制断言一致），不得硬编码 ``public``——生产连接 search_path 为 ``sc_geo``，
-    硬编码会使 FK 定位静默落空、删除被跳过，进而破坏 0052→0051 的回滚闸门
+    硬编码会使 FK 定位静默落空、删除被跳过，进而破坏 0053→0052 的回滚闸门
     （downgrade 重建同名约束时因约束仍在而报错）。在线定位不到即为异常，
     显式报错并整体回滚，不做静默跳过。
     """
@@ -342,7 +342,7 @@ def _drop_fk_postgresql(table_name: str, column: str) -> None:
         ).scalar_one_or_none()
     if name is None:
         raise RuntimeError(
-            "0052 未找到兼容外键约束，无法按名删除："
+            "0053 未找到兼容外键约束，无法按名删除："
             f"{table_name}.{column}（current_schema={op.get_bind().execute(sa.text('SELECT current_schema()')).scalar_one()}；"
             "请确认连接 search_path 指向表所在 schema，生产应为 sc_geo）"
         )
@@ -461,7 +461,7 @@ def _apply_postgresql_contract() -> None:
 def upgrade() -> None:
     bind = op.get_bind()
 
-    # 1. 重复 0051 幂等回填（滚动窗口结束后数据稳定，重复执行无害）
+    # 1. 重复 0052 幂等回填（滚动窗口结束后数据稳定，重复执行无害）
     schedule_backfill_sql = _SCHEDULE_BACKFILL_SQL
     if bind.dialect.name != "postgresql":
         schedule_backfill_sql = schedule_backfill_sql.replace(
@@ -480,7 +480,7 @@ def upgrade() -> None:
     else:
         _apply_postgresql_contract()
 
-    # 4. 规范索引存在性验证，缺失补建（在线）；离线由 0051 已渲染的 DDL 覆盖
+    # 4. 规范索引存在性验证，缺失补建（在线）；离线由 0052 已渲染的 DDL 覆盖
     if not op.get_context().as_sql:
         _ensure_generic_indexes(bind)
 
@@ -492,7 +492,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     """只放宽约束/恢复 Release A 所需旧索引与兼容外键，绝不删除通用数据。
 
-    0051 已允许平台数据，故无需 0051 那样的平台/全局/Interval 数据守卫。
+    0052 已允许平台数据，故无需 0052 那样的平台/全局/Interval 数据守卫。
     """
     bind = op.get_bind()
     if bind.dialect.name == "sqlite":

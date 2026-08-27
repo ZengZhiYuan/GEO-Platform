@@ -1,6 +1,6 @@
 """geo_monitoring: Release A expand 统一定时调度表（旧物理表名上扩展）。
 
-Revision ID: geo_monitoring_0051
+Revision ID: geo_monitoring_0052
 Revises: geo_monitoring_0050
 Create Date: 2026-08-26
 
@@ -16,7 +16,7 @@ INSERT，五个分类字段带临时 server defaults（Release B contract 再删
 结束后重复执行。PostgreSQL 部分索引使用设计规范 §6.3/§6.5 的精确谓词。
 
 downgrade 前检查平台/全局/Interval 数据，存在任一项时 ``RuntimeError`` 拒绝，
-不静默删除平台调度或审计历史；只有纯项目监测数据才移除 0051 新列并恢复旧非空
+不静默删除平台调度或审计历史；只有纯项目监测数据才移除 0052 新列并恢复旧非空
 约束。生产回滚以数据库备份/PITR 为准。
 
 SQLite batch 路径的外键动作说明（质量审查 Important-1 复核结论）：
@@ -43,8 +43,8 @@ try:
 except ImportError:  # pragma: no cover
     postgresql = None
 
-revision = "geo_monitoring_0051"
-down_revision = "geo_monitoring_0050"
+revision = "geo_monitoring_0052"
+down_revision = "geo_monitoring_0051"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -255,7 +255,7 @@ def _guard_platform_or_interval_data() -> None:
             count = bind.execute(_SCHEDULE_GUARD_SQL).scalar()
             if count:
                 raise RuntimeError(
-                    "0051 downgrade 拒绝回滚：检测到平台/全局/Interval 调度数据"
+                    "0052 downgrade 拒绝回滚：检测到平台/全局/Interval 调度数据"
                     "（task_type/scope_type/trigger_type 超出纯项目 cron monitor_run"
                     " 集合，共 %s 行）。为保留平台调度与审计历史，禁止降级；"
                     "生产回滚请使用数据库备份/PITR。" % count
@@ -269,7 +269,7 @@ def _guard_platform_or_interval_data() -> None:
             count = bind.execute(_LOG_GUARD_SQL).scalar()
             if count:
                 raise RuntimeError(
-                    "0051 downgrade 拒绝回滚：检测到全局平台任务执行历史"
+                    "0052 downgrade 拒绝回滚：检测到全局平台任务执行历史"
                     "（执行日志 scope_type 超出纯项目集合，共 %s 行）。"
                     "为保留审计历史，禁止降级；生产回滚请使用数据库备份/PITR。"
                     % count

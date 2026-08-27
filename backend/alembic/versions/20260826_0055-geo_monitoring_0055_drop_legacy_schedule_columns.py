@@ -1,12 +1,12 @@
 """geo_monitoring: Release B cleanup 删除监测专用兼容列。
 
-Revision ID: geo_monitoring_0054
-Revises: geo_monitoring_0053
+Revision ID: geo_monitoring_0055
+Revises: geo_monitoring_0054
 Create Date: 2026-08-27
 
 Task 16 cleanup：稳定观察后删除 schedule 的 ``project_id`` 与 execution log
-的 ``project_id/run_id/blocking_run_id`` 兼容列（0052 已删除对应外键约束并
-建立通用 ``scope_*/subject_*`` 多态列；0053 物理改名完成）。upgrade 先做
+的 ``project_id/run_id/blocking_run_id`` 兼容列（0053 已删除对应外键约束并
+建立通用 ``scope_*/subject_*`` 多态列；0054 物理改名完成）。upgrade 先做
 可审计数据校验，全部通过才删列：
 
 - 所有 ``scope_type='project'`` 的 schedule 行 ``scope_id`` 非空；
@@ -17,7 +17,7 @@ Task 16 cleanup：稳定观察后删除 schedule 的 ``project_id`` 与 executio
   且 ``subject_id`` 非空且 CAST 后等于该 run id）。
 
 任一不一致即 ``RuntimeError`` 且升级事务整体回滚（生产先修数据再升级）。
-校验只在线执行；离线 ``--sql`` 直接渲染 DDL（与 0052 同模式）。
+校验只在线执行；离线 ``--sql`` 直接渲染 DDL（与 0053 同模式）。
 
 downgrade 只重建可空兼容列并从通用列确定性回填，绝不删除通用数据：
 - ``scope_type='project'`` → ``project_id = scope_id``（其余保持 NULL）；
@@ -26,7 +26,7 @@ downgrade 只重建可空兼容列并从通用列确定性回填，绝不删除�
 - 全局/平台与其他 subject 类型保持 NULL，不产生伪造的监测引用。
 
 SQLite batch 重建保留全部行与 id；PostgreSQL ``DROP/ADD COLUMN`` 不重建表。
-0054 之后运行时代码与外部 API 一律只读通用列（``project_id`` 由
+0055 之后运行时代码与外部 API 一律只读通用列（``project_id`` 由
 ``scope_id`` 映射，``run_id`` 仅从 ``monitor_run`` 主体映射）。
 """
 
@@ -35,8 +35,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision = "geo_monitoring_0054"
-down_revision = "geo_monitoring_0053"
+revision = "geo_monitoring_0055"
+down_revision = "geo_monitoring_0054"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -88,7 +88,7 @@ _FINAL_VALIDATION_CHECKS = (
     ),
 )
 
-# 删除的兼容列（0052 已删除其外键与旧索引，drop 无附带对象）
+# 删除的兼容列（0053 已删除其外键与旧索引，drop 无附带对象）
 _DROPPED_SCHEDULE_COLUMNS = ("project_id",)
 _DROPPED_LOG_COLUMNS = ("project_id", "run_id", "blocking_run_id")
 
@@ -130,7 +130,7 @@ def _validate_cleanup_invariants() -> None:
             violations.append(f"{label}：{count} 行")
     if violations:
         raise RuntimeError(
-            "0054 清理校验未通过，升级中止（事务回滚）：" + "；".join(violations)
+            "0055 清理校验未通过，升级中止（事务回滚）：" + "；".join(violations)
         )
 
 

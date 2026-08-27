@@ -1,6 +1,6 @@
 # GEO-Platform 数据库 ER 图
 
-> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0054`（2026-08-27，统一定时调度表改造单一 head），本图以当前模型和迁移为准。
+> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0055`（2026-08-27，统一定时调度表改造单一 head），本图以当前模型和迁移为准。
 > Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。作品引用追踪状态/事件表继承通用 BaseModel；其中 `geo_work_citation_work_projection_state.work_id` 声明了指向 `geo_tracked_work.id` 的**物理外键**，其余作品引用追踪 ID 关系仍为逻辑关联（无外键）。
 
 ```mermaid
@@ -315,7 +315,7 @@ erDiagram
   GEO_MONITOR_RUN ||--o{ GEO_PLATFORM_INSIGHT : "逻辑关系（无外键）：geo_platform_insight.run_id"
 ```
 
-作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite；`geo_monitoring_0045` 新增 `geo_work_citation_work_projection_state`（作品级投影请求控制面）与 `geo_work_citation_project_projection_state`（项目级输入校验代际 / P0 屏障 / 维护断点），并为 `geo_work_citation_projection_state` 增加 `next_retry_at` 与 `dispatched` 状态。统一定时调度表改造（0051→0054）后，旧表 `geo_monitor_schedule` / `geo_monitor_schedule_execution_log` 已物理改名并清理监测专用列：60 秒兜底扫描与每日 04:00 维护的触发由 `geo_schedule` 平台行（`work_citation.projection_recovery` / `work_citation.daily_maintenance`）表控，Handler 投递 `work_tracking` Actor，执行与调度不再耦合于 worker 内定时。
+作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite；`geo_monitoring_0045` 新增 `geo_work_citation_work_projection_state`（作品级投影请求控制面）与 `geo_work_citation_project_projection_state`（项目级输入校验代际 / P0 屏障 / 维护断点），并为 `geo_work_citation_projection_state` 增加 `next_retry_at` 与 `dispatched` 状态。统一定时调度表改造（0052→0055）后，旧表 `geo_monitor_schedule` / `geo_monitor_schedule_execution_log` 已物理改名并清理监测专用列：60 秒兜底扫描与每日 04:00 维护的触发由 `geo_schedule` 平台行（`work_citation.projection_recovery` / `work_citation.daily_maintenance`）表控，Handler 投递 `work_tracking` Actor，执行与调度不再耦合于 worker 内定时。
 
 投影写入业务事务统一按升序加锁，避免跨表死锁：`geo_tracked_work` → 对应 `geo_work_citation_work_projection_state` / `geo_work_citation_projection_state` → `geo_work_citation_event` → `geo_work_citation_daily`。
 

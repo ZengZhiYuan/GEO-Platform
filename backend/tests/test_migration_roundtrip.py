@@ -138,10 +138,10 @@ def _head_revision() -> str:
 def test_unified_schedule_expand_backfill_and_global_rows_on_postgresql(
     migrated_head_database,
 ):
-    """0050 旧列 INSERT → 升级 0051 → 回填断言；全局 Cron/Interval 行允许 project_id=NULL。
+    """0050 旧列 INSERT → 升级 0052 → 回填断言；全局 Cron/Interval 行允许 project_id=NULL。
 
-    在全新测试库上：先 0051 → 0050（纯项目数据时 downgrade 允许），用 0050 的旧列
-    集合写入 schedule / execution log，再升级 0051 验证幂等回填；随后插入
+    在全新测试库上：先 0052 → 0050（纯项目数据时 downgrade 允许），用 0050 的旧列
+    集合写入 schedule / execution log，再升级 0052 验证幂等回填；随后插入
     ``project_id=NULL`` 的全局 Cron / Interval 行确认旧列放宽后 schema 允许。
     """
     database_url = migrated_head_database
@@ -194,11 +194,11 @@ def test_unified_schedule_expand_backfill_and_global_rows_on_postgresql(
     finally:
         engine.dispose()
 
-    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0051")
+    upgrade_result = run_alembic(database_url, "upgrade", "geo_monitoring_0052")
     assert upgrade_result.returncode == 0, (
         upgrade_result.stderr or upgrade_result.stdout
     )
-    assert current_revision(database_url) == "geo_monitoring_0051"
+    assert current_revision(database_url) == "geo_monitoring_0052"
 
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
@@ -289,8 +289,8 @@ def test_unified_schedule_expand_backfill_and_global_rows_on_postgresql(
     finally:
         engine.dispose()
 
-    # 0052 contract 要求平台行 code 非空：删除本用例的全局探针行（0051 阶段插入时
-    # 尚未要求 code），再恢复 head，避免留下 0052 校验不可通过的数据污染后续用例。
+    # 0053 contract 要求平台行 code 非空：删除本用例的全局探针行（0052 阶段插入时
+    # 尚未要求 code），再恢复 head，避免留下 0053 校验不可通过的数据污染后续用例。
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
         with engine.begin() as connection:
@@ -387,13 +387,13 @@ def test_geo_report_rejects_absolute_storage_path_on_postgresql(
 def test_geo_schedule_name_unique_per_project_on_postgresql(
     migrated_head_database,
 ):
-    """head（0054：project_id 兼容列已删）项目内名称唯一由
+    """head（0055：project_id 兼容列已删）项目内名称唯一由
     uq_geo_schedule_active_project_name 承担——谓词为
     ``scope_type = 'project' AND scope_id IS NOT NULL AND is_deleted = false``，
     项目行以通用 scope_id 引用项目。
 
-    旧 uq_geo_monitor_schedule_project_name 已在 0052 删除；project_id 兼容列
-    在 0054 删除；分类字段在 0052 为 NOT NULL，INSERT 必须携带完整分类列
+    旧 uq_geo_monitor_schedule_project_name 已在 0053 删除；project_id 兼容列
+    在 0055 删除；分类字段在 0053 为 NOT NULL，INSERT 必须携带完整分类列
     （临时默认已删除）。
     """
     database_url = migrated_head_database
@@ -908,9 +908,9 @@ def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
     assert table_exists(database_url, project_state_table)
     assert "next_retry_at" in _column_names(database_url, run_state_table)
 
-# ---------- 统一定时调度表改造 contract（0052）PostgreSQL 集成 ----------
+# ---------- 统一定时调度表改造 contract（0053）PostgreSQL 集成 ----------
 
-# 0052 后最终 schema 的约束/索引名称（§6.2/§6.3/§6.5 + 0018 遗留验证项）
+# 0053 后最终 schema 的约束/索引名称（§6.2/§6.3/§6.5 + 0018 遗留验证项）
 _FINAL_SCHEDULE_CHECKS = (
     "ck_geo_schedule_task_class",
     "ck_geo_schedule_scope",
@@ -951,11 +951,11 @@ def _seed_contract_project(connection, name: str) -> int:
 
 
 def _insert_schedule_probe(connection, scope_ref, *, expect_constraint, **overrides):
-    """head（0054：project_id 兼容列已删）插入探针行，断言被目标 CHECK 拒绝。
+    """head（0055：project_id 兼容列已删）插入探针行，断言被目标 CHECK 拒绝。
 
-    项目型探针用通用 scope_id 指向项目；0054 head 下 geo_schedule 不再有
-    project_id 兼容列（0054 删除），其余约束（ck_geo_schedule_*，0052 建立，
-    0053/0054 未动）与各探针的约束违反意图不变。
+    项目型探针用通用 scope_id 指向项目；0055 head 下 geo_schedule 不再有
+    project_id 兼容列（0055 删除），其余约束（ck_geo_schedule_*，0053 建立，
+    0054/0055 未动）与各探针的约束违反意图不变。
     """
     values = {
         "name": "contract-probe",
@@ -1018,9 +1018,9 @@ def _foreign_keys(database_url: str, table_name: str) -> set[tuple[str, str]]:
 def test_unified_schedule_contract_rejects_invalid_rows_on_postgresql(
     migrated_head_database,
 ):
-    """head（0054：project_id 兼容列已删）跨字段 CHECK 拒绝非法 scope/trigger/managed_by。
+    """head（0055：project_id 兼容列已删）跨字段 CHECK 拒绝非法 scope/trigger/managed_by。
 
-    ck_geo_schedule_* 在 0052 建立，0053/0054 未动；探针以通用 scope_id 表示
+    ck_geo_schedule_* 在 0053 建立，0054/0055 未动；探针以通用 scope_id 表示
     项目行，不再写入已删除的 project_id 兼容列。
     """
     database_url = migrated_head_database
@@ -1084,11 +1084,11 @@ def test_unified_schedule_contract_rejects_invalid_rows_on_postgresql(
 def test_unified_schedule_contract_rejects_old_format_insert_on_postgresql(
     migrated_head_database,
 ):
-    """0052 contract 期（旧表名 geo_monitor_schedule）旧格式 INSERT 被 NOT NULL 拒绝。
+    """0053 contract 期（旧表名 geo_monitor_schedule）旧格式 INSERT 被 NOT NULL 拒绝。
 
-    0054 head 已删除 project_id 兼容列，旧格式 INSERT 的列集合在 head 已不存在；
-    本用例显式降级到 0052（project_id 尚在，分类字段 NOT NULL 且无临时默认），
-    以旧列集合验证 0052 建立的契约行为，断言后恢复 head（try/finally 保证）。
+    0055 head 已删除 project_id 兼容列，旧格式 INSERT 的列集合在 head 已不存在；
+    本用例显式降级到 0053（project_id 尚在，分类字段 NOT NULL 且无临时默认），
+    以旧列集合验证 0053 建立的契约行为，断言后恢复 head（try/finally 保证）。
     """
     database_url = migrated_head_database
     engine = create_engine(database_url, pool_pre_ping=True)
@@ -1098,11 +1098,11 @@ def test_unified_schedule_contract_rejects_old_format_insert_on_postgresql(
     finally:
         engine.dispose()
 
-    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0052")
+    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0053")
     assert downgrade_result.returncode == 0, (
         downgrade_result.stderr or downgrade_result.stdout
     )
-    assert current_revision(database_url) == "geo_monitoring_0052"
+    assert current_revision(database_url) == "geo_monitoring_0053"
     try:
         engine = create_engine(database_url, pool_pre_ping=True)
         try:
@@ -1135,7 +1135,7 @@ def test_unified_schedule_contract_rejects_old_format_insert_on_postgresql(
 def test_unified_schedule_contract_establishes_final_indexes_and_drops_old_on_postgresql(
     migrated_head_database,
 ):
-    """head（0053 改名后）最终 schema：规范索引齐全、旧索引/旧监测 CHECK/兼容外键
+    """head（0054 改名后）最终 schema：规范索引齐全、旧索引/旧监测 CHECK/兼容外键
     删除、新 CHECK 就位。"""
     database_url = migrated_head_database
     engine = create_engine(database_url, pool_pre_ping=True)
@@ -1163,7 +1163,7 @@ def test_unified_schedule_contract_establishes_final_indexes_and_drops_old_on_po
     for name in _RELEASED_OLD_INDEXES:
         assert name not in index_names, name
 
-    # 兼容 project_id/run_id 外键删除；log.schedule_id 外键保留（0053 改名后为最终名）
+    # 兼容 project_id/run_id 外键删除；log.schedule_id 外键保留（0054 改名后为最终名）
     assert _foreign_keys(database_url, "geo_schedule") == set()
     assert _foreign_keys(database_url, "geo_schedule_execution_log") == {
         ("geo_schedule_execution_log_schedule_id_fkey", "schedule_id")
@@ -1193,11 +1193,11 @@ def test_unified_schedule_contract_establishes_final_indexes_and_drops_old_on_po
 def test_unified_schedule_contract_downgrade_preserves_data_and_relaxes_on_postgresql(
     migrated_head_database,
 ):
-    """0052 downgrade 只放宽约束/恢复 Release A 旧索引与兼容外键，不删通用数据。
+    """0053 downgrade 只放宽约束/恢复 Release A 旧索引与兼容外键，不删通用数据。
 
-    head（0054）插入以通用列集合写入 global/platform 行（project_id 兼容列已删，
-    0054 降级时按 scope_type 回填 project_id）；退回 0051 时按通用列断言数据保留
-    全等。存在平台历史（global/platform 行）也可退回 0051——0051 已允许平台数据。
+    head（0055）插入以通用列集合写入 global/platform 行（project_id 兼容列已删，
+    0055 降级时按 scope_type 回填 project_id）；退回 0052 时按通用列断言数据保留
+    全等。存在平台历史（global/platform 行）也可退回 0052——0052 已允许平台数据。
     """
     database_url = migrated_head_database
     engine = create_engine(database_url, pool_pre_ping=True)
@@ -1233,11 +1233,11 @@ def test_unified_schedule_contract_downgrade_preserves_data_and_relaxes_on_postg
     finally:
         engine.dispose()
 
-    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0051")
+    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0052")
     assert downgrade_result.returncode == 0, (
         downgrade_result.stderr or downgrade_result.stdout
     )
-    assert current_revision(database_url) == "geo_monitoring_0051"
+    assert current_revision(database_url) == "geo_monitoring_0052"
 
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
@@ -1254,7 +1254,7 @@ def test_unified_schedule_contract_downgrade_preserves_data_and_relaxes_on_postg
             ).all()
             assert after == schedule_ids
         # 临时 server defaults 恢复：旧格式 INSERT（省略分类字段）再次被允许；
-        # 全局行无项目引用（scope_id 为 NULL，0054 降级不为其回填 project_id）
+        # 全局行无项目引用（scope_id 为 NULL，0055 降级不为其回填 project_id）
         with engine.begin() as connection:
             connection.execute(
                 text(
@@ -1377,7 +1377,7 @@ def test_unified_schedule_contract_explain_uses_final_indexes_on_postgresql(
 def test_unified_schedule_rename_establishes_final_object_names_on_postgresql(
     migrated_head_database,
 ):
-    """0053 head：物理表名 + 主键/序列/FK 对象名全部为最终 geo_schedule* 名。"""
+    """0054 head：物理表名 + 主键/序列/FK 对象名全部为最终 geo_schedule* 名。"""
     database_url = migrated_head_database
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
@@ -1437,11 +1437,11 @@ def test_unified_schedule_rename_establishes_final_object_names_on_postgresql(
 def test_unified_schedule_rename_roundtrip_on_postgresql(
     migration_test_database_url,
 ):
-    """0054 → 0052 → 0054：改名往返不丢数据；旧物理表名只在中间态出现。
+    """0055 → 0053 → 0055：改名往返不丢数据；旧物理表名只在中间态出现。
 
-    head（0054）以通用列集合插入项目行（project_id 兼容列已删，scope_id 指向
-    项目）；0054 降级按 scope_type 回填 project_id，0052 中间态可读回通用列；
-    往返 head 后 0052 升级校验（project_id==scope_id）与 0054 清理校验均通过。
+    head（0055）以通用列集合插入项目行（project_id 兼容列已删，scope_id 指向
+    项目）；0055 降级按 scope_type 回填 project_id，0053 中间态可读回通用列；
+    往返 head 后 0053 升级校验（project_id==scope_id）与 0055 清理校验均通过。
     """
     database_url = migration_test_database_url
     head = _head_revision()
@@ -1483,11 +1483,11 @@ def test_unified_schedule_rename_roundtrip_on_postgresql(
     finally:
         engine.dispose()
 
-    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0052")
+    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0053")
     assert downgrade_result.returncode == 0, (
         downgrade_result.stderr or downgrade_result.stdout
     )
-    assert current_revision(database_url) == "geo_monitoring_0052"
+    assert current_revision(database_url) == "geo_monitoring_0053"
 
     engine = create_engine(database_url, pool_pre_ping=True)
     try:

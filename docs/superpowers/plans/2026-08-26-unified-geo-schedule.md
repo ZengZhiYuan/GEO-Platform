@@ -68,10 +68,10 @@
 | `backend/app/worker/actors/schedule_tasks.py` | Create | `collection`、`analysis`、`work_tracking`、`maintenance` 队列的表控领域 Actor 入口 |
 | `backend/app/core/config.py`, `.env.example`, `backend/tests/test_nacos_config.py` | Modify | 增加租约/日志保留配置，废弃迁入表内的调度键和热更新重排 |
 | `docker-compose.yml`, `README.md` | Modify | 导入新增 Actor 模块并启动专用 `maintenance` 队列消费者 |
-| `backend/alembic/versions/20260826_0051-geo_monitoring_0051_expand_unified_schedule.py` | Create | Release A expand、旧数据回填、新索引、兼容 defaults 和安全 downgrade 拒绝 |
-| `backend/alembic/versions/20260826_0052-geo_monitoring_0052_contract_schedule_constraints.py` | Create | 最终回填、NOT NULL/检查约束、新索引验证、旧索引/领域外键移除 |
-| `backend/alembic/versions/20260826_0053-geo_monitoring_0053_rename_unified_schedule_tables.py` | Create | 独立物理改名及可逆的反向改名 |
-| `backend/alembic/versions/20260826_0054-geo_monitoring_0054_drop_legacy_schedule_columns.py` | Create | 稳定观察后的 `project_id/run_id/blocking_run_id` 兼容列清理，数据保护式 downgrade |
+| `backend/alembic/versions/20260826_0052-geo_monitoring_0052_expand_unified_schedule.py` | Create | Release A expand、旧数据回填、新索引、兼容 defaults 和安全 downgrade 拒绝 |
+| `backend/alembic/versions/20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py` | Create | 最终回填、NOT NULL/检查约束、新索引验证、旧索引/领域外键移除 |
+| `backend/alembic/versions/20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py` | Create | 独立物理改名及可逆的反向改名 |
+| `backend/alembic/versions/20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py` | Create | 稳定观察后的 `project_id/run_id/blocking_run_id` 兼容列清理，数据保护式 downgrade |
 | `scripts/init_geo_monitoring.sql` | Modify | 最终 head 的新表、列、约束和索引空库结构 |
 
 ### 新增测试文件
@@ -118,7 +118,7 @@ def utc(
 ### Task 1: Release A expand 迁移与公共 ORM 归位
 
 **Files:**
-- Create: `backend/alembic/versions/20260826_0051-geo_monitoring_0051_expand_unified_schedule.py`
+- Create: `backend/alembic/versions/20260826_0052-geo_monitoring_0052_expand_unified_schedule.py`
 - Create: `backend/app/models/schedule.py`
 - Modify: `backend/app/models/__init__.py`
 - Modify: `backend/app/geo_monitoring/models.py:555-663`
@@ -129,7 +129,7 @@ def utc(
 
 **Interfaces:**
 - Consumes: 当前 Alembic 单一 head `geo_monitoring_0050`，旧物理表 `geo_monitor_schedule` / `geo_monitor_schedule_execution_log`。
-- Produces: Release A `GeoSchedule`、`GeoScheduleExecutionLog`；新列可空且保留 `project_id/run_id/blocking_run_id`；`revision="geo_monitoring_0051"`。
+- Produces: Release A `GeoSchedule`、`GeoScheduleExecutionLog`；新列可空且保留 `project_id/run_id/blocking_run_id`；`revision="geo_monitoring_0052"`。
 
 - [ ] **Step 1: 写 expand 结构失败测试**
 
@@ -150,13 +150,13 @@ def test_release_a_schedule_model_maps_old_table_with_generic_columns():
     } <= set(GeoScheduleExecutionLog.__table__.columns.keys())
 ```
 
-在 `test_migrations.py` 增加源码断言：0051 的 `down_revision` 是 0050；旧 `project_id/cron_expr/timezone` 被放宽；五个分类字段带临时 server default；`task_payload` 最终默认 `{}`；执行日志含 `finished_at`、租约和多态快照字段。历史 0004/0018 revision 断言继续使用旧表名。
+在 `test_migrations.py` 增加源码断言：0052 的 `down_revision` 是 0050；旧 `project_id/cron_expr/timezone` 被放宽；五个分类字段带临时 server default；`task_payload` 最终默认 `{}`；执行日志含 `finished_at`、租约和多态快照字段。历史 0004/0018 revision 断言继续使用旧表名。
 
-- [ ] **Step 2: 运行测试并确认因 0051 与公共模型不存在而失败**
+- [ ] **Step 2: 运行测试并确认因 0052 与公共模型不存在而失败**
 
 Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\scheduler\test_schedule_expand_model.py backend\tests\test_migrations.py`
 
-Expected: FAIL，错误包含 `ModuleNotFoundError: app.models.schedule` 或 0051 文件不存在。
+Expected: FAIL，错误包含 `ModuleNotFoundError: app.models.schedule` 或 0052 文件不存在。
 
 - [ ] **Step 3: 创建 Release A 公共 ORM**
 
@@ -199,9 +199,9 @@ MonitorSchedule = GeoSchedule
 MonitorScheduleExecutionLog = GeoScheduleExecutionLog
 ```
 
-- [ ] **Step 4: 实现 0051 expand 与幂等回填**
+- [ ] **Step 4: 实现 0052 expand 与幂等回填**
 
-0051 必须按以下顺序执行：增加新列 → 放宽两表 `project_id`、schedule 的 `cron_expr/timezone` → 删除旧 timezone default → 回填 schedule → 回填 execution log → 创建新索引。回填表达式固定为：
+0052 必须按以下顺序执行：增加新列 → 放宽两表 `project_id`、schedule 的 `cron_expr/timezone` → 删除旧 timezone default → 回填 schedule → 回填 execution log → 创建新索引。回填表达式固定为：
 
 ```sql
 UPDATE geo_monitor_schedule
@@ -228,11 +228,11 @@ SET task_class = COALESCE(task_class, 'business'),
 WHERE project_id IS NOT NULL;
 ```
 
-SQLite migration 路径使用 `batch_alter_table`；PostgreSQL 部分索引使用规范中的精确谓词。downgrade 在检测到平台/全局/Interval 数据时 `raise RuntimeError`，只有纯项目监测数据才允许移除 0051 新列并恢复旧非空约束。
+SQLite migration 路径使用 `batch_alter_table`；PostgreSQL 部分索引使用规范中的精确谓词。downgrade 在检测到平台/全局/Interval 数据时 `raise RuntimeError`，只有纯项目监测数据才允许移除 0052 新列并恢复旧非空约束。
 
 - [ ] **Step 5: 验证旧列 INSERT、回填与模型注册**
 
-在 PostgreSQL roundtrip 测试中用 0050 的旧列集合 INSERT schedule 和 execution log，升级 0051 后断言 `scope_id=project_id`、`task_type=monitor_run`、ID/日志关联不变；另插入 `project_id=NULL` 的全局 Cron/Interval 行确认 schema 允许。运行：
+在 PostgreSQL roundtrip 测试中用 0050 的旧列集合 INSERT schedule 和 execution log，升级 0052 后断言 `scope_id=project_id`、`task_type=monitor_run`、ID/日志关联不变；另插入 `project_id=NULL` 的全局 Cron/Interval 行确认 schema 允许。运行：
 
 Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\scheduler\test_schedule_expand_model.py backend\tests\test_migrations.py backend\tests\test_migration_roundtrip.py`
 
@@ -241,7 +241,7 @@ Expected: unit PASS；PostgreSQL 不可用时 integration 用例按既有 fixtur
 - [ ] **Step 6: Commit**
 
 ```bash
-git add backend/app/models/schedule.py backend/app/models/__init__.py backend/app/geo_monitoring/models.py backend/alembic/env.py backend/alembic/versions/20260826_0051-geo_monitoring_0051_expand_unified_schedule.py backend/tests/scheduler/test_schedule_expand_model.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py
+git add backend/app/models/schedule.py backend/app/models/__init__.py backend/app/geo_monitoring/models.py backend/alembic/env.py backend/alembic/versions/20260826_0052-geo_monitoring_0052_expand_unified_schedule.py backend/tests/scheduler/test_schedule_expand_model.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py
 git commit -m "feat: expand unified schedule schema"
 ```
 
@@ -1689,7 +1689,7 @@ worker-maintenance:
 
 - [ ] **Step 5: 写入 Release A 操作顺序**
 
-README 发布段必须按以下顺序给命令：备份 → 0051 upgrade → 滚动 API/Worker → 重复回填 → 停旧 Scheduler 并等待回调 → `--mode migrate-legacy` → 启动新 Scheduler/maintenance Worker → 核对九个 code 与启用 Job → 观察窗口。恢复旧 Scheduler 前强制执行 `--mode legacy-rollback` 并确认启用集合只剩项目 `monitor_run`。
+README 发布段必须按以下顺序给命令：备份 → 0052 upgrade → 滚动 API/Worker → 重复回填 → 停旧 Scheduler 并等待回调 → `--mode migrate-legacy` → 启动新 Scheduler/maintenance Worker → 核对九个 code 与启用 Job → 观察窗口。恢复旧 Scheduler 前强制执行 `--mode legacy-rollback` 并确认启用集合只剩项目 `monitor_run`。
 
 - [ ] **Step 6: 运行配置/部署回归并提交**
 
@@ -1705,14 +1705,14 @@ git commit -m "chore: prepare unified scheduler release a deployment"
 ### Task 14: Release B 最终约束与索引 contract
 
 **Files:**
-- Create: `backend/alembic/versions/20260826_0052-geo_monitoring_0052_contract_schedule_constraints.py`
+- Create: `backend/alembic/versions/20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py`
 - Modify: `backend/tests/test_migrations.py`
 - Modify: `backend/tests/test_migration_roundtrip.py`
 - Modify: `backend/tests/scheduler/test_schedule_expand_model.py`
 
 **Interfaces:**
-- Consumes: Release A 稳定、写入已停止、0051 旧物理表和完整通用列。
-- Produces: `revision="geo_monitoring_0052"`，最终 NOT NULL/跨字段约束与规范索引；物理表名仍旧。
+- Consumes: Release A 稳定、写入已停止、0052 旧物理表和完整通用列。
+- Produces: `revision="geo_monitoring_0053"`，最终 NOT NULL/跨字段约束与规范索引；物理表名仍旧。
 
 - [ ] **Step 1: 写 contract 约束与维护门失败测试**
 
@@ -1727,22 +1727,22 @@ def test_contract_rejects_invalid_scope_trigger_and_management(connection):
 
 def test_contract_keeps_release_a_data_and_drops_old_indexes(connection):
     before = snapshot_schedule_ids_and_log_links(connection)
-    upgrade_to("geo_monitoring_0052")
+    upgrade_to("geo_monitoring_0053")
     assert snapshot_schedule_ids_and_log_links(connection) == before
     assert not index_exists(connection, "uq_geo_monitor_schedule_project_name")
     assert not index_exists(connection, "ix_geo_monitor_schedule_project_enabled")
     assert not index_exists(connection, "ix_geo_schedule_execution_log_project_planned")
 ```
 
-- [ ] **Step 2: 运行并确认 0052 不存在而失败**
+- [ ] **Step 2: 运行并确认 0053 不存在而失败**
 
 Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\test_migrations.py backend\tests\test_migration_roundtrip.py -k "schedule and contract"`
 
-Expected: FAIL，0052 文件和最终约束不存在。
+Expected: FAIL，0053 文件和最终约束不存在。
 
 - [ ] **Step 3: 在建立约束前执行最终校验**
 
-0052 先重复 0051 幂等回填，再对以下计数逐项要求为 0，否则 `RuntimeError` 并保持事务回滚：五分类字段 NULL、project/global scope 不一致、Cron/Interval 互斥不一致、platform code NULL、project 行分类不一致、日志 `scope/task/trigger/attempt_count` NULL、重复 active code、重复 active project name。
+0053 先重复 0052 幂等回填，再对以下计数逐项要求为 0，否则 `RuntimeError` 并保持事务回滚：五分类字段 NULL、project/global scope 不一致、Cron/Interval 互斥不一致、platform code NULL、project 行分类不一致、日志 `scope/task/trigger/attempt_count` NULL、重复 active code、重复 active project name。
 
 - [ ] **Step 4: 建立最终约束与规范索引**
 
@@ -1769,7 +1769,7 @@ ix_geo_schedule_execution_log_finished
 
 - [ ] **Step 5: 验证查询计划与 downgrade 数据保护**
 
-PostgreSQL `EXPLAIN` 分别验证项目倒序分页和 `(finished_at,id)` 清理部分索引。0052 downgrade 只放宽约束/恢复 Release A 所需旧索引，不删除通用数据；存在平台历史也可退回 0051，因为 0051 已允许平台数据。
+PostgreSQL `EXPLAIN` 分别验证项目倒序分页和 `(finished_at,id)` 清理部分索引。0053 downgrade 只放宽约束/恢复 Release A 所需旧索引，不删除通用数据；存在平台历史也可退回 0052，因为 0052 已允许平台数据。
 
 - [ ] **Step 6: 运行迁移专项并提交**
 
@@ -1778,14 +1778,14 @@ Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\test_migration
 Expected: unit PASS；PostgreSQL 用例可运行时 PASS，否则按 fixture SKIP。
 
 ```bash
-git add backend/alembic/versions/20260826_0052-geo_monitoring_0052_contract_schedule_constraints.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py backend/tests/scheduler/test_schedule_expand_model.py
+git add backend/alembic/versions/20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py backend/tests/scheduler/test_schedule_expand_model.py
 git commit -m "feat: contract unified schedule constraints"
 ```
 
 ### Task 15: 独立物理改名 revision 与 Release B 应用映射
 
 **Files:**
-- Create: `backend/alembic/versions/20260826_0053-geo_monitoring_0053_rename_unified_schedule_tables.py`
+- Create: `backend/alembic/versions/20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py`
 - Modify: `backend/app/models/schedule.py`
 - Modify: `backend/alembic/env.py`
 - Modify: `backend/tests/geo_monitoring/test_models.py`
@@ -1794,14 +1794,14 @@ git commit -m "feat: contract unified schedule constraints"
 - Modify: `scripts/init_geo_monitoring.sql`
 
 **Interfaces:**
-- Consumes: 0052 已验证约束、维护窗口内停止写入。
-- Produces: `revision="geo_monitoring_0053"`；最终物理表 `geo_schedule` / `geo_schedule_execution_log`；可只靠反向改名回到 Release A 物理命名。
+- Consumes: 0053 已验证约束、维护窗口内停止写入。
+- Produces: `revision="geo_monitoring_0054"`；最终物理表 `geo_schedule` / `geo_schedule_execution_log`；可只靠反向改名回到 Release A 物理命名。
 
 - [ ] **Step 1: 写物理改名与数据保护失败测试**
 
 ```python
 def test_head_uses_only_final_schedule_table_names(connection):
-    upgrade_to("geo_monitoring_0053")
+    upgrade_to("geo_monitoring_0054")
     assert table_exists(connection, "geo_schedule")
     assert table_exists(connection, "geo_schedule_execution_log")
     assert not table_exists(connection, "geo_monitor_schedule")
@@ -1809,7 +1809,7 @@ def test_head_uses_only_final_schedule_table_names(connection):
 
 def test_rename_downgrade_preserves_generic_data(connection):
     before = snapshot_all_generic_schedule_columns(connection)
-    downgrade_to("geo_monitoring_0052")
+    downgrade_to("geo_monitoring_0053")
     assert table_exists(connection, "geo_monitor_schedule")
     assert table_exists(connection, "geo_monitor_schedule_execution_log")
     assert snapshot_all_generic_schedule_columns(connection) == before
@@ -1817,15 +1817,15 @@ def test_rename_downgrade_preserves_generic_data(connection):
 
 增加序列、主键、schedule_id FK、索引/约束最终名称断言；当前模型 metadata/空库 SQL 只出现新物理表名。
 
-- [ ] **Step 2: 运行并确认 0053 和新 ORM 映射不存在**
+- [ ] **Step 2: 运行并确认 0054 和新 ORM 映射不存在**
 
 Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\geo_monitoring\test_models.py backend\tests\test_migrations.py backend\tests\test_migration_roundtrip.py -k "schedule or model"`
 
 Expected: FAIL，head/模型仍使用旧物理名。
 
-- [ ] **Step 3: 实现只负责命名的 0053**
+- [ ] **Step 3: 实现只负责命名的 0054**
 
-upgrade 顺序固定：先 rename schedule 表，再 rename execution log 表，再修正 log 的 schedule FK、序列、索引和约束名称。不得在 0053 新增/删除业务列或回填数据。downgrade 完全反序，只做名称恢复：
+upgrade 顺序固定：先 rename schedule 表，再 rename execution log 表，再修正 log 的 schedule FK、序列、索引和约束名称。不得在 0054 新增/删除业务列或回填数据。downgrade 完全反序，只做名称恢复：
 
 ```python
 def upgrade() -> None:
@@ -1847,7 +1847,7 @@ PostgreSQL 使用明确 `ALTER INDEX/CONSTRAINT ... RENAME TO ...`；SQLite roun
 
 - [ ] **Step 5: 同步最终空库 SQL**
 
-`scripts/init_geo_monitoring.sql` 的 schedule 两表、字段、默认值、检查约束、部分唯一/查询/清理索引与 0053 head 完全一致。只修改当前空库结构段，不批量改写历史迁移文本。
+`scripts/init_geo_monitoring.sql` 的 schedule 两表、字段、默认值、检查约束、部分唯一/查询/清理索引与 0054 head 完全一致。只修改当前空库结构段，不批量改写历史迁移文本。
 
 - [ ] **Step 6: 运行 Alembic 与模型验证**
 
@@ -1855,19 +1855,19 @@ Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\geo_monitoring
 
 Run: `backend\.venv\Scripts\alembic.exe -c backend\alembic.ini heads`
 
-Expected: pytest unit PASS；单一 head 为 `geo_monitoring_0053`；PostgreSQL roundtrip 可用时 PASS。
+Expected: pytest unit PASS；单一 head 为 `geo_monitoring_0054`；PostgreSQL roundtrip 可用时 PASS。
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add backend/alembic/versions/20260826_0053-geo_monitoring_0053_rename_unified_schedule_tables.py backend/app/models/schedule.py backend/alembic/env.py backend/tests/geo_monitoring/test_models.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py scripts/init_geo_monitoring.sql
+git add backend/alembic/versions/20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py backend/app/models/schedule.py backend/alembic/env.py backend/tests/geo_monitoring/test_models.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py scripts/init_geo_monitoring.sql
 git commit -m "feat: rename unified schedule tables"
 ```
 
 ### Task 16: 稳定观察后删除兼容列、fallback 与死代码
 
 **Files:**
-- Create: `backend/alembic/versions/20260826_0054-geo_monitoring_0054_drop_legacy_schedule_columns.py`
+- Create: `backend/alembic/versions/20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py`
 - Modify: `backend/app/models/schedule.py`
 - Modify: `backend/app/geo_monitoring/models.py`
 - Modify: `backend/app/geo_monitoring/schemas.py:1084-1118`
@@ -1889,14 +1889,14 @@ git commit -m "feat: rename unified schedule tables"
 - Delete: `backend/app/scheduler/schedule_view.py`
 
 **Interfaces:**
-- Consumes: Gate B2 已满足、0053 最终物理表、通用列完整。
-- Produces: `revision="geo_monitoring_0054"`；数据库不再有监测专用 schedule/log 兼容列；直接消费 `GeoSchedule` 通用字段；外部 schema 继续兼容。
+- Consumes: Gate B2 已满足、0054 最终物理表、通用列完整。
+- Produces: `revision="geo_monitoring_0055"`；数据库不再有监测专用 schedule/log 兼容列；直接消费 `GeoSchedule` 通用字段；外部 schema 继续兼容。
 
 - [ ] **Step 1: 写 cleanup 数据保护与 API 映射失败测试**
 
 ```python
 def test_cleanup_removes_legacy_columns_but_preserves_api_fields(connection, client):
-    upgrade_to("geo_monitoring_0054")
+    upgrade_to("geo_monitoring_0055")
     assert "project_id" not in columns(connection, "geo_schedule")
     assert {"project_id", "run_id", "blocking_run_id"}.isdisjoint(
         columns(connection, "geo_schedule_execution_log")
@@ -1919,9 +1919,9 @@ def test_no_runtime_code_reads_legacy_columns_or_missed_time_helper():
 
 Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\test_migrations.py backend\tests\test_migration_roundtrip.py backend\tests\scheduler backend\tests\test_config.py backend\tests\test_nacos_config.py -k "schedule or scheduler or work_citation"`
 
-Expected: FAIL，0054 不存在且运行时代码仍读旧列。
+Expected: FAIL，0055 不存在且运行时代码仍读旧列。
 
-- [ ] **Step 3: 实现 0054 可审计列清理**
+- [ ] **Step 3: 实现 0055 可审计列清理**
 
 upgrade 前验证：所有 project schedule 的 `scope_id` 非空；所有旧 `project_id` 与 `scope_id` 一致；所有非空 `run_id/blocking_run_id` 已正确映射到 `subject_*/blocking_subject_*`。任一不一致即拒绝。通过后删除 schedule `project_id` 和 execution log 的 `project_id/run_id/blocking_run_id`；更新空库 SQL。
 
@@ -1974,7 +1974,7 @@ def project_execution_log_out(log: GeoScheduleExecutionLog) -> ScheduleExecution
 
 - [ ] **Step 6: 删除旧触发 Settings**
 
-移除 `GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS`、`WORK_CITATION_PROJECTION_SCAN_SECONDS`、`WORK_CITATION_MAINTENANCE_ENABLED/HOUR/MINUTE/TIMEZONE`。领域内部保留 reconcile batch size、作品引用能力开关、维护 batch/max candidates 等执行参数。全仓断言运行时代码不再读取这些键；作品链接的下次维护边界只使用 Task 10 已加入 Actor 消息的 `maintenance_timezone`。`platform_schedules.py` 的 create-missing fallback 改用已确认的静态默认值；平台行之后只由 CLI 的已落库值控制时间。final CLI 不再读取已删除键，`migrate-legacy` 模式在 0054 应用中返回明确“Release A 已完成”的非零错误，`create-missing` 和 `legacy-rollback` 仍可用。
+移除 `GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS`、`WORK_CITATION_PROJECTION_SCAN_SECONDS`、`WORK_CITATION_MAINTENANCE_ENABLED/HOUR/MINUTE/TIMEZONE`。领域内部保留 reconcile batch size、作品引用能力开关、维护 batch/max candidates 等执行参数。全仓断言运行时代码不再读取这些键；作品链接的下次维护边界只使用 Task 10 已加入 Actor 消息的 `maintenance_timezone`。`platform_schedules.py` 的 create-missing fallback 改用已确认的静态默认值；平台行之后只由 CLI 的已落库值控制时间。final CLI 不再读取已删除键，`migrate-legacy` 模式在 0055 应用中返回明确“Release A 已完成”的非零错误，`create-missing` 和 `legacy-rollback` 仍可用。
 
 - [ ] **Step 7: 更新全部导入到最终类名**
 
@@ -1987,7 +1987,7 @@ Run: `backend\.venv\Scripts\python.exe -m pytest -q backend\tests\scheduler back
 Expected: unit PASS；可用 PostgreSQL roundtrip PASS。
 
 ```bash
-git add backend/alembic/versions/20260826_0054-geo_monitoring_0054_drop_legacy_schedule_columns.py backend/app/models/schedule.py backend/app/geo_monitoring/models.py backend/app/geo_monitoring/schemas.py backend/app/geo_monitoring/services/schedules.py backend/app/geo_monitoring/repositories/projects.py backend/app/geo_monitoring/services/project_overview.py backend/app/scheduler/trigger.py backend/app/scheduler/bootstrap.py backend/app/scheduler/executor.py backend/app/scheduler/platform_schedules.py backend/app/scheduler/migrate_legacy_schedule_settings.py backend/app/core/config.py .env.example backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py scripts/init_geo_monitoring.sql
+git add backend/alembic/versions/20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py backend/app/models/schedule.py backend/app/geo_monitoring/models.py backend/app/geo_monitoring/schemas.py backend/app/geo_monitoring/services/schedules.py backend/app/geo_monitoring/repositories/projects.py backend/app/geo_monitoring/services/project_overview.py backend/app/scheduler/trigger.py backend/app/scheduler/bootstrap.py backend/app/scheduler/executor.py backend/app/scheduler/platform_schedules.py backend/app/scheduler/migrate_legacy_schedule_settings.py backend/app/core/config.py .env.example backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_migrations.py backend/tests/test_migration_roundtrip.py scripts/init_geo_monitoring.sql
 git rm backend/app/scheduler/schedule_view.py
 git commit -m "refactor: remove legacy schedule compatibility columns"
 ```
@@ -2006,7 +2006,7 @@ git commit -m "refactor: remove legacy schedule compatibility columns"
 - Verify only: `docs/原型功能_API映射整合精简版.md`
 
 **Interfaces:**
-- Consumes: 最终代码行为、0054 head、Release A/B 演练结果。
+- Consumes: 最终代码行为、0055 head、Release A/B 演练结果。
 - Produces: 监测 change-note、生成域功能变化记录、活文档与可复现验证证据；不直接修改功能分支上的监测总 API 文档和原型映射。
 
 - [ ] **Step 1: 写监测 change-note**
@@ -2023,11 +2023,11 @@ git commit -m "refactor: remove legacy schedule compatibility columns"
 
 - [ ] **Step 4: 执行 Release A 数据与回滚演练**
 
-在隔离 PostgreSQL 演练库记录：升级 0051；旧列 INSERT；滚动期重复回填；平台 CLI `migrate-legacy` 两次幂等；启动同步；执行 `legacy-rollback` 后启用集合只剩项目 `monitor_run`；恢复旧 Scheduler 前无平台 enabled 行。记录数量、ID、日志关联和命令退出码，不运行真实业务 Actor。
+在隔离 PostgreSQL 演练库记录：升级 0052；旧列 INSERT；滚动期重复回填；平台 CLI `migrate-legacy` 两次幂等；启动同步；执行 `legacy-rollback` 后启用集合只剩项目 `monitor_run`；恢复旧 Scheduler 前无平台 enabled 行。记录数量、ID、日志关联和命令退出码，不运行真实业务 Actor。
 
 - [ ] **Step 5: 执行 Release B 改名与回滚演练**
 
-从 Release A 快照升级 0052/0053；核对行数、序列、约束、索引、FK；downgrade 0053 到 0052 反向改名并重新读取所有通用数据；再升级 0053；满足观察模拟后升级 0054 并验证兼容列映射。演练失败不得用 `docker compose down -v` 清库，使用专用迁移测试库重建机制。
+从 Release A 快照升级 0053/0054；核对行数、序列、约束、索引、FK；downgrade 0054 到 0053 反向改名并重新读取所有通用数据；再升级 0054；满足观察模拟后升级 0055 并验证兼容列映射。演练失败不得用 `docker compose down -v` 清库，使用专用迁移测试库重建机制。
 
 - [ ] **Step 6: 运行 Scheduler 和跨域专项回归**
 
@@ -2049,7 +2049,7 @@ Run: `backend\.venv\Scripts\alembic.exe -c backend\alembic.ini heads`
 
 Run: `backend\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head --sql`
 
-Expected: pytest unit PASS；可用 PostgreSQL roundtrip PASS；Alembic 仅一个 `geo_monitoring_0054` head；离线 SQL 成功生成且包含 0051→0054 顺序。
+Expected: pytest unit PASS；可用 PostgreSQL roundtrip PASS；Alembic 仅一个 `geo_monitoring_0055` head；离线 SQL 成功生成且包含 0052→0055 顺序。
 
 - [ ] **Step 8: 运行风险匹配的完整后端回归**
 
@@ -2100,5 +2100,5 @@ git commit -m "docs: document unified schedule rollout"
 
 - Tasks 1–5 完成后：公共 schema、Trigger、注册表、时刻交接和租约存储可独立测试，但生产行为尚未切换。
 - Tasks 6–13 完成后：形成可部署的 Release A commit；必须完成 Gate A0/A1/A2 才能继续生产 contract。
-- Tasks 14–15 完成后：形成 Release B contract commit；必须在写入停止窗口升级，并保留 0053 反向改名演练记录。
+- Tasks 14–15 完成后：形成 Release B contract commit；必须在写入停止窗口升级，并保留 0054 反向改名演练记录。
 - Task 16 只能在 Gate B2 后部署；Task 17 的完整回归、文档和发布证据是最终完成条件。

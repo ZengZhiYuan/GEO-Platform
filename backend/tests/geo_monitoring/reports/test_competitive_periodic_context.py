@@ -17,6 +17,8 @@ import pytest
 
 from sqlalchemy import select
 
+from app.core.exceptions import BusinessException
+from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.competitive_periodic_context import (
     _assemble_narration,
     _build_trend_svg,
@@ -32,6 +34,8 @@ from app.geo_monitoring.reports.competitive_periodic_renderer import (
 from app.geo_monitoring.reports.renderer import PeriodicReportNoData
 from app.geo_monitoring.services.template_subscription import upsert_template_subscription
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    append_competitive_periodic_run,
+    build_v2_scope_snapshot,
     seed_competitive_periodic_project,
 )
 
@@ -215,6 +219,8 @@ def test_weekly_trend_has_day_granularity_points(session_factory):
     assert all(p["gap"] is (p["value"] is None) for p in primary)
     assert trend["svg"] is not None
     assert trend["svg"].startswith("<svg")
+    # 缺口不标记 partial：缺数据日为常态，状态保持 complete（gaps 字段保留供审计）
+    assert trend["status"]["status"] == "complete"
 
 
 def test_monthly_trend_weekly_buckets(session_factory):
@@ -324,6 +330,167 @@ def test_data_scope_snapshot_contract(session_factory):
     assert "selection_rule" in scope
 
 
+def test_live_data_scope_snapshot_contains_v2_frozen_fields(session_factory):
+    """首次生成（实时路径）的快照必须写入 schema v2 双周期 Run 集合。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    scope = context["data_scope"]
+    assert scope["scope_schema_version"] == 2
+    assert scope["current"]["run_ids"] == list(seed["current_run_ids"])
+    assert scope["previous"]["run_ids"] == list(seed["previous_run_ids"])
+    assert scope["current"]["data_completeness"] in {"complete", "partial"}
+    assert scope["platform_codes"] == ["deepseek", "qwen"]  # 排序后
+    assert scope["prompt_ids"] is None
+    assert scope["comparison"]["comparable"] is True
+
+
+def test_frozen_context_ignores_new_run_and_rejects_deleted(session_factory):
+    """冻结 context 只查询冻结 Run：新 Run 不影响统计；软删除冻结 Run 报 40923。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed)
+
+    def _build_frozen(db):
+        return build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+
+    with session_factory() as db:
+        context = _build_frozen(db)
+        baseline_top1 = context["overview"]["kpis"][1]["current"]
+        baseline_trend = context["trend_series"]["points"]["mention_rate"]
+    # 插入新的合格 Run（非首位 rank）：冻结统计不变，实时统计变化
+    append_competitive_periodic_run(session_factory, seed, target_rank=5)
+    with session_factory() as db:
+        context2 = _build_frozen(db)
+        live_context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    assert context2["overview"]["kpis"][1]["current"] == baseline_top1
+    assert context2["trend_series"]["points"]["mention_rate"] == baseline_trend
+    # 实时路径把新 Run 纳入首位提及率（100% → 50%），冻结路径不受影响
+    assert live_context["overview"]["kpis"][1]["current"] != baseline_top1
+    assert context2["sample_coverage"]["run_count"] == len(seed["current_run_ids"])
+    assert live_context["sample_coverage"]["run_count"] == len(seed["current_run_ids"]) + 1
+    # 软删除冻结 Run（项目关联移除）→ 确定性领域错误，绝不回退实时数据
+    with session_factory() as db:
+        run = db.get(MonitorRun, seed["current_run_ids"][0])
+        run.is_deleted = True
+        db.commit()
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            _build_frozen(db)
+    assert exc.value.code == 40923
+    assert exc.value.status_code == 409
+
+
+def test_frozen_context_does_not_trigger_live_scope_resolution(
+    session_factory, monkeypatch
+):
+    """把实时 scope 解析与快照构建替换为抛异常后，冻结入口仍可渲染 context。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as ctx_module
+    import app.geo_monitoring.reports.competitive_periodic_scope as scope_module
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("冻结路径不得调用实时 scope 解析")
+
+    monkeypatch.setattr(ctx_module, "build_competitive_scope_snapshot", _forbid)
+    monkeypatch.setattr(ctx_module, "resolve_observation_scope", _forbid)
+    monkeypatch.setattr(scope_module, "resolve_observation_scope", _forbid)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+    assert context["overview"]["kpis"][0]["current"] is not None
+    assert context["trend_series"]["points"]["mention_rate"]
+    assert context["periodic_comparison"]["comparable"] is True
+
+
+def test_frozen_context_keeps_snapshot_comparison(session_factory):
+    """冻结路径直接复用快照持久化的 comparison，不按运行时元数据重算。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(
+        seed,
+        comparison={
+            "comparable": False,
+            "reason_code": "platform_endpoints_changed",
+            "reason_text": "两期平台端点集合不一致，无法环比",
+        },
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+    comparison = context["periodic_comparison"]
+    # 当前运行数据两期口径一致（实时重算会 comparable=True），冻结必须保持快照结论
+    assert comparison["comparable"] is False
+    assert comparison["reason_code"] == "platform_endpoints_changed"
+    assert comparison["reason"] is not None
+    assert context["overview"]["kpis"][0]["previous"] is None
+    assert context["overview"]["kpis"][0]["change"] is None
+    assert context["data_scope"]["comparison"]["comparable"] is False
+
+
+def test_frozen_context_metadata_mismatch_raises_40923(session_factory):
+    """快照元数据与报告逻辑周期不一致 → 40923。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed, period_end="2026-08-18T00:00:00+08:00")
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            build_competitive_periodic_context(
+                db,
+                seed["project_id"],
+                "weekly",
+                seed["current_start"],
+                seed["period_end"],
+                frozen_scope_snapshot=frozen,
+            )
+    assert exc.value.code == 40923
+
+
+def test_frozen_context_empty_previous_run_ids_gives_partial(session_factory):
+    """空 previous.run_ids：明确无对比样本，不出 partial 之外的意外行为。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen = build_v2_scope_snapshot(seed, previous_run_ids=[])
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+    comparison = context["periodic_comparison"]
+    assert comparison["comparable"] is False
+    assert comparison["reason_code"] == "no_previous_data"
+    assert comparison["reason"] is not None
+    assert context["overview"]["kpis"][0]["previous"] is None
+    assert context["overview"]["kpis"][0]["change"] is None
+    # 趋势仍覆盖当前周期（仅冻结当前 Run）
+    assert context["trend_series"]["points"]["mention_rate"]
+    assert context["section_statuses"]["periodic_comparison"]["status"] == "partial"
+
+
 def test_context_build_does_not_call_llm_or_agents(session_factory, monkeypatch):
     """构建 context 不得触发 Agent / LLM：任何 run_analysis 或 LLM 客户端创建即失败。"""
     import app.geo_monitoring.services.analysis as analysis_service
@@ -340,7 +507,7 @@ def test_context_build_does_not_call_llm_or_agents(session_factory, monkeypatch)
 
 
 def test_trend_gap_when_day_missing(session_factory):
-    """趋势缺失时点保留为 gap（不补零），SVG 断线。"""
+    """趋势缺失时点保留为 gap（不补零）；缺监测日为常态，缺口不标记 partial。"""
     from datetime import timedelta
 
     from tests.geo_monitoring.reports._competitive_periodic_seeds import (
@@ -369,8 +536,8 @@ def test_trend_gap_when_day_missing(session_factory):
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
         )
     trend = context["trend_series"]
-    assert trend["status"]["status"] == "partial"
-    assert trend["gaps"] > 0
+    assert trend["status"]["status"] == "complete"  # 缺监测日不标记 partial
+    assert trend["gaps"] > 0  # gaps 字段保留供审计
 
 
 def test_p13_subscription_cover_config_reaches_context(session_factory):
@@ -403,19 +570,25 @@ def _svg_points(period: str, values: list[float | None]) -> list[dict[str, Any]]
     ]
 
 
-def test_p14_svg_breaks_at_gaps():
+def test_svg_connects_points_across_gaps():
+    """无数据日不断线：跨缺口连成一条连续平滑曲线（不插值、不补零）。"""
     points = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, None, 0.7])
     svg = _build_trend_svg({"mention_rate": points})
     assert svg is not None
-    assert svg.count("<polyline") == 2  # 两段，不跨缺口连线
+    assert svg.count("<polyline") == 0
+    match = re.search(r'<path[^>]*d="([^"]+)"', svg)
+    assert match is not None
+    d = match.group(1)
+    assert d.startswith("M ")
+    assert d.count("C ") == 3  # 4 个数据点 → 3 段贝塞尔，跨缺口不断线
 
 
-def test_svg_renders_three_series_and_split():
+def test_svg_renders_three_smooth_series():
     full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
     svg = _build_trend_svg(
         {"mention_rate": full, "top1_rate": full, "share_of_voice": full}
     )
-    assert svg.count("<polyline") == 3
+    assert svg.count("<path") == 3
     assert "#14508C" in svg and "#4777E6" in svg and "#B7791F" in svg
     assert 'stroke-dasharray="4 4"' in svg
     # P2-6：上周/本周分隔虚线只输出一条（以 mention_rate 首个 current 点计算）
@@ -424,7 +597,7 @@ def test_svg_renders_three_series_and_split():
 
 
 def test_svg_flat_series_centered_not_bottom_aligned():
-    """P2-3：全部同值点（span==0）时折线画在绘图区垂直中点，不贴底边。
+    """P2-3：全部同值点（span==0）时曲线画在绘图区垂直中点，不贴底边。
 
     绘图区垂直中点 y = height - pad - 0.5 * (height - 2*pad) = 220-40-70 = 110.0；
     旧实现把同值线画在 y = height - pad = 180.0（底边）且与四条网格线混淆。
@@ -432,9 +605,10 @@ def test_svg_flat_series_centered_not_bottom_aligned():
     full = _svg_points("previous", [0.5, 0.5]) + _svg_points("current", [0.5, 0.5])
     svg = _build_trend_svg({"mention_rate": full})
     assert svg is not None
-    match = re.search(r'<polyline[^>]*points="([^"]+)"', svg)
-    assert match is not None, "同值点也应画出折线"
-    y_vals = [float(pair.split(",")[1]) for pair in match.group(1).split()]
+    match = re.search(r'<path[^>]*d="([^"]+)"', svg)
+    assert match is not None, "同值点也应画出曲线"
+    coords = re.findall(r"([\d.]+),([\d.]+)", match.group(1))
+    y_vals = [float(y) for _, y in coords]
     assert y_vals and all(abs(y - 110.0) < 1e-9 for y in y_vals), y_vals
     # 网格线标签按该常数输出（四线同值 50%，不再与底边混淆）
     assert svg.count("50%") == 4

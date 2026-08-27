@@ -1,7 +1,7 @@
 -- AI 应用监测模块 PostgreSQL 一键建表脚本（空库专用）
 -- 适用：PostgreSQL 14+
 -- 执行方式：psql "$DATABASE_URL" -f init_geo_monitoring.sql
--- 生成依据：alembic upgrade head --sql（head = geo_monitoring_0054，2026-08-27）
+-- 生成依据：alembic upgrade head --sql（head = geo_monitoring_0055，2026-08-27）
 -- 说明：本文件是迁移链 0001→0031 对空库的等价 SQL 转录（含 alembic_version 状态），
 --       已按 Contract 0031 收敛：12 张旧表（含旧 geo_brand_sentiment_phrase）的
 --       CREATE/ALTER/INDEX/回填/DROP 语句整体移除，保留重命名
@@ -2691,6 +2691,28 @@ UPDATE alembic_version SET version_num='geo_monitoring_0050' WHERE alembic_versi
 
 -- Running upgrade geo_monitoring_0050 -> geo_monitoring_0051
 
+ALTER TABLE geo_report ADD COLUMN generation_no INTEGER DEFAULT 1;
+
+UPDATE geo_report SET generation_no = 1 WHERE generation_no IS NULL;
+
+ALTER TABLE geo_report ALTER COLUMN generation_no SET NOT NULL;
+
+ALTER TABLE geo_report ADD COLUMN supersedes_report_id BIGINT;
+
+ALTER TABLE geo_report ADD CONSTRAINT fk_geo_report_supersedes_report FOREIGN KEY (supersedes_report_id) REFERENCES geo_report (id);
+
+CREATE INDEX ix_geo_report_supersedes ON geo_report (supersedes_report_id);
+
+ALTER TABLE geo_report DROP CONSTRAINT uq_geo_report_period;
+
+ALTER TABLE geo_report ADD CONSTRAINT uq_geo_report_period UNIQUE (project_id, report_type, period_start, period_end, format, template_code, generation_no);
+
+ALTER TABLE geo_report ADD CONSTRAINT ck_geo_report_generation_no CHECK (generation_no >= 1);
+
+UPDATE alembic_version SET version_num='geo_monitoring_0051' WHERE alembic_version.version_num = 'geo_monitoring_0050';
+
+-- Running upgrade geo_monitoring_0051 -> geo_monitoring_0052
+
 ALTER TABLE geo_monitor_schedule ADD COLUMN code VARCHAR(100);
 
 ALTER TABLE geo_monitor_schedule ADD COLUMN task_class VARCHAR(20) DEFAULT 'business';
@@ -2788,9 +2810,9 @@ CREATE INDEX ix_geo_schedule_execution_log_scope_planned ON geo_monitor_schedule
 
 CREATE INDEX ix_geo_schedule_execution_log_finished ON geo_monitor_schedule_execution_log (finished_at, id) WHERE status IN ('success', 'skipped', 'failed');
 
-UPDATE alembic_version SET version_num='geo_monitoring_0051' WHERE alembic_version.version_num = 'geo_monitoring_0050';
+UPDATE alembic_version SET version_num='geo_monitoring_0052' WHERE alembic_version.version_num = 'geo_monitoring_0051';
 
--- Running upgrade geo_monitoring_0051 -> geo_monitoring_0052
+-- Running upgrade geo_monitoring_0052 -> geo_monitoring_0053
 
 UPDATE geo_monitor_schedule
 SET task_class = COALESCE(task_class, 'business'),
@@ -2875,9 +2897,9 @@ DROP INDEX ix_geo_monitor_schedule_project_enabled;
 
 DROP INDEX ix_geo_schedule_execution_log_project_planned;
 
-UPDATE alembic_version SET version_num='geo_monitoring_0052' WHERE alembic_version.version_num = 'geo_monitoring_0051';
+UPDATE alembic_version SET version_num='geo_monitoring_0053' WHERE alembic_version.version_num = 'geo_monitoring_0052';
 
--- Running upgrade geo_monitoring_0052 -> geo_monitoring_0053
+-- Running upgrade geo_monitoring_0053 -> geo_monitoring_0054
 
 ALTER TABLE geo_monitor_schedule RENAME TO geo_schedule;
 
@@ -2893,9 +2915,9 @@ ALTER SEQUENCE geo_monitor_schedule_execution_log_id_seq RENAME TO geo_schedule_
 
 ALTER TABLE geo_schedule_execution_log RENAME CONSTRAINT geo_monitor_schedule_execution_log_schedule_id_fkey TO geo_schedule_execution_log_schedule_id_fkey;
 
-UPDATE alembic_version SET version_num='geo_monitoring_0053' WHERE alembic_version.version_num = 'geo_monitoring_0052';
+UPDATE alembic_version SET version_num='geo_monitoring_0054' WHERE alembic_version.version_num = 'geo_monitoring_0053';
 
--- Running upgrade geo_monitoring_0053 -> geo_monitoring_0054
+-- Running upgrade geo_monitoring_0054 -> geo_monitoring_0055
 
 ALTER TABLE geo_schedule DROP COLUMN project_id;
 
@@ -2905,6 +2927,6 @@ ALTER TABLE geo_schedule_execution_log DROP COLUMN run_id;
 
 ALTER TABLE geo_schedule_execution_log DROP COLUMN blocking_run_id;
 
-UPDATE alembic_version SET version_num='geo_monitoring_0054' WHERE alembic_version.version_num = 'geo_monitoring_0053';
+UPDATE alembic_version SET version_num='geo_monitoring_0055' WHERE alembic_version.version_num = 'geo_monitoring_0054';
 
 COMMIT;

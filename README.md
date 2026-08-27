@@ -473,15 +473,15 @@ docker compose ps
 
 若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-work-tracking worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-work-tracking` 默认 2 进程/4 线程，只消费 `work_tracking` 投影队列；`worker-work-link-check` 默认 1 进程/4 线程，只消费独立 `work_link_check` 队列（外部 HTTP 延迟与每域限流不占用投影 Worker 执行线程；投影队列不消费 URL 检查 Actor，独立队列不消费投影 Actor）；`worker-analytics-cache` / `worker-geo-generate` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢；`worker-skeleton-task` 默认 `--processes 2 --threads 1`，骨架吞吐优先加进程/副本，不提高单进程 Playwright 并发；`worker-maintenance` 默认 `--processes 1 --threads 1`，只消费 `maintenance` 队列。
 
-### 统一调度切换（最终 head `geo_monitoring_0054`，一次性停机升级）
+### 统一调度切换（最终 head `geo_monitoring_0055`，一次性停机升级）
 
-**主口径（本分支终态）：** 统一调度表迁移链 0051→0054 线性、单一 head `geo_monitoring_0054`：0051 expand（含首次回填与 7 个关键部分索引，在旧物理表名上建立）→ 0052 最终约束（在线校验/补建缺失索引，删旧索引与监测域外键）→ 0053 物理改名 `geo_schedule` / `geo_schedule_execution_log`（反向只做反向命名）→ 0054 删除旧兼容列（无索引操作；upgrade 自带数据审计校验，不一致整体回滚）。本分支发布物只映射最终物理表名 `geo_schedule*`，**不包含**映射旧表名 `geo_monitor_schedule*` 的 Release A 中间发布物（无兼容视图/双写），因此不能停在第 0051/0052 中间态后发布本分支应用——0053 改名后旧实例会立即丢表。正确发布方式是**短停机窗口一次性升级**（与上方「发布命令」一致）：`docker compose stop` 全部后端 → `alembic upgrade head` 顺序执行整条链到 0054 → 启动新服务。以下步骤只在「从旧应用分两批过渡且持有单独构建的 Release A 发布物」时按序执行：
+**主口径（本分支终态）：** 统一调度表迁移链 0052→0055 线性、单一 head `geo_monitoring_0055`：0052 expand（含首次回填与 7 个关键部分索引，在旧物理表名上建立）→ 0053 最终约束（在线校验/补建缺失索引，删旧索引与监测域外键）→ 0054 物理改名 `geo_schedule` / `geo_schedule_execution_log`（反向只做反向命名）→ 0055 删除旧兼容列（无索引操作；upgrade 自带数据审计校验，不一致整体回滚）。本分支发布物只映射最终物理表名 `geo_schedule*`，**不包含**映射旧表名 `geo_monitor_schedule*` 的 Release A 中间发布物（无兼容视图/双写），因此不能停在第 0052/0053 中间态后发布本分支应用——0054 改名后旧实例会立即丢表。正确发布方式是**短停机窗口一次性升级**（与上方「发布命令」一致）：`docker compose stop` 全部后端 → `alembic upgrade head` 顺序执行整条链到 0055 → 启动新服务。以下步骤只在「从旧应用分两批过渡且持有单独构建的 Release A 发布物」时按序执行：
 
 1. **备份：** 导出当前固定任务与 Nacos 调度配置摘要，完成数据库备份；
-2. **expand 迁移：** 仅两批过渡场景，在旧物理表名上停到 `geo_monitoring_0051`（含首次回填），Release A 期间执行**显式停点**而非 `upgrade head`（后者直达 0054 物理改名）：
+2. **expand 迁移：** 仅两批过渡场景，在旧物理表名上停到 `geo_monitoring_0052`（含首次回填），Release A 期间执行**显式停点**而非 `upgrade head`（后者直达 0055 物理改名）：
 
    ```bash
-   docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade geo_monitoring_0051
+   docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade geo_monitoring_0052
    ```
 
 3. **滚动发布 API / Worker：** 发布**单独构建的**映射旧物理表名、支持 fallback 与双写的新应用（本分支终态不含该发布物，需另行构建）；旧 API INSERT 不提供新列仍可成功，因此 API 实例可滚动发布；
@@ -498,7 +498,7 @@ docker compose ps
    backend\.venv\Scripts\python.exe -m app.scheduler.migrate_legacy_schedule_settings --mode migrate-legacy
    ```
 
-   > 旧触发 Settings 键已随 0054 删除：从已含 0054 的分支部署时 `--mode migrate-legacy` 返回非零并输出「Release A 已完成」，平台行直接由 `create-missing` 以静态默认值初始化；`migrate-legacy` 仅用于从 Release A 旧应用过渡。
+   > 旧触发 Settings 键已随 0055 删除：从已含 0055 的分支部署时 `--mode migrate-legacy` 返回非零并输出「Release A 已完成」，平台行直接由 `create-missing` 以静态默认值初始化；`migrate-legacy` 仅用于从 Release A 旧应用过渡。
 
 7. **启动新 Scheduler 与 maintenance Worker：** `docker compose up -d scheduler worker-maintenance`（新 Scheduler 只做 bootstrap 同步，静态领域 Job 已随改造下线；`worker-maintenance` 消费 `maintenance` 队列执行 LLM 失败日志与调度执行日志清理）；
 8. **核对九个平台 code 与启用 Job：** 确认九个稳定 code 均为 enabled 且已注册对应 Job——`optimization_analysis.weekly`、`skeleton_analysis.daily`、`competitive_subscription.weekly`、`skeleton.reconciliation`、`monitoring.fact_integrity_audit`、`system.llm_failure_log_purge`、`system.schedule_execution_log_purge`、`work_citation.projection_recovery`、`work_citation.daily_maintenance`——并核对项目调度、执行日志、指纹、Trigger、`next_run_at`、Actor 队列消费者与 `sync_error_*`；
@@ -510,13 +510,13 @@ docker compose ps
 > backend\.venv\Scripts\python.exe -m app.scheduler.migrate_legacy_schedule_settings --mode legacy-rollback
 > ```
 >
-> 库已执行 0053 物理改名（表名 `geo_schedule*`）后，旧应用读不到 `geo_monitor_schedule*`，回滚须先执行反向改名 downgrade 回到 0051 态，再按上一步 `legacy-rollback`：
+> 库已执行 0054 物理改名（表名 `geo_schedule*`）后，旧应用读不到 `geo_monitor_schedule*`，回滚须先执行反向改名 downgrade 回到 0052 态，再按上一步 `legacy-rollback`：
 >
 > ```bash
-> docker compose run --rm api python -m alembic -c backend/alembic.ini downgrade geo_monitoring_0051
+> docker compose run --rm api python -m alembic -c backend/alembic.ini downgrade geo_monitoring_0052
 > ```
 
-「平台任务开始表控」与「静态注册停止」必须在同一 Scheduler 切换窗口完成，不能让同一业务任务被两套 Job 同时触发。Release B（contract 改名与清理）在短维护窗口停止写入后执行 0052/0053/0054，发布只映射新物理表名的 contract 应用；若失败可执行已演练的反向改名 revision（`alembic downgrade geo_monitoring_0051`）回到 Release A 态，通用列与发布期间数据全部保留。部署后 `alembic heads` 必须为单一 `geo_monitoring_0054 (head)`；`scripts/init_geo_monitoring.sql` 空库结构已与最终 head 一致。
+「平台任务开始表控」与「静态注册停止」必须在同一 Scheduler 切换窗口完成，不能让同一业务任务被两套 Job 同时触发。Release B（contract 改名与清理）在短维护窗口停止写入后执行 0053/0054/0055，发布只映射新物理表名的 contract 应用；若失败可执行已演练的反向改名 revision（`alembic downgrade geo_monitoring_0052`）回到 Release A 态，通用列与发布期间数据全部保留。部署后 `alembic heads` 必须为单一 `geo_monitoring_0055 (head)`；`scripts/init_geo_monitoring.sql` 空库结构已与最终 head 一致。
 
 **数据库连接预算：** 每个投影 Worker 进程的数据库连接池常驻容量不得低于 4 个执行线程，并至少保留 1 个短时溢出连接用于状态回写/恢复（即每投影进程 `pool_size + max_overflow ≥ 5`）；Scheduler、API 和 link-check 进程按各自峰值单独核算。部署前必须验证「所有 API / worker / scheduler 副本的 `pool_size + max_overflow` 总和 + 运维保留连接」不超过 PostgreSQL `max_connections`（`SHOW max_connections;`），并监控连接获取等待，避免把 Worker 线程并行度转换成数据库连接排队。Worker 进程数和线程数属于 Compose 进程启动参数，不承诺通过 Nacos 热更新。
 

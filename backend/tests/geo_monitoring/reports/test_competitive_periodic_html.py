@@ -34,19 +34,19 @@ def test_html_contains_core_section_headers(session_factory):
     html = _render_weekly(session_factory)
     for expected in (
         "GEO 运营周报",
-        "1 数据概览",
+        "1. 数据概览",
         "1.1 核心指标环比",
         "1.2 趋势图",
         "1.3 分平台快照",
         "1.4 竞品对比",
         "1.5 样本规模",
-        "2 文章引用追踪（GEO 作品）",
-        "2.1 作品引用概览",
-        "2.2 发布来源统计",
-        "2.3 作品引用明细",
-        "2.4 有效引用样例",
+        "2. 文章引用追踪（GEO 作品）",
+        "2.1 上周作品效果概览",
+        "2.2 发布信源引用表现（上周新发）",
+        "2.3 上周作品明细（节选）",
+        "2.4 有效引用样本（含上周之前仍在生效的作品）",
         "2.5 作品引用总结与行动建议",
-        "3 指标分析（优化哪个信源）",
+        "3. 指标分析（优化哪个信源）",
         "3.1 本期优化优先级",
         "3.2 逐信源优化方案",
     ):
@@ -56,8 +56,8 @@ def test_html_contains_core_section_headers(session_factory):
 def test_html_chapter_order_and_footer_source(session_factory):
     """章节顺序固定：1 数据概览 → 2 文章引用追踪 → 3 指标分析；页脚不再出现生成域投影。"""
     html = _render_weekly(session_factory)
-    assert html.index("2 文章引用追踪（GEO 作品）") < html.index(
-        "3 指标分析（优化哪个信源）"
+    assert html.index("2. 文章引用追踪（GEO 作品）") < html.index(
+        "3. 指标分析（优化哪个信源）"
     )
     assert "生成域优化投影" not in html
     assert "报告 LLM 信源优化分析" in html
@@ -225,3 +225,126 @@ def test_html_negative_rate_change_direction(session_factory):
     assert "v-down" in html                       # 1.1 变化列：负值降类
     assert "<td>下降</td>" in html                # 1.1 方向列
     assert "delta-down" in html                   # 封面 KPI 徽章
+
+
+def test_html_template_adjustments(session_factory):
+    """模板调整：目录编号不叠加、无有数据日、无 query_scope/引用范围/数据范围、无章节分页。"""
+    html = _render_weekly(session_factory)
+    # 目录：<ol> 自动编号 + 文本无手写数字 → "1. 数据概览"
+    assert '<li><a href="#s1">数据概览</a></li>' in html
+    assert '<li><a href="#s2">文章引用追踪（GEO 作品）</a></li>' in html
+    assert '<li><a href="#s3">指标分析（优化哪个信源）</a></li>' in html
+    # 数据窗口 note 与页脚不再暴露 query_scope 状态
+    assert "query_scope" not in html
+    assert "引用范围" not in html
+    # 样本模块无「有数据日 / 无数据日」
+    assert "有数据日" not in html
+    # 2.2 无「数据范围」列
+    assert "数据范围" not in html
+    # 打印不再强制每章分页
+    assert "break-before: page" not in html
+
+
+def _set_projection_read(monkeypatch, enabled: bool) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_READ_ENABLED", str(enabled).lower()
+    )
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_ENABLED", str(enabled).lower()
+    )
+    get_settings.cache_clear()
+
+
+def _seed_cited_works(session_factory, project_id: int, prompt_id: int) -> None:
+    """7 篇作品：1 篇上周发布本周被引 6 次 + 6 篇本周发布（引用 5..0 次）。"""
+    from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
+    from zoneinfo import ZoneInfo
+
+    sh = ZoneInfo("Asia/Shanghai")
+    with session_factory() as db:
+        obs_seq = [0]
+
+        def work(title: str, published_at, url: str) -> TrackedWork:
+            w = TrackedWork(
+                project_id=project_id,
+                title=title,
+                source_url=url,
+                normalized_url=url,
+                url_match_version=1,
+                url_match_hash=f"hash-{title}",
+                normalized_domain="example.com",
+                source_name="示例站点",
+                source_type="news_media",
+                published_at=published_at,
+                published_at_source="article_record",
+                link_status="normal",
+            )
+            db.add(w)
+            return w
+
+        def event(w: TrackedWork, when) -> None:
+            obs_seq[0] += 1
+            db.add(
+                WorkCitationEvent(
+                    project_id=project_id,
+                    work_id=w.id,
+                    observation_id=w.id * 1000 + obs_seq[0],
+                    run_id=1,
+                    prompt_id=prompt_id,
+                    platform_code="qwen",
+                    business_at=when,
+                    stat_date=when.date(),
+                    matched_citation_count=1,
+                    projection_version=1,
+                    source_fact_schema_version=1,
+                )
+            )
+
+        old = work(
+            "上周发布作品",
+            datetime(2026, 8, 3, 10, 0, 0, tzinfo=sh),
+            "https://example.com/old",
+        )
+        db.flush()
+        for _ in range(6):
+            event(old, datetime(2026, 8, 13, 9, 0, 0, tzinfo=sh))
+        for i in range(5, -1, -1):  # 作品i 引用 (5-i) 次
+            w = work(
+                f"作品{i}",
+                datetime(2026, 8, 12, 10, 0, 0, tzinfo=sh),
+                f"https://example.com/w{i}",
+            )
+            db.flush()
+            for _ in range(5 - i):
+                event(w, datetime(2026, 8, 13, 9, 0, 0, tzinfo=sh))
+        db.commit()
+
+
+def test_html_work_details_limited_and_sample_cards(session_factory, monkeypatch):
+    """2.3 仅渲染 5 行 + 节选说明；2.4 卡片含非上周新发标记、发布平台、URL、问题清单。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_cited_works(session_factory, seed["project_id"], seed["prompt_ids"][0])
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    html = render_competitive_html(context)
+    # 2.3：6 篇本周发布作品只展示 5 行 + 说明（标题同时出现在 2.4 卡片 <strong>，
+    # 因此按 <td> 表格单元格精确计数）
+    assert "按引用次数展示前 5 篇作品" in html
+    assert html.count("<td>作品0</td>") == 1
+    assert html.count("<td>作品4</td>") == 1
+    assert "<td>作品5</td>" not in html
+    # 2.4：上周发布作品进入样本并标注非上周新发，字段齐全
+    assert "上周发布作品" in html
+    assert "非上周新发" in html
+    assert "https://example.com/old" in html
+    assert "发布平台：示例站点" in html
+    assert "哪个文旅品牌更值得推荐？" in html   # seed 的 Prompt 问题文本
+    assert "本周期引用 6 次" in html
+    # 范围相关文本不再出现
+    assert "query_scope" not in html
+    assert "引用范围" not in html
