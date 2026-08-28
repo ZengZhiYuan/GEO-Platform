@@ -252,6 +252,9 @@ def aggregate_provider_brand_rankings(
                 prompt_ids=scope.prompt_ids,
                 platform_codes=scope.platform_codes,
                 configured_brand_ids=scope.configured_brand_ids,
+                # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹，防止下游静默丢失口径
+                brand_comparison_scope=scope.brand_comparison_scope,
+                metric_definition_fingerprint=scope.metric_definition_fingerprint,
             )
     else:
         _project, scope, _ds = resolve_reader_scope(

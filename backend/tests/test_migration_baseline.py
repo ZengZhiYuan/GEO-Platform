@@ -221,6 +221,8 @@ EXPECTED_MIGRATIONS = [
     "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py",
     "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py",
     "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
+    # 竞品生命周期与指标作用域（合并 test 统一调度链后顺延为 0056）
+    "20260827_0056-geo_monitoring_0056_competitor_lifecycle_metric_scope.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -236,7 +238,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0055"]
+    assert script_directory.get_heads() == ["geo_monitoring_0056"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():

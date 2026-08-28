@@ -24,15 +24,23 @@ from app.core.exceptions import BusinessException
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.period import compute_previous_period
 from app.geo_monitoring.reports.template_registry import COMPETITIVE_PERIODIC_V2
+from app.geo_monitoring.services.brand_scope import (
+    BrandComparisonScope,
+    parse_brand_comparison_scope,
+)
 from app.geo_monitoring.services.observation_scope import (
     FROZEN_SCOPE_UNAVAILABLE_CODE,
     ObservationScopeRequest,
+    attach_brand_comparison_scope,
     resolve_frozen_observation_scope,
     resolve_observation_scope,
 )
 
-# 二期 data_scope_snapshot 冻结范围 schema 版本：2 = 含 current/previous 双周期 Run 集合
-SCOPE_SCHEMA_VERSION = 2
+# 二期 data_scope_snapshot 冻结范围 schema 版本：
+# 2 = 含 current/previous 双周期 Run 集合（legacy，强制再生允许作源）
+# 3 = 追加 metric_definition_fingerprint 与冻结 brand_comparison_scope
+SCOPE_SCHEMA_VERSION = 3
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3})
 _FROZEN_SCOPE_UNAVAILABLE_MESSAGE = (
     "该历史报告没有可用于强制再生的完整冻结数据范围"
 )
@@ -78,6 +86,9 @@ class CompetitiveScopeSnapshot:
     # 当前 + 紧邻上期合并窗口 scope（趋势复用）；冻结路径显式提供，
     # 实时路径为 None 时由 _trend_section 自行解析
     combined_scope: object | None = None
+    # 建档时冻结的品牌比较范围与指标定义指纹；legacy v2 快照为 None
+    brand_comparison_scope: BrandComparisonScope | None = None
+    metric_definition_fingerprint: str | None = None
 
 
 def _summarize_period_runs(
@@ -194,6 +205,11 @@ def build_competitive_scope_snapshot(
             prompt_ids=prompt_ids,
         ),
     )
+    # 建档时刻冻结当前生效的品牌比较范围：同一报告记录重试复用该冻结集合
+    current_scope = attach_brand_comparison_scope(db, current_scope)
+    previous_scope = attach_brand_comparison_scope(
+        db, previous_scope, frozen_scope=current_scope.brand_comparison_scope
+    )
     current = _summarize_period_runs(db, current_scope)
     previous = _summarize_period_runs(db, previous_scope)
     comparison = evaluate_scope_comparability(current, previous)
@@ -208,6 +224,8 @@ def build_competitive_scope_snapshot(
         current_scope=current_scope if current is not None else None,
         previous_scope=previous_scope if previous is not None else None,
         comparison=comparison,
+        brand_comparison_scope=current_scope.brand_comparison_scope,
+        metric_definition_fingerprint=current_scope.metric_definition_fingerprint,
     )
 
 
@@ -316,7 +334,10 @@ def validate_frozen_scope_snapshot(
         raise _frozen_scope_error(
             fields=["data_scope_snapshot"], reason="missing_or_not_a_dict"
         )
-    if data_scope_snapshot.get("scope_schema_version") != SCOPE_SCHEMA_VERSION:
+    if (
+        data_scope_snapshot.get("scope_schema_version")
+        not in _SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise _frozen_scope_error(
             fields=["scope_schema_version"], reason="unsupported_schema_version"
         )
@@ -360,7 +381,10 @@ def build_competitive_scope_snapshot_from_frozen(
         raise _frozen_scope_error(
             fields=["data_scope_snapshot"], reason="missing_or_not_a_dict"
         )
-    if data_scope_snapshot.get("scope_schema_version") != SCOPE_SCHEMA_VERSION:
+    if (
+        data_scope_snapshot.get("scope_schema_version")
+        not in _SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise _frozen_scope_error(
             fields=["scope_schema_version"], reason="unsupported_schema_version"
         )
@@ -389,6 +413,25 @@ def build_competitive_scope_snapshot_from_frozen(
     platform_codes = data_scope_snapshot.get("platform_codes")
     if platform_codes is not None and not isinstance(platform_codes, list):
         raise _frozen_scope_error(fields=["platform_codes"], reason="not_a_list")
+    # v3：必须携带可解析的冻结品牌比较范围；缺失/非法安全失败，不查实时配置补齐。
+    # v2 legacy：无冻结竞品集合，按当前生效范围解析（不得把 v2 误称为已冻结集合）。
+    schema_version = data_scope_snapshot.get("scope_schema_version")
+    frozen_brand_scope: BrandComparisonScope | None = None
+    stored_metric_fingerprint = data_scope_snapshot.get(
+        "metric_definition_fingerprint"
+    )
+    if schema_version == SCOPE_SCHEMA_VERSION:
+        brand_payload = data_scope_snapshot.get("brand_comparison_scope")
+        if not isinstance(brand_payload, dict):
+            raise _frozen_scope_error(
+                fields=["brand_comparison_scope"], reason="missing_or_not_a_dict"
+            )
+        try:
+            frozen_brand_scope = parse_brand_comparison_scope(brand_payload)
+        except ValueError:
+            raise _frozen_scope_error(
+                fields=["brand_comparison_scope"], reason="invalid_brand_scope"
+            )
     previous_start, previous_end = compute_previous_period(report_type, period_start)
     current_scope = resolve_frozen_observation_scope(
         db,
@@ -396,6 +439,9 @@ def build_competitive_scope_snapshot_from_frozen(
         run_ids=current_run_ids,
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
+    )
+    current_scope = attach_brand_comparison_scope(
+        db, current_scope, frozen_scope=frozen_brand_scope
     )
     current = _summarize_period_runs(db, current_scope)
     current = _apply_stored_completeness(current, current_part, "current")
@@ -408,6 +454,9 @@ def build_competitive_scope_snapshot_from_frozen(
             run_ids=previous_run_ids,
             prompt_ids=prompt_ids,
             platform_codes=platform_codes,
+        )
+        previous_scope = attach_brand_comparison_scope(
+            db, previous_scope, frozen_scope=frozen_brand_scope
         )
         previous = _summarize_period_runs(db, previous_scope)
         previous = _apply_stored_completeness(previous, previous_part, "previous")
@@ -424,6 +473,9 @@ def build_competitive_scope_snapshot_from_frozen(
             prompt_ids=prompt_ids,
             platform_codes=platform_codes,
         )
+        combined_scope = attach_brand_comparison_scope(
+            db, combined_scope, frozen_scope=frozen_brand_scope
+        )
     # 冻结路径直接复用快照持久化的 comparison 结论，不按运行时 Run 元数据重算
     comparison = _comparison_from_snapshot(data_scope_snapshot)
     return CompetitiveScopeSnapshot(
@@ -438,4 +490,9 @@ def build_competitive_scope_snapshot_from_frozen(
         previous_scope=previous_scope if previous is not None else None,
         comparison=comparison,
         combined_scope=combined_scope,
+        brand_comparison_scope=current_scope.brand_comparison_scope,
+        metric_definition_fingerprint=(
+            stored_metric_fingerprint
+            or current_scope.metric_definition_fingerprint
+        ),
     )

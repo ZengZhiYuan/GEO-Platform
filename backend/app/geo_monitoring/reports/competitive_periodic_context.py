@@ -676,6 +676,8 @@ def _competitor_section(
         run_id=snapshot.current_scope.eligible.anchor_run_id,
         run_ids=run_ids if len(run_ids) > 1 else None,
         brand_scope="top5",
+        # 同一报告记录重试严格复用建档时冻结的品牌比较范围
+        frozen_brand_scope=snapshot.brand_comparison_scope,
     )
     boards = payload.get("boards") or {}
     mention_board = boards.get("mention_rate") or []
@@ -711,6 +713,8 @@ def _competitor_section(
         ),
         "rank_source": payload.get("rank_source"),
         "comprehensive_rank_scope": payload.get("comprehensive_rank_scope"),
+        "brand_comparison_fingerprint": payload.get("brand_comparison_fingerprint"),
+        "metric_definition_fingerprint": payload.get("metric_definition_fingerprint"),
     }
 
 
@@ -828,7 +832,7 @@ def build_data_scope_snapshot(
     timezone = _project_timezone(db, project_id)
     current = snapshot.current
     previous = snapshot.previous
-    return {
+    payload: dict[str, Any] = {
         "template_code": "competitive_periodic_v2",
         "report_type": report_type,
         "timezone": timezone,
@@ -836,7 +840,7 @@ def build_data_scope_snapshot(
         "period_end": period_end.isoformat(),
         "previous_period_start": snapshot.previous_start.isoformat(),
         "previous_period_end": snapshot.previous_end.isoformat(),
-        # 冻结范围 schema v2：双周期精确 Run 集合（强制再生必须复用的数据身份）
+        # 冻结范围 schema v3：双周期 Run 集合 + 指标定义指纹 + 冻结品牌比较范围
         "scope_schema_version": SCOPE_SCHEMA_VERSION,
         "current": {
             "run_ids": list(current.run_ids) if current else [],
@@ -862,6 +866,19 @@ def build_data_scope_snapshot(
         "data_completeness": completeness,
         "selection_rule": "time-window compatible cohort via resolve_observation_scope(end_exclusive=True)",
     }
+    # schema v3：建档时刻冻结的品牌比较范围与指标定义指纹（同记录重试复用）
+    if snapshot.brand_comparison_scope is not None:
+        from app.geo_monitoring.services.brand_scope import (
+            serialize_brand_comparison_scope,
+        )
+
+        payload["brand_comparison_scope"] = serialize_brand_comparison_scope(
+            snapshot.brand_comparison_scope
+        )
+        payload["metric_definition_fingerprint"] = (
+            snapshot.metric_definition_fingerprint
+        )
+    return payload
 
 
 def build_competitive_periodic_context(
@@ -963,6 +980,8 @@ def build_competitive_periodic_context(
             previous_scope=snapshot.previous_scope,
             comparison=refined,
             combined_scope=snapshot.combined_scope,
+            brand_comparison_scope=snapshot.brand_comparison_scope,
+            metric_definition_fingerprint=snapshot.metric_definition_fingerprint,
         )
 
     timezone = _project_timezone(db, project_id)

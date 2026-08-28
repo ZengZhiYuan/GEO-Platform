@@ -355,7 +355,14 @@ def test_force_copy_preserves_frozen_snapshot_and_llm_audit(session_factory):
         gen1 = db.get(GeoReport, gen1_id)
         gen2 = result.report
         assert gen2 is not None
-        assert gen2.data_scope_snapshot == gen1.data_scope_snapshot
+        # 强制再生子版本：Run/Prompt/平台/周期沿用来源，schema 升 v3 并按
+        # 再生时点重新冻结品牌比较范围（不简单 deepcopy 整个来源快照）
+        assert gen2.data_scope_snapshot["current"] == gen1.data_scope_snapshot["current"]
+        assert gen2.data_scope_snapshot["previous"] == gen1.data_scope_snapshot["previous"]
+        assert gen2.data_scope_snapshot["scope_schema_version"] == 3
+        assert gen1.data_scope_snapshot["scope_schema_version"] == 2
+        assert gen2.data_scope_snapshot["brand_comparison_scope"]["fingerprint"]
+        assert gen2.data_scope_snapshot["metric_definition_fingerprint"]
         assert gen2.report_llm_input_snapshot == gen1.report_llm_input_snapshot
         assert gen2.report_llm_result_json == gen1.report_llm_result_json
         assert gen2.report_llm_model == gen1.report_llm_model
@@ -622,8 +629,12 @@ def test_regenerated_child_renders_from_frozen_scope(
     with session_factory() as db:
         gen2 = db.get(GeoReport, gen2_id)
         gen1 = db.get(GeoReport, gen1_id)
-        # Worker 不得用 context 重建的 data_scope 覆盖复制的冻结快照
-        assert gen2.data_scope_snapshot == gen1.data_scope_snapshot
+        # Worker 不得用 context 重建的 data_scope 覆盖子版本冻结快照：
+        # 冻结 Run 集合沿用来源，schema 升 v3 并保留再生时冻结的品牌范围
+        assert gen2.data_scope_snapshot["current"] == gen1.data_scope_snapshot["current"]
+        assert gen2.data_scope_snapshot["previous"] == gen1.data_scope_snapshot["previous"]
+        assert gen2.data_scope_snapshot["scope_schema_version"] == 3
+        assert gen2.data_scope_snapshot["brand_comparison_scope"]["fingerprint"]
         assert gen2.data_completeness == gen1.data_completeness
 
 

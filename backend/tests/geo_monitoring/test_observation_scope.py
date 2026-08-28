@@ -97,7 +97,7 @@ class ScopeFactory:
         metric_version: int = CURRENT_METRIC_VERSION,
         completed_at: datetime | None = None,
         prompt_set_version: str = "v1",
-        brand_scope_version: str = "bs-v1",
+        target_scope_version: str = "tsv-v1",
         collection_source: str = "official",
         normalization_version: int = CURRENT_NORMALIZATION_VERSION,
         fact_schema_version: int | None = CURRENT_FACT_SCHEMA_VERSION,
@@ -114,7 +114,7 @@ class ScopeFactory:
             project_id=self.project.id,
             prompt_set_id=self.prompt_set.id,
             prompt_set_version=prompt_set_version,
-            brand_scope_version=brand_scope_version,
+            target_scope_version=target_scope_version,
             collection_source=collection_source,
             normalization_version=normalization_version,
             metric_version=metric_version,
@@ -155,7 +155,7 @@ class ScopeFactory:
             project_id=self.project.id,
             prompt_set_id=self.prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
+            target_scope_version="tsv-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=metric_version,
@@ -370,7 +370,7 @@ def test_time_range_uses_latest_candidate_as_anchor(scope_factory):
         metric_version=2,
         completed_at=datetime(2026, 7, 20, 10, 0, 0),
         prompt_set_version="v2",
-        brand_scope_version="bs-v2",
+        target_scope_version="tsv-v2",
     )
     scope_factory.db.commit()
 
@@ -545,3 +545,182 @@ def test_latest_without_bounds_requires_current_schema(scope_factory):
     )
     assert scope.eligible.anchor_run_id == current.id
     assert scope.eligible.run_ids == (current.id,)
+
+
+# ---------- Task 4：目标品牌兼容版本轴与品牌比较范围 ----------
+
+
+def test_competitor_change_does_not_split_cohort(scope_factory):
+    """竞品变化不再切断 cohort：旧 brand_scope_version 残留不同的 Run 同算。
+
+    模拟竞品增删改前后的两个 Run：prompt/target/采集/归一化/指标版本完全一致，
+    仅有历史遗留的 brand_scope_version 差异（新代码不再写该字段）。
+    """
+    before = scope_factory.eligible_run(
+        metric_version=CURRENT_METRIC_VERSION,
+        completed_at=datetime(2026, 7, 5, 10, 0, 0),
+    )
+    before._legacy_bs = "bs-old"
+    after = scope_factory.eligible_run(
+        metric_version=CURRENT_METRIC_VERSION,
+        completed_at=datetime(2026, 7, 6, 10, 0, 0),
+    )
+    after._legacy_bs = "bs-new"
+    scope_factory.db.commit()
+
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+    assert scope.eligible.run_ids == (before.id, after.id)
+    assert scope.eligible.exclusions.incompatible == 0
+
+
+def test_target_scope_version_change_splits_cohort(scope_factory):
+    older = scope_factory.eligible_run(
+        metric_version=CURRENT_METRIC_VERSION,
+        target_scope_version="tsv-a",
+        completed_at=datetime(2026, 7, 5, 10, 0, 0),
+    )
+    newer = scope_factory.eligible_run(
+        metric_version=CURRENT_METRIC_VERSION,
+        target_scope_version="tsv-b",
+        completed_at=datetime(2026, 7, 6, 10, 0, 0),
+    )
+    scope_factory.db.commit()
+
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+    assert scope.eligible.anchor_run_id == newer.id
+    assert scope.eligible.run_ids == (newer.id,)
+    assert scope.eligible.exclusions.incompatible == 1
+    assert scope.eligible.versions.target_scope_version == "tsv-b"
+
+
+def test_data_scope_payload_reports_target_scope_version(scope_factory):
+    from app.geo_monitoring.services.observation_scope import (
+        observation_scope_payload,
+    )
+
+    scope_factory.eligible_run()
+    scope_factory.db.commit()
+
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+    payload = observation_scope_payload(
+        scope, mode="compatible_cohort", timezone="Asia/Shanghai"
+    )
+    assert "target_scope_version" in payload
+    assert "brand_scope_version" not in payload
+    assert payload["target_scope_version"] == "tsv-v1"
+
+
+def test_attach_brand_comparison_scope_resolves_current(scope_factory):
+    from app.geo_monitoring.services.observation_scope import (
+        attach_brand_comparison_scope,
+    )
+
+    target, competitor = scope_factory.brands[0], scope_factory.brands[1]
+    scope_factory.eligible_run()
+    scope_factory.db.commit()
+
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+    assert scope.brand_comparison_scope is None
+
+    attached = attach_brand_comparison_scope(scope_factory.db, scope)
+    assert attached.brand_comparison_scope is not None
+    assert attached.brand_comparison_scope.target.brand_id == target.id
+    assert [
+        member.brand_id for member in attached.brand_comparison_scope.competitors
+    ] == [competitor.id]
+    # 附加范围参与 scope_meta_fingerprint
+    assert attached.scope_meta_fingerprint != scope.eligible.scope_meta_fingerprint
+
+
+def test_attach_brand_comparison_scope_accepts_frozen(scope_factory):
+    from app.geo_monitoring.services.brand_scope import BrandScopeMember, build_brand_comparison_scope
+    from app.geo_monitoring.services.observation_scope import (
+        attach_brand_comparison_scope,
+    )
+
+    scope_factory.eligible_run()
+    scope_factory.db.commit()
+
+    frozen = build_brand_comparison_scope(
+        target=BrandScopeMember(
+            brand_id=1, activation_generation=1, display_name="冻结目标", brand_role="target"
+        ),
+        competitors=(
+            BrandScopeMember(
+                brand_id=2,
+                activation_generation=3,
+                display_name="冻结竞品",
+                brand_role="competitor",
+            ),
+        ),
+    )
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+    attached = attach_brand_comparison_scope(
+        scope_factory.db, scope, frozen_scope=frozen
+    )
+    assert attached.brand_comparison_scope == frozen
+    assert attached.brand_comparison_scope.competitors[0].activation_generation == 3
+
+
+def test_scope_meta_fingerprint_combines_brand_and_metric_fingerprints(scope_factory):
+    from app.geo_monitoring.services.brand_scope import BrandScopeMember, build_brand_comparison_scope
+    from app.geo_monitoring.services.observation_scope import (
+        attach_brand_comparison_scope,
+    )
+
+    scope_factory.eligible_run()
+    scope_factory.db.commit()
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+
+    frozen_a = build_brand_comparison_scope(
+        target=BrandScopeMember(
+            brand_id=1, activation_generation=1, display_name="目标", brand_role="target"
+        ),
+        competitors=(),
+    )
+    frozen_b = build_brand_comparison_scope(
+        target=BrandScopeMember(
+            brand_id=1, activation_generation=1, display_name="目标", brand_role="target"
+        ),
+        competitors=(
+            BrandScopeMember(
+                brand_id=9,
+                activation_generation=1,
+                display_name="另一个竞品集合",
+                brand_role="competitor",
+            ),
+        ),
+    )
+    attached_a = attach_brand_comparison_scope(
+        scope_factory.db, scope, frozen_scope=frozen_a
+    )
+    attached_b = attach_brand_comparison_scope(
+        scope_factory.db, scope, frozen_scope=frozen_b
+    )
+    # 公共 cohort 相同，仅品牌比较范围不同 → meta 指纹不同
+    assert attached_a.eligible.run_ids == attached_b.eligible.run_ids
+    assert attached_a.scope_meta_fingerprint != attached_b.scope_meta_fingerprint
+    # 同一 frozen 范围重复附加 → 稳定
+    attached_a2 = attach_brand_comparison_scope(
+        scope_factory.db, scope, frozen_scope=frozen_a
+    )
+    assert attached_a2.scope_meta_fingerprint == attached_a.scope_meta_fingerprint
+
+
+def test_sub_scope_construction_preserves_attached_fields(scope_factory):
+    """手工构造平台/日期/Prompt 子 scope 必须复制品牌范围与指标指纹字段。"""
+    import dataclasses
+
+    from app.geo_monitoring.services.observation_scope import (
+        attach_brand_comparison_scope,
+    )
+
+    scope_factory.eligible_run()
+    scope_factory.db.commit()
+    scope = resolve_observation_scope(scope_factory.db, scope_factory.request())
+    attached = attach_brand_comparison_scope(scope_factory.db, scope)
+
+    sub = dataclasses.replace(attached, platform_codes=("qwen",))
+    assert sub.brand_comparison_scope == attached.brand_comparison_scope
+    assert sub.metric_definition_fingerprint == attached.metric_definition_fingerprint
+    assert sub.scope_meta_fingerprint == attached.scope_meta_fingerprint

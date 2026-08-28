@@ -145,15 +145,26 @@ def order_by_mention_count(
 def compute_comprehensive_brand_ranks(
     histograms: tuple[ProviderRankHistogram, ...],
     *,
-    valid_answer_count: int,
+    denominator_by_identity: dict[str, int],
+    provider_default_denominator: int,
     configured_brands: tuple[BrandProfile, ...],
     decay_factor: Decimal,
     include_unobserved_configured: bool = True,
 ) -> list[ComprehensiveBrandRank]:
+    """综合排名纯函数：配置品牌使用各自品牌专属分母，provider-only 使用公共分母。
+
+    ``denominator_by_identity`` 以排名身份（``brand:{id}`` / ``provider:{key}``）
+    为键；未列出的身份回退 ``provider_default_denominator``。分母为 0 的配置
+    品牌保留行但 rank_score / coverage / comprehensive_rank 为 None，不参与
+    名次排序（不占用名次）。
+    """
     # 配置品牌映射始终保留：已观察配置品牌仍需获得 canonical brand_name、is_configured 与 is_target。
     configured_by_id = {profile.brand_id: profile for profile in configured_brands}
 
     aggregated: dict[str, dict] = {}
+
+    def _identity_denominator(identity: str) -> int:
+        return denominator_by_identity.get(identity, provider_default_denominator)
 
     def _ensure_entry(identity: str, *, hist: ProviderRankHistogram | None, profile: BrandProfile | None) -> dict:
         if identity in aggregated:
@@ -214,12 +225,12 @@ def compute_comprehensive_brand_ranks(
             _ensure_entry(identity, hist=None, profile=profile)
 
     # 量化并构造行（comprehensive_rank 暂为 None，待排序后赋值）
-    denominator = valid_answer_count
     pre_rows: list[dict] = []
     for entry in aggregated.values():
         rank_value_sum_raw = entry["rank_value_sum"]
         rank_value_sum_q = rank_value_sum_raw.quantize(_SCORE_QUANT, rounding=ROUND_HALF_UP)
         observation_count = entry["rank_observation_count"]
+        denominator = _identity_denominator(entry["identity_key"])
 
         if denominator > 0:
             rank_score = (rank_value_sum_raw / Decimal(denominator)).quantize(
@@ -242,6 +253,7 @@ def compute_comprehensive_brand_ranks(
         pre_rows.append(
             {
                 **entry,
+                "rank_denominator": denominator,
                 "rank_value_sum": rank_value_sum_q,
                 "average_rank": average_rank,
                 "rank_coverage_rate": coverage_rate,
@@ -250,7 +262,8 @@ def compute_comprehensive_brand_ranks(
             }
         )
 
-    # 先按指标 6 元组排序，相同指标再用 identity_key 稳定排列展示顺序
+    # 先按指标 6 元组排序，相同指标再用 identity_key 稳定排列展示顺序；
+    # 零分母行（rank_score=None）自然落在有分母行之后。
     pre_rows.sort(
         key=lambda row: (
             metric_sort_key(
@@ -263,20 +276,23 @@ def compute_comprehensive_brand_ranks(
         )
     )
 
-    # 仅在存在有效回答时分发 competition ranking 名次
-    if denominator > 0:
-        sorted_keys = [
-            metric_sort_key(
-                rank_score=row["rank_score"],
-                rank_coverage_rate=row["rank_coverage_rate"],
-                rank_observation_count=row["rank_observation_count"],
-                average_rank=row["average_rank"],
-            )
-            for row in pre_rows
-        ]
-        ranks = assign_competition_ranks(sorted_keys)
-        for row, assigned_rank in zip(pre_rows, ranks):
-            row["comprehensive_rank"] = assigned_rank
+    # 仅在存在有效分母的行上分发 competition ranking 名次：
+    # 零分母行保留展示但不占用名次（名次跳过它们继续编号）。
+    rankable_keys = [
+        metric_sort_key(
+            rank_score=row["rank_score"],
+            rank_coverage_rate=row["rank_coverage_rate"],
+            rank_observation_count=row["rank_observation_count"],
+            average_rank=row["average_rank"],
+        )
+        for row in pre_rows
+        if row["rank_denominator"] > 0
+    ]
+    ranks = assign_competition_ranks(rankable_keys)
+    rank_iter = iter(ranks)
+    for row in pre_rows:
+        if row["rank_denominator"] > 0:
+            row["comprehensive_rank"] = next(rank_iter)
 
     return [
         ComprehensiveBrandRank(
@@ -290,7 +306,7 @@ def compute_comprehensive_brand_ranks(
             average_rank=row["average_rank"],
             rank_value_sum=row["rank_value_sum"],
             rank_observation_count=row["rank_observation_count"],
-            rank_denominator=denominator,
+            rank_denominator=row["rank_denominator"],
             rank_coverage_rate=row["rank_coverage_rate"],
             rank_score=row["rank_score"],
             top1_count=row["top1_count"],

@@ -43,8 +43,6 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents.schemas import SCHEMA_VERSION
 from app.geo_monitoring.models import (
-    Brand,
-    BrandAlias,
     MonitorProject,
     MonitorRun,
 )
@@ -54,7 +52,7 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
-from app.geo_monitoring.services.competitor_scope import resolve_competitor_brand_ids
+from app.geo_monitoring.services.brand_scope import parse_match_aliases_snapshot
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 
 from app.models.base import BaseModel
@@ -411,39 +409,49 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
         )
     ).scalar_one()
 
-    # 加载活跃品牌并定位目标品牌
-    brands = list(
+    # 品牌上下文只读本 Run 冻结的 RunBrandScope 与 match_aliases_snapshot，
+    # 不查询当前 Brand/BrandAlias，也不因当前配置变化漂移。
+    scope_rows = list(
         db.execute(
-            select(Brand).where(
-                Brand.project_id == run.project_id,
-                Brand.is_deleted.is_(False),
-                Brand.status == "active",
-            )
+            select(RunBrandScope)
+            .where(RunBrandScope.run_id == run_id)
+            .order_by(RunBrandScope.id.asc())
         )
         .scalars()
         .all()
     )
-    target = next((brand for brand in brands if brand.brand_type == "target"), None)
-    if target is None:
-        raise ValueError(f"run {run_id} has no active target brand")
+    if not scope_rows:
+        # 无任何冻结范围的旧 Run：与事实归一化路径相同的 freeze-on-read 兼容
+        from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 
-    # 加载目标品牌的启用别名
-    aliases = list(
-        db.execute(
-            select(BrandAlias).where(
-                BrandAlias.brand_id == target.id,
-                BrandAlias.is_deleted.is_(False),
-                BrandAlias.enabled.is_(True),
-            )
-        )
-        .scalars()
-        .all()
+        scope_rows = brand_facts_repo.freeze_run_brand_scope(db, run)
+    configured_rows = [row for row in scope_rows if row.is_configured]
+    target_row = next(
+        (row for row in configured_rows if row.brand_role == "target"), None
     )
-
+    if target_row is None:
+        raise ValueError(f"run {run_id} has no frozen target brand scope")
+    frozen_target_aliases = parse_match_aliases_snapshot(
+        target_row.match_aliases_snapshot
+    )
+    target_aliases = tuple(
+        item.raw_name
+        for item in (frozen_target_aliases or ())
+        if item.source == "configured_alias"
+    )
     competitor_ids = [
-        brand.id for brand in brands if brand.brand_type == "competitor"
+        row.configured_brand_id_snapshot
+        for row in configured_rows
+        if row.brand_role == "competitor"
+        and row.configured_brand_id_snapshot is not None
     ]
-    brand_names = {brand.id: brand.brand_name for brand in brands}
+    brand_names = {
+        row.configured_brand_id_snapshot: row.display_name_snapshot
+        for row in configured_rows
+        if row.configured_brand_id_snapshot is not None
+    }
+    target_brand_id = target_row.configured_brand_id_snapshot or 0
+    target_brand_name = target_row.display_name_snapshot
 
     # 加载本次运行下成功采集的 Observation 事实及关联引用/配置品牌事实
     # （品牌/引用事实由 load_run_data 前置的 normalize_run_observation_facts 写入）
@@ -461,18 +469,14 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
     )
     _attach_observation_facts(db, answers)
 
-    resolved_competitor_ids = resolve_competitor_brand_ids(
-        brands=brands,
-        target_brand_id=target.id,
-        answers=answers,
-    )
+    resolved_competitor_ids = tuple(competitor_ids)
 
     return {
         "run": run,
         "project": project,
-        "target_brand_id": target.id,
-        "target_brand_name": target.brand_name,
-        "target_aliases": tuple(alias.alias_name for alias in aliases),
+        "target_brand_id": target_brand_id,
+        "target_brand_name": target_brand_name,
+        "target_aliases": target_aliases,
         "competitor_brand_ids": resolved_competitor_ids,
         "configured_competitor_ids": tuple(competitor_ids),
         "brand_names": brand_names,

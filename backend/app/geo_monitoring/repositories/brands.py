@@ -88,6 +88,19 @@ def find_soft_deleted_by_name(
     ).scalar_one_or_none()
 
 
+# 加载项目内全部品牌（含软删与 disabled），供竞品状态机做 ID/名称解析与冲突校验
+def list_all_brands_including_deleted(db: Session, project_id: int) -> list[Brand]:
+    return list(
+        db.execute(
+            select(Brand)
+            .where(Brand.project_id == project_id)
+            .order_by(Brand.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+
 # 将品牌实体加入当前会话
 def add(db: Session, brand: Brand) -> None:
     db.add(brand)
