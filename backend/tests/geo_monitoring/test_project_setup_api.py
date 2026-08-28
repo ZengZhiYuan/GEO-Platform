@@ -46,7 +46,6 @@ def _setup_payload(*, project_name: str = "一步创建项目", platform_codes: 
                 }
             ],
             "selected_platform_codes": platform_codes or ["qwen"],
-            "activate_prompt_set": True,
             "monitor_frequency": [
                 {
                     "name": "每周一上午监测",
@@ -182,22 +181,6 @@ def test_project_setup_run_after_create_inherits_project_provider_screenshot(
     # 项目级截图策略应落库并被新建运行继承
     assert data["monitor_setup"]["provider_screenshot"] == 1
     assert data["run"]["provider_screenshot"] == 1
-
-
-def test_project_setup_run_after_create_requires_activate_prompt_set(
-    client, session_factory
-):
-    _seed_platforms(session_factory, enabled_codes=["qwen"])
-
-    before = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
-    payload = _setup_payload(project_name="未激活不应创建")
-    payload["monitor_setup"]["activate_prompt_set"] = False
-    payload["run_after_create"] = True
-    response = client.post("/api/geo-monitoring/projects:setup", json=payload).json()
-    assert response["code"] == 40055
-
-    after = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
-    assert after == before
 
 
 def test_project_setup_run_after_create_requires_questions(client, session_factory):

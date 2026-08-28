@@ -16,6 +16,7 @@ from app.geo_monitoring.services.schedules import reconcile_project_schedules
 
 from tests.migration_helpers import (
     current_revision,
+    dedicated_migration_test_database_url,
     default_migration_test_database_url,
     postgres_admin_url,
     postgres_server_reachable,
@@ -651,14 +652,20 @@ def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
 
     brief Step 3：只对 opt-in 迁移测试库执行；绝不 downgrade 开发/生产数据库。
     首次升级经过 0043 时按测试库对齐流程 stamp 跳过（见 upgrade_test_database_to_head）。
+
+    0052 为不可回滚收缩迁移，共享测试库升级到 head 后无法再降级验证 0045 往返；
+    本用例改用同服务器独立临时库（起止重建，失败遗留由下次运行 DROP 覆盖）。
     """
-    database_url = migration_test_database_url
+    database_url = dedicated_migration_test_database_url(
+        migration_test_database_url, "wc0045"
+    )
     run_state_table = "geo_work_citation_projection_state"
     run_status_constraint = "ck_geo_work_citation_projection_state_status"
     work_state_table = "geo_work_citation_work_projection_state"
     project_state_table = "geo_work_citation_project_projection_state"
 
-    upgrade_test_database_to_head(database_url)
+    recreate_migration_test_database(database_url)
+    upgrade_test_database_to_head(database_url, "geo_monitoring_0045")
     assert current_revision(database_url) == "geo_monitoring_0045"
     assert table_exists(database_url, work_state_table)
     assert table_exists(database_url, project_state_table)
@@ -707,3 +714,6 @@ def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
     assert table_exists(database_url, work_state_table)
     assert table_exists(database_url, project_state_table)
     assert "next_retry_at" in _column_names(database_url, run_state_table)
+
+    # 清理独立临时库（失败遗留由下次运行 recreate 的 DROP IF EXISTS 覆盖）
+    recreate_migration_test_database(database_url)

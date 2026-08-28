@@ -49,7 +49,6 @@ def test_monitoring_metadata_contains_only_expected_business_tables():
         "geo_domain_source_type",
         "geo_monitor_schedule",
         "geo_monitor_schedule_execution_log",
-        "geo_project_draft",
     }
     assert expected.issubset(Base.metadata.tables)
     assert "keyword_library" not in Base.metadata.tables
@@ -70,7 +69,6 @@ def test_model_table_names_are_stable():
         MonitorRun,
         MonitorSchedule,
         MonitorScheduleExecutionLog,
-        ProjectDraft,
         Prompt,
         PromptLibrary,
         PromptSet,
@@ -93,7 +91,6 @@ def test_model_table_names_are_stable():
         MonitorScheduleExecutionLog.__tablename__
         == "geo_monitor_schedule_execution_log"
     )
-    assert ProjectDraft.__tablename__ == "geo_project_draft"
 
 
 def test_project_and_run_input_validation():

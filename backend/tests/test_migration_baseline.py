@@ -216,7 +216,8 @@ EXPECTED_MIGRATIONS = [
     "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
     "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
     "20260825_0051-geo_monitoring_0051_periodic_report_regeneration.py",
-]
+    "20260827_0052-geo_monitoring_0052_competitor_lifecycle_metric_scope.py",
+    ]
 
 def test_alembic_has_monitoring_migrations_in_order():
     versions = sorted(
@@ -231,7 +232,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0051"]
+    assert script_directory.get_heads() == ["geo_monitoring_0052"]
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():

@@ -4,9 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-import json
-from uuid import uuid4
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -32,13 +29,23 @@ from app.geo_monitoring.services.platform_collection_options import (
     normalize_platform_toggle_maps,
     serialize_platform_toggles,
 )
+from app.geo_monitoring.services.brand_matcher import normalize_brand_match_text
 from app.geo_monitoring.services.brands import (
     _ensure_target_available,
     _resurrect_or_create_brand,
 )
+from app.geo_monitoring.services.project_configuration import (
+    CoreKeywordDefinition,
+    PromptDefinitionQuestion,
+    TargetBrandDefinition,
+    activate_prompt_definition_if_changed,
+    compute_definition_fingerprint,
+    lock_project_configuration,
+    load_active_definition_questions,
+    sync_target_scope_version,
+)
 from app.geo_monitoring.services.prompt_type_inference import infer_prompt_type
 from app.geo_monitoring.services.prompts import (
-    activate_prompt_set,
     compute_prompt_contains_brand_for_text,
     load_prompt_contains_brand_match_context,
 )
@@ -62,20 +69,6 @@ class PersistMonitorSetupResult:
 
     prompt_set: PromptSet
     changed_vs_active: bool
-
-
-@dataclass(frozen=True)
-class _SetupStateSnapshot:
-    """保存前的版本现状快照（autoflush=False 会话下必须先读后写）。
-
-    结构五维的冻结基准在 PromptSet.schema_fingerprint 上（见 persist 流程），
-    这里只快照 active/draft 集与 Prompt 行。
-    """
-
-    active_prompt_set: PromptSet | None
-    active_prompts: tuple[Prompt, ...]
-    draft_prompt_set: PromptSet | None
-    draft_prompts: tuple[Prompt, ...]
 
 
 def _content_hash(prompt_text: str) -> str:
@@ -124,27 +117,16 @@ def _get_target_brand(db: Session, project_id: int) -> Brand | None:
 
 
 def _list_competitor_brands(db: Session, project_id: int) -> list[Brand]:
+    """GET 与保存基线共用的当前在册竞品列表：active、未删除。"""
     items, _ = brand_repo.list_brands(
         db,
         project_id=project_id,
         page=1,
         page_size=500,
         brand_type="competitor",
+        status="active",
     )
     return items
-
-
-def _get_draft_prompt_set(db: Session, project_id: int) -> PromptSet | None:
-    items, _ = prompt_repo.list_prompt_sets(
-        db, project_id=project_id, page=1, page_size=100, status="draft"
-    )
-    return items[0] if items else None
-
-
-def _discard_draft_prompt_set(db: Session, prompt_set: PromptSet) -> None:
-    """丢弃草稿集（软删，与 delete_prompt_set 口径一致）。"""
-    prompt_set.is_deleted = True
-    prompt_set.deleted_at = now_store()
 
 
 def _get_active_prompt_set(db: Session, project_id: int) -> PromptSet | None:
@@ -164,22 +146,6 @@ def _list_set_prompts(db: Session, prompt_set_id: int) -> list[Prompt]:
             break
         page += 1
     return collected
-
-
-def _snapshot_setup_state(db: Session, project_id: int) -> _SetupStateSnapshot:
-    """读取保存前的版本现状；必须先于任何写操作调用（会话 autoflush=False）。
-
-    结构五维不在此读取：随版本持久化的 schema_fingerprint 才是与 active/draft
-    比较的冻结基准，全局表在首次存草稿时已被写为草稿内容，不能作为判定依据。
-    """
-    active_set = _get_active_prompt_set(db, project_id)
-    draft_set = _get_draft_prompt_set(db, project_id)
-    return _SetupStateSnapshot(
-        active_prompt_set=active_set,
-        active_prompts=tuple(_list_set_prompts(db, active_set.id)) if active_set else (),
-        draft_prompt_set=draft_set,
-        draft_prompts=tuple(_list_set_prompts(db, draft_set.id)) if draft_set else (),
-    )
 
 
 def _serialize_brand(db: Session, brand: Brand) -> dict:
@@ -242,8 +208,7 @@ def get_monitor_setup(db: Session, project_id: int) -> dict:
     competitors = _list_competitor_brands(db, project_id)
     keywords = core_keyword_repo.list_all_for_project(db, project_id)
     active_prompt_set = _get_active_prompt_set(db, project_id)
-    draft_prompt_set = _get_draft_prompt_set(db, project_id)
-    prompt_set = draft_prompt_set or active_prompt_set
+    prompt_set = active_prompt_set
     ai_questions = (
         _serialize_ai_questions(db, prompt_set.id) if prompt_set is not None else []
     )
@@ -286,7 +251,6 @@ def get_monitor_setup(db: Session, project_id: int) -> dict:
         "deep_thinking_enabled_by_platform": resolved_deep,
         "search_enabled_by_platform": resolved_search,
         "provider_screenshot": project.provider_screenshot,
-        "draft_prompt_set_id": draft_prompt_set.id if draft_prompt_set else None,
         "active_prompt_set_id": active_prompt_set.id if active_prompt_set else None,
         "monitor_frequency": schedule_service.list_project_monitor_frequencies(
             db, project_id
@@ -342,34 +306,114 @@ def _upsert_target_brand(db: Session, project_id: int, payload) -> Brand:
     return target
 
 
+def _restore_competitor_row(brand: Brand) -> None:
+    """恢复 disabled/软删竞品为 active；代次只递增一次（disabled+软删 同样一次）。"""
+    brand.is_deleted = False
+    brand.deleted_at = None
+    brand.status = "active"
+    brand.activation_generation += 1
+
+
 def _replace_competitors(db: Session, project_id: int, payload) -> list[Brand]:
-    existing = _list_competitor_brands(db, project_id)
-    desired_names = {item.brand_name for item in payload.competitors}
-    for brand in existing:
-        if brand.brand_name not in desired_names:
-            brand.is_deleted = True
-            brand.deleted_at = now_store()
-    existing_by_name = {brand.brand_name: brand for brand in existing}
-    saved: list[Brand] = []
+    """按规格 6.2 状态表解析 competitors[]：表达"保存后应处于 active 的竞品集合"。
+
+    - 传 id：按 ID 更新/改名/恢复；disabled 或软删恢复各 +1 一次；
+    - 不传 id：同名 competitor 复用（active 不加代、非 active 恢复 +1），
+      无同名则新建（代次 1）；同名 target/candidate/kb_competitor（含软删）拒绝；
+    - 省略：active 竞品软删；disabled 竞品保持 disabled 不再软删、不递增。
+    全部校验在任何写入前完成，任一失败由调用方事务回滚保证零写入。
+    """
+    all_brands = brand_repo.list_all_brands_including_deleted(db, project_id)
+    competitors = [row for row in all_brands if row.brand_type == "competitor"]
+    competitor_by_id = {row.id: row for row in competitors}
+    competitor_by_name = {row.brand_name: row for row in competitors}
+    other_brand_names = {
+        row.brand_name for row in all_brands if row.brand_type != "competitor"
+    }
+
+    # 载荷内冲突校验：重复 ID、规范化后重复名称
+    seen_ids: set[int] = set()
+    seen_name_keys: set[str] = set()
     for item in payload.competitors:
-        brand = existing_by_name.get(item.brand_name)
-        if brand is None:
-            if (
-                brand_repo.find_duplicate_name(db, project_id, item.brand_name)
-                is not None
+        if item.id is not None:
+            if item.id in seen_ids:
+                raise BusinessException(
+                    message="competitors 中存在重复品牌 ID", code=40012
+                )
+            seen_ids.add(item.id)
+        name_key = normalize_brand_match_text(item.brand_name)
+        if name_key in seen_name_keys:
+            raise BusinessException(
+                message="competitors 中存在重复品牌名称", code=40012
+            )
+        seen_name_keys.add(name_key)
+
+    # 解析每一条目到目标 Brand（写前校验）
+    resolved: list[tuple[object, Brand | None]] = []
+    for item in payload.competitors:
+        if item.id is not None:
+            brand = competitor_by_id.get(item.id)
+            if brand is None:
+                raise BusinessException(
+                    message="竞品不存在或不属于当前项目", code=40400
+                )
+            if item.brand_name != brand.brand_name and any(
+                row.brand_name == item.brand_name and row.id != brand.id
+                for row in all_brands
             ):
-                raise BusinessException(message="项目内品牌名称不能重复", code=40012)
-            brand = _resurrect_or_create_brand(
-                db,
+                raise BusinessException(
+                    message="项目内品牌名称不能重复", code=40012
+                )
+            resolved.append((item, brand))
+        else:
+            brand = competitor_by_name.get(item.brand_name)
+            if brand is None and item.brand_name in other_brand_names:
+                raise BusinessException(
+                    message="项目内品牌名称不能重复", code=40012
+                )
+            resolved.append((item, brand))
+
+    # 一个条目用 ID、另一个条目用名称指向同一 Brand
+    name_resolved_ids = {
+        brand.id
+        for (item, brand) in resolved
+        if item.id is None and brand is not None
+    }
+    id_resolved_ids = {
+        brand.id for (item, brand) in resolved if item.id is not None and brand is not None
+    }
+    if name_resolved_ids & id_resolved_ids:
+        raise BusinessException(
+            message="competitors 中多个条目指向同一品牌", code=40012
+        )
+
+    # 写入阶段：先处理省略的存量竞品
+    target_ids = {brand.id for (_, brand) in resolved if brand is not None}
+    for brand in competitors:
+        if brand.id not in target_ids and not brand.is_deleted:
+            if brand.status == "active":
+                brand.is_deleted = True
+                brand.deleted_at = now_store()
+            # disabled 保持 disabled：不额外软删、不递增代次
+
+    saved: list[Brand] = []
+    for item, brand in resolved:
+        if brand is None:
+            brand = Brand(
                 project_id=project_id,
                 brand_name=item.brand_name,
                 brand_type="competitor",
+                status="active",
             )
+            db.add(brand)
             db.flush()
         else:
-            brand.is_deleted = False
-            brand.deleted_at = None
-            brand.brand_type = "competitor"
+            was_active = (not brand.is_deleted) and brand.status == "active"
+            # 改名必须依靠 ID 表达
+            if item.id is not None and item.brand_name != brand.brand_name:
+                brand.brand_name = item.brand_name
+            if not was_active:
+                _restore_competitor_row(brand)
         _sync_aliases(db, brand.id, item.competitor_words)
         saved.append(brand)
     return saved
@@ -404,132 +448,6 @@ def _replace_core_keywords(db: Session, project_id: int, payload) -> list[CoreKe
             keyword.enabled = item.enabled
         saved.append(keyword)
     return saved
-
-
-def _ensure_draft_prompt_set(db: Session, project_id: int) -> PromptSet:
-    prompt_set = _get_draft_prompt_set(db, project_id)
-    if prompt_set is not None:
-        return prompt_set
-    version_no = f"setup-{uuid4().hex[:8]}"
-    prompt_set = PromptSet(
-        project_id=project_id,
-        set_name="监测设置问题集",
-        version_no=version_no,
-        status="draft",
-    )
-    prompt_repo.add_prompt_set(db, prompt_set)
-    db.flush()
-    return prompt_set
-
-
-def _replace_ai_questions(
-    db: Session,
-    *,
-    project_id: int,
-    prompt_set: PromptSet,
-    resolved: list[ResolvedQuestion],
-) -> None:
-    """按归一化结果同步 Prompt 行：相同 prompt_code 的行原地更新内容，只对
-    新增题号插入、对移除题号软删除。
-
-    geo_prompt 的 (prompt_set_id, prompt_code) 唯一约束不含软删标记，同一草稿
-    重复编辑同一题号必须原地更新（含复用此前被软删的行），不得软删后再插入。
-    """
-    # 含软删行的全量查询：重加此前移除的题号时需复用其行，否则触发唯一约束冲突。
-    existing = list(
-        db.execute(
-            select(Prompt)
-            .where(Prompt.prompt_set_id == prompt_set.id)
-            .order_by(Prompt.sort_order, Prompt.id)
-        )
-        .scalars()
-        .all()
-    )
-
-    def row_key(row: Prompt) -> tuple:
-        return (
-            row.prompt_code,
-            _content_hash(row.prompt_text or ""),
-            row.prompt_type,
-            row.core_keyword_id,
-            row.sort_order,
-        )
-
-    item_keys = [
-        (
-            item.prompt_code,
-            _content_hash(item.prompt_text),
-            item.prompt_type,
-            item.core_keyword_id,
-            item.sort_order,
-        )
-        for item in resolved
-    ]
-    # 一对一消费匹配：item 按序命中第一个未消费且 prompt_code 相同的行。
-    matched_rows: list[Prompt | None] = [None] * len(resolved)
-    consumed = [False] * len(existing)
-    for item_index, item in enumerate(resolved):
-        for row_index, row in enumerate(existing):
-            if not consumed[row_index] and row.prompt_code == item.prompt_code:
-                consumed[row_index] = True
-                matched_rows[item_index] = row
-                break
-    # 需要重算 contains_brand 时才加载一次目标品牌/启用别名上下文。
-    any_rewrite = any(
-        row is None or row_key(row) != item_keys[item_index]
-        for item_index, row in enumerate(matched_rows)
-    )
-    match_target = match_aliases = None
-    if any_rewrite:
-        match_target, match_aliases = load_prompt_contains_brand_match_context(
-            db, project_id=project_id
-        )
-    for row_index, row in enumerate(existing):
-        if not consumed[row_index]:
-            row.is_deleted = True
-            row.deleted_at = now_store()
-    prompt_set.prompt_count = len(resolved)
-    for item_index, item in enumerate(resolved):
-        row = matched_rows[item_index]
-        if row is None:
-            # 新增题号：插入新行。
-            prompt_repo.add_prompt(
-                db,
-                Prompt(
-                    prompt_set_id=prompt_set.id,
-                    prompt_code=item.prompt_code,
-                    prompt_text=item.prompt_text,
-                    prompt_type=item.prompt_type,
-                    core_keyword_id=item.core_keyword_id,
-                    contains_brand=compute_prompt_contains_brand_for_text(
-                        item.prompt_text,
-                        target=match_target,
-                        aliases=match_aliases,
-                    ),
-                    sort_order=item.sort_order,
-                    content_hash=_content_hash(item.prompt_text),
-                ),
-            )
-        elif row_key(row) != item_keys[item_index]:
-            # 同题号内容已变：原地更新（唯一约束不释放软删键，不得删后重插）。
-            row.prompt_text = item.prompt_text
-            row.prompt_type = item.prompt_type
-            row.core_keyword_id = item.core_keyword_id
-            row.sort_order = item.sort_order
-            row.content_hash = _content_hash(item.prompt_text)
-            # contains_brand 收口为后端只读分类：基于最终 prompt_text 与已加载的
-            # 目标/别名上下文判定。
-            row.contains_brand = compute_prompt_contains_brand_for_text(
-                item.prompt_text,
-                target=match_target,
-                aliases=match_aliases,
-            )
-            row.is_deleted = False
-            row.deleted_at = None
-        elif row.is_deleted:
-            # 重加此前移除的题号且内容未变：恢复软删行。
-            row.is_deleted = False
-            row.deleted_at = None
 
 
 def _resolve_ai_questions(
@@ -591,80 +509,42 @@ def _resolve_ai_questions(
     return resolved
 
 
-def _structural_fingerprint(
-    payload: MonitorSetupSave, selected_platform_codes: list[str]
-) -> str:
-    """五维结构配置（平台/目标品牌/竞品/核心词）的确定性指纹。
-
-    与问题集分离：问题集按行内容比对；指纹随 PromptSet 版本冻结，作为草稿发布
-    时与 active 版本比较的基准（全局表在首次存草稿时已被写为草稿内容）。
-    """
-    brand = payload.brand
-    competitors = [
-        {
-            "name": item.brand_name,
-            "words": sorted(_normalize_words(item.competitor_words)),
-        }
-        for item in payload.competitors
-    ]
-    competitors.sort(key=lambda item: item["name"])
-    keywords = [
-        {
-            "keyword": item.keyword,
-            "description": item.description,
-            "sort_order": item.sort_order or 0,
-            "enabled": item.enabled,
-        }
-        for item in payload.core_keywords
-    ]
-    keywords.sort(key=lambda item: item["keyword"])
-    structural = {
-        "platforms": sorted(selected_platform_codes),
-        "brand": {
-            "brand_name": brand.brand_name,
-            "official_domain": brand.official_domain,
-            "description": brand.description,
-            "brand_words": sorted(_normalize_words(brand.brand_words)),
-        },
-        "competitors": competitors,
-        "keywords": keywords,
-    }
-    return sha256(
-        json.dumps(
-            structural, sort_keys=True, ensure_ascii=False
-        ).encode("utf-8")
-    ).hexdigest()
-
-
-def _questions_differ(
-    resolved: list[ResolvedQuestion], prompts: list[Prompt]
-) -> bool:
-    """按有序元组比对；list_prompts 按 (sort_order, id) 排序，与重写顺序一致。
-
-    contains_brand 为文本+品牌状态的导出量（两维均已入比），enabled 为 prompts
-    API 私有字段（monitor-setup 载荷无此字段），均不进入比对元组。
-    """
-    if len(resolved) != len(prompts):
-        return True
-    for item, row in zip(resolved, prompts):
-        if (
-            item.prompt_code != row.prompt_code
-            or _content_hash(item.prompt_text) != _content_hash(row.prompt_text or "")
-            or item.prompt_type != row.prompt_type
-            or item.core_keyword_id != row.core_keyword_id
-            or item.sort_order != row.sort_order
-        ):
-            return True
-    return False
+def _definition_questions(
+    resolved: list[ResolvedQuestion] | None,
+    keyword_by_id: dict[int, CoreKeyword],
+    db: Session,
+    project_id: int,
+) -> tuple[PromptDefinitionQuestion, ...]:
+    """构造定义指纹的问题元组；空问题请求退化为当前 active 的问题行。"""
+    if resolved is not None:
+        return tuple(
+            PromptDefinitionQuestion(
+                prompt_code=item.prompt_code,
+                prompt_text=item.prompt_text,
+                prompt_type=item.prompt_type,
+                core_keyword_key=(
+                    keyword_by_id[item.core_keyword_id].keyword
+                    if item.core_keyword_id in keyword_by_id
+                    else None
+                ),
+                core_keyword_id=item.core_keyword_id,
+                sort_order=item.sort_order,
+            )
+            for item in resolved
+        )
+    return load_active_definition_questions(db, project_id)
 
 
 def persist_monitor_setup(
     db: Session, project: MonitorProject, payload: MonitorSetupSave
 ) -> PersistMonitorSetupResult:
+    """在单一事务内应用完整监测配置（调用方持有项目行锁并负责提交）。
+
+    竞品增删改/别名/启停不进入定义指纹；Prompt/平台/目标品牌/核心词变化时
+    直接创建新的 active PromptSet 并归档旧版本；保存成功即完整生效。
+    """
     if payload.brand is None:
         raise BusinessException(message="品牌设置不能为空", code=40028)
-    # 写前快照：会话 autoflush=False，任何写操作前必须完成现状读取。
-    snapshot = _snapshot_setup_state(db, project.id)
     selected_platform_codes = _validate_platform_codes(
         db, payload.selected_platform_codes
     )
@@ -675,62 +555,73 @@ def persist_monitor_setup(
         search_enabled_by_platform=payload.search_enabled_by_platform,
         molizhishu_mappings=molizhishu_mappings,
     )
-    fingerprint = _structural_fingerprint(payload, selected_platform_codes)
-    active_set = snapshot.active_prompt_set
-    draft_set = snapshot.draft_prompt_set
-    # 与 active 版本冻结指纹比较；NULL（存量版本）按"已变化"处理，保持旧行为。
-    # 全局表在首次存草稿时已被写为草稿内容，不能作为判定基准。
-    struct_changed_active = (
-        active_set is None
-        or active_set.schema_fingerprint is None
-        or fingerprint != active_set.schema_fingerprint
-    )
-    struct_changed_draft = (
-        draft_set is None
-        or draft_set.schema_fingerprint is None
-        or fingerprint != draft_set.schema_fingerprint
-    )
-    # 幂等落库：品牌/竞品/核心词按名称原地更新，未变化时行 id 不变。
+    # 幂等落库：品牌/竞品/核心词按状态机与名称原地更新，未变化时行 id 不变。
     target = _upsert_target_brand(db, project.id, payload)
     _replace_competitors(db, project.id, payload)
     keywords = _replace_core_keywords(db, project.id, payload)
+    # autoflush=False 会话：显式 flush 让后续定义指纹读取看到本事务全部写入
+    db.flush()
     keyword_by_name = {item.keyword: item for item in keywords}
-    # 问题集归一化与双比对（写后；核心词未变时 keyword_by_name 与全局一致）。
-    # 空 ai_questions 不归一化、不重写，判定退化为"现有 prompts 非空"。
-    if payload.ai_questions:
-        resolved = _resolve_ai_questions(
+    keyword_by_id = {item.id: item for item in keywords}
+    # 问题集归一化：空 ai_questions 表示复用当前 active 问题（定义未变时零版本写入）。
+    resolved = (
+        _resolve_ai_questions(
             db, payload=payload, target_brand=target, keyword_by_name=keyword_by_name
         )
-        questions_changed_active = _questions_differ(
-            resolved, snapshot.active_prompts
+        if payload.ai_questions
+        else None
+    )
+    questions = _definition_questions(resolved, keyword_by_id, db, project.id)
+
+    definition_target = TargetBrandDefinition(
+        brand_name=target.brand_name,
+        official_domain=target.official_domain,
+        description=target.description,
+        enabled_brand_words=tuple(_brand_aliases(db, target.id)),
+    )
+    definition_keywords = tuple(
+        CoreKeywordDefinition(
+            keyword=item.keyword,
+            description=item.description,
+            sort_order=item.sort_order,
+            enabled=item.enabled,
         )
-        questions_changed_draft = _questions_differ(resolved, snapshot.draft_prompts)
-    else:
-        resolved = None
-        questions_changed_active = bool(snapshot.active_prompts)
-        questions_changed_draft = bool(snapshot.draft_prompts)
-    changed_vs_active = struct_changed_active or questions_changed_active
-    if changed_vs_active:
-        prompt_set = _ensure_draft_prompt_set(db, project.id)
-        if struct_changed_draft or questions_changed_draft:
-            # 草稿尚未持有该配置：冻结指纹并按需重写问题行；否则复用草稿（发布路径）。
-            prompt_set.schema_fingerprint = fingerprint
-            if resolved is not None:
-                _replace_ai_questions(
-                    db,
-                    project_id=project.id,
-                    prompt_set=prompt_set,
-                    resolved=resolved,
-                )
-    elif draft_set is not None:
-        # 请求已恢复为 active 配置：既有草稿既不等于 active 也不等于本次请求。
-        # 继续复用会让 GET 返回平台/品牌（active）与问题（draft）的混合配置，
-        # 前端回填会保存出用户从未提交过的版本——明确丢弃该草稿。
-        _discard_draft_prompt_set(db, draft_set)
-        prompt_set = active_set
-    else:
-        # 五维全未变且无草稿：复用 active 集，不新建版本。
-        prompt_set = active_set
+        for item in keywords
+    )
+    fingerprint = compute_definition_fingerprint(
+        platform_codes=selected_platform_codes,
+        target=definition_target,
+        core_keywords=definition_keywords,
+        questions=questions,
+    )
+    active_set = _get_active_prompt_set(db, project.id)
+    would_roll = (
+        active_set is None or active_set.definition_fingerprint != fingerprint
+    )
+    if would_roll and not payload.ai_questions:
+        # 定义已变化却未提交问题列表：拒绝变更，保留旧 active（规格 13.2）。
+        raise BusinessException(
+            message="监测定义已变化：请提交完整问题列表后再保存",
+            code=40022,
+        )
+
+    match_target, match_aliases = load_prompt_contains_brand_match_context(
+        db, project_id=project.id
+    )
+    prompt_set, changed = activate_prompt_definition_if_changed(
+        db,
+        project=project,
+        set_name="监测设置问题集",
+        platform_codes=selected_platform_codes,
+        target=definition_target,
+        core_keywords=definition_keywords,
+        questions=questions,
+        contains_brand_decider=lambda text: compute_prompt_contains_brand_for_text(
+            text, target=match_target, aliases=match_aliases
+        ),
+    )
+    sync_target_scope_version(db, project)
+
     # 采集开关无条件更新。
     project.default_platform_codes = selected_platform_codes
     project.deep_thinking_enabled_by_platform = stored_deep
@@ -747,29 +638,22 @@ def persist_monitor_setup(
             payload.monitor_frequency,
         )
     return PersistMonitorSetupResult(
-        prompt_set=prompt_set, changed_vs_active=changed_vs_active
+        prompt_set=prompt_set, changed_vs_active=changed
     )
 
 
 def save_monitor_setup(db: Session, project_id: int, payload: MonitorSetupSave) -> dict:
-    project = require_active_project(db, project_id)
+    require_active_project(db, project_id)
+    project = lock_project_configuration(db, project_id)
     try:
         result = persist_monitor_setup(db, project, payload)
         db.commit()
-        # 品牌/竞品配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
-        invalidate_project_scope_cache(project_id)
-        # 激活门：配置未变时复用 active 集，不新建版本、不激活。
-        if (
-            payload.activate_prompt_set
-            and result.changed_vs_active
-            and result.prompt_set.status == "draft"
-            and result.prompt_set.prompt_count > 0
-        ):
-            activate_prompt_set(db, result.prompt_set.id)
     except BusinessException:
         db.rollback()
         raise
     except Exception:
         db.rollback()
         raise
+    # 品牌/竞品/定义配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
+    invalidate_project_scope_cache(project_id)
     return get_monitor_setup(db, project_id)

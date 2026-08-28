@@ -13,13 +13,18 @@ from decimal import Decimal
 from typing import Literal, cast
 
 from sqlalchemy import (
+    BigInteger,
+    Integer,
     String,
     and_,
     case,
+    exists,
     func,
     literal,
     or_,
     select,
+    true,
+    union_all,
 )
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import ColumnElement
@@ -35,6 +40,7 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
+from app.geo_monitoring.services.brand_scope import configured_metric_key
 from app.geo_monitoring.services.observation_scope import ObservationScope
 
 SentimentOutcome = Literal[
@@ -186,27 +192,48 @@ def aggregate_brand_metrics(
     if group_by:
         raise ValueError("aggregate_brand_metrics does not support group_by yet")
     quality = _sql_quality_by_group(db, scope, ()).get((), _empty_quality())
-    cohort = _sql_cohort_brand_keys(db, scope)
     definitions = [_require_definition(code) for code in metric_codes]
     for definition in definitions:
         if not definition.requires_brand:
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
+    members = _brand_stat_members(scope)
+    if members is not None:
+        # 新口径：品牌比较范围成员表 + 每品牌专属分母（一次 SQL，无逐品牌查询）。
+        stats_by_scope: dict[str, dict[str, _BrandStat]] = {}
+        for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
+            stats_by_scope[sample_scope] = _sql_member_stats_for_scope(
+                db, scope, members, sample_scope, scoped_defs
+            )
+        out: dict[str, MetricAggregate] = {}
+        for definition in definitions:
+            brand_rows = _member_aggregates_from_stats(
+                definition, members, stats_by_scope[definition.sample_scope]
+            )
+            if len(metric_codes) == 1:
+                out.update(brand_rows)
+            else:
+                for brand_key, aggregate in brand_rows.items():
+                    out[f"{definition.metric_code}:{brand_key}"] = aggregate
+        return out
+
+    cohort = _sql_cohort_brand_keys(db, scope)
+
     # One SQL stats pass per sample_scope, with distinct top-N columns for every
     # requested n (so top1/top3/top10 stay correct when batched together).
-    stats_by_scope: dict[str, dict[str, _BrandStat]] = {}
+    legacy_stats_by_scope: dict[str, dict[str, _BrandStat]] = {}
     for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
-        stats_by_scope[sample_scope] = _sql_brand_stats_for_scope(
+        legacy_stats_by_scope[sample_scope] = _sql_brand_stats_for_scope(
             db, scope, sample_scope, scoped_defs
         )
 
-    out: dict[str, MetricAggregate] = {}
+    out = {}
     for definition in definitions:
         brand_rows = _brand_aggregates_from_stats(
             definition,
             cohort,
             quality,
-            stats_by_scope[definition.sample_scope],
+            legacy_stats_by_scope[definition.sample_scope],
         )
         if len(metric_codes) == 1:
             out.update(brand_rows)
@@ -229,22 +256,42 @@ def aggregate_brand_metrics_by_day(
     if not partitions:
         return {}
 
-    quality_by_day = _sql_quality_by_day(db, scope)
-    cohort = _sql_cohort_brand_keys(db, scope)
     definitions = [_require_definition(code) for code in metric_codes]
     for definition in definitions:
         if not definition.requires_brand:
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
-    stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
+    members = _brand_stat_members(scope)
+    out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
+    if members is not None:
+        stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
+        for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
+            stats_by_scope[sample_scope] = _sql_member_day_stats_for_scope(
+                db, scope, members, sample_scope, scoped_defs
+            )
+        for definition in definitions:
+            day_stats = stats_by_scope[definition.sample_scope]
+            for day, _run_ids in partitions:
+                day_rows = _member_aggregates_from_stats(
+                    definition, members, day_stats.get(day, {})
+                )
+                if len(metric_codes) == 1:
+                    out[day].update(day_rows)
+                else:
+                    for brand_key, aggregate in day_rows.items():
+                        out[day][f"{definition.metric_code}:{brand_key}"] = aggregate
+        return out
+
+    quality_by_day = _sql_quality_by_day(db, scope)
+    cohort = _sql_cohort_brand_keys(db, scope)
+    legacy_stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
     for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
-        stats_by_scope[sample_scope] = _sql_brand_day_stats_for_scope(
+        legacy_stats_by_scope[sample_scope] = _sql_brand_day_stats_for_scope(
             db, scope, sample_scope, scoped_defs
         )
 
-    out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
     for definition in definitions:
-        day_stats = stats_by_scope[definition.sample_scope]
+        day_stats = legacy_stats_by_scope[definition.sample_scope]
         for day, _run_ids in partitions:
             quality = quality_by_day.get(day, _empty_quality())
             day_rows = _brand_aggregates_from_stats(
@@ -397,6 +444,21 @@ def _sample_predicate(sample_scope: str) -> ColumnElement[bool]:
 
 
 def _brand_key_expr() -> ColumnElement:
+    """配置品牌稳定内部指标键 ``configured:{brand_id}``；provider-only 为 ``provider:{key}``。"""
+    return case(
+        (
+            RunBrandScope.configured_brand_id_snapshot.is_not(None),
+            func.concat(
+                literal("configured:"),
+                func.cast(RunBrandScope.configured_brand_id_snapshot, String),
+            ),
+        ),
+        else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
+    )
+
+
+def _legacy_brand_key_expr() -> ColumnElement:
+    """旧路径内部键：target 专用键或展示名快照（仅未附加品牌范围的兼容读取）。"""
     return case(
         (RunBrandScope.brand_role == "target", literal("target")),
         else_=RunBrandScope.brand_key_snapshot,
@@ -684,6 +746,61 @@ class _BrandStat:
         return int(self.top_n_by_n.get(int(n), 0))
 
 
+@dataclass(frozen=True)
+class _BrandMember:
+    """品牌比较范围的单一成员：品牌专属分母与代次的解析单元。"""
+
+    key: str
+    brand_id: int
+    display_name: str
+    brand_role: str
+    activation_generation: int
+
+
+def _brand_stat_members(scope: ObservationScope) -> list[_BrandMember] | None:
+    """解析品牌行成员表；``None`` 表示 scope 未附加品牌范围（旧全局分母路径）。
+
+    未附加品牌范围的读取（目标品牌单品牌场景与情感诊断）继续使用旧路径；
+    所有竞品指标入口必须先 ``attach_brand_comparison_scope``。
+    """
+    comparison = scope.brand_comparison_scope
+    if comparison is None:
+        return None
+    members = [
+        _BrandMember(
+            key=configured_metric_key(comparison.target.brand_id),
+            brand_id=comparison.target.brand_id,
+            display_name=comparison.target.display_name,
+            brand_role=comparison.target.brand_role,
+            activation_generation=comparison.target.activation_generation,
+        )
+    ]
+    for member in comparison.competitors:
+        members.append(
+            _BrandMember(
+                key=configured_metric_key(member.brand_id),
+                brand_id=member.brand_id,
+                display_name=member.display_name,
+                brand_role=member.brand_role,
+                activation_generation=member.activation_generation,
+            )
+        )
+    return members
+
+
+def _members_cte(members: Sequence[_BrandMember]):
+    selects = [
+        select(
+            literal(member.brand_id, BigInteger).label("brand_id"),
+            literal(member.activation_generation, Integer).label("generation"),
+            literal(member.brand_role).label("role"),
+            literal(member.key).label("member_key"),
+        )
+        for member in members
+    ]
+    return union_all(*selects).cte(name="brand_members")
+
+
 
 def _brand_aggregates_from_stats(
     definition: MetricDefinition,
@@ -833,6 +950,7 @@ def _sql_brand_stats_for_scope(
     sample_scope: str,
     definitions: Sequence[MetricDefinition],
 ) -> dict[str, _BrandStat]:
+    """旧全局分母路径：scope 未附加品牌比较范围时的兼容读取。"""
     if not scope.eligible.run_ids:
         return {}
     sample_pred = _sample_predicate(sample_scope)
@@ -840,7 +958,7 @@ def _sql_brand_stats_for_scope(
     decay = _decay_factor_for_stats(definitions)
 
     BrandState = aliased(ObservationAnalysisState)
-    brand_key = _brand_key_expr()
+    brand_key = _legacy_brand_key_expr()
     mentioned = ObservationBrand.is_mentioned.is_(True)
     ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
     score_expr = case(
@@ -948,7 +1066,7 @@ def _sql_brand_day_stats_for_scope(
     n_values = _top_n_values(definitions)
     decay = _decay_factor_for_stats(definitions)
     BrandState = aliased(ObservationAnalysisState)
-    brand_key = _brand_key_expr()
+    brand_key = _legacy_brand_key_expr()
     mentioned = ObservationBrand.is_mentioned.is_(True)
     ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
     score_expr = case(
@@ -991,7 +1109,6 @@ def _sql_brand_day_stats_for_scope(
         .where(*_scope_observation_filters(scope), sample_pred)
         .group_by(Observation.run_id)
     ).all()
-
     den_by_day: dict[date, list[tuple[int, int]]] = {}
     for row in den_rows:
         day = run_day.get(int(row.run_id))
@@ -1088,6 +1205,522 @@ def _sql_brand_day_stats_for_scope(
                     sample_den=sample_den, incomplete=incomplete
                 )
             }
+    return out
+
+
+# --- 品牌比较范围新口径：每品牌专属分母（members CTE，单批 SQL，无 N+1） ---
+
+
+def _rbs_member_match(members_cte, cohort_ids: tuple[int, ...]):
+    return and_(
+        RunBrandScope.run_id.in_(cohort_ids or (-1,)),
+        RunBrandScope.is_configured.is_(True),
+        RunBrandScope.configured_brand_id_snapshot == members_cte.c.brand_id,
+        func.coalesce(RunBrandScope.activation_generation_snapshot, 1)
+        == members_cte.c.generation,
+    )
+
+
+def _build_member_den_stmt(
+    scope: ObservationScope,
+    members_cte,
+    cohort_ids: tuple[int, ...],
+    sample_pred,
+    *,
+    by_run: bool,
+):
+    """每成员分母：按 Run 预聚合 + 成员 Run 集，避免 成员 × 观察 笛卡尔积。
+
+    run_stats 一次扫描公共 cohort 观察并按 Run 聚合；member_runs 表达"该成员
+    参与的 Run"（target=全部 cohort Run，competitor=代次匹配的 RBS Run），
+    两者按 run_id 外连求和。语义与"target 统计公共自然样本、competitor 与
+    专属 Run 集相交"一致，无逐行相关子查询（PG 上关联子查询会执行数百万次）。
+    """
+    BrandState = aliased(ObservationAnalysisState)
+    run_stats = (
+        select(
+            Observation.run_id.label("run_id"),
+            func.count(func.distinct(Observation.id)).label("sample_den"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            or_(
+                                BrandState.id.is_(None),
+                                BrandState.status != "success",
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("incomplete_count"),
+        )
+        .select_from(Observation)
+        .outerjoin(
+            BrandState,
+            and_(
+                BrandState.observation_id == Observation.id,
+                BrandState.analyzer_code == "brand",
+                BrandState.observation_brand_id.is_(None),
+            ),
+        )
+        .where(
+            Observation.project_id == scope.project_id,
+            Observation.run_id.in_(cohort_ids or (-1,)),
+            *_member_observation_extra_filters(scope),
+            sample_pred,
+        )
+        .group_by(Observation.run_id)
+        .cte("run_stats")
+    )
+    all_runs = (
+        union_all(
+            *(
+                select(literal(run_id, BigInteger).label("run_id"))
+                for run_id in cohort_ids
+            )
+        ).cte("all_cohort_runs")
+    )
+    member_runs = (
+        select(
+            members_cte.c.member_key.label("member_key"),
+            all_runs.c.run_id.label("run_id"),
+        )
+        .select_from(members_cte)
+        .join(all_runs, true())
+        .where(
+            or_(
+                members_cte.c.role == "target",
+                exists(
+                    select(RunBrandScope.id).where(
+                        RunBrandScope.run_id == all_runs.c.run_id,
+                        RunBrandScope.is_configured.is_(True),
+                        RunBrandScope.configured_brand_id_snapshot
+                        == members_cte.c.brand_id,
+                        func.coalesce(
+                            RunBrandScope.activation_generation_snapshot, 1
+                        )
+                        == members_cte.c.generation,
+                    )
+                ),
+            )
+        )
+        .cte("member_runs")
+    )
+    if by_run:
+        return (
+            select(
+                member_runs.c.member_key.label("member_key"),
+                member_runs.c.run_id.label("run_id"),
+                func.coalesce(run_stats.c.sample_den, 0).label("sample_den"),
+                func.coalesce(run_stats.c.incomplete_count, 0).label(
+                    "incomplete_count"
+                ),
+            )
+            .select_from(member_runs)
+            .outerjoin(run_stats, run_stats.c.run_id == member_runs.c.run_id)
+        )
+    return (
+        select(
+            member_runs.c.member_key.label("member_key"),
+            func.coalesce(func.sum(run_stats.c.sample_den), 0).label("sample_den"),
+            func.coalesce(func.sum(run_stats.c.incomplete_count), 0).label(
+                "incomplete_count"
+            ),
+        )
+        .select_from(member_runs)
+        .outerjoin(run_stats, run_stats.c.run_id == member_runs.c.run_id)
+        .group_by(member_runs.c.member_key)
+    )
+
+
+def _sql_member_stats_for_scope(
+    db: Session,
+    scope: ObservationScope,
+    members: Sequence[_BrandMember],
+    sample_scope: str,
+    definitions: Sequence[MetricDefinition],
+) -> dict[str, _BrandStat]:
+    if not scope.eligible.run_ids:
+        return {member.key: _BrandStat() for member in members}
+    cohort_ids = tuple(int(run_id) for run_id in scope.eligible.run_ids)
+    sample_pred = _sample_predicate(sample_scope)
+    n_values = _top_n_values(definitions)
+    decay = _decay_factor_for_stats(definitions)
+    members_cte = _members_cte(members)
+
+    den_stmt = _build_member_den_stmt(
+        scope, members_cte, cohort_ids, sample_pred, by_run=False
+    )
+    den_by_member: dict[str, tuple[int, bool]] = {}
+    for row in db.execute(den_stmt).all():
+        den_by_member[str(row.member_key)] = (
+            int(row.sample_den or 0),
+            int(row.incomplete_count or 0) > 0,
+        )
+
+    mentioned = ObservationBrand.is_mentioned.is_(True)
+    ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
+    score_expr = case(
+        (ranked, func.pow(float(decay), ObservationBrand.rank_no - 1)),
+        else_=0,
+    )
+    top_n_cols = [
+        _count_distinct_case(
+            and_(ranked, ObservationBrand.rank_no <= n), Observation.id
+        ).label(f"top_n_{n}")
+        for n in n_values
+    ]
+
+    stats_stmt = (
+        select(
+            members_cte.c.member_key.label("member_key"),
+            _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
+            *top_n_cols,
+            func.coalesce(
+                func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
+                0,
+            ).label("rank_sum"),
+            _count_distinct_case(ranked, Observation.id).label("rank_count"),
+            func.coalesce(func.sum(score_expr), 0).label("score_sum"),
+            func.coalesce(func.sum(ObservationBrand.mention_count), 0).label(
+                "text_occurrences"
+            ),
+        )
+        .select_from(members_cte)
+        .join(RunBrandScope, _rbs_member_match(members_cte, cohort_ids))
+        .join(
+            ObservationBrand,
+            ObservationBrand.run_brand_scope_id == RunBrandScope.id,
+        )
+        .join(
+            Observation,
+            and_(
+                Observation.id == ObservationBrand.observation_id,
+                Observation.project_id == scope.project_id,
+                Observation.run_id.in_(cohort_ids or (-1,)),
+                *_member_observation_extra_filters(scope),
+                sample_pred,
+            ),
+        )
+        .group_by(members_cte.c.member_key)
+    )
+    stats_by_member: dict[str, dict[str, object]] = {}
+    for row in db.execute(stats_stmt).all():
+        stats_by_member[str(row.member_key)] = {
+            "mention_obs": int(row.mention_obs or 0),
+            "top_n_by_n": {n: int(getattr(row, f"top_n_{n}") or 0) for n in n_values},
+            "rank_sum": int(row.rank_sum or 0),
+            "rank_count": int(row.rank_count or 0),
+            "score_sum": Decimal(str(row.score_sum or 0)),
+            "text_occurrences": int(row.text_occurrences or 0),
+        }
+
+    out: dict[str, _BrandStat] = {}
+    for member in members:
+        sample_den, incomplete = den_by_member.get(member.key, (0, False))
+        values = stats_by_member.get(
+            member.key,
+            {
+                "mention_obs": 0,
+                "top_n_by_n": {n: 0 for n in n_values},
+                "rank_sum": 0,
+                "rank_count": 0,
+                "score_sum": Decimal("0"),
+                "text_occurrences": 0,
+            },
+        )
+        out[member.key] = _BrandStat(
+            mention_obs=int(values["mention_obs"]),
+            top_n_by_n=dict(values["top_n_by_n"]),  # type: ignore[arg-type]
+            rank_sum=int(values["rank_sum"]),
+            rank_count=int(values["rank_count"]),
+            score_sum=Decimal(str(values["score_sum"])),
+            text_occurrences=int(values["text_occurrences"]),
+            sample_den=sample_den,
+            incomplete=incomplete,
+        )
+    return out
+
+
+def _sql_member_day_stats_for_scope(
+    db: Session,
+    scope: ObservationScope,
+    members: Sequence[_BrandMember],
+    sample_scope: str,
+    definitions: Sequence[MetricDefinition],
+) -> dict[date, dict[str, _BrandStat]]:
+    """每成员 × 每自然日：SQL 按 run_id 聚合，Python 按日合并，分母逐日重算。"""
+    if not scope.eligible.run_ids:
+        return {}
+    run_day = _run_day_map(scope)
+    cohort_ids = tuple(int(run_id) for run_id in scope.eligible.run_ids)
+    sample_pred = _sample_predicate(sample_scope)
+    n_values = _top_n_values(definitions)
+    decay = _decay_factor_for_stats(definitions)
+    members_cte = _members_cte(members)
+
+    den_stmt = _build_member_den_stmt(
+        scope, members_cte, cohort_ids, sample_pred, by_run=True
+    )
+    den_by_day: dict[date, dict[str, list[int]]] = {}
+    for row in db.execute(den_stmt).all():
+        day = run_day.get(int(row.run_id))
+        if day is None:
+            continue
+        bucket = den_by_day.setdefault(day, {})
+        sample_den, incomplete = bucket.get(str(row.member_key), [0, 0])
+        bucket[str(row.member_key)] = [
+            sample_den + int(row.sample_den or 0),
+            incomplete + int(row.incomplete_count or 0),
+        ]
+
+    mentioned = ObservationBrand.is_mentioned.is_(True)
+    ranked = and_(mentioned, ObservationBrand.rank_no.is_not(None))
+    score_expr = case(
+        (ranked, func.pow(float(decay), ObservationBrand.rank_no - 1)),
+        else_=0,
+    )
+    top_n_cols = [
+        _count_distinct_case(
+            and_(ranked, ObservationBrand.rank_no <= n), Observation.id
+        ).label(f"top_n_{n}")
+        for n in n_values
+    ]
+    stats_stmt = (
+        select(
+            Observation.run_id.label("run_id"),
+            members_cte.c.member_key.label("member_key"),
+            _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
+            *top_n_cols,
+            func.coalesce(
+                func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
+                0,
+            ).label("rank_sum"),
+            _count_distinct_case(ranked, Observation.id).label("rank_count"),
+            func.coalesce(func.sum(score_expr), 0).label("score_sum"),
+            func.coalesce(func.sum(ObservationBrand.mention_count), 0).label(
+                "text_occurrences"
+            ),
+        )
+        .select_from(members_cte)
+        .join(RunBrandScope, _rbs_member_match(members_cte, cohort_ids))
+        .join(
+            ObservationBrand,
+            ObservationBrand.run_brand_scope_id == RunBrandScope.id,
+        )
+        .join(
+            Observation,
+            and_(
+                Observation.id == ObservationBrand.observation_id,
+                Observation.project_id == scope.project_id,
+                Observation.run_id.in_(cohort_ids or (-1,)),
+                *_member_observation_extra_filters(scope),
+                sample_pred,
+            ),
+        )
+        .group_by(Observation.run_id, members_cte.c.member_key)
+    )
+    merged: dict[date, dict[str, dict[str, object]]] = {}
+    for row in db.execute(stats_stmt).all():
+        day = run_day.get(int(row.run_id))
+        if day is None:
+            continue
+        bucket = merged.setdefault(day, {}).setdefault(
+            str(row.member_key),
+            {
+                "mention_obs": 0,
+                "top_n_by_n": {n: 0 for n in n_values},
+                "rank_sum": 0,
+                "rank_count": 0,
+                "score_sum": Decimal("0"),
+                "text_occurrences": 0,
+            },
+        )
+        bucket["mention_obs"] = int(bucket["mention_obs"]) + int(
+            row.mention_obs or 0
+        )
+        top_map = cast(dict[int, int], bucket["top_n_by_n"])
+        for n in n_values:
+            top_map[n] = int(top_map[n]) + int(getattr(row, f"top_n_{n}") or 0)
+        bucket["rank_sum"] = int(bucket["rank_sum"]) + int(row.rank_sum or 0)
+        bucket["rank_count"] = int(bucket["rank_count"]) + int(
+            row.rank_count or 0
+        )
+        bucket["score_sum"] = Decimal(str(bucket["score_sum"])) + Decimal(
+            str(row.score_sum or 0)
+        )
+        bucket["text_occurrences"] = int(bucket["text_occurrences"]) + int(
+            row.text_occurrences or 0
+        )
+
+    member_keys = [member.key for member in members]
+    out: dict[date, dict[str, _BrandStat]] = {}
+    all_days = set(den_by_day) | set(merged)
+    for day in all_days:
+        dens = den_by_day.get(day, {})
+        stats = merged.get(day, {})
+        day_out: dict[str, _BrandStat] = {}
+        for key in member_keys:
+            sample_den, incomplete_count = dens.get(key, [0, 0])
+            values = stats.get(
+                key,
+                {
+                    "mention_obs": 0,
+                    "top_n_by_n": {n: 0 for n in n_values},
+                    "rank_sum": 0,
+                    "rank_count": 0,
+                    "score_sum": Decimal("0"),
+                    "text_occurrences": 0,
+                },
+            )
+            day_out[key] = _BrandStat(
+                mention_obs=int(values["mention_obs"]),
+                top_n_by_n=dict(cast(dict[int, int], values["top_n_by_n"])),
+                rank_sum=int(values["rank_sum"]),
+                rank_count=int(values["rank_count"]),
+                score_sum=Decimal(str(values["score_sum"])),
+                text_occurrences=int(values["text_occurrences"]),
+                sample_den=sample_den,
+                incomplete=incomplete_count > 0,
+            )
+        out[day] = day_out
+    return out
+
+
+def _member_observation_extra_filters(
+    scope: ObservationScope,
+) -> list[ColumnElement[bool]]:
+    """scope 的 Prompt/平台筛选（run_id 过滤由调用方显式给出）。"""
+    filters: list[ColumnElement[bool]] = []
+    if scope.prompt_ids is not None:
+        filters.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        filters.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
+    return filters
+
+
+def _member_data_status(stat: _BrandStat) -> DataStatus:
+    if stat.sample_den == 0:
+        return "unavailable"
+    if stat.incomplete:
+        return "incomplete"
+    return "complete"
+
+
+def _member_aggregates_from_stats(
+    definition: MetricDefinition,
+    members: Sequence[_BrandMember],
+    stats: Mapping[str, _BrandStat],
+) -> dict[str, MetricAggregate]:
+    """品牌专属分母聚合输出；无分母成员保留行并返回 null，不返回 0。"""
+    executor = definition.executor_code
+    stat_by_key = {member.key: stats.get(member.key, _BrandStat()) for member in members}
+
+    # SOV：先算各品牌提及率，再按 N>0 品牌的提及率之和归一化（新旧口径不可混用）。
+    mention_rate_by_key: dict[str, Decimal | None] = {
+        key: _ratio(stat.mention_obs, stat.sample_den)
+        for key, stat in stat_by_key.items()
+    }
+    sov_denominator = Decimal(0)
+    for rate in mention_rate_by_key.values():
+        if rate is not None:
+            sov_denominator += rate
+
+    out: dict[str, MetricAggregate] = {}
+    for member in members:
+        stat = stat_by_key[member.key]
+        status = _member_data_status(stat)
+        den: int = stat.sample_den
+        common = dict(
+            metric_code=definition.metric_code,
+            metric_version=definition.metric_version,
+            group_key=(member.key,),
+            data_status=status,
+        )
+        if executor == "brand_share_of_voice":
+            rate = mention_rate_by_key[member.key]
+            if sov_denominator == 0 or rate is None:
+                out[member.key] = MetricAggregate(
+                    numerator=Decimal(stat.mention_obs) if den else None,
+                    denominator=None,
+                    metric_value=None,
+                    quality=_empty_quality(),
+                    **common,
+                )
+            else:
+                out[member.key] = MetricAggregate(
+                    numerator=Decimal(stat.mention_obs),
+                    denominator=sov_denominator,
+                    metric_value=rate / sov_denominator,
+                    quality=_empty_quality(),
+                    **common,
+                )
+            continue
+        if executor == "brand_average_rank":
+            if stat.rank_count == 0 or den == 0:
+                out[member.key] = MetricAggregate(
+                    numerator=None,
+                    denominator=None,
+                    metric_value=None,
+                    quality=_empty_quality(),
+                    **common,
+                )
+            else:
+                out[member.key] = MetricAggregate(
+                    numerator=Decimal(stat.rank_sum),
+                    denominator=Decimal(stat.rank_count),
+                    metric_value=Decimal(stat.rank_sum) / Decimal(stat.rank_count),
+                    quality=_empty_quality(),
+                    **common,
+                )
+            continue
+        if executor in {"brand_mention_total_count", "brand_text_occurrence_count"}:
+            count = (
+                stat.mention_obs
+                if executor == "brand_mention_total_count"
+                else stat.text_occurrences
+            )
+            out[member.key] = MetricAggregate(
+                numerator=Decimal(count) if den else None,
+                denominator=None,
+                metric_value=Decimal(count) if den else None,
+                quality=_empty_quality(),
+                **common,
+            )
+            continue
+        # 比率类：mention_rate / topN / rank_score / rank_coverage_rate
+        if executor == "brand_top_n_rate":
+            n = int(definition.parameters.get("n", 0) or 0)
+            numerator = stat.top_n_obs(n)
+        elif executor == "brand_rank_score":
+            numerator = stat.score_sum
+        elif executor == "brand_rank_coverage_rate":
+            numerator = Decimal(stat.rank_count)
+        elif executor == "brand_mention_rate":
+            numerator = Decimal(stat.mention_obs)
+        else:
+            raise ValueError(f"unsupported brand executor: {executor}")
+        if den == 0:
+            out[member.key] = MetricAggregate(
+                numerator=None,
+                denominator=None,
+                metric_value=None,
+                quality=_empty_quality(),
+                **common,
+            )
+        else:
+            out[member.key] = MetricAggregate(
+                numerator=Decimal(numerator),
+                denominator=Decimal(den),
+                metric_value=_ratio(numerator, den),
+                quality=_empty_quality(),
+                **common,
+            )
     return out
 
 def _sql_citation_metrics(
@@ -1425,6 +2058,10 @@ def sql_rank_histograms(
 
     Histogram row:
     (identity_key, brand_id, brand_key, brand_name, is_target, is_configured, rank_no, count)
+
+    附加品牌比较范围时，仅与 ``(brand_id, 当前生效代次)`` 匹配的 RunBrandScope
+    投影为 configured identity（``brand:{id}``）；配置品牌旧代次与其余身份一律
+    作为 provider 观察事实（``provider:{key}``）保留在全池，不并入当前竞品分数。
     """
     if not scope.eligible.run_ids:
         return 0, []
@@ -1441,31 +2078,61 @@ def sql_rank_histograms(
         db.execute(select(func.count()).select_from(sample)).scalar_one() or 0
     )
 
-    identity = case(
-        (
-            RunBrandScope.configured_brand_id_snapshot.is_not(None),
-            func.concat(
-                literal("brand:"),
-                cast_str(RunBrandScope.configured_brand_id_snapshot),
-            ),
-        ),
-        else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
-    )
+    members = _brand_stat_members(scope)
     filters = [
         ObservationBrand.is_mentioned.is_(True),
         ObservationBrand.rank_no.is_not(None),
     ]
-    if ranking_scope == "configured":
-        filters.append(RunBrandScope.is_configured.is_(True))
+
+    if members is not None:
+        members_cte = _members_cte(members)
+        member_match = and_(
+            members_cte.c.brand_id == RunBrandScope.configured_brand_id_snapshot,
+            func.coalesce(RunBrandScope.activation_generation_snapshot, 1)
+            == members_cte.c.generation,
+        )
+        identity = case(
+            (
+                members_cte.c.brand_id.is_not(None),
+                func.concat(
+                    literal("brand:"),
+                    func.cast(members_cte.c.brand_id, String),
+                ),
+            ),
+            else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
+        )
+        brand_id_col = case(
+            (members_cte.c.brand_id.is_not(None), RunBrandScope.configured_brand_id_snapshot),
+            else_=literal(None),
+        )
+        is_configured_col = members_cte.c.brand_id.is_not(None)
+        if ranking_scope == "configured":
+            filters.append(members_cte.c.brand_id.is_not(None))
+    else:
+        members_cte = None
+        identity = case(
+            (
+                RunBrandScope.configured_brand_id_snapshot.is_not(None),
+                func.concat(
+                    literal("brand:"),
+                    func.cast(RunBrandScope.configured_brand_id_snapshot, String),
+                ),
+            ),
+            else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
+        )
+        brand_id_col = RunBrandScope.configured_brand_id_snapshot
+        is_configured_col = RunBrandScope.is_configured.is_(True)
+        if ranking_scope == "configured":
+            filters.append(RunBrandScope.is_configured.is_(True))
 
     stmt = (
         select(
             identity.label("identity_key"),
-            RunBrandScope.configured_brand_id_snapshot.label("brand_id"),
+            brand_id_col.label("brand_id"),
             RunBrandScope.brand_key_snapshot.label("brand_key"),
             RunBrandScope.display_name_snapshot.label("brand_name"),
             (RunBrandScope.brand_role == "target").label("is_target"),
-            RunBrandScope.is_configured.label("is_configured"),
+            is_configured_col.label("is_configured"),
             ObservationBrand.rank_no.label("rank_no"),
             func.count(func.distinct(sample.c.id)).label("obs_count"),
         )
@@ -1475,14 +2142,16 @@ def sql_rank_histograms(
         .where(*filters)
         .group_by(
             identity,
-            RunBrandScope.configured_brand_id_snapshot,
+            brand_id_col,
             RunBrandScope.brand_key_snapshot,
             RunBrandScope.display_name_snapshot,
             RunBrandScope.brand_role,
-            RunBrandScope.is_configured,
+            is_configured_col,
             ObservationBrand.rank_no,
         )
     )
+    if members_cte is not None:
+        stmt = stmt.outerjoin(members_cte, member_match).group_by(members_cte.c.brand_id)
     rows = []
     for row in db.execute(stmt).all():
         rows.append(
@@ -1508,7 +2177,17 @@ def sql_configured_brand_profiles(
     db: Session,
     scope: ObservationScope,
 ) -> list[tuple[int, str, str]]:
-    """(brand_id, brand_name, category) for configured scopes in eligible runs."""
+    """(brand_id, brand_name, category) for current configured members.
+
+    附加品牌比较范围时直接从范围成员生成（当前配置与展示名），不从历史
+    RunBrandScope 猜当前配置；未附加时回退 cohort RBS 兼容读取。
+    """
+    members = _brand_stat_members(scope)
+    if members is not None:
+        return [
+            (member.brand_id, member.display_name, member.brand_role)
+            for member in members
+        ]
     if not scope.eligible.run_ids:
         return []
     rows = db.execute(

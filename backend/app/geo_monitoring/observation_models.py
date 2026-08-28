@@ -270,6 +270,18 @@ class RunBrandScope(SegmentIdBaseModel):
             "run_id",
             "brand_identity_id",
         ),
+        # 批量解析品牌专属 Run 集合：品牌 ID + 生效代次 + Run
+        Index(
+            "ix_geo_run_brand_scope_brand_generation_run",
+            "configured_brand_id_snapshot",
+            "activation_generation_snapshot",
+            "run_id",
+        ),
+        CheckConstraint(
+            "activation_generation_snapshot IS NULL "
+            "OR activation_generation_snapshot >= 1",
+            name="ck_geo_run_brand_scope_generation",
+        ),
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -282,6 +294,14 @@ class RunBrandScope(SegmentIdBaseModel):
     brand_role: Mapped[str] = mapped_column(String(32), nullable=False)
     is_configured: Mapped[bool] = mapped_column(Boolean, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # Run 创建时冻结的竞品生效代次；目标品牌固定写 1，provider-only 为 NULL
+    activation_generation_snapshot: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    # Run 级标准名 + 启用别名的完整匹配快照（schema v1）；上线前旧 Run 保持 NULL
+    match_aliases_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
 
 
 class ObservationBrand(SegmentIdBaseModel):

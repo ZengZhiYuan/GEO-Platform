@@ -42,26 +42,33 @@ def _seed_platforms(session_factory, disabled: set[str] | None = None) -> None:
         db.commit()
 
 
-def _active_prompt_setup(client, project_id: int, prompt_count: int = 1) -> dict:
-    prompt_set = client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        json={"set_name": "采集契约", "version_no": "v1"},
+def _active_prompt_setup(client, project_id: int, prompt_count: int = 2) -> dict:
+    """通过 monitor-setup 直接建立 active PromptSet（Prompt 写 API 已删除）。"""
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "competitors": [],
+            "ai_questions": [
+                {
+                    "prompt_code": f"prompt_{index + 1}",
+                    "prompt_text": f"监测问题 {index + 1}",
+                }
+                for index in range(prompt_count)
+            ],
+            "selected_platform_codes": [],
+        },
+    ).json()
+    assert saved["code"] == 0, saved
+    active_id = saved["data"]["active_prompt_set_id"]
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{active_id}/prompts",
+        params={"page": 1, "page_size": 500},
     ).json()["data"]
-    prompt_ids = []
-    for index in range(prompt_count):
-        prompt = client.post(
-            f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
-            json={
-                "prompt_code": f"prompt_{index + 1}",
-                "prompt_text": f"问题 {index + 1}",
-                "sort_order": index,
-            },
-        ).json()["data"]
-        prompt_ids.append(prompt["id"])
-    activated = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
-    ).json()["data"]
-    return {"prompt_set": activated, "prompt_ids": prompt_ids}
+    prompt_ids = [item["id"] for item in listed["items"]]
+    prompt_set = dict(saved["data"])
+    prompt_set["id"] = active_id
+    return {"prompt_set": prompt_set, "prompt_ids": prompt_ids}
 
 
 def test_create_run_returns_409_when_no_enabled_platforms(client, project_id):
@@ -162,31 +169,36 @@ def test_run_freezes_contains_brand_into_observation_matrix(
         json={"alias_name": "千古情", "match_mode": "contains"},
     )
 
-    prompt_set = client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        json={"set_name": "Run 冻结契约", "version_no": "v1"},
-    ).json()["data"]
-    prompt = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
+    # monitor-setup 直接建立 active PromptSet；contains_brand 由服务端计算
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
         json={
-            "prompt_code": "brand_q",
-            "prompt_text": "西安千古情演出好看吗？",
-            "sort_order": 0,
+            "brand": {"brand_name": "西安千古情", "brand_words": ["千古情"]},
+            "competitors": [],
+            "ai_questions": [
+                {
+                    "prompt_code": "brand_q",
+                    "prompt_text": "西安千古情演出好看吗？",
+                }
+            ],
+            "selected_platform_codes": [],
         },
-    ).json()["data"]
+    ).json()
+    assert saved["code"] == 0, saved
+    activated_id = saved["data"]["active_prompt_set_id"]
     # 服务端事实必须为 true，否则契约测试无意义
-    assert prompt["contains_brand"] is True
-
-    activated = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
-    ).json()["data"]
+    prompts = client.get(
+        f"/api/geo-monitoring/prompt-sets/{activated_id}/prompts",
+        params={"page": 1, "page_size": 100},
+    ).json()["data"]["items"]
+    assert prompts[0]["contains_brand"] is True
 
     _seed_platforms(session_factory, disabled=_disabled_except("qwen"))
     run = client.post(
         "/api/geo-monitoring/runs",
         json={"project_id": project_id, "collection_source": "official"},
     ).json()["data"]
-    assert run["prompt_set_id"] == activated["id"]
+    assert run["prompt_set_id"] == activated_id
 
     def _frozen_observation() -> Observation:
         with session_factory() as db:
@@ -196,7 +208,7 @@ def test_run_freezes_contains_brand_into_observation_matrix(
 
     observation = _frozen_observation()
     # 矩阵中冻结的 contains_brand 必须与 prompt 服务端事实一致，且类型为 bool
-    assert observation.contains_brand == prompt["contains_brand"]
+    assert observation.contains_brand == prompts[0]["contains_brand"]
     assert type(observation.contains_brand) is bool
     assert observation.contains_brand_match_json is not None
 
@@ -208,7 +220,7 @@ def test_run_freezes_contains_brand_into_observation_matrix(
         == 0
     )
     refetched = _frozen_observation()
-    assert refetched.contains_brand == prompt["contains_brand"]
+    assert refetched.contains_brand == prompts[0]["contains_brand"]
     assert type(refetched.contains_brand) is bool
     assert refetched.contains_brand_match_json == observation.contains_brand_match_json
 

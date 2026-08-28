@@ -108,8 +108,20 @@ def current_revision(database_url: str) -> str:
     return revision
 
 
-def upgrade_test_database_to_head(database_url: str) -> None:
-    """把全新迁移测试库升级到 head（0043 面向生产 sc_geo，测试库按脚本语义 stamp）。
+def dedicated_migration_test_database_url(base_url: str, suffix: str) -> str:
+    """派生同服务器独立测试库 URL：供需要链上降级往返的用例使用。
+
+    迁移链存在不可回滚收缩迁移（如 0052）后，共享测试库升级到 head 便无法
+    再降级验证中间版本往返；用例按 suffix 创建自己的临时库，互不干扰。
+    """
+    url = make_url(base_url)
+    return url.set(database=f"{url.database}-{suffix}").render_as_string(
+        hide_password=False
+    )
+
+
+def upgrade_test_database_to_head(database_url: str, target: str = "head") -> None:
+    """把全新迁移测试库升级到 target 版本（默认 head；0043 面向生产 sc_geo，测试库按脚本语义 stamp）。
 
     ``geo_monitoring_0043`` 的预检只面向生产 ``sc_geo`` 基线（71 timestamptz + 79
     timestamp 矩阵），在 ``public`` schema 的全新测试库会安全中止；且该迁移没有
@@ -120,10 +132,10 @@ def upgrade_test_database_to_head(database_url: str) -> None:
     2. 运行 ``backend/scripts/migrate_test_timestamptz.py`` 把 142 列
        ``timestamp`` -> ``timestamptz``（预检/后检 + 单事务，失败即回滚）；
     3. ``alembic stamp geo_monitoring_0043`` 跳过 0043 迁移体，只标记版本；
-    4. ``alembic upgrade head`` 继续应用 0044/0045。
+    4. ``alembic upgrade <target>``（默认 head）继续应用后续迁移。
 
     幂等：库已处于 0043 之后（如已由本函数或仓库运维流程对齐过）时只执行
-    ``upgrade head``。
+    ``upgrade <target>``。
     """
     if _try_current_revision(database_url) is None:
         result = run_alembic(database_url, "upgrade", "geo_generate_0007")
@@ -149,7 +161,7 @@ def upgrade_test_database_to_head(database_url: str) -> None:
         result = run_alembic(database_url, "stamp", "geo_monitoring_0043")
         if result.returncode != 0:
             raise RuntimeError(result.stderr or result.stdout)
-    result = run_alembic(database_url, "upgrade", "head")
+    result = run_alembic(database_url, "upgrade", target)
     if result.returncode != 0:
         raise RuntimeError(result.stderr or result.stdout)
 

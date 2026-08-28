@@ -69,6 +69,10 @@ class MonitorProject(BaseModel):
     monitoring_paused: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
+    # 目标品牌识别兼容版本：仅目标品牌匹配语义变化时更新；竞品变化不得触碰
+    target_scope_version: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
 
 
 # 品牌：目标品牌、竞品或候选品牌，归属监测项目。
@@ -82,6 +86,10 @@ class Brand(BaseModel):
         ),
         CheckConstraint(
             "status IN ('active', 'disabled')", name="ck_geo_brand_status"
+        ),
+        CheckConstraint(
+            "activation_generation >= 1",
+            name="ck_geo_brand_activation_generation",
         ),
         Index("ix_geo_brand_project_type", "project_id", "brand_type"),
         Index(
@@ -108,6 +116,11 @@ class Brand(BaseModel):
         String(20), default="active", server_default="active", nullable=False
     )
     logo_oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 竞品生效代次：新建为 1；disabled/软删恢复各只在恢复时 +1；改名/别名不递增。
+    # 目标品牌固定为 1，不参与竞品范围判断。
+    activation_generation: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
 
 
 # 品牌别名：支持多种匹配模式的品牌识别变体。
@@ -172,15 +185,17 @@ class PromptSet(BaseModel):
     set_name: Mapped[str] = mapped_column(String(100), nullable=False)
     version_no: Mapped[str] = mapped_column(String(50), nullable=False)
     status: Mapped[str] = mapped_column(
-        String(20), default="draft", server_default="draft", nullable=False
+        String(20), default="active", server_default="active", nullable=False
     )
     prompt_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
     checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # monitor-setup 保存幂等化：该版本冻结的五维结构配置指纹（平台/目标品牌/竞品/
-    # 核心词）。NULL 表示未记录（存量版本），判定时按"已变化"处理，保持旧行为。
-    schema_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Prompt 定义指纹（平台/目标品牌定义/核心词/问题有序元组），明确排除竞品；
+    # active 版本必填。checksum 继续作 Prompt 行内容审计值。
+    definition_fingerprint: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
     activated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -456,7 +471,8 @@ class MonitorRun(BaseModel):
         DateTime(timezone=True), nullable=True
     )
     # Expand：新事实 schema 版本与完整性门禁（旧 Run 可空）
-    brand_scope_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Run 创建时冻结的项目目标品牌识别兼容版本（新 Run 必填）
+    target_scope_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     fact_schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     normalization_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     metric_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -660,29 +676,6 @@ class MonitorScheduleExecutionLog(BaseModel):
         default=dict,
         server_default=text("'{}'"),
         nullable=False,
-    )
-
-
-# 创建向导草稿：保存未完成的向导步骤数据，支持离开后恢复。
-class ProjectDraft(BaseModel):
-    __tablename__ = "geo_project_draft"
-    __table_args__ = (
-        CheckConstraint(
-            "current_step >= 1 AND current_step <= 3",
-            name="ck_geo_project_draft_current_step",
-        ),
-        Index("ix_geo_project_draft_key_updated", "draft_key", "updated_at"),
-    )
-
-    draft_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    current_step: Mapped[int] = mapped_column(
-        Integer, default=1, server_default="1", nullable=False
-    )
-    project_data: Mapped[dict] = mapped_column(
-        JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
-    )
-    monitor_setup_data: Mapped[dict] = mapped_column(
-        JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
     )
 
 

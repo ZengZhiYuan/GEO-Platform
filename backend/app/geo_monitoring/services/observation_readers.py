@@ -122,6 +122,36 @@ def _quality_counts(aggregate: MetricAggregate | None) -> dict[str, Any]:
     }
 
 
+def _with_target_alias(
+    aggregates: dict[str, MetricAggregate],
+    scope: ObservationScope,
+) -> dict[str, MetricAggregate]:
+    """附加品牌范围时为 configured:{target_id} 键补 "target" 兼容别名。
+
+    读取层历史代码以 "target" 键取目标品牌指标；引擎新口径键为
+    configured:{brand_id}。别名只添加、不改写，避免分支化两套读取。
+    """
+    comparison = scope.brand_comparison_scope
+    if comparison is None:
+        return aggregates
+    from app.geo_monitoring.services.brand_scope import configured_metric_key
+
+    configured = configured_metric_key(comparison.target.brand_id)
+    has_configured_key = any(
+        key == configured or key.endswith(f":{configured}") for key in aggregates
+    )
+    if not has_configured_key:
+        return aggregates
+    out = dict(aggregates)
+    for key, value in aggregates.items():
+        if key == configured:
+            out.setdefault("target", value)
+        elif key.endswith(f":{configured}"):
+            prefix = key[: -(len(configured) + 1)]
+            out.setdefault(f"{prefix}:target", value)
+    return out
+
+
 def _brand_key_for_aggregate(
     aggregates: dict[str, MetricAggregate],
     metric_code: str,
@@ -324,8 +354,8 @@ def build_overview_metrics_payload(
     if not scope.eligible.run_ids:
         return _empty_kpis(data_status="unavailable"), []
 
-    overall_brand = aggregate_brand_metrics(
-        db, scope, list(_OVERVIEW_BRAND_METRICS), ()
+    overall_brand = _with_target_alias(
+        aggregate_brand_metrics(db, scope, list(_OVERVIEW_BRAND_METRICS), ()), scope
     )
     sentiment = aggregate_metrics(
         db,
@@ -373,9 +403,15 @@ def build_overview_metrics_payload(
             prompt_ids=scope.prompt_ids,
             platform_codes=(code,),
             configured_brand_ids=scope.configured_brand_ids,
+            # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹，防止下游静默丢失口径
+            brand_comparison_scope=scope.brand_comparison_scope,
+            metric_definition_fingerprint=scope.metric_definition_fingerprint,
         )
-        brand_aggs = aggregate_brand_metrics(
-            db, platform_scope, list(_OVERVIEW_BRAND_METRICS), ()
+        brand_aggs = _with_target_alias(
+            aggregate_brand_metrics(
+                db, platform_scope, list(_OVERVIEW_BRAND_METRICS), ()
+            ),
+            platform_scope,
         )
         sent = aggregate_metrics(
             db, platform_scope, list(_SENTIMENT_TO_KPI.keys()), ()

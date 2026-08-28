@@ -21,6 +21,9 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import ScheduleCreate, ScheduleUpdate
+from app.geo_monitoring.services.project_configuration import (
+    lock_project_configuration,
+)
 from app.geo_monitoring.services.projects import (
     require_active_project,
     require_monitoring_not_paused,
@@ -562,6 +565,7 @@ def _create_scheduled_run(
     run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
     run.normalization_version = CURRENT_NORMALIZATION_VERSION
     run.metric_version = CURRENT_METRIC_VERSION
+    run.target_scope_version = project.target_scope_version
     run.fact_integrity_status = "pending"
     stamp_tenant_fields(run)
     run_repo.add_run(db, run)

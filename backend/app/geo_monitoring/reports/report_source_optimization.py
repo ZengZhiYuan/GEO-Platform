@@ -192,14 +192,38 @@ def build_report_source_optimization_fact_snapshot(
             for item in platforms.get("platforms") or []
         ],
         "competitor_board": {
+            # 只转发统一竞品看板的确定性字段：brand_id、分子、品牌专属分母、
+            # 状态、率与综合排名；不重新查 Brand/Observation 或旧聚合 JSON。
+            "brand_comparison_fingerprint": competitor.get(
+                "brand_comparison_fingerprint"
+            ),
+            "metric_definition_fingerprint": competitor.get(
+                "metric_definition_fingerprint"
+            ),
             "target": {
+                "brand_id": (competitor.get("target") or {}).get("brand_id"),
                 "brand_name": (competitor.get("target") or {}).get("brand_name"),
+                "mention_count": (competitor.get("target") or {}).get("mention_count"),
+                "eligible_answer_count": (competitor.get("target") or {}).get(
+                    "eligible_answer_count"
+                ),
+                "data_status": (competitor.get("target") or {}).get("data_status"),
                 "mention_rate": (competitor.get("target") or {}).get("mention_rate"),
+                "share_of_voice": (competitor.get("target") or {}).get("share_of_voice"),
+                "comprehensive_rank": (competitor.get("target") or {}).get(
+                    "comprehensive_rank"
+                ),
             },
             "competitors": [
                 {
+                    "brand_id": item.get("brand_id"),
                     "brand_name": item.get("brand_name"),
+                    "mention_count": item.get("mention_count"),
+                    "eligible_answer_count": item.get("eligible_answer_count"),
+                    "data_status": item.get("data_status"),
                     "mention_rate": item.get("mention_rate"),
+                    "share_of_voice": item.get("share_of_voice"),
+                    "comprehensive_rank": item.get("comprehensive_rank"),
                 }
                 for item in competitor.get("competitors") or []
             ],
