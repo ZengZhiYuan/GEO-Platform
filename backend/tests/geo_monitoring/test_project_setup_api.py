@@ -245,7 +245,7 @@ def test_project_setup_available_on_v1_prefix(client, session_factory):
 
 from sqlalchemy import select
 
-from app.geo_monitoring.models import MonitorSchedule
+from app.models.schedule import GeoSchedule
 
 
 def test_setup_project_creates_submitted_monitor_frequencies(client, session_factory):
@@ -282,12 +282,12 @@ def test_setup_project_creates_submitted_monitor_frequencies(client, session_fac
     with session_factory() as db:
         schedules = list(
             db.execute(
-                select(MonitorSchedule)
+                select(GeoSchedule)
                 .where(
-                    MonitorSchedule.project_id == project_id,
-                    MonitorSchedule.is_deleted.is_(False),
+                    GeoSchedule.scope_id == project_id,
+                    GeoSchedule.is_deleted.is_(False),
                 )
-                .order_by(MonitorSchedule.name)
+                .order_by(GeoSchedule.name)
             )
             .scalars()
             .all()

@@ -10,10 +10,10 @@ from app.geo_monitoring.models import (
     BrandAlias,
     MonitorProject,
     MonitorRun,
-    MonitorSchedule,
     Prompt,
     PromptSet,
 )
+from app.models.schedule import GeoSchedule
 from app.geo_monitoring.reports.storage import GeoReport
 from app.geo_monitoring.services.platforms import DEFAULT_PLATFORMS
 
@@ -430,10 +430,14 @@ def test_delete_check_reports_related_counts(client, session_factory):
 
     with session_factory() as db:
         db.add(
-            MonitorSchedule(
-                project_id=project_id,
+            GeoSchedule(
+                scope_type="project",
+                scope_id=project_id,
+                managed_by="project",
+                task_type="monitor_run",
                 name="每日监测",
                 cron_expr="0 9 * * *",
+                timezone="Asia/Shanghai",
                 enabled=True,
             )
         )
@@ -469,10 +473,14 @@ def test_delete_check_schedule_only_project_can_still_delete(client, session_fac
         db.flush()
         project_id = project.id
         db.add(
-            MonitorSchedule(
-                project_id=project_id,
+            GeoSchedule(
+                scope_type="project",
+                scope_id=project_id,
+                managed_by="project",
+                task_type="monitor_run",
                 name="每日监测",
                 cron_expr="0 9 * * *",
+                timezone="Asia/Shanghai",
                 enabled=True,
             )
         )
@@ -524,6 +532,58 @@ def test_project_options_matches_project_list_total(client, session_factory):
     ).json()["data"]
 
     assert len(options) == listed["total"]
+
+
+def _seed_platform_schedule(session_factory) -> int:
+    """global 平台调度行：不进入项目删除计数，也不随项目删除。"""
+    with session_factory() as db:
+        row = GeoSchedule(
+            code="platform.skeleton_reconcile",
+            name="平台骨架协调",
+            task_class="system",
+            task_type="skeleton_reconciliation",
+            scope_type="platform",
+            managed_by="platform",
+            trigger_type="interval",
+            interval_seconds=60,
+            timezone=None,
+            anchor_at=datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+            task_payload={},
+            enabled=True,
+            misfire_policy="fire_once",
+        )
+        db.add(row)
+        db.commit()
+        return row.id
+
+
+def test_delete_check_ignores_platform_schedules(client, session_factory):
+    seeded = _seed_project_card(session_factory)
+    project_id = seeded["project_id"]
+    _seed_platform_schedule(session_factory)
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/delete-check"
+    ).json()["data"]
+
+    assert data["schedule_count"] == 0
+    assert data["can_delete"] is True
+    assert data["blocking_reasons"] == []
+
+
+def test_project_delete_ignores_platform_schedules(client, session_factory):
+    seeded = _seed_project_card(session_factory)
+    project_id = seeded["project_id"]
+    platform_id = _seed_platform_schedule(session_factory)
+
+    deleted = client.delete(f"/api/geo-monitoring/projects/{project_id}")
+    assert deleted.json()["code"] == 0
+
+    with session_factory() as db:
+        platform = db.get(GeoSchedule, platform_id)
+        assert platform.is_deleted is False
+        assert platform.deleted_at is None
+        assert platform.enabled is True
 
 
 def test_delete_check_allows_clean_project(client, session_factory):
