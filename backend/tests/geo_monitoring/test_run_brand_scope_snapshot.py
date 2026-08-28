@@ -366,10 +366,13 @@ class TestRunBrandScopeSnapshot:
         )
         assert calls == [project.id]
 
-        from app.geo_monitoring.models import MonitorSchedule
+        from app.models.schedule import GeoSchedule
 
-        schedule = MonitorSchedule(
-            project_id=project.id,
+        schedule = GeoSchedule(
+            scope_type="project",
+            scope_id=project.id,
+            managed_by="project",
+            task_type="monitor_run",
             name="冻结调度",
             cron_expr="0 9 * * *",
             enabled=True,

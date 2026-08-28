@@ -135,7 +135,11 @@
 4. 逐字段对比 `eligible_answer_count`、指标值、品牌排序、`data_status` 与 `null`，不得只检查 HTTP 成功；
 5. 稳定观察期结束后仅清理探针精确键；旧 namespace 整体清理由独立、可回滚的异步运维步骤处理。
 
-## 7. 数据库迁移（geo_monitoring_0052）
+## 7. 数据库迁移（geo_monitoring_0056）
+
+> 迁移链说明：本迁移原为 `geo_monitoring_0052`；同步 `test` 分支（统一调度表链
+> 0052-0055）后 revision 撞号，顺延为 `geo_monitoring_0056`（down_revision
+> `geo_monitoring_0055`）。迁移内容不变。
 
 - 新增列：`geo_prompt_set.definition_fingerprint`、`geo_monitor_project.target_scope_version`、`geo_monitor_run.target_scope_version`、`geo_brand.activation_generation`（>=1，回填 1）、`geo_run_brand_scope.activation_generation_snapshot` / `match_aliases_snapshot`（配置品牌回填 1；上线前快照保持 NULL）。
 - 历史 Run `target_scope_version` 回填 `legacy:<原 brand_scope_version>`（空值 `legacy:missing:<run_id>`）；项目 token 仅在最新合格 active Run 的目标身份 / 名称一致且目标品牌与全部别名（含未启用 / 软删）审计时间都不晚于该 Run 时继承 legacy token，否则生成新 token（宁可保守切断）。回填不查询 `BrandIdentityAlias`。
@@ -157,9 +161,9 @@
 
 1. 备份数据库与报告目录；受控导出 `geo_project_draft` 行数、draft PromptSet 与其 Prompt 行数（含文件路径 / SHA-256 / 保留期限，不进入仓库）；
 2. 发布升级公告：未激活草稿将删除，恢复只能使用受控导出人工处理；
-3. 停止调度、Worker 与手工 Run 创建，等待或按流程终止在途 Run；检查无 Run 引用 draft PromptSet（0052 precheck 兜底）；
+3. 停止调度、Worker 与手工 Run 创建，等待或按流程终止在途 Run；检查无 Run 引用 draft PromptSet（0056 precheck 兜底）；
 4. 执行 §6.1 探针并记录；
-5. 维护窗口内执行 0052，部署同步适配的后端与前端（旧应用不得在收缩迁移后继续服务流量）；
+5. 维护窗口内执行 0056，部署同步适配的后端与前端（旧应用不得在收缩迁移后继续服务流量）；
 6. 依次执行 API、手工 / 调度 Run、分析、即时 / 周期报告 smoke，并执行 §6.2 缓存验证；同一来源报告在竞品改名 / 删除 / 恢复前后分别 `force_regenerate=true`，核对独立子版本与两代指纹；
 7. 恢复 Worker 与调度；稳定期后清理探针精确键。
 

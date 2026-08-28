@@ -1,7 +1,7 @@
 """geo_monitoring: 竞品生命周期与指标作用域解耦（收缩迁移，不可自动回退）。
 
-Revision ID: geo_monitoring_0052
-Revises: geo_monitoring_0051
+Revision ID: geo_monitoring_0056
+Revises: geo_monitoring_0055
 Create Date: 2026-08-27
 
 三条版本轴落地（详见 docs/superpowers/specs/2026-08-27 设计）：
@@ -40,8 +40,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql, sqlite
 
-revision = "geo_monitoring_0052"
-down_revision = "geo_monitoring_0051"
+revision = "geo_monitoring_0056"
+down_revision = "geo_monitoring_0055"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -161,7 +161,7 @@ def _upgrade_sqlite_or_common() -> None:
     ).scalar_one()
     if draft_run_count:
         raise RuntimeError(
-            f"geo_monitoring_0052 precheck failed: {draft_run_count} run(s) "
+            f"geo_monitoring_0056 precheck failed: {draft_run_count} run(s) "
             "reference draft prompt sets; refusing to delete draft data"
         )
 
@@ -499,7 +499,7 @@ def _upgrade_postgresql() -> None:
     ).scalar_one()
     if draft_run_count:
         raise RuntimeError(
-            f"geo_monitoring_0052 precheck failed: {draft_run_count} run(s) "
+            f"geo_monitoring_0056 precheck failed: {draft_run_count} run(s) "
             "reference draft prompt sets; refusing to delete draft data"
         )
 
@@ -699,7 +699,7 @@ def _emit_offline_sql() -> None:
         # SQLite 离线生成不适用于本仓库全量迁移链（基线含 JSONB），
         # 这里只为单步生成提供与在线路径同形的静态语句。
         raise RuntimeError(
-            "offline --sql for geo_monitoring_0052 supports the PostgreSQL "
+            "offline --sql for geo_monitoring_0056 supports the PostgreSQL "
             "dialect only (repo baseline uses JSONB)"
         )
 
@@ -713,7 +713,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     raise RuntimeError(
-        "geo_monitoring_0052 is a destructive shrink migration: no automatic "
+        "geo_monitoring_0056 is a destructive shrink migration: no automatic "
         "downgrade; restore the pre-release database backup and deploy the "
         "matching previous application version instead"
     )

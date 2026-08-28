@@ -219,6 +219,8 @@ def test_weekly_trend_has_day_granularity_points(session_factory):
     assert all(p["gap"] is (p["value"] is None) for p in primary)
     assert trend["svg"] is not None
     assert trend["svg"].startswith("<svg")
+    # 缺口不标记 partial：缺数据日为常态，状态保持 complete（gaps 字段保留供审计）
+    assert trend["status"]["status"] == "complete"
 
 
 def test_monthly_trend_weekly_buckets(session_factory):
@@ -513,7 +515,7 @@ def test_context_build_does_not_call_llm_or_agents(session_factory, monkeypatch)
 
 
 def test_trend_gap_when_day_missing(session_factory):
-    """趋势缺失时点保留为 gap（不补零），SVG 断线。"""
+    """趋势缺失时点保留为 gap（不补零）；缺监测日为常态，缺口不标记 partial。"""
     from datetime import timedelta
 
     from tests.geo_monitoring.reports._competitive_periodic_seeds import (
@@ -542,8 +544,8 @@ def test_trend_gap_when_day_missing(session_factory):
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
         )
     trend = context["trend_series"]
-    assert trend["status"]["status"] == "partial"
-    assert trend["gaps"] > 0
+    assert trend["status"]["status"] == "complete"  # 缺监测日不标记 partial
+    assert trend["gaps"] > 0  # gaps 字段保留供审计
 
 
 def test_p13_subscription_cover_config_reaches_context(session_factory):
@@ -576,19 +578,25 @@ def _svg_points(period: str, values: list[float | None]) -> list[dict[str, Any]]
     ]
 
 
-def test_p14_svg_breaks_at_gaps():
+def test_svg_connects_points_across_gaps():
+    """无数据日不断线：跨缺口连成一条连续平滑曲线（不插值、不补零）。"""
     points = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, None, 0.7])
     svg = _build_trend_svg({"mention_rate": points})
     assert svg is not None
-    assert svg.count("<polyline") == 2  # 两段，不跨缺口连线
+    assert svg.count("<polyline") == 0
+    match = re.search(r'<path[^>]*d="([^"]+)"', svg)
+    assert match is not None
+    d = match.group(1)
+    assert d.startswith("M ")
+    assert d.count("C ") == 3  # 4 个数据点 → 3 段贝塞尔，跨缺口不断线
 
 
-def test_svg_renders_three_series_and_split():
+def test_svg_renders_three_smooth_series():
     full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
     svg = _build_trend_svg(
         {"mention_rate": full, "top1_rate": full, "share_of_voice": full}
     )
-    assert svg.count("<polyline") == 3
+    assert svg.count("<path") == 3
     assert "#14508C" in svg and "#4777E6" in svg and "#B7791F" in svg
     assert 'stroke-dasharray="4 4"' in svg
     # P2-6：上周/本周分隔虚线只输出一条（以 mention_rate 首个 current 点计算）
@@ -597,7 +605,7 @@ def test_svg_renders_three_series_and_split():
 
 
 def test_svg_flat_series_centered_not_bottom_aligned():
-    """P2-3：全部同值点（span==0）时折线画在绘图区垂直中点，不贴底边。
+    """P2-3：全部同值点（span==0）时曲线画在绘图区垂直中点，不贴底边。
 
     绘图区垂直中点 y = height - pad - 0.5 * (height - 2*pad) = 220-40-70 = 110.0；
     旧实现把同值线画在 y = height - pad = 180.0（底边）且与四条网格线混淆。
@@ -605,9 +613,10 @@ def test_svg_flat_series_centered_not_bottom_aligned():
     full = _svg_points("previous", [0.5, 0.5]) + _svg_points("current", [0.5, 0.5])
     svg = _build_trend_svg({"mention_rate": full})
     assert svg is not None
-    match = re.search(r'<polyline[^>]*points="([^"]+)"', svg)
-    assert match is not None, "同值点也应画出折线"
-    y_vals = [float(pair.split(",")[1]) for pair in match.group(1).split()]
+    match = re.search(r'<path[^>]*d="([^"]+)"', svg)
+    assert match is not None, "同值点也应画出曲线"
+    coords = re.findall(r"([\d.]+),([\d.]+)", match.group(1))
+    y_vals = [float(y) for _, y in coords]
     assert y_vals and all(abs(y - 110.0) < 1e-9 for y in y_vals), y_vals
     # 网格线标签按该常数输出（四线同值 50%，不再与底边混淆）
     assert svg.count("50%") == 4

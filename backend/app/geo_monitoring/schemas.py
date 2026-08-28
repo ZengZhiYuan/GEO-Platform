@@ -1002,6 +1002,8 @@ class ScheduleCreate(BaseModel):
 
 
 class ScheduleUpdate(BaseModel):
+    # 更新白名单契约：字段集合必须与 schedules.PROJECT_SCHEDULE_MUTABLE_FIELDS 一致；
+    # 分类/作用域等通用列仅服务端注入，客户端不可写（services.schedules 更新时取白名单交集）
     name: str | None = Field(default=None, max_length=100)
     cron_expr: str | None = Field(default=None, max_length=100)
     timezone: str | None = Field(default=None, max_length=64)

@@ -127,12 +127,19 @@ def test_work_citation_section_counts_published_works(
     assert source["work_count"] == 1
     assert source["cited_work_count"] == 1
     assert source["citation_count"] == 2
-    # 有效引用样例
-    assert len(section["samples"]) == 2
+    # 有效引用样本：按作品聚合——1 个作品（2 条事件）→ 1 条样本
+    assert len(section["samples"]) == 1
     sample = section["samples"][0]
     assert sample["url"] == "https://example.com/in-period"
     assert sample["work_title"] == "本期发布作品"
     assert sample["query_scope"] == "complete"
+    assert sample["citation_count"] == 2
+    assert sample["publish_platform"] == "示例站点"
+    assert sample["not_published_this_period"] is False
+    assert sample["citing_platforms"] == ["DeepSeek", "通义千问"]
+    assert sample["question_count"] == 2
+    # seed 的 Prompt p1 真实存在 → 完整文本；prompt_id=2 无行 → 回退占位
+    assert sample["questions"] == ["哪个文旅品牌更值得推荐？", "Prompt #2"]
 
 
 def _fake_scope(status: str, *, through=None):
@@ -379,9 +386,9 @@ def test_work_citation_event_range_is_half_open(session_factory, monkeypatch):
 
 
 def test_work_citation_sample_facts_platforms_limited_to_window(session_factory, monkeypatch):
-    """P1-2：insight「覆盖平台」与 event_count 同口径（business_at 计算窗口内）。
+    """P1-2：样本「引用平台」与 citation_count 同口径（business_at 计算窗口内）。
 
-    窗口外平台引用事件不得进入 insight_facts.platform_names。
+    窗口外平台引用事件不得进入样本的 citing_platforms。
     """
     _set_projection_read(monkeypatch, False)
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
@@ -431,10 +438,9 @@ def test_work_citation_sample_facts_platforms_limited_to_window(session_factory,
             db, seed["project_id"], seed["current_start"], seed["period_end"]
         )
     assert len(section["samples"]) == 1
-    facts = section["samples"][0]["insight_facts"]
-    assert facts["event_count"] == 1
-    assert facts["platform_names"] == ["通义千问"]
-    assert "DeepSeek" not in facts["platform_names"]
+    sample = section["samples"][0]
+    assert sample["citing_platforms"] == ["通义千问"]
+    assert "DeepSeek" not in sample["citing_platforms"]
 
 
 # ---------- 3.4 作品引用总结与行动建议（自动计算） ----------
@@ -584,15 +590,19 @@ def test_overview_cited_count_and_rate(session_factory, monkeypatch):
         assert "%" in overview["citation_rate"]
 
 
-def test_sample_insight_is_data_derived(session_factory, monkeypatch):
+def test_sample_card_fields_are_data_derived(session_factory, monkeypatch):
     result = _build_section(session_factory, monkeypatch)
     if not result["samples"]:
         pytest.skip("夹具未含引用事件")
     sample = result["samples"][0]
-    assert "operational_note" not in sample
-    assert sample["insight"]
-    assert sample["insight_facts"]["event_count"] >= 1
-    assert "平台" in sample["insight"]
+    assert sample["work_title"]
+    assert sample["publish_platform"]
+    assert sample["url"]
+    assert sample["citing_platforms"]
+    assert sample["question_count"] >= 1
+    assert sample["questions"]
+    assert sample["citation_count"] >= 1
+    assert sample["last_cited_at"] != "—"
 
 
 def _seed_works_with_citation_scale(
@@ -701,3 +711,208 @@ def test_work_citation_daily_rows_merged(session_factory, monkeypatch):
     assert section["overview"]["cited_work_count"] == 3
     # 排序仍按合并后引用次数降序
     assert [w["title"] for w in section["works"]] == ["作品A", "作品C", "作品B"]
+
+
+# ---------- 2.4 有效引用样本（按作品聚合，含非本周新发作品） ----------
+
+
+def test_sample_includes_previously_published_work_cited_this_week(session_factory, monkeypatch):
+    """2.4 口径：只限制本周有引用，不限制本周发布——上周发布作品本周被引也进样本。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        old_work = TrackedWork(
+            project_id=seed["project_id"],
+            title="上周发布作品",
+            source_url="https://example.com/old",
+            normalized_url="https://example.com/old",
+            url_match_version=1,
+            url_match_hash="hash-old",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 3, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        db.add(old_work)
+        db.flush()
+        db.add(
+            WorkCitationEvent(
+                project_id=seed["project_id"],
+                work_id=old_work.id,
+                observation_id=old_work.id * 1000 + 1,
+                run_id=1,
+                prompt_id=1,
+                platform_code="qwen",
+                business_at=datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI),
+                stat_date=date(2026, 8, 13),
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=1,
+            )
+        )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    assert len(section["samples"]) == 1
+    sample = section["samples"][0]
+    assert sample["work_title"] == "上周发布作品"
+    assert sample["not_published_this_period"] is True
+    assert sample["published_at"] == "2026-08-03 10:00:00"
+
+
+def test_sample_questions_list_full_prompt_text(session_factory, monkeypatch):
+    """问题清单：窗口内去重后的完整 prompt_text。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        prompt_specs=[
+            {"code": "p1", "text": "哪个文旅品牌更值得推荐？"},
+            {"code": "p2", "text": "哪个主题乐园更值得去？"},
+        ],
+    )
+    p1, p2 = seed["prompt_ids"]
+    with session_factory() as db:
+        work = TrackedWork(
+            project_id=seed["project_id"],
+            title="双问题作品",
+            source_url="https://example.com/two",
+            normalized_url="https://example.com/two",
+            url_match_version=1,
+            url_match_hash="hash-two",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+            published_at_source="article_record",
+            link_status="normal",
+        )
+        db.add(work)
+        db.flush()
+        for prompt_id, platform, day in ((p1, "qwen", 13), (p2, "deepseek", 14), (p1, "qwen", 15)):
+            db.add(
+                WorkCitationEvent(
+                    project_id=seed["project_id"],
+                    work_id=work.id,
+                    observation_id=work.id * 1000 + day,
+                    run_id=1,
+                    prompt_id=prompt_id,
+                    platform_code=platform,
+                    business_at=datetime(2026, 8, day, 9, 0, 0, tzinfo=SHANGHAI),
+                    stat_date=date(2026, 8, day),
+                    matched_citation_count=1,
+                    projection_version=1,
+                    source_fact_schema_version=1,
+                )
+            )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    sample = section["samples"][0]
+    assert sample["question_count"] == 2
+    assert sample["questions"] == ["哪个文旅品牌更值得推荐？", "哪个主题乐园更值得去？"]
+
+
+def test_samples_sorted_by_citation_count_desc_and_limited(session_factory, monkeypatch):
+    """样本最多 5 条，引用次数降序。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        obs_seq = [0]
+        works: list[TrackedWork] = []
+        for i in range(6):
+            w = TrackedWork(
+                project_id=seed["project_id"],
+                title=f"作品{i}",
+                source_url=f"https://example.com/w{i}",
+                normalized_url=f"https://example.com/w{i}",
+                url_match_version=1,
+                url_match_hash=f"hash-w{i}",
+                normalized_domain="example.com",
+                source_name="示例站点",
+                source_type="news_media",
+                published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=SHANGHAI),
+                published_at_source="article_record",
+                link_status="normal",
+            )
+            db.add(w)
+            works.append(w)
+        db.flush()
+        for i, w in enumerate(works):
+            for _ in range(6 - i):  # 作品0 被引 6 次 … 作品5 被引 1 次
+                obs_seq[0] += 1
+                db.add(
+                    WorkCitationEvent(
+                        project_id=seed["project_id"],
+                        work_id=w.id,
+                        observation_id=w.id * 1000 + obs_seq[0],
+                        run_id=1,
+                        prompt_id=1,
+                        platform_code="qwen",
+                        business_at=datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI),
+                        stat_date=date(2026, 8, 13),
+                        matched_citation_count=1,
+                        projection_version=1,
+                        source_fact_schema_version=1,
+                    )
+                )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    samples = section["samples"]
+    assert len(samples) == 5
+    assert [s["work_title"] for s in samples] == ["作品0", "作品1", "作品2", "作品3", "作品4"]
+    assert [s["citation_count"] for s in samples] == [6, 5, 4, 3, 2]
+
+
+def test_sample_missing_published_at_renders_dash(session_factory, monkeypatch):
+    """发布时间缺失：显示「—」，不标注非上周新发。"""
+    _set_projection_read(monkeypatch, False)
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        work = TrackedWork(
+            project_id=seed["project_id"],
+            title="无发布时间作品",
+            source_url="https://example.com/no-pub",
+            normalized_url="https://example.com/no-pub",
+            url_match_version=1,
+            url_match_hash="hash-no-pub",
+            normalized_domain="example.com",
+            source_name="示例站点",
+            source_type="news_media",
+            published_at=None,
+            link_status="normal",
+        )
+        db.add(work)
+        db.flush()
+        db.add(
+            WorkCitationEvent(
+                project_id=seed["project_id"],
+                work_id=work.id,
+                observation_id=work.id * 1000 + 1,
+                run_id=1,
+                prompt_id=1,
+                platform_code="qwen",
+                business_at=datetime(2026, 8, 13, 9, 0, 0, tzinfo=SHANGHAI),
+                stat_date=date(2026, 8, 13),
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=1,
+            )
+        )
+        db.commit()
+    with session_factory() as db:
+        section = build_work_citation_section(
+            db, seed["project_id"], seed["current_start"], seed["period_end"]
+        )
+    sample = section["samples"][0]
+    assert sample["published_at"] == "—"
+    assert sample["not_published_this_period"] is False

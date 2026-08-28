@@ -329,8 +329,10 @@ def purge_expired_llm_failure_logs(
 ) -> int:
     """物理删除过期日志行（finished_at 为空回退 created_at），返回删除总数。
 
-    保留期为 0 时禁用清理。每批 select id → delete → commit，单批失败由调用方
-    捕获并只记 warning，后续周期继续执行。
+    保留期为 0 时禁用清理（Task 10：Handler 按同一配置跳过投递）。每批
+    select id → delete → commit，单批失败由调用方捕获并只记 warning，
+    后续周期继续执行。Task 10 起由 ``run_llm_failure_log_purge``
+    （maintenance 队列 Actor）调用，不再在 Scheduler 线程执行。
     """
     if retention_days <= 0:
         return 0

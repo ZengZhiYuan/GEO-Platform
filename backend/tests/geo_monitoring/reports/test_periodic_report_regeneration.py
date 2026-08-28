@@ -866,7 +866,7 @@ def test_regenerated_child_work_citations_stay_frozen(
 def test_frozen_citation_samples_platforms_stay_frozen(
     session_factory, monkeypatch
 ):
-    """旧 Run 与新 Run 使用不同平台：冻结样例 platform_names 只含旧 Run 平台。"""
+    """旧 Run 与新 Run 使用不同平台：冻结样例引用平台只含旧 Run 平台。"""
     from datetime import timedelta
 
     import app.geo_monitoring.reports.competitive_periodic_work_citations as wc_module
@@ -915,13 +915,13 @@ def test_frozen_citation_samples_platforms_stay_frozen(
     live_names = {
         name
         for sample in live["samples"]
-        for name in sample["insight_facts"].get("platform_names", [])
+        for name in sample["citing_platforms"]
     }
     assert "DeepSeek" in live_names  # 实时路径确实纳入了新 Run 平台
     frozen_names = {
         name
         for sample in frozen["samples"]
-        for name in sample["insight_facts"].get("platform_names", [])
+        for name in sample["citing_platforms"]
     }
     assert frozen_names == {"通义千问"}  # 冻结样例只含旧 Run 平台
-    assert "DeepSeek" not in frozen["samples"][0]["insight"]
+    assert "DeepSeek" not in frozen_names

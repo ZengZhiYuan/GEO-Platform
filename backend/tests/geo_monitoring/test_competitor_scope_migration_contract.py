@@ -1,4 +1,4 @@
-"""0052 收缩迁移契约测试（SQLite 在线执行：结构、回填与拒绝条件）。"""
+"""0056 收缩迁移契约测试（SQLite 在线执行：结构、回填与拒绝条件）。"""
 
 from pathlib import Path
 
@@ -13,12 +13,12 @@ _MIGRATION_PATH = (
     Path(__file__).resolve().parents[2]
     / "alembic"
     / "versions"
-    / "20260827_0052-geo_monitoring_0052_competitor_lifecycle_metric_scope.py"
+    / "20260827_0056-geo_monitoring_0056_competitor_lifecycle_metric_scope.py"
 )
 
 
 def _load_migration():
-    spec = importlib.util.spec_from_file_location("migration_0052", _MIGRATION_PATH)
+    spec = importlib.util.spec_from_file_location("migration_0056", _MIGRATION_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -80,7 +80,7 @@ def _create_0051_schema(conn) -> None:
     for table in NEW_FACT_TABLES:
         if table.name == "geo_run_brand_scope":
             table.create(conn, checkfirst=True)
-    # 补齐 0052 待收缩的残留（ORM 当前已含新列；补旧列与旧表）
+    # 补齐 0056 待收缩的残留（ORM 当前已含新列；补旧列与旧表）
     from sqlalchemy import text as _text
 
     conn.execute(
