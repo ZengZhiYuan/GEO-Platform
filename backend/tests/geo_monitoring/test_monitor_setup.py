@@ -864,14 +864,14 @@ def _load_schedule_rows(session_factory, project_id, *, only_active=True):
     """
     from sqlalchemy import select
 
-    from app.geo_monitoring.models import MonitorSchedule
+    from app.models.schedule import GeoSchedule
 
     with session_factory() as db:
-        query = select(MonitorSchedule).where(
-            MonitorSchedule.project_id == project_id,
+        query = select(GeoSchedule).where(
+            GeoSchedule.scope_id == project_id,
         )
         if only_active:
-            query = query.where(MonitorSchedule.is_deleted.is_(False))
+            query = query.where(GeoSchedule.is_deleted.is_(False))
         rows = db.execute(query).scalars().all()
     return sorted(
         (
@@ -898,6 +898,74 @@ def _load_all_schedule_rows(session_factory, project_id):
 
 
 # ---------- 多频次调度配置：GET 回填与 PUT 事务式协调 ----------
+
+
+def _seed_platform_schedule(session_factory) -> int:
+    """global 平台调度行：不得被 monitor_frequency 读取或替换。"""
+    from datetime import UTC, datetime
+
+    from app.models.schedule import GeoSchedule
+
+    with session_factory() as db:
+        row = GeoSchedule(
+            code="platform.skeleton_reconcile",
+            name="平台骨架协调",
+            task_class="system",
+            task_type="skeleton_reconciliation",
+            scope_type="platform",
+            managed_by="platform",
+            trigger_type="interval",
+            interval_seconds=60,
+            timezone=None,
+            anchor_at=datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+            task_payload={},
+            enabled=True,
+            misfire_policy="fire_once",
+        )
+        db.add(row)
+        db.commit()
+        return row.id
+
+
+def test_get_monitor_setup_frequency_excludes_platform_rows(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    platform_id = _seed_platform_schedule(session_factory)
+
+    data = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
+    ).json()["data"]
+
+    assert data["monitor_frequency"] == []
+    assert platform_id is not None
+
+
+def test_reconcile_monitor_frequency_ignores_platform_rows(
+    client, project_id, session_factory
+):
+    _seed_setup_platforms(session_factory)
+    platform_id = _seed_platform_schedule(session_factory)
+
+    saved = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            monitor_frequency=[_frequency("每日监测", "0 9 * * *")]
+        ),
+    )
+    assert saved["code"] == 0, saved
+    assert [item["name"] for item in saved["data"]["monitor_frequency"]] == [
+        "每日监测"
+    ]
+
+    with session_factory() as db:
+        from app.models.schedule import GeoSchedule
+
+        platform = db.get(GeoSchedule, platform_id)
+        assert platform.is_deleted is False
+        assert platform.enabled is True
+        assert platform.deleted_at is None
 
 
 def test_save_monitor_setup_monitor_frequency_is_unordered_idempotent(
@@ -990,11 +1058,11 @@ def test_save_monitor_setup_changed_cron_soft_deletes_old_and_creates_new(
 
     from sqlalchemy import select
 
-    from app.geo_monitoring.models import MonitorSchedule
+    from app.models.schedule import GeoSchedule
 
     with session_factory() as db:
         old_rows = db.execute(
-            select(MonitorSchedule).where(MonitorSchedule.is_deleted.is_(True))
+            select(GeoSchedule).where(GeoSchedule.is_deleted.is_(True))
         ).scalars().all()
     assert len(old_rows) == 2
     assert all(row.enabled is False for row in old_rows)

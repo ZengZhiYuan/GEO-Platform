@@ -47,11 +47,14 @@ def test_monitoring_metadata_contains_only_expected_business_tables():
         "geo_monitor_run",
         "geo_provider_batch",
         "geo_domain_source_type",
-        "geo_monitor_schedule",
-        "geo_monitor_schedule_execution_log",
+        "geo_schedule",
+        "geo_schedule_execution_log",
         "geo_project_draft",
     }
     assert expected.issubset(Base.metadata.tables)
+    # Release B（0053 物理改名后）：公共调度表只以最终物理名出现在 metadata
+    assert "geo_monitor_schedule" not in Base.metadata.tables
+    assert "geo_monitor_schedule_execution_log" not in Base.metadata.tables
     assert "keyword_library" not in Base.metadata.tables
     assert "writing_task" not in Base.metadata.tables
     assert "article" not in Base.metadata.tables
@@ -68,8 +71,6 @@ def test_model_table_names_are_stable():
         DomainSourceType,
         MonitorProject,
         MonitorRun,
-        MonitorSchedule,
-        MonitorScheduleExecutionLog,
         ProjectDraft,
         Prompt,
         PromptLibrary,
@@ -88,11 +89,7 @@ def test_model_table_names_are_stable():
     assert MonitorRun.__tablename__ == "geo_monitor_run"
     assert ProviderBatch.__tablename__ == "geo_provider_batch"
     assert DomainSourceType.__tablename__ == "geo_domain_source_type"
-    assert MonitorSchedule.__tablename__ == "geo_monitor_schedule"
-    assert (
-        MonitorScheduleExecutionLog.__tablename__
-        == "geo_monitor_schedule_execution_log"
-    )
+    # Task 16（0054 后）：公共调度模型只从 app.models.schedule 导入
     assert ProjectDraft.__tablename__ == "geo_project_draft"
 
 

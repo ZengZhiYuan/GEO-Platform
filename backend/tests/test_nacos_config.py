@@ -1,8 +1,10 @@
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.core.config import Settings
 from app.core.nacos_config import (
     NacosReadinessProbe,
     _truthy,
@@ -671,7 +673,6 @@ _SKELETON_NACOS_DYNAMIC_KEYS = (
     "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
     "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
     "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
-    "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
     "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
     "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
 )
@@ -736,185 +737,148 @@ def test_nacos_reload_applies_skeleton_classify_lease(monkeypatch, tmp_path):
 
 _WORK_CITATION_SCHEDULER_NACOS_KEYS = (
     "WORK_CITATION_PROJECTION_ENABLED",
-    "WORK_CITATION_PROJECTION_SCAN_SECONDS",
-    "WORK_CITATION_MAINTENANCE_ENABLED",
-    "WORK_CITATION_MAINTENANCE_HOUR",
-    "WORK_CITATION_MAINTENANCE_MINUTE",
-    "WORK_CITATION_MAINTENANCE_TIMEZONE",
     "WORK_CITATION_MAINTENANCE_BATCH_SIZE",
     "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES",
 )
 
 
 def test_work_citation_scheduler_settings_are_nacos_injectable():
-    """60 秒兜底与 04:00 维护配置属于 Settings，可经 Nacos 动态注入。"""
+    """作品引用内部执行参数属于 Settings，可经 Nacos 动态注入。"""
     import app.core.config as config
 
     for key in _WORK_CITATION_SCHEDULER_NACOS_KEYS:
         assert key in config.Settings.model_fields
 
 
-def _register_work_citation_scheduler_jobs(scheduler, session_factory=None):
-    """用真实 Settings 注册 60 秒兜底与 04:00 维护两个系统 Job。"""
-    from app.scheduler import jobs as scheduler_jobs
+_REMOVED_TRIGGER_SETTINGS_KEYS = (
+    "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
+    "WORK_CITATION_PROJECTION_SCAN_SECONDS",
+    "WORK_CITATION_MAINTENANCE_ENABLED",
+    "WORK_CITATION_MAINTENANCE_HOUR",
+    "WORK_CITATION_MAINTENANCE_MINUTE",
+    "WORK_CITATION_MAINTENANCE_TIMEZONE",
+)
 
-    scheduler_jobs.register_work_citation_projection_job(scheduler, session_factory)
-    scheduler_jobs.register_work_citation_maintenance_job(scheduler, session_factory)
-    return scheduler_jobs
 
-
-def test_scheduler_reload_hook_reschedules_scan_interval(monkeypatch, tmp_path, session_factory):
-    """Nacos 修改扫描周期后：固定 ID 的 60 秒 Job trigger 使用新 interval。"""
+def test_scheduler_removed_legacy_trigger_settings_are_not_nacos_injectable():
+    """Task 16：六个旧触发键已从 Settings 移除，Nacos 注入范围（model_fields）不再包含。"""
     import app.core.config as config
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
-    monkeypatch.setenv("WORK_CITATION_PROJECTION_SCAN_SECONDS", "60")
-    monkeypatch.setenv("WORK_CITATION_MAINTENANCE_ENABLED", "true")
-    config.get_settings.cache_clear()
-
-    from apscheduler.schedulers.background import BackgroundScheduler
-
-    from app.scheduler.main import install_scheduler_settings_reload_hook
-
-    scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler_jobs = _register_work_citation_scheduler_jobs(scheduler, session_factory)
-    install_scheduler_settings_reload_hook(scheduler, session_factory)
-    hook = config._settings_reload_hooks[-1]
-    try:
-        config.get_settings.cache_clear()
-        assert (
-            config.handle_nacos_config_change(
-                {
-                    "WORK_CITATION_PROJECTION_SCAN_SECONDS": "120",
-                    "WORK_CITATION_PROJECTION_ENABLED": "true",
-                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
-                }
-            )
-            is True
-        )
-        job = scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID)
-        assert job is not None
-        assert job.trigger.interval.total_seconds() == 120
-        # 维护 Cron 不受影响
-        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID) is not None
-    finally:
-        config._settings_reload_hooks[:] = [
-            h for h in config._settings_reload_hooks if h is not hook
-        ]
-        config.get_settings.cache_clear()
+    for key in _REMOVED_TRIGGER_SETTINGS_KEYS:
+        assert key not in config.Settings.model_fields
 
 
-def test_scheduler_reload_hook_reschedules_maintenance_cron(monkeypatch, tmp_path, session_factory):
-    """Nacos 修改维护时间后：维护 Cron trigger 使用新的小时/分钟。"""
+# ---------------------------------------------------------------------------
+# Task 13：旧触发键仅供 Release A migrate-legacy 一次性读取，不得再热重排
+# 已注册表控 Job（设计 §13.1；Scheduler 领域 reload hook 已在 Task 11 删除）。
+# ---------------------------------------------------------------------------
+
+_LEGACY_TRIGGER_TEST_NOW = datetime(2026, 8, 26, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _settings_with(report_dir: str, **overrides) -> Settings:
+    values = {
+        "APP_ENV": "test",
+        "DATABASE_URL": "sqlite+pysqlite:///:memory:",
+        "REDIS_URL": "redis://test-redis.invalid:6379/15",
+        "DRAMATIQ_BROKER": "stub",
+        "NACOS_ENABLED": False,
+        "ID_SEGMENT_NAMESPACE": 12,
+        "REPORT_STORAGE_DIR": report_dir,
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)
+
+
+@pytest.fixture
+def settings_proxy(tmp_path):
+    """持有默认 Settings 快照的代理；测试通过 reload() 模拟 Nacos 刷新。"""
     import app.core.config as config
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "false")
-    monkeypatch.setenv("WORK_CITATION_MAINTENANCE_ENABLED", "true")
-    config.get_settings.cache_clear()
+    return config.SettingsProxy(_settings_with(str(tmp_path / "reports")))
 
+
+@pytest.fixture
+def scheduler():
+    """未启动的 BackgroundScheduler（pending Job 仍可查询/增删）。"""
     from apscheduler.schedulers.background import BackgroundScheduler
 
-    from app.scheduler.main import install_scheduler_settings_reload_hook
-
     scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler_jobs = _register_work_citation_scheduler_jobs(scheduler, session_factory)
-    install_scheduler_settings_reload_hook(scheduler, session_factory)
-    hook = config._settings_reload_hooks[-1]
     try:
-        config.get_settings.cache_clear()
-        assert (
-            config.handle_nacos_config_change(
-                {
-                    "WORK_CITATION_MAINTENANCE_HOUR": "5",
-                    "WORK_CITATION_MAINTENANCE_MINUTE": "30",
-                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
-                    "WORK_CITATION_PROJECTION_ENABLED": "false",
-                }
-            )
-            is True
-        )
-        job = scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID)
-        assert job is not None
-        trigger_text = str(job.trigger)
-        assert "hour='5'" in trigger_text
-        assert "minute='30'" in trigger_text
+        yield scheduler
     finally:
-        config._settings_reload_hooks[:] = [
-            h for h in config._settings_reload_hooks if h is not hook
-        ]
-        config.get_settings.cache_clear()
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
 
 
-def test_scheduler_reload_hook_pauses_and_resumes_on_enabled_flags(
-    monkeypatch, tmp_path, session_factory
+@pytest.fixture
+def interval_schedule(session_factory):
+    """interval + global 的骨架调和行（60 秒），与旧键同语义。"""
+    from app.models.schedule import GeoSchedule
+
+    with session_factory() as db:
+        row = GeoSchedule(
+            name="reconcile-every-60s",
+            task_type="skeleton_reconciliation",
+            scope_type="global",
+            managed_by="system",
+            trigger_type="interval",
+            interval_seconds=60,
+            anchor_at=_LEGACY_TRIGGER_TEST_NOW - timedelta(minutes=5),
+            enabled=True,
+            misfire_policy="fire_once",
+        )
+        db.add(row)
+        db.commit()
+        return row
+
+
+def _sync_table_jobs(scheduler, session_factory) -> None:
+    """按生产注册表同步一次数据库调度（§9 同步算法）。"""
+    from app.scheduler.bootstrap import sync_geo_schedules
+    from app.scheduler.observability import ScheduleTelemetry
+    from app.scheduler.task_registry import (
+        TaskRegistry,
+        register_business_task_definitions,
+        register_system_maintenance_task_definitions,
+    )
+
+    registry = TaskRegistry()
+    register_business_task_definitions(registry)
+    register_system_maintenance_task_definitions(registry)
+    sync_geo_schedules(
+        scheduler,
+        session_factory,
+        task_registry=registry,
+        executor_callback=lambda *args, **kwargs: None,
+        now=_LEGACY_TRIGGER_TEST_NOW,
+        task_type_by_schedule_id={},
+    )
+
+
+def test_legacy_nacos_trigger_change_does_not_reschedule_table_job(
+    scheduler, settings_proxy, interval_schedule, session_factory
 ):
-    """Nacos enabled 关闭 → 固定 ID Job 暂停；重新开启 → 恢复。"""
-    import app.core.config as config
+    """Nacos 刷新不再重排已注册表控 Job（Task 13 语义延续）。
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
-    monkeypatch.setenv("WORK_CITATION_PROJECTION_SCAN_SECONDS", "60")
-    monkeypatch.setenv("WORK_CITATION_MAINTENANCE_ENABLED", "true")
-    config.get_settings.cache_clear()
+    Task 11 已删除 Scheduler 领域 reload hook（main.py 无
+    install_scheduler_settings_reload_hook）；Task 16 又删除六个旧触发键
+    （GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS 等）。Nacos 即使下发
+    保留的业务执行参数也只替换 Settings 快照，已注册 Job 的触发仍由
+    geo_schedule 行（interval_seconds=60）决定。
+    """
+    from app.scheduler.executor import job_id_for
 
-    from apscheduler.schedulers.background import BackgroundScheduler
-
-    from app.scheduler.main import install_scheduler_settings_reload_hook
-
-    scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler_jobs = _register_work_citation_scheduler_jobs(scheduler, session_factory)
-    install_scheduler_settings_reload_hook(scheduler, session_factory)
-    hook = config._settings_reload_hooks[-1]
-    try:
-        config.get_settings.cache_clear()
-        # 扫描 Job：关闭 → 暂停
-        assert (
-            config.handle_nacos_config_change(
-                {
-                    "WORK_CITATION_PROJECTION_ENABLED": "false",
-                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
-                }
-            )
-            is True
+    _sync_table_jobs(scheduler, session_factory)
+    job = scheduler.get_job(job_id_for(interval_schedule.id))
+    assert job is not None
+    before = job.trigger.interval
+    settings_proxy.reload(
+        _settings_with(
+            str(settings_proxy.REPORT_STORAGE_DIR),
+            WORK_CITATION_PROJECTION_BATCH_SIZE=120,
         )
-        scan_job = scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID)
-        assert scan_job.next_run_time is None
-        # 重新开启 → 恢复
-        assert (
-            config.handle_nacos_config_change(
-                {
-                    "WORK_CITATION_PROJECTION_ENABLED": "true",
-                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
-                }
-            )
-            is True
-        )
-        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_PROJECTION_JOB_ID).next_run_time is not None
-        # 维护 Job：关闭 → 暂停；开启 → 恢复
-        assert (
-            config.handle_nacos_config_change(
-                {
-                    "WORK_CITATION_PROJECTION_ENABLED": "true",
-                    "WORK_CITATION_MAINTENANCE_ENABLED": "false",
-                }
-            )
-            is True
-        )
-        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID).next_run_time is None
-        assert (
-            config.handle_nacos_config_change(
-                {
-                    "WORK_CITATION_PROJECTION_ENABLED": "true",
-                    "WORK_CITATION_MAINTENANCE_ENABLED": "true",
-                }
-            )
-            is True
-        )
-        assert scheduler.get_job(scheduler_jobs.WORK_CITATION_MAINTENANCE_JOB_ID).next_run_time is not None
-    finally:
-        config._settings_reload_hooks[:] = [
-            h for h in config._settings_reload_hooks if h is not hook
-        ]
-        config.get_settings.cache_clear()
+    )
+    after = scheduler.get_job(job_id_for(interval_schedule.id)).trigger.interval
+    assert after == before
+    assert after.total_seconds() == 60

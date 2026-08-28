@@ -9,6 +9,12 @@ def read_root_file(name: str) -> str:
     return (ROOT / name).read_text(encoding="utf-8")
 
 
+def load_compose() -> dict:
+    import yaml
+
+    return yaml.safe_load(read_root_file("docker-compose.yml"))
+
+
 CORE_BACKGROUND_SERVICES = (
     "worker-collection",
     "worker-work-tracking",
@@ -67,6 +73,31 @@ def test_backend_dockerfile_builds_single_reusable_runtime_image():
     assert "uvicorn" in dockerfile
 
 
+def test_compose_imports_schedule_tasks_for_each_queue():
+    """统一调度 Actor 模块必须随三业务队列 Worker 加载；maintenance 队列有独立消费者。"""
+    compose = load_compose()
+    assert (
+        "app.worker.actors.schedule_tasks"
+        in compose["services"]["worker-collection"]["command"]
+    )
+    assert (
+        "app.worker.actors.schedule_tasks"
+        in compose["services"]["worker-analysis"]["command"]
+    )
+    assert (
+        "app.worker.actors.schedule_tasks"
+        in compose["services"]["worker-work-tracking"]["command"]
+    )
+    # 精确匹配队列标志：maintenance 队列必须作为 -Q 显式消费方出现（T13 收紧）
+    assert "-Q maintenance" in compose["services"]["worker-maintenance"]["command"]
+
+
+def test_main_has_no_domain_settings_reload_hook():
+    """Scheduler 主进程不得再安装领域 Settings reload hook（Task 11 已删除）。"""
+    source = read_root_file("backend/app/scheduler/main.py")
+    assert "install_scheduler_settings_reload_hook" not in source
+
+
 def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     compose = read_root_file("docker-compose.yml")
 
@@ -79,6 +110,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         "worker-report:",
         "worker-analytics-cache:",
         "worker-geo-generate:",
+        "worker-maintenance:",
         "scheduler:",
     ):
         assert service_name in compose
@@ -87,7 +119,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "worker-optimization-analysis:" not in compose
     assert "worker-skeleton-analysis:" not in compose
     assert "worker-skeleton-task:" in compose
-    assert compose.count("image: geo-platform-backend") == 10
+    assert compose.count("image: geo-platform-backend") == 11
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
@@ -144,6 +176,7 @@ def test_compose_enables_init_reaper_for_backend_services():
         "worker-analytics-cache",
         "worker-geo-generate",
         "worker-skeleton-task",
+        "worker-maintenance",
         "scheduler",
     ):
         pattern = rf"(?ms)^  {service_name}:\n(?:(?!^  [a-zA-Z0-9_-]+:).)*?^    init: true$"
@@ -556,10 +589,9 @@ def test_env_example_documents_skeleton_task_settings_and_compose_vars():
     for name in (
         "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900",
         "GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=1200",
-        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=1800",
-        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=2100",
+        "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS=2400",
+        "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS=2700",
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS=2",
-        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS=60",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE=200",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE=50",
         "GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES=2",

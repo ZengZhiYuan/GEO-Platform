@@ -65,7 +65,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.collection -Q collection --processes ${COLLECTION_WORKER_PROCESSES:-4} --threads ${COLLECTION_WORKER_THREADS:-2}
+      dramatiq app.worker.actors.collection app.worker.actors.schedule_tasks -Q collection --processes ${COLLECTION_WORKER_PROCESSES:-4} --threads ${COLLECTION_WORKER_THREADS:-2}
 
   worker-work-tracking:
     <<: *backend-common
@@ -73,7 +73,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.work_tracking
+      dramatiq app.worker.actors.work_tracking app.worker.actors.schedule_tasks
       -Q work_tracking
       --processes ${WORK_TRACKING_WORKER_PROCESSES:-2}
       --threads ${WORK_TRACKING_WORKER_THREADS:-4}
@@ -95,7 +95,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.analysis -Q analysis --processes ${ANALYSIS_WORKER_PROCESSES:-1} --threads ${ANALYSIS_WORKER_THREADS:-1}
+      dramatiq app.worker.actors.analysis app.worker.actors.schedule_tasks -Q analysis --processes ${ANALYSIS_WORKER_PROCESSES:-1} --threads ${ANALYSIS_WORKER_THREADS:-1}
 
   worker-report:
     <<: *backend-common
@@ -131,6 +131,18 @@ services:
       -Q skeleton_task
       --processes ${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}
       --threads ${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}
+
+  # maintenance 队列消费者：只消费 LLM 失败日志 / 调度执行日志清理等维护 Actor。
+  worker-maintenance:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.schedule_tasks
+      -Q maintenance
+      --processes ${MAINTENANCE_WORKER_PROCESSES:-1}
+      --threads ${MAINTENANCE_WORKER_THREADS:-1}
 
   scheduler:
     <<: *backend-common

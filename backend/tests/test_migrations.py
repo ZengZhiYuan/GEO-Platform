@@ -2,12 +2,14 @@ import importlib.util
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 
 BACKEND_DIR = Path(__file__).parents[1]
@@ -1226,6 +1228,145 @@ def test_report_projection_retirement_sqlite_upgrade_accepts_canonical_schema():
     assert "geo_report_template_subscription" in inspector.get_table_names()
 
 
+# ---------- 统一定时调度表改造 expand：geo_monitoring_0052 ----------
+
+UNIFIED_SCHEDULE_EXPAND_NAME = (
+    "20260826_0052-geo_monitoring_0052_expand_unified_schedule.py"
+)
+
+
+def _unified_schedule_expand_migration_text() -> str:
+    return (VERSIONS_DIR / UNIFIED_SCHEDULE_EXPAND_NAME).read_text(encoding="utf-8")
+
+
+def test_unified_schedule_expand_revision_extends_current_head():
+    migration = _unified_schedule_expand_migration_text()
+
+    assert 'revision = "geo_monitoring_0052"' in migration
+    # 与 test 分支报告再生 geo_monitoring_0051 撞号后，调度链顺延为 0052-0055，
+    # expand 挂在报告再生 0051 之后（down_revision 不再是 0050）
+    assert 'down_revision = "geo_monitoring_0051"' in migration
+
+
+def test_unified_schedule_expand_relaxes_legacy_columns():
+    migration = _unified_schedule_expand_migration_text()
+
+    # 旧 project_id / cron_expr / timezone 放宽为可空；timezone 同时删除旧默认
+    assert (
+        'op.alter_column("geo_monitor_schedule", "project_id", '
+        "existing_type=sa.BigInteger(), nullable=True)" in migration
+    )
+    assert (
+        'op.alter_column("geo_monitor_schedule", "cron_expr", '
+        "existing_type=sa.String(length=100), nullable=True)" in migration
+    )
+    assert (
+        'op.alter_column("geo_monitor_schedule", "timezone", '
+        "existing_type=sa.String(length=64), server_default=None, "
+        "nullable=True)" in migration
+    )
+    assert (
+        'op.alter_column("geo_monitor_schedule_execution_log", "project_id", '
+        "existing_type=sa.BigInteger(), nullable=True)" in migration
+    )
+
+
+def test_unified_schedule_expand_gives_temporary_server_defaults_to_classification_fields():
+    migration = _unified_schedule_expand_migration_text()
+
+    # 五个分类字段 + 执行日志快照字段带临时 server defaults，兼容旧 INSERT
+    for default in (
+        'server_default="business"',
+        'server_default="monitor_run"',
+        'server_default="project"',
+        'server_default="cron"',
+    ):
+        assert default in migration
+    # schedule 与 log 各出现一次：task_class/task_type/scope_type/trigger_type
+    assert migration.count('server_default="business"') >= 2
+    assert migration.count('server_default="monitor_run"') >= 2
+    assert migration.count('server_default="project"') >= 2
+    assert migration.count('server_default="cron"') >= 2
+
+
+def test_unified_schedule_expand_keeps_final_task_payload_default():
+    migration = _unified_schedule_expand_migration_text()
+
+    assert 'sa.Column("task_payload",' in migration
+    assert 'server_default=sa.text("\'{}\'")' in migration
+
+
+def test_unified_schedule_expand_log_has_lease_and_polymorphic_snapshot_columns():
+    migration = _unified_schedule_expand_migration_text()
+
+    for column in (
+        "finished_at",
+        "lease_expires_at",
+        "schedule_code",
+        "subject_type",
+        "subject_id",
+        "blocking_subject_type",
+        "blocking_subject_id",
+        "attempt_count",
+    ):
+        assert f'"{column}"' in migration
+
+
+def test_unified_schedule_expand_backfills_schedule_and_log():
+    migration = _unified_schedule_expand_migration_text()
+
+    assert "task_class = COALESCE(task_class, 'business')" in migration
+    assert "scope_id = COALESCE(scope_id, project_id)" in migration
+    assert "task_payload = COALESCE(task_payload, '{}'::jsonb)" in migration
+    assert "subject_id = COALESCE(subject_id, CAST(run_id AS varchar))" in migration
+    assert (
+        "blocking_subject_id = COALESCE(blocking_subject_id, "
+        "CAST(blocking_run_id AS varchar))" in migration
+    )
+    assert "attempt_count = COALESCE(attempt_count, 1)" in migration
+    assert migration.count("WHERE project_id IS NOT NULL") >= 2
+
+
+def test_unified_schedule_expand_creates_generic_indexes():
+    migration = _unified_schedule_expand_migration_text()
+
+    for name in (
+        "uq_geo_schedule_active_code",
+        "uq_geo_schedule_active_project_name",
+        "ix_geo_schedule_sync_candidates",
+        "ix_geo_schedule_project_enabled",
+        "ix_geo_schedule_class_managed_enabled",
+        "ix_geo_schedule_execution_log_scope_planned",
+        "ix_geo_schedule_execution_log_finished",
+    ):
+        assert name in migration
+
+
+def test_unified_schedule_expand_upgrade_sql_renders_columns_backfill_and_indexes():
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0050:geo_monitoring_0052")
+
+    assert "ADD COLUMN task_class" in sql
+    assert "ALTER COLUMN project_id DROP NOT NULL" in sql
+    assert "DROP DEFAULT" in sql
+    assert "UPDATE geo_monitor_schedule" in sql
+    assert "task_payload = COALESCE(task_payload, '{}'::jsonb)" in sql
+    assert "CREATE UNIQUE INDEX uq_geo_schedule_active_code" in sql
+    assert "CREATE UNIQUE INDEX uq_geo_schedule_active_project_name" in sql
+    assert "CREATE INDEX ix_geo_schedule_sync_candidates" in sql
+    assert "CREATE INDEX ix_geo_schedule_execution_log_finished" in sql
+    assert "version_num='geo_monitoring_0052'" in sql
+
+
+def _unified_schedule_expand_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0052_expand_unified_schedule",
+        VERSIONS_DIR / UNIFIED_SCHEDULE_EXPAND_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # ---------- geo_monitoring_0051 周期报告版本链（SQLite batch 迁移） ----------
 
 
@@ -1310,6 +1451,1212 @@ def _geo_report_regeneration_migration_module():
     return module
 
 
+def _seed_schedule_expand_minimal_schema(engine, *, schedule_rows, log_rows):
+    """构造 0051 后的最小 schema（仅 downgrade 数据守卫查询所需列）。"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_schedule (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER,
+                    name VARCHAR(100) NOT NULL,
+                    task_type VARCHAR(64),
+                    scope_type VARCHAR(20),
+                    trigger_type VARCHAR(20),
+                    is_deleted BOOLEAN NOT NULL DEFAULT 0
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_schedule_execution_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    schedule_id INTEGER NOT NULL,
+                    scope_type VARCHAR(20)
+                )
+                """
+            )
+        )
+        for row in schedule_rows:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_monitor_schedule (
+                        project_id, name, task_type, scope_type, trigger_type,
+                        is_deleted
+                    )
+                    VALUES (
+                        :project_id, :name, :task_type, :scope_type, :trigger_type, 0
+                    )
+                    """
+                ),
+                row,
+            )
+        for row in log_rows:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO geo_monitor_schedule_execution_log (schedule_id, scope_type)
+                    VALUES (:schedule_id, :scope_type)
+                    """
+                ),
+                row,
+            )
+
+
+def _run_unified_schedule_expand_downgrade(engine):
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            _unified_schedule_expand_module().downgrade()
+
+
+_PURE_PROJECT_SCHEDULE = {
+    "project_id": 1,
+    "name": "每日监测",
+    "task_type": "monitor_run",
+    "scope_type": "project",
+    "trigger_type": "cron",
+}
+
+
+def test_unified_schedule_expand_downgrade_guard_rejects_platform_task():
+    """平台调度（task_type != monitor_run）必须受控拒绝，不得静默丢失。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_expand_minimal_schema(
+        engine,
+        schedule_rows=[
+            {**_PURE_PROJECT_SCHEDULE, "task_type": "platform_schedule_sync"}
+        ],
+        log_rows=[],
+    )
+    with pytest.raises(RuntimeError, match="拒绝"):
+        _run_unified_schedule_expand_downgrade(engine)
+
+
+def test_unified_schedule_expand_downgrade_guard_rejects_global_schedule():
+    """全局调度（scope_type != project）必须受控拒绝。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_expand_minimal_schema(
+        engine,
+        schedule_rows=[{**_PURE_PROJECT_SCHEDULE, "scope_type": "global"}],
+        log_rows=[],
+    )
+    with pytest.raises(RuntimeError, match="拒绝"):
+        _run_unified_schedule_expand_downgrade(engine)
+
+
+def test_unified_schedule_expand_downgrade_guard_rejects_interval_schedule():
+    """Interval 调度必须受控拒绝。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_expand_minimal_schema(
+        engine,
+        schedule_rows=[{**_PURE_PROJECT_SCHEDULE, "trigger_type": "interval"}],
+        log_rows=[],
+    )
+    with pytest.raises(RuntimeError, match="拒绝"):
+        _run_unified_schedule_expand_downgrade(engine)
+
+
+def test_unified_schedule_expand_downgrade_guard_rejects_global_execution_log():
+    """全局平台任务执行历史（日志 scope_type != project）必须受控拒绝。"""
+    engine = create_engine("sqlite://")
+    _seed_schedule_expand_minimal_schema(
+        engine,
+        schedule_rows=[dict(_PURE_PROJECT_SCHEDULE)],
+        log_rows=[{"schedule_id": 1, "scope_type": "global"}],
+    )
+    with pytest.raises(RuntimeError, match="拒绝"):
+        _run_unified_schedule_expand_downgrade(engine)
+
+# ---------- 统一定时调度表改造 contract：geo_monitoring_0053 ----------
+
+UNIFIED_SCHEDULE_CONTRACT_NAME = (
+    "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py"
+)
+
+# 0052 后最终 schema 的约束/索引名称（§6.2/§6.3/§6.5 + 0018 遗留验证项）
+_FINAL_SCHEDULE_CHECKS = (
+    "ck_geo_schedule_task_class",
+    "ck_geo_schedule_scope",
+    "ck_geo_schedule_managed_by",
+    "ck_geo_schedule_trigger",
+    "ck_geo_schedule_misfire_policy",
+)
+_FINAL_GENERIC_INDEXES = (
+    "uq_geo_schedule_active_code",
+    "uq_geo_schedule_active_project_name",
+    "ix_geo_schedule_sync_candidates",
+    "ix_geo_schedule_project_enabled",
+    "ix_geo_schedule_class_managed_enabled",
+    "ix_geo_schedule_execution_log_schedule_planned",
+    "ix_geo_schedule_execution_log_scope_planned",
+    "ix_geo_schedule_execution_log_finished",
+)
+_RELEASED_OLD_INDEXES = (
+    "uq_geo_monitor_schedule_project_name",
+    "ix_geo_monitor_schedule_project_enabled",
+    "ix_geo_schedule_execution_log_project_planned",
+)
+
+
+def _unified_schedule_contract_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0053_contract_schedule_constraints",
+        VERSIONS_DIR / UNIFIED_SCHEDULE_CONTRACT_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _seed_0050_schedule_contract_schema(engine):
+    """忠实构造 0050 期两张 schedule 表（0004/0018/0039 DDL）与旧格式行。
+
+    DDL 与 verify-sqlite-migration.py 同源：表级无名外键（带 ON DELETE 动作）、
+    旧索引（部分唯一 project_name）、旧 CHECK（misfire_policy/status）与
+    idempotency UNIQUE。
+    """
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_project (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name VARCHAR(200) NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_run (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id BIGINT NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_schedule (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+                    deleted_at DATETIME, is_deleted BOOLEAN NOT NULL DEFAULT 0,
+                    tenant_id BIGINT, created_by BIGINT, updated_by BIGINT,
+                    project_id BIGINT NOT NULL,
+                    name VARCHAR(100) NOT NULL,
+                    cron_expr VARCHAR(100) NOT NULL,
+                    timezone VARCHAR(64) NOT NULL DEFAULT 'Asia/Shanghai',
+                    enabled BOOLEAN NOT NULL DEFAULT 1,
+                    next_run_at DATETIME, last_run_at DATETIME,
+                    misfire_policy VARCHAR(20) NOT NULL DEFAULT 'fire_once',
+                    CONSTRAINT ck_geo_monitor_schedule_misfire_policy
+                        CHECK (misfire_policy IN ('fire_once', 'ignore')),
+                    FOREIGN KEY(project_id) REFERENCES geo_monitor_project (id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_schedule_execution_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+                    deleted_at DATETIME, is_deleted BOOLEAN NOT NULL DEFAULT 0,
+                    tenant_id BIGINT, created_by BIGINT, updated_by BIGINT,
+                    schedule_id BIGINT NOT NULL, project_id BIGINT NOT NULL,
+                    planned_fire_time DATETIME NOT NULL,
+                    actual_fire_time DATETIME NOT NULL,
+                    finished_at DATETIME, status VARCHAR(20) NOT NULL DEFAULT 'started',
+                    skip_reason VARCHAR(64), run_id BIGINT, blocking_run_id BIGINT,
+                    idempotency_key VARCHAR(200) NOT NULL,
+                    error_code VARCHAR(64), error_message TEXT,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    CONSTRAINT ck_geo_schedule_execution_log_status
+                        CHECK (status IN ('started', 'success', 'skipped', 'failed')),
+                    CONSTRAINT uq_geo_schedule_execution_log_idempotency_key
+                        UNIQUE (idempotency_key),
+                    FOREIGN KEY(project_id) REFERENCES geo_monitor_project (id)
+                        ON DELETE CASCADE,
+                    FOREIGN KEY(run_id) REFERENCES geo_monitor_run (id)
+                        ON DELETE SET NULL,
+                    FOREIGN KEY(schedule_id) REFERENCES geo_monitor_schedule (id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE UNIQUE INDEX uq_geo_monitor_schedule_project_name
+                    ON geo_monitor_schedule (project_id, name) WHERE is_deleted = 0
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE INDEX ix_geo_monitor_schedule_project_enabled
+                    ON geo_monitor_schedule (project_id, enabled)
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE INDEX ix_geo_schedule_execution_log_project_planned
+                    ON geo_monitor_schedule_execution_log (project_id, planned_fire_time)
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE INDEX ix_geo_schedule_execution_log_schedule_planned
+                    ON geo_monitor_schedule_execution_log (schedule_id, planned_fire_time)
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE INDEX ix_geo_schedule_execution_log_status
+                    ON geo_monitor_schedule_execution_log (status, created_at)
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO geo_monitor_project (id, name) VALUES (7, 'project-7')"
+            )
+        )
+        conn.execute(
+            text("INSERT INTO geo_monitor_run (id, project_id) VALUES (55, 7)")
+        )
+        conn.execute(
+            text(
+                "INSERT INTO geo_monitor_schedule "
+                "(created_at, updated_at, project_id, name, cron_expr, timezone, "
+                "enabled, misfire_policy) "
+                "VALUES (datetime('now'), datetime('now'), 7, 'daily', '0 9 * * *', "
+                "'Asia/Shanghai', 1, 'fire_once')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO geo_monitor_schedule_execution_log "
+                "(created_at, updated_at, schedule_id, project_id, planned_fire_time, "
+                "actual_fire_time, status, run_id, idempotency_key) "
+                "VALUES (datetime('now'), datetime('now'), 1, 7, "
+                "'2026-08-26 00:00:00', '2026-08-26 00:00:05', 'success', 55, "
+                "'schedule:1:2026-08-26T00:00:00')"
+            )
+        )
+
+
+_ACTIVE_CONTRACT_ENGINE = None
+
+
+def _run_contract_migration(engine, operation):
+    """直接执行迁移模块的 upgrade/downgrade（单迁移隔离，不触版本表）。
+
+    SQLite ``transactional_ddl=False`` 时普通 ``begin_transaction()`` 是
+    nullcontext，不会提交；必须用 alembic env.py 同款
+    ``begin_transaction(_per_migration=True)``（_ProxyTransaction）才能真正
+    提交 batch 重建的表结构与数据（否则 conn.close() 回滚整个迁移）。
+    """
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            with context.begin_transaction(_per_migration=True):
+                getattr(_unified_schedule_contract_module(), operation)()
+
+
+@pytest.fixture
+def connection(tmp_path):
+    """文件版 SQLite：0050 忠实 schema → 0051（Release A 前置）→ AUTOCOMMIT 连接。
+
+    0051 升级走既有 expand 模块，0052 目标状态由 contract 测试各自推进；
+    AUTOCOMMIT 避免 batch 重建/探测 INSERT 失败后的残余事务锁死连接。
+    """
+    global _ACTIVE_CONTRACT_ENGINE
+    db_path = tmp_path / "schedule_contract.db"
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    _seed_0050_schedule_contract_schema(engine)
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            # 与 _run_contract_migration 同理：SQLite 需 per-migration 真实事务提交
+            with context.begin_transaction(_per_migration=True):
+                _unified_schedule_expand_module().upgrade()
+    conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
+    _ACTIVE_CONTRACT_ENGINE = engine
+    yield conn
+    conn.close()
+    engine.dispose()
+    _ACTIVE_CONTRACT_ENGINE = None
+
+
+def upgrade_to(revision):
+    """把共享 contract 引擎升级到给定 revision（0052 / 0053 / 0054）。"""
+    if revision == "geo_monitoring_0053":
+        _run_contract_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+    elif revision == "geo_monitoring_0054":
+        _run_contract_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+        _run_rename_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+    elif revision == "geo_monitoring_0055":
+        _run_contract_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+        _run_rename_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+        _run_cleanup_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+    else:
+        raise AssertionError(f"不支持的升级目标：{revision}")
+
+
+def downgrade_to(revision):
+    """把共享 contract 引擎从 head（0054）降级到给定 revision（0053 / 0052）。"""
+    if revision == "geo_monitoring_0054":
+        _run_cleanup_migration(_ACTIVE_CONTRACT_ENGINE, "downgrade")
+    elif revision == "geo_monitoring_0053":
+        _run_rename_migration(_ACTIVE_CONTRACT_ENGINE, "downgrade")
+    else:
+        raise AssertionError(f"不支持的降级目标：{revision}")
+
+
+def index_exists(connection, name):
+    return (
+        connection.execute(
+            text(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'index' AND name = :name"
+            ),
+            {"name": name},
+        ).scalar()
+        is not None
+    )
+
+
+def table_exists(connection, name):
+    return (
+        connection.execute(
+            text(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = :name"
+            ),
+            {"name": name},
+        ).scalar()
+        is not None
+    )
+
+
+def columns(connection, table):
+    """返回当前表的全部列名（PRAGMA table_info）。"""
+    return {
+        row[1]
+        for row in connection.execute(text(f"PRAGMA table_info({table})"))
+    }
+
+
+def snapshot_all_generic_schedule_columns(connection):
+    """按当前物理表名快照 schedule 两表全部行（跨 0053 改名往返必须逐值不变）。
+
+    0052 态表名为 ``geo_monitor_schedule*``，0053 改名后为 ``geo_schedule*``；
+    downgrade 回到 ``geo_monitor_schedule*``。按存在性自动选择当前表名，
+    逐列序列化比较。
+    """
+
+    def _snapshot(table):
+        columns = [
+            row[1]
+            for row in connection.execute(text(f"PRAGMA table_info({table})"))
+        ]
+        return connection.execute(
+            text(f"SELECT {', '.join(columns)} FROM {table} ORDER BY id")
+        ).fetchall()
+
+    schedule_table = (
+        "geo_schedule"
+        if table_exists(connection, "geo_schedule")
+        else "geo_monitor_schedule"
+    )
+    log_table = (
+        "geo_schedule_execution_log"
+        if table_exists(connection, "geo_schedule_execution_log")
+        else "geo_monitor_schedule_execution_log"
+    )
+    return _snapshot(schedule_table), _snapshot(log_table)
+
+
+def snapshot_schedule_ids_and_log_links(connection):
+    """通用数据快照（跨 0052 升级/降级必须逐值不变）。"""
+    schedule_rows = connection.execute(
+        text(
+            """
+            SELECT id, project_id, name, task_class, task_type, scope_type, scope_id,
+                   managed_by, trigger_type, task_payload, misfire_policy
+            FROM geo_monitor_schedule
+            ORDER BY id
+            """
+        )
+    ).fetchall()
+    log_rows = connection.execute(
+        text(
+            """
+            SELECT id, schedule_id, project_id, task_class, task_type, trigger_type,
+                   scope_type, scope_id, attempt_count, status
+            FROM geo_monitor_schedule_execution_log
+            ORDER BY id
+            """
+        )
+    ).fetchall()
+    return schedule_rows, log_rows
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+# 0052 后合法的最小完整项目 Cron 行（所有 NOT NULL 列齐全）
+_CONTRACT_PROBE_SCHEDULE = {
+    "project_id": 7,
+    "name": "contract-probe",
+    "task_class": "business",
+    "task_type": "monitor_run",
+    "scope_type": "project",
+    "scope_id": 7,
+    "managed_by": "project",
+    "trigger_type": "cron",
+    "cron_expr": "0 9 * * *",
+    "timezone": "Asia/Shanghai",
+    "interval_seconds": None,
+    "anchor_at": None,
+    "task_payload": "{}",
+    "enabled": 1,
+    "misfire_policy": "fire_once",
+    "code": None,
+}
+
+
+def assert_insert_fails(connection, **overrides):
+    row = dict(_CONTRACT_PROBE_SCHEDULE)
+    row.update(overrides)
+    columns = ", ".join(row)
+    placeholders = ", ".join(f":{key}" for key in row)
+    with pytest.raises(IntegrityError):
+        connection.execute(
+            text(
+                f"INSERT INTO geo_monitor_schedule ({columns}) "
+                f"VALUES ({placeholders})"
+            ),
+            row,
+        )
+
+
+def test_schedule_contract_rejects_invalid_scope_trigger_and_management(connection):
+    """跨字段 CHECK 生效：scope/trigger/managed_by 非法组合全部拒绝（brief Step 1）。"""
+    upgrade_to("geo_monitoring_0053")
+    assert_insert_fails(connection, scope_type="project", scope_id=None)
+    assert_insert_fails(connection, scope_type="global", scope_id=7)
+    assert_insert_fails(connection, trigger_type="cron", cron_expr=None, timezone="UTC")
+    assert_insert_fails(
+        connection,
+        trigger_type="interval",
+        interval_seconds=0,
+        anchor_at=utc_now(),
+    )
+    assert_insert_fails(connection, managed_by="platform", code=None)
+    assert_insert_fails(connection, managed_by="project", task_type="optimization_analysis")
+
+
+def test_schedule_contract_keeps_release_a_data_and_drops_old_indexes(connection):
+    """0052 升级保留全部通用数据；被替代的三个旧索引删除（brief Step 1）。"""
+    before = snapshot_schedule_ids_and_log_links(connection)
+    upgrade_to("geo_monitoring_0053")
+    assert snapshot_schedule_ids_and_log_links(connection) == before
+    for name in _RELEASED_OLD_INDEXES:
+        assert not index_exists(connection, name), name
+
+
+def test_schedule_contract_rejects_raw_insert_omitting_classification_columns(connection):
+    """平台行隔离回归：0052 后旧格式 INSERT 必须被 NOT NULL 拒绝。
+
+    0051 的临时 server defaults 已删除——监控旧写入路径不得再静默生成分类字段，
+    未迁移的调用方会在数据库层得到明确失败而不是污染行。
+    """
+    upgrade_to("geo_monitoring_0053")
+    with pytest.raises(IntegrityError, match="NOT NULL"):
+        connection.execute(
+            text(
+                """
+                INSERT INTO geo_monitor_schedule (
+                    created_at, updated_at, project_id, name, cron_expr, timezone,
+                    enabled, misfire_policy
+                )
+                VALUES (
+                    datetime('now'), datetime('now'), 7, 'old-format-probe',
+                    '0 9 * * *', 'Asia/Shanghai', 1, 'fire_once'
+                )
+                """
+            )
+        )
+
+
+def test_schedule_contract_establishes_final_constraints_and_indexes(connection):
+    """0052 后最终 schema：新 CHECK 就位、旧监测 CHECK 移除、规范索引齐全、
+    兼容 project_id/run_id 外键删除、五分类字段 + task_payload NOT NULL。"""
+    upgrade_to("geo_monitoring_0053")
+    ddl = {
+        row[0]: row[1]
+        for row in connection.execute(
+            text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+        )
+    }
+    schedule_ddl = ddl["geo_monitor_schedule"]
+    for check in _FINAL_SCHEDULE_CHECKS:
+        assert check in schedule_ddl, check
+    assert "ck_geo_monitor_schedule_misfire_policy" not in schedule_ddl
+    assert "ck_geo_schedule_execution_log_status" in ddl["geo_monitor_schedule_execution_log"]
+
+    for index in _FINAL_GENERIC_INDEXES:
+        assert index_exists(connection, index), index
+
+    schedule_fks = connection.execute(
+        text("PRAGMA foreign_key_list(geo_monitor_schedule)")
+    ).fetchall()
+    assert schedule_fks == []
+    log_fks = connection.execute(
+        text("PRAGMA foreign_key_list(geo_monitor_schedule_execution_log)")
+    ).fetchall()
+    # 0052 只保留日志侧 schedule_id 外键；project_id/run_id 兼容外键已删除。
+    # 该 FK 动作由 0053 SQLite batch 显式 ondelete="CASCADE" 保留，PG 由
+    # RENAME CONSTRAINT 的 DDL 确定性保证动作不变。
+    assert {row[2] for row in log_fks} == {"geo_monitor_schedule"}
+
+    columns = {
+        row[1]: row[3]
+        for row in connection.execute(text("PRAGMA table_info(geo_monitor_schedule)"))
+    }
+    for column in (
+        "task_class",
+        "task_type",
+        "scope_type",
+        "managed_by",
+        "trigger_type",
+        "task_payload",
+    ):
+        assert columns[column] == 1, column
+
+
+def test_schedule_contract_downgrade_relaxes_constraints_and_keeps_data(connection):
+    """0052 downgrade 只放宽约束/恢复 Release A 旧索引与兼容外键，不删通用数据。
+
+    存在平台历史（global/platform 行）也可退回 0051——0051 已允许平台数据，
+    0052 downgrade 不带 0051 那样的数据守卫。
+    """
+    upgrade_to("geo_monitoring_0053")
+    connection.execute(
+        text(
+            """
+            INSERT INTO geo_monitor_schedule (
+                created_at, updated_at,
+                project_id, name, code, task_class, task_type, scope_type,
+                managed_by, trigger_type, interval_seconds, anchor_at,
+                task_payload, enabled, misfire_policy
+            )
+            VALUES (
+                :now, :now,
+                NULL, 'global-fact-integrity', 'monitoring.fact_integrity_audit',
+                'system', 'fact_integrity_audit', 'global', 'platform', 'interval',
+                900, :anchor_at, '{}', 1, 'fire_once'
+            )
+            """
+        ),
+        {"now": utc_now(), "anchor_at": utc_now()},
+    )
+    before = snapshot_schedule_ids_and_log_links(connection)
+    _run_contract_migration(_ACTIVE_CONTRACT_ENGINE, "downgrade")
+    assert snapshot_schedule_ids_and_log_links(connection) == before
+
+    for name in _RELEASED_OLD_INDEXES:
+        assert index_exists(connection, name), name
+    ddl = {
+        row[0]: row[1]
+        for row in connection.execute(
+            text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+        )
+    }
+    assert "ck_geo_monitor_schedule_misfire_policy" in ddl["geo_monitor_schedule"]
+    assert "ck_geo_schedule_scope" not in ddl["geo_monitor_schedule"]
+    # downgrade 恢复三条兼容外键（引用存在性；ON DELETE 动作在 SQLAlchemy
+    # sqlite 反射下恒为 None，动作语义由 PG 侧与真实 DDL 保障）
+    assert {
+        row[2] for row in connection.execute(
+            text("PRAGMA foreign_key_list(geo_monitor_schedule)")
+        ).fetchall()
+    } == {"geo_monitor_project"}
+    log_fks = connection.execute(
+        text("PRAGMA foreign_key_list(geo_monitor_schedule_execution_log)")
+    ).fetchall()
+    assert {row[2] for row in log_fks} == {
+        "geo_monitor_project",
+        "geo_monitor_run",
+        "geo_monitor_schedule",
+    }
+
+    # 临时 server defaults 恢复：旧格式 INSERT（省略分类字段）再次被允许
+    connection.execute(
+        text(
+            """
+            INSERT INTO geo_monitor_schedule (
+                created_at, updated_at, project_id, name, cron_expr, timezone,
+                enabled, misfire_policy
+            )
+            VALUES (
+                datetime('now'), datetime('now'), 7, 'old-format-restored',
+                '0 9 * * *', 'Asia/Shanghai', 1, 'fire_once'
+            )
+            """
+        )
+    )
+
+
+def test_unified_schedule_contract_upgrade_sql_renders_final_constraints_and_drops():
+    """离线 SQL 渲染（PostgreSQL）：删除临时默认、NOT NULL、最终 CHECK、
+    旧监测 CHECK/兼容外键/旧索引删除，落点 0052。"""
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0052:geo_monitoring_0053")
+
+    assert "UPDATE geo_monitor_schedule" in sql
+    assert "ALTER TABLE geo_monitor_schedule ALTER COLUMN task_class DROP DEFAULT" in sql
+    assert "ALTER TABLE geo_monitor_schedule ALTER COLUMN task_class SET NOT NULL" in sql
+    assert "ALTER TABLE geo_monitor_schedule ALTER COLUMN scope_type DROP DEFAULT" in sql
+    assert "ALTER TABLE geo_monitor_schedule_execution_log ALTER COLUMN task_class DROP DEFAULT" in sql
+    for check in _FINAL_SCHEDULE_CHECKS:
+        assert f"ADD CONSTRAINT {check}" in sql, check
+    assert "DROP CONSTRAINT ck_geo_monitor_schedule_misfire_policy" in sql
+    # 兼容外键删除（PostgreSQL 系统命名 <table>_<column>_fkey，确定性渲染）
+    assert "DROP CONSTRAINT geo_monitor_schedule_project_id_fkey" in sql
+    assert (
+        "DROP CONSTRAINT geo_monitor_schedule_execution_log_project_id_fkey" in sql
+    )
+    assert "DROP CONSTRAINT geo_monitor_schedule_execution_log_run_id_fkey" in sql
+    for name in _RELEASED_OLD_INDEXES:
+        assert f"DROP INDEX {name}" in sql, name
+    assert "version_num='geo_monitoring_0053'" in sql
+
+
+# ---------- 统一定时调度表改造 rename：geo_monitoring_0054 ----------
+
+UNIFIED_SCHEDULE_RENAME_NAME = (
+    "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py"
+)
+
+
+def _unified_schedule_rename_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0054_rename_unified_schedule_tables",
+        VERSIONS_DIR / UNIFIED_SCHEDULE_RENAME_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_rename_migration(engine, operation):
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            with context.begin_transaction(_per_migration=True):
+                getattr(_unified_schedule_rename_module(), operation)()
+
+
+# 0053 PostgreSQL 显式对象改名语句（与迁移 _rename_schedule_objects_postgresql
+# 逐字一致；表改名不会带动约束/序列跟随，离线渲染必须包含这些语句）
+_UNIFIED_SCHEDULE_RENAME_SQL_STATEMENTS = (
+    "ALTER TABLE geo_schedule RENAME CONSTRAINT "
+    "geo_monitor_schedule_pkey TO geo_schedule_pkey",
+    "ALTER SEQUENCE geo_monitor_schedule_id_seq RENAME TO geo_schedule_id_seq",
+    "ALTER TABLE geo_schedule_execution_log RENAME CONSTRAINT "
+    "geo_monitor_schedule_execution_log_pkey "
+    "TO geo_schedule_execution_log_pkey",
+    "ALTER SEQUENCE geo_monitor_schedule_execution_log_id_seq "
+    "RENAME TO geo_schedule_execution_log_id_seq",
+    "ALTER TABLE geo_schedule_execution_log RENAME CONSTRAINT "
+    "geo_monitor_schedule_execution_log_schedule_id_fkey "
+    "TO geo_schedule_execution_log_schedule_id_fkey",
+)
+
+
+def _insert_platform_schedule_rows(connection):
+    """向当前物理表名写入平台行（global/interval 与 project/interval）。
+
+    0053 head 与 0052 态共用同一批通用列；按当前表名（geo_schedule /
+    geo_monitor_schedule）写入，供改名往返与降级数据保护断言使用。
+    """
+    table = (
+        "geo_schedule"
+        if table_exists(connection, "geo_schedule")
+        else "geo_monitor_schedule"
+    )
+    connection.execute(
+        text(
+            f"""
+            INSERT INTO {table} (
+                created_at, updated_at,
+                project_id, name, code, task_class, task_type, scope_type,
+                scope_id, managed_by, trigger_type, interval_seconds, anchor_at,
+                task_payload, enabled, misfire_policy
+            )
+            VALUES
+                (:now, :now, NULL, 'global-interval',
+                 'monitoring.global_interval_audit',
+                 'system', 'fact_integrity_audit', 'global', NULL, 'platform',
+                 'interval', 900, :anchor, '{{}}', 1, 'fire_once'),
+                (:now, :now, 42, 'project-interval', NULL,
+                 'business', 'monitor_run', 'project', 42, 'project',
+                 'interval', 1800, :anchor, '{{}}', 1, 'fire_once')
+            """
+        ),
+        {"now": utc_now(), "anchor": utc_now()},
+    )
+
+
+def test_head_uses_only_final_schedule_table_names(connection):
+    """0053 升级后：只存在最终物理表名 geo_schedule*，旧表名消失（brief Step 1）。"""
+    upgrade_to("geo_monitoring_0054")
+    assert table_exists(connection, "geo_schedule")
+    assert table_exists(connection, "geo_schedule_execution_log")
+    assert not table_exists(connection, "geo_monitor_schedule")
+    assert not table_exists(connection, "geo_monitor_schedule_execution_log")
+
+
+def test_rename_downgrade_preserves_generic_data(connection):
+    """0053 downgrade 只做反向命名回到 Release A 物理表名，通用数据逐值不变。
+
+    显式插入平台行（global/interval 与 project/interval）再降级，验证降级后
+    geo_monitor_schedule* 结构下数据全等（brief Step 1）。
+    """
+    upgrade_to("geo_monitoring_0054")
+    _insert_platform_schedule_rows(connection)
+    before = snapshot_all_generic_schedule_columns(connection)
+    # fixture 0050 种子行 1 条 + 平台行 2 条
+    assert len(before[0]) == 3
+    downgrade_to("geo_monitoring_0053")
+    assert table_exists(connection, "geo_monitor_schedule")
+    assert table_exists(connection, "geo_monitor_schedule_execution_log")
+    assert snapshot_all_generic_schedule_columns(connection) == before
+
+
+def test_rename_sqlite_roundtrip_preserves_rows_and_ids(connection):
+    """SQLite batch 往返：0053 → 0052 → 0053 双向重建后行与 id 逐值不变。"""
+    upgrade_to("geo_monitoring_0054")
+    _insert_platform_schedule_rows(connection)
+    rows_before = snapshot_all_generic_schedule_columns(connection)
+    # fixture 0050 种子行 1 条 + 平台行 2 条
+    assert len(rows_before[0]) == 3
+    downgrade_to("geo_monitoring_0053")
+    assert table_exists(connection, "geo_monitor_schedule")
+    assert snapshot_all_generic_schedule_columns(connection) == rows_before
+    _run_rename_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+    assert table_exists(connection, "geo_schedule")
+    assert not table_exists(connection, "geo_monitor_schedule")
+    assert snapshot_all_generic_schedule_columns(connection) == rows_before
+
+
+def test_rename_establishes_final_sqlite_object_names(connection):
+    """SQLite 最终对象名：schedule FK 约束名、CHECK 与索引名全部为最终名。"""
+    upgrade_to("geo_monitoring_0054")
+    ddl = {
+        row[0]: row[1]
+        for row in connection.execute(
+            text("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+        )
+    }
+    schedule_ddl = ddl["geo_schedule"]
+    log_ddl = ddl["geo_schedule_execution_log"]
+    # schedule FK 约束名改到最终名并引用 geo_schedule（旧名约束消失）
+    assert "fk_geo_schedule_execution_log_schedule_id_geo_schedule" in log_ddl
+    assert "REFERENCES geo_schedule (id)" in log_ddl
+    assert "fk_geo_monitor_schedule_execution_log_schedule_id_geo_monitor_schedule" not in log_ddl
+    # CHECK 与索引保持最终名
+    for check in _FINAL_SCHEDULE_CHECKS:
+        assert check in schedule_ddl, check
+    assert "ck_geo_schedule_execution_log_status" in log_ddl
+    for index in _FINAL_GENERIC_INDEXES:
+        assert index_exists(connection, index), index
+    # 外键引用关系：schedule 无外键，log 只剩 schedule_id -> geo_schedule
+    assert (
+        connection.execute(text("PRAGMA foreign_key_list(geo_schedule)")).fetchall()
+        == []
+    )
+    log_fks = connection.execute(
+        text("PRAGMA foreign_key_list(geo_schedule_execution_log)")
+    ).fetchall()
+    assert {row[2] for row in log_fks} == {"geo_schedule"}
+
+
+def test_unified_schedule_rename_upgrade_sql_renders_table_renames():
+    """离线 SQL 渲染（PostgreSQL）：0053 渲染两次表改名 + 五个对象显式改名。
+
+    表改名不会带动约束/序列跟随，显式 ALTER SEQUENCE / RENAME CONSTRAINT
+    必须出现在渲染输出中（brief Step 3 PostgreSQL 原写法）。
+    """
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0053:geo_monitoring_0054")
+
+    assert "ALTER TABLE geo_monitor_schedule RENAME TO geo_schedule" in sql
+    assert (
+        "ALTER TABLE geo_monitor_schedule_execution_log "
+        "RENAME TO geo_schedule_execution_log"
+    ) in sql
+    for statement in _UNIFIED_SCHEDULE_RENAME_SQL_STATEMENTS:
+        assert statement in sql, statement
+    assert "version_num='geo_monitoring_0054'" in sql
+    # 只负责命名：不得出现数据回填/列变更/删表
+    assert "UPDATE geo_monitor_schedule" not in sql
+    assert "ADD COLUMN" not in sql
+    assert "DROP TABLE" not in sql
+
+
+def test_unified_schedule_rename_downgrade_sql_restores_old_names():
+    """离线 SQL 渲染（PostgreSQL）：0053 downgrade 反向改名回 Release A 对象名。"""
+    sql = _run_alembic_sql("downgrade", "geo_monitoring_0054:geo_monitoring_0053")
+
+    assert (
+        "ALTER TABLE geo_schedule_execution_log "
+        "RENAME TO geo_monitor_schedule_execution_log"
+    ) in sql
+    assert "ALTER TABLE geo_schedule RENAME TO geo_monitor_schedule" in sql
+    for statement in (
+        "ALTER TABLE geo_schedule_execution_log RENAME CONSTRAINT "
+        "geo_schedule_execution_log_schedule_id_fkey "
+        "TO geo_monitor_schedule_execution_log_schedule_id_fkey",
+        "ALTER SEQUENCE geo_schedule_execution_log_id_seq "
+        "RENAME TO geo_monitor_schedule_execution_log_id_seq",
+        "ALTER TABLE geo_schedule_execution_log RENAME CONSTRAINT "
+        "geo_schedule_execution_log_pkey TO geo_monitor_schedule_execution_log_pkey",
+        "ALTER SEQUENCE geo_schedule_id_seq RENAME TO geo_monitor_schedule_id_seq",
+        "ALTER TABLE geo_schedule RENAME CONSTRAINT "
+        "geo_schedule_pkey TO geo_monitor_schedule_pkey",
+    ):
+        assert statement in sql, statement
+    assert "version_num='geo_monitoring_0053'" in sql
+
+
+def test_init_sql_schedule_section_matches_cleanup_head():
+    """空库 SQL 已同步 0054 head：0053 段渲染两次表改名 + 五个对象显式改名，
+    0054 段渲染兼容列删除，落点 version_num=0054；0054 段之后（删除语句自身
+    除外）不再出现旧表名或兼容列名。"""
+    sql = (BACKEND_DIR.parent / "scripts" / "init_geo_monitoring.sql").read_text(
+        encoding="utf-8"
+    )
+    assert "ALTER TABLE geo_monitor_schedule RENAME TO geo_schedule" in sql
+    assert (
+        "ALTER TABLE geo_monitor_schedule_execution_log "
+        "RENAME TO geo_schedule_execution_log"
+    ) in sql
+    for statement in _UNIFIED_SCHEDULE_RENAME_SQL_STATEMENTS:
+        assert statement in sql, statement
+    assert "version_num='geo_monitoring_0055'" in sql
+    tail = sql.split(
+        "Running upgrade geo_monitoring_0054 -> geo_monitoring_0055", maxsplit=1
+    )[1]
+    assert "version_num='geo_monitoring_0055'" in tail
+    for statement in (
+        "ALTER TABLE geo_schedule DROP COLUMN project_id",
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN project_id",
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN run_id",
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN blocking_run_id",
+    ):
+        assert statement in tail, statement
+    cleaned = tail
+    for statement in _UNIFIED_SCHEDULE_RENAME_SQL_STATEMENTS:
+        cleaned = cleaned.replace(statement, "")
+    cleaned = cleaned.replace(
+        "ALTER TABLE geo_schedule DROP COLUMN project_id", ""
+    ).replace(
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN project_id", ""
+    ).replace(
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN run_id", ""
+    ).replace(
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN blocking_run_id", ""
+    ).replace(
+        "UPDATE alembic_version SET version_num='geo_monitoring_0055' "
+        "WHERE alembic_version.version_num = 'geo_monitoring_0054'",
+        "",
+    )
+    assert "geo_monitor_schedule" not in cleaned
+    assert "project_id" not in cleaned
+    assert "run_id" not in cleaned
+
+
+# ---------- 统一定时调度表改造 cleanup：geo_monitoring_0055 ----------
+
+UNIFIED_SCHEDULE_CLEANUP_NAME = (
+    "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py"
+)
+
+
+def _unified_schedule_cleanup_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0055_drop_legacy_schedule_columns",
+        VERSIONS_DIR / UNIFIED_SCHEDULE_CLEANUP_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_cleanup_migration(engine, operation):
+    """直接执行 0054 迁移模块的 upgrade/downgrade（单迁移隔离，不触版本表）。
+
+    SQLite 需与 0052/0053 同款 ``begin_transaction(_per_migration=True)``
+    （_ProxyTransaction）才能真正提交 batch 重建的表结构与数据。
+    """
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            with context.begin_transaction(_per_migration=True):
+                getattr(_unified_schedule_cleanup_module(), operation)()
+
+
+def read_runtime_schedule_sources() -> str:
+    """拼接 backend/app 全部运行时代码（排除测试与迁移），供旧符号/旧列残留断言。"""
+    parts = []
+    for path in sorted((BACKEND_DIR / "app").rglob("*.py")):
+        parts.append(path.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
+def test_schedule_cleanup_removes_legacy_columns_but_preserves_api_fields(
+    connection, client, session_factory
+):
+    """0054 删除兼容列后：数据库不再有监测专用列；API 仍通过通用列映射 project_id/run_id。
+
+    client 侧数据库按模型元数据建表（无兼容列），API 输出只能来自通用列映射；
+    connection 侧文件库升级到 0054 后验证兼容列物理删除（brief Step 1）。
+    """
+    upgrade_to("geo_monitoring_0055")
+    assert "project_id" not in columns(connection, "geo_schedule")
+    assert {"project_id", "run_id", "blocking_run_id"}.isdisjoint(
+        columns(connection, "geo_schedule_execution_log")
+    )
+
+    from datetime import datetime, timezone
+
+    from app.geo_monitoring.models import MonitorProject
+    from app.models.schedule import GeoScheduleExecutionLog
+
+    with session_factory() as db:
+        project = MonitorProject(project_name="cleanup-api", status="active")
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    created = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/schedules",
+        json={
+            "name": "cleanup-daily",
+            "cron_expr": "0 9 * * *",
+            "timezone": "Asia/Shanghai",
+        },
+    ).json()
+    assert created["code"] == 0
+    project_schedule_id = created["data"]["id"]
+
+    # 多态主体引用不要求指向真实 run（测试库未启用外键强制；API 映射只从
+    # subject 字段转换，见 schedule_service.project_execution_log_out）。
+    monitor_run_id = 424242
+    now = datetime.now(timezone.utc)
+    with session_factory() as db:
+        db.add(
+            GeoScheduleExecutionLog(
+                schedule_id=project_schedule_id,
+                planned_fire_time=now,
+                actual_fire_time=now,
+                status="success",
+                idempotency_key="cleanup-api-log",
+                task_class="business",
+                task_type="monitor_run",
+                trigger_type="cron",
+                scope_type="project",
+                scope_id=project_id,
+                subject_type="monitor_run",
+                subject_id=str(monitor_run_id),
+                attempt_count=1,
+            )
+        )
+        db.commit()
+
+    detail = client.get(
+        f"/api/geo-monitoring/schedules/{project_schedule_id}"
+    ).json()["data"]
+    assert detail["project_id"] == project_id
+    logs = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/schedule-execution-logs"
+    ).json()["data"]["items"]
+    assert logs[0]["run_id"] == monitor_run_id
+
+
+def test_schedule_cleanup_no_runtime_code_reads_legacy_columns_or_missed_time_helper():
+    """运行时代码不再读取兼容列、missed-time 辅助函数或旧兼容视图（brief Step 1）。"""
+    source = read_runtime_schedule_sources()
+    assert "resolve_missed_fire_time" not in source
+    assert "align_planned_fire_time" not in source
+    assert "LegacyCompatibleScheduleView" not in source
+
+
+def test_schedule_cleanup_downgrade_restores_legacy_columns_and_backfills(connection):
+    """0054 downgrade 重建可空兼容列并确定性回填；全局与其他 subject 保持 NULL。
+
+    0050 种子行经 0051~0053 已是通用列形态：schedule scope_type=project/scope_id=7，
+    log subject_type=monitor_run/subject_id='55'。补一条平台日志（global/subject 空）
+    验证非项目数据不产生伪造 project_id/run_id（brief Step 3 downgrade 语义）。
+    """
+    upgrade_to("geo_monitoring_0055")
+    connection.execute(
+        text(
+            """
+            INSERT INTO geo_schedule_execution_log (
+                created_at, updated_at, schedule_id, planned_fire_time,
+                actual_fire_time, status, idempotency_key,
+                task_class, task_type, trigger_type, scope_type, scope_id,
+                subject_type, subject_id, attempt_count
+            )
+            VALUES (
+                :now, :now, 1, :now, :now, 'skipped', 'cleanup-platform-log',
+                'system', 'fact_integrity_audit', 'interval', 'global', NULL,
+                NULL, NULL, 1
+            )
+            """
+        ),
+        {"now": utc_now()},
+    )
+    downgrade_to("geo_monitoring_0054")
+    assert "project_id" in columns(connection, "geo_schedule")
+    assert {"project_id", "run_id", "blocking_run_id"} <= columns(
+        connection, "geo_schedule_execution_log"
+    )
+    schedule_row = connection.execute(
+        text("SELECT project_id, scope_id, scope_type FROM geo_schedule WHERE id = 1")
+    ).one()
+    assert schedule_row.project_id == 7
+    assert schedule_row.scope_id == 7
+    log_row = connection.execute(
+        text(
+            "SELECT project_id, run_id, blocking_run_id, subject_type, subject_id "
+            "FROM geo_schedule_execution_log WHERE id = 1"
+        )
+    ).one()
+    assert log_row.project_id == 7
+    assert log_row.run_id == 55
+    assert log_row.blocking_run_id is None
+    assert log_row.subject_id == "55"
+    platform_log = connection.execute(
+        text(
+            "SELECT project_id, run_id, blocking_run_id "
+            "FROM geo_schedule_execution_log "
+            "WHERE idempotency_key = 'cleanup-platform-log'"
+        )
+    ).one()
+    assert platform_log.project_id is None
+    assert platform_log.run_id is None
+    assert platform_log.blocking_run_id is None
+
+
+def test_schedule_cleanup_upgrade_rejects_stale_project_id(connection):
+    """0054 升级守卫：旧 project_id 与 scope_id 不一致必须受控拒绝。"""
+    upgrade_to("geo_monitoring_0054")
+    connection.execute(
+        text(
+            """
+            INSERT INTO geo_schedule (
+                created_at, updated_at, project_id, name, code, task_class, task_type,
+                scope_type, scope_id, managed_by, trigger_type, cron_expr, timezone,
+                task_payload, enabled, misfire_policy
+            )
+            VALUES (
+                :now, :now, 999, 'stale-project-id', NULL, 'business', 'monitor_run',
+                'project', 7, 'project', 'cron', '0 9 * * *', 'Asia/Shanghai',
+                '{}', 1, 'fire_once'
+            )
+            """
+        ),
+        {"now": utc_now()},
+    )
+    with pytest.raises(RuntimeError):
+        _run_cleanup_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+
+
+def test_schedule_cleanup_upgrade_rejects_unmapped_run_id(connection):
+    """0054 升级守卫：非空 run_id/blocking_run_id 未映射到 subject_* 必须拒绝。"""
+    upgrade_to("geo_monitoring_0054")
+    connection.execute(
+        text(
+            """
+            INSERT INTO geo_schedule_execution_log (
+                created_at, updated_at, schedule_id, project_id, planned_fire_time,
+                actual_fire_time, status, run_id, blocking_run_id, idempotency_key,
+                task_class, task_type, trigger_type, scope_type, scope_id,
+                subject_type, subject_id, blocking_subject_type, blocking_subject_id,
+                attempt_count
+            )
+            VALUES (
+                :now, :now, 1, 7, :now, :now, 'started', 99, 100,
+                'cleanup-unmapped-run', 'business', 'monitor_run', 'cron',
+                'project', 7, NULL, NULL, NULL, NULL, 1
+            )
+            """
+        ),
+        {"now": utc_now()},
+    )
+    with pytest.raises(RuntimeError):
+        _run_cleanup_migration(_ACTIVE_CONTRACT_ENGINE, "upgrade")
+
+
+def test_schedule_cleanup_upgrade_sql_renders_column_drops():
+    """离线 SQL 渲染（PostgreSQL）：0054 渲染三组兼容列删除，不含数据校验/回填。"""
+    sql = _run_alembic_sql("upgrade", "geo_monitoring_0054:geo_monitoring_0055")
+
+    assert "ALTER TABLE geo_schedule DROP COLUMN project_id" in sql
+    assert (
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN project_id" in sql
+    )
+    assert "ALTER TABLE geo_schedule_execution_log DROP COLUMN run_id" in sql
+    assert (
+        "ALTER TABLE geo_schedule_execution_log DROP COLUMN blocking_run_id" in sql
+    )
+    assert "version_num='geo_monitoring_0055'" in sql
+    # 只删列：升级方向不得出现数据回填/改名/删表
+    assert "UPDATE geo_schedule" not in sql
+    assert "RENAME TO" not in sql
+    assert "DROP TABLE" not in sql
+
+
+def test_schedule_cleanup_downgrade_sql_restores_columns_and_backfills():
+    """离线 SQL 渲染（PostgreSQL）：0054 downgrade 重建可空兼容列并确定性回填。"""
+    sql = _run_alembic_sql("downgrade", "geo_monitoring_0055:geo_monitoring_0054")
+
+    assert "ALTER TABLE geo_schedule ADD COLUMN project_id BIGINT" in sql
+    assert (
+        "ALTER TABLE geo_schedule_execution_log ADD COLUMN project_id BIGINT" in sql
+    )
+    assert "ALTER TABLE geo_schedule_execution_log ADD COLUMN run_id BIGINT" in sql
+    assert (
+        "ALTER TABLE geo_schedule_execution_log "
+        "ADD COLUMN blocking_run_id BIGINT" in sql
+    )
+    assert "UPDATE geo_schedule" in sql
+    assert "UPDATE geo_schedule_execution_log" in sql
+    assert "version_num='geo_monitoring_0054'" in sql
 def _run_geo_report_0051(engine, mode: str) -> None:
     with engine.connect() as conn:
         context = MigrationContext.configure(conn)
