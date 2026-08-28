@@ -1050,6 +1050,14 @@ def _count_distinct_case(condition: ColumnElement[bool], col: ColumnElement) -> 
     return func.count(func.distinct(case((condition, col))))
 
 
+def _count_case(condition: ColumnElement[bool]) -> ColumnElement:
+    """``count(*)`` 的条件计数：观测行在其分组内至多一行（ObservationBrand
+    唯一约束 uq_geo_observation_brand_observation_scope + 每 Run 每品牌一个
+    RBS），故 ``count(DISTINCT CASE WHEN cond THEN id END)`` 与其等价，
+    但免去 DISTINCT 排序。仅用于成员统计路径。"""
+    return func.count(case((condition, 1)))
+
+
 
 def _sql_brand_day_stats_for_scope(
     db: Session,
@@ -1211,13 +1219,41 @@ def _sql_brand_day_stats_for_scope(
 # --- 品牌比较范围新口径：每品牌专属分母（members CTE，单批 SQL，无 N+1） ---
 
 
-def _rbs_member_match(members_cte, cohort_ids: tuple[int, ...]):
-    return and_(
-        RunBrandScope.run_id.in_(cohort_ids or (-1,)),
-        RunBrandScope.is_configured.is_(True),
-        RunBrandScope.configured_brand_id_snapshot == members_cte.c.brand_id,
-        func.coalesce(RunBrandScope.activation_generation_snapshot, 1)
-        == members_cte.c.generation,
+def _member_rbs_cte(members_cte, cohort_ids: tuple[int, ...]):
+    """成员匹配的 RBS 小表 CTE：``(member_key, run_id, brand_id, 展示名, 角色)``。
+
+    只扫 ``geo_run_brand_scope``（每品牌每 Run 一行，规模远小于 Observation），
+    把 ``coalesce(代次快照, 1) = 成员代次`` 这类非等值连接限制在小表内完成；
+    观察行热路径随后只用 ``rbs_id`` 做等值连接，避免 PostgreSQL 因无法等值
+    hash join 而按成员数重复扫描 observation 链路。
+    """
+    return (
+        select(
+            RunBrandScope.id.label("rbs_id"),
+            RunBrandScope.run_id.label("run_id"),
+            RunBrandScope.configured_brand_id_snapshot.label("brand_id"),
+            RunBrandScope.brand_key_snapshot.label("brand_key"),
+            RunBrandScope.display_name_snapshot.label("display_name"),
+            RunBrandScope.brand_role.label("brand_role"),
+            members_cte.c.member_key.label("member_key"),
+        )
+        .select_from(members_cte)
+        .join(
+            RunBrandScope,
+            and_(
+                RunBrandScope.run_id.in_(cohort_ids or (-1,)),
+                RunBrandScope.is_configured.is_(True),
+                RunBrandScope.configured_brand_id_snapshot
+                == members_cte.c.brand_id,
+                func.coalesce(RunBrandScope.activation_generation_snapshot, 1)
+                == members_cte.c.generation,
+            ),
+        )
+        # DISTINCT 强制 PG 物化该 CTE（含 DISTINCT 的 CTE 不会被内联），否则
+        # coalesce 连接会被内联回观察行热路径逐行求值；rbs_id 本身唯一，
+        # DISTINCT 是语义无操作，SQLite 同样支持。
+        .distinct()
+        .cte("member_rbs")
     )
 
 
@@ -1240,7 +1276,10 @@ def _build_member_den_stmt(
     run_stats = (
         select(
             Observation.run_id.label("run_id"),
-            func.count(func.distinct(Observation.id)).label("sample_den"),
+            # 每 Run 内 Observation.id 唯一且 BrandState 外连至多一行
+            # （uq_geo_analysis_state_observation_analyzer 部分唯一），
+            # count(DISTINCT id) ≡ count(*)，免 DISTINCT 排序。
+            func.count().label("sample_den"),
             func.coalesce(
                 func.sum(
                     case(
@@ -1349,6 +1388,19 @@ def _sql_member_stats_for_scope(
     sample_pred = _sample_predicate(sample_scope)
     n_values = _top_n_values(definitions)
     decay = _decay_factor_for_stats(definitions)
+
+    # scope 级去重：统计 SQL 只依赖 (sample_scope, n_values, decay)，与 executor
+    # 无关——(mention_rate) 与 (mention_rate, share_of_voice) 实证返回完全相同的
+    # 结果。memo 挂在 scope 对象上，随请求生命周期释放，不跨请求缓存。
+    cache = getattr(scope, "_member_stats_cache", None)
+    if cache is None:
+        cache = {}
+        object.__setattr__(scope, "_member_stats_cache", cache)
+    stats_key = (sample_scope, n_values, str(decay))
+    cached = cache.get(stats_key)
+    if cached is not None:
+        return dict(cached)
+
     members_cte = _members_cte(members)
 
     den_stmt = _build_member_den_stmt(
@@ -1368,32 +1420,34 @@ def _sql_member_stats_for_scope(
         else_=0,
     )
     top_n_cols = [
-        _count_distinct_case(
-            and_(ranked, ObservationBrand.rank_no <= n), Observation.id
-        ).label(f"top_n_{n}")
+        _count_case(and_(ranked, ObservationBrand.rank_no <= n)).label(
+            f"top_n_{n}"
+        )
         for n in n_values
     ]
 
+    # 成员匹配走 RBS 小表 CTE（coalesce 非等值连接在小表内完成），
+    # 观察行热路径只按 rbs_id 等值连接，避免按成员数重扫 observation 链路。
+    member_rbs = _member_rbs_cte(members_cte, cohort_ids)
     stats_stmt = (
         select(
-            members_cte.c.member_key.label("member_key"),
-            _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
+            member_rbs.c.member_key.label("member_key"),
+            _count_case(mentioned).label("mention_obs"),
             *top_n_cols,
             func.coalesce(
                 func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
                 0,
             ).label("rank_sum"),
-            _count_distinct_case(ranked, Observation.id).label("rank_count"),
+            _count_case(ranked).label("rank_count"),
             func.coalesce(func.sum(score_expr), 0).label("score_sum"),
             func.coalesce(func.sum(ObservationBrand.mention_count), 0).label(
                 "text_occurrences"
             ),
         )
-        .select_from(members_cte)
-        .join(RunBrandScope, _rbs_member_match(members_cte, cohort_ids))
+        .select_from(member_rbs)
         .join(
             ObservationBrand,
-            ObservationBrand.run_brand_scope_id == RunBrandScope.id,
+            ObservationBrand.run_brand_scope_id == member_rbs.c.rbs_id,
         )
         .join(
             Observation,
@@ -1405,7 +1459,7 @@ def _sql_member_stats_for_scope(
                 sample_pred,
             ),
         )
-        .group_by(members_cte.c.member_key)
+        .group_by(member_rbs.c.member_key)
     )
     stats_by_member: dict[str, dict[str, object]] = {}
     for row in db.execute(stats_stmt).all():
@@ -1442,7 +1496,8 @@ def _sql_member_stats_for_scope(
             sample_den=sample_den,
             incomplete=incomplete,
         )
-    return out
+    cache[stats_key] = out
+    return dict(out)
 
 
 def _sql_member_day_stats_for_scope(
@@ -1484,32 +1539,33 @@ def _sql_member_day_stats_for_scope(
         else_=0,
     )
     top_n_cols = [
-        _count_distinct_case(
-            and_(ranked, ObservationBrand.rank_no <= n), Observation.id
-        ).label(f"top_n_{n}")
+        _count_case(and_(ranked, ObservationBrand.rank_no <= n)).label(
+            f"top_n_{n}"
+        )
         for n in n_values
     ]
+    # 与 scope 级一致：成员匹配走 RBS 小表 CTE，观察行热路径只做 rbs_id 等值连接。
+    member_rbs = _member_rbs_cte(members_cte, cohort_ids)
     stats_stmt = (
         select(
-            Observation.run_id.label("run_id"),
-            members_cte.c.member_key.label("member_key"),
-            _count_distinct_case(mentioned, Observation.id).label("mention_obs"),
+            member_rbs.c.run_id.label("run_id"),
+            member_rbs.c.member_key.label("member_key"),
+            _count_case(mentioned).label("mention_obs"),
             *top_n_cols,
             func.coalesce(
                 func.sum(case((ranked, ObservationBrand.rank_no), else_=0)),
                 0,
             ).label("rank_sum"),
-            _count_distinct_case(ranked, Observation.id).label("rank_count"),
+            _count_case(ranked).label("rank_count"),
             func.coalesce(func.sum(score_expr), 0).label("score_sum"),
             func.coalesce(func.sum(ObservationBrand.mention_count), 0).label(
                 "text_occurrences"
             ),
         )
-        .select_from(members_cte)
-        .join(RunBrandScope, _rbs_member_match(members_cte, cohort_ids))
+        .select_from(member_rbs)
         .join(
             ObservationBrand,
-            ObservationBrand.run_brand_scope_id == RunBrandScope.id,
+            ObservationBrand.run_brand_scope_id == member_rbs.c.rbs_id,
         )
         .join(
             Observation,
@@ -1521,7 +1577,7 @@ def _sql_member_day_stats_for_scope(
                 sample_pred,
             ),
         )
-        .group_by(Observation.run_id, members_cte.c.member_key)
+        .group_by(member_rbs.c.run_id, member_rbs.c.member_key)
     )
     merged: dict[date, dict[str, dict[str, object]]] = {}
     for row in db.execute(stats_stmt).all():
@@ -2083,33 +2139,92 @@ def sql_rank_histograms(
         ObservationBrand.is_mentioned.is_(True),
         ObservationBrand.rank_no.is_not(None),
     ]
+    cohort_ids = tuple(int(run_id) for run_id in scope.eligible.run_ids)
 
     if members is not None:
+        # 成员匹配收进 RBS 小表 CTE（每品牌每 Run 一行）：coalesce(代次) 非等值
+        # 连接只在小表上求值一次；观察行热路径只做 rbs_id 等值连接，避免 PG 按
+        # 成员数重复扫描 observation 链路（Nested Loop loops≈26 万）。
         members_cte = _members_cte(members)
-        member_match = and_(
-            members_cte.c.brand_id == RunBrandScope.configured_brand_id_snapshot,
-            func.coalesce(RunBrandScope.activation_generation_snapshot, 1)
-            == members_cte.c.generation,
-        )
-        identity = case(
-            (
-                members_cte.c.brand_id.is_not(None),
-                func.concat(
-                    literal("brand:"),
-                    func.cast(members_cte.c.brand_id, String),
-                ),
-            ),
-            else_=func.concat(literal("provider:"), RunBrandScope.brand_key_snapshot),
-        )
-        brand_id_col = case(
-            (members_cte.c.brand_id.is_not(None), RunBrandScope.configured_brand_id_snapshot),
-            else_=literal(None),
-        )
-        is_configured_col = members_cte.c.brand_id.is_not(None)
+        member_rbs = _member_rbs_cte(members_cte, cohort_ids)
         if ranking_scope == "configured":
-            filters.append(members_cte.c.brand_id.is_not(None))
+            # 分组只用原始列（brand_id/brand_key/display_name/brand_role/rank_no），
+            # identity 与 is_target 等派生值在外层投影，避免 CASE/concat 进入
+            # sort key 膨胀排序成本。
+            stmt = (
+                select(
+                    func.concat(
+                        literal("brand:"),
+                        func.cast(member_rbs.c.brand_id, String),
+                    ).label("identity_key"),
+                    member_rbs.c.brand_id.label("brand_id"),
+                    member_rbs.c.brand_key.label("brand_key"),
+                    member_rbs.c.display_name.label("brand_name"),
+                    (member_rbs.c.brand_role == "target").label("is_target"),
+                    literal(True).label("is_configured"),
+                    ObservationBrand.rank_no.label("rank_no"),
+                    func.count().label("obs_count"),
+                )
+                .select_from(sample)
+                .join(
+                    ObservationBrand,
+                    ObservationBrand.observation_id == sample.c.id,
+                )
+                .join(member_rbs, member_rbs.c.rbs_id == ObservationBrand.run_brand_scope_id)
+                .where(*filters)
+                .group_by(
+                    member_rbs.c.brand_id,
+                    member_rbs.c.brand_key,
+                    member_rbs.c.display_name,
+                    member_rbs.c.brand_role,
+                    ObservationBrand.rank_no,
+                )
+            )
+        else:
+            # all 范围：provider 行继续从原始 RBS 取品牌键/名称；命中成员的 RBS
+            # 投影为 configured identity（brand_id 非空），未命中为 provider。
+            stmt = (
+                select(
+                    case(
+                        (
+                            member_rbs.c.brand_id.is_not(None),
+                            func.concat(
+                                literal("brand:"),
+                                func.cast(member_rbs.c.brand_id, String),
+                            ),
+                        ),
+                        else_=func.concat(
+                            literal("provider:"), RunBrandScope.brand_key_snapshot
+                        ),
+                    ).label("identity_key"),
+                    member_rbs.c.brand_id.label("brand_id"),
+                    RunBrandScope.brand_key_snapshot.label("brand_key"),
+                    RunBrandScope.display_name_snapshot.label("brand_name"),
+                    (RunBrandScope.brand_role == "target").label("is_target"),
+                    member_rbs.c.brand_id.is_not(None).label("is_configured"),
+                    ObservationBrand.rank_no.label("rank_no"),
+                    func.count().label("obs_count"),
+                )
+                .select_from(sample)
+                .join(
+                    ObservationBrand,
+                    ObservationBrand.observation_id == sample.c.id,
+                )
+                .join(
+                    RunBrandScope,
+                    RunBrandScope.id == ObservationBrand.run_brand_scope_id,
+                )
+                .outerjoin(member_rbs, member_rbs.c.rbs_id == RunBrandScope.id)
+                .where(*filters)
+                .group_by(
+                    member_rbs.c.brand_id,
+                    RunBrandScope.brand_key_snapshot,
+                    RunBrandScope.display_name_snapshot,
+                    RunBrandScope.brand_role,
+                    ObservationBrand.rank_no,
+                )
+            )
     else:
-        members_cte = None
         identity = case(
             (
                 RunBrandScope.configured_brand_id_snapshot.is_not(None),
@@ -2125,33 +2240,37 @@ def sql_rank_histograms(
         if ranking_scope == "configured":
             filters.append(RunBrandScope.is_configured.is_(True))
 
-    stmt = (
-        select(
-            identity.label("identity_key"),
-            brand_id_col.label("brand_id"),
-            RunBrandScope.brand_key_snapshot.label("brand_key"),
-            RunBrandScope.display_name_snapshot.label("brand_name"),
-            (RunBrandScope.brand_role == "target").label("is_target"),
-            is_configured_col.label("is_configured"),
-            ObservationBrand.rank_no.label("rank_no"),
-            func.count(func.distinct(sample.c.id)).label("obs_count"),
+        stmt = (
+            select(
+                identity.label("identity_key"),
+                brand_id_col.label("brand_id"),
+                RunBrandScope.brand_key_snapshot.label("brand_key"),
+                RunBrandScope.display_name_snapshot.label("brand_name"),
+                (RunBrandScope.brand_role == "target").label("is_target"),
+                is_configured_col.label("is_configured"),
+                ObservationBrand.rank_no.label("rank_no"),
+                func.count(func.distinct(sample.c.id)).label("obs_count"),
+            )
+            .select_from(sample)
+            .join(
+                ObservationBrand,
+                ObservationBrand.observation_id == sample.c.id,
+            )
+            .join(
+                RunBrandScope,
+                RunBrandScope.id == ObservationBrand.run_brand_scope_id,
+            )
+            .where(*filters)
+            .group_by(
+                identity,
+                brand_id_col,
+                RunBrandScope.brand_key_snapshot,
+                RunBrandScope.display_name_snapshot,
+                RunBrandScope.brand_role,
+                is_configured_col,
+                ObservationBrand.rank_no,
+            )
         )
-        .select_from(sample)
-        .join(ObservationBrand, ObservationBrand.observation_id == sample.c.id)
-        .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
-        .where(*filters)
-        .group_by(
-            identity,
-            brand_id_col,
-            RunBrandScope.brand_key_snapshot,
-            RunBrandScope.display_name_snapshot,
-            RunBrandScope.brand_role,
-            is_configured_col,
-            ObservationBrand.rank_no,
-        )
-    )
-    if members_cte is not None:
-        stmt = stmt.outerjoin(members_cte, member_match).group_by(members_cte.c.brand_id)
     rows = []
     for row in db.execute(stmt).all():
         rows.append(
