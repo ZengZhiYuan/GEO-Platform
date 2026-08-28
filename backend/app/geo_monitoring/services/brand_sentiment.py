@@ -291,26 +291,25 @@ def _disable_thinking_extra_body() -> dict[str, bool]:
 def _brand_terms_for_scope(
     scope: RunBrandScope,
     *,
-    brand_names: dict[int, str],
-    target_brand_id: int | None,
-    target_aliases: tuple[str, ...],
+    snapshot_aliases: tuple[Any, ...] | None = None,
     identity_aliases: Sequence[BrandIdentityAlias] = (),
 ) -> list[str]:
-    """构建品牌术语表；identity_aliases 为 Run 级预加载的 BrandIdentityAlias 列表。"""
+    """构建品牌术语表。
+
+    配置品牌只读 Run 级 ``match_aliases_snapshot`` 冻结别名（品牌名 + 快照条目），
+    不再用累计 BrandIdentityAlias 替代冻结别名；provider-only 身份仍可沿用其
+    既有 BrandIdentityAlias 事实。
+    """
     terms: list[str] = []
     display = (scope.display_name_snapshot or "").strip()
     if display:
         terms.append(display)
-    configured_id = scope.configured_brand_id_snapshot
-    if configured_id is not None:
-        name = (brand_names.get(configured_id) or "").strip()
-        if name and name not in terms:
-            terms.append(name)
-        if target_brand_id is not None and configured_id == target_brand_id:
-            for alias in target_aliases:
-                token = (alias or "").strip()
-                if token and token not in terms:
-                    terms.append(token)
+    if scope.is_configured:
+        for item in snapshot_aliases or ():
+            token = (getattr(item, "raw_name", "") or "").strip()
+            if token and token not in terms:
+                terms.append(token)
+        return terms
     for alias in identity_aliases:
         token = (alias.raw_name or "").strip()
         if token and token not in terms:
@@ -366,6 +365,8 @@ async def extract_observation_brand_sentiments_for_run(
     legacy/测试直调（run 无 token 时放行）。
     """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
+    # 品牌术语已统一改读 Run 冻结快照；调用方传入的 live 上下文参数仅保留签名兼容
+    del brand_names, target_brand_id, target_aliases
     # 事务 rollback 前物化 Run 上下文值，供 LLM 失败审计闭包使用
     run = db.get(MonitorRun, run_id)
     run_project_id = run.project_id if run is not None else None
@@ -408,11 +409,12 @@ async def extract_observation_brand_sentiments_for_run(
     ).scalars().all():
         brands_by_observation[brand_row.observation_id].append(brand_row)
 
-    # 批量预加载 BrandIdentityAlias（按 brand_identity_id 分组，不随 scope 数逐条查询）
+    # 批量预加载 provider-only 身份的 BrandIdentityAlias（按 brand_identity_id 分组，
+    # 不随 scope 数逐条查询）；配置品牌只读 Run 级 match_aliases_snapshot。
     identity_ids = {
         scope.brand_identity_id
         for scope in scopes.values()
-        if scope.brand_identity_id is not None
+        if scope.brand_identity_id is not None and not scope.is_configured
     }
     aliases_by_identity: dict[int, list[BrandIdentityAlias]] = defaultdict(list)
     for alias in db.execute(
@@ -421,6 +423,12 @@ async def extract_observation_brand_sentiments_for_run(
         )
     ).scalars().all():
         aliases_by_identity[alias.brand_identity_id].append(alias)
+    from app.geo_monitoring.services.brand_scope import parse_match_aliases_snapshot
+
+    snapshot_aliases_by_scope = {
+        scope_id: parse_match_aliases_snapshot(scope.match_aliases_snapshot)
+        for scope_id, scope in scopes.items()
+    }
 
     for observation in observations:
         answer_text = str(observation.normalized_text or "")
@@ -444,9 +452,7 @@ async def extract_observation_brand_sentiments_for_run(
             brand_terms = tuple(
                 _brand_terms_for_scope(
                     scope,
-                    brand_names=brand_names,
-                    target_brand_id=target_brand_id,
-                    target_aliases=target_aliases,
+                    snapshot_aliases=snapshot_aliases_by_scope.get(scope.id),
                     identity_aliases=aliases_by_identity.get(
                         scope.brand_identity_id, ()
                     ),
@@ -945,6 +951,10 @@ def get_brand_sentiment_trend(
             prompt_ids=scope.prompt_ids,
             platform_codes=scope.platform_codes,
             configured_brand_ids=scope.configured_brand_ids,
+            # 手工构造日期子 scope 必须复制品牌比较范围与指标定义指纹，
+            # 防止下游静默丢失口径。
+            brand_comparison_scope=scope.brand_comparison_scope,
+            metric_definition_fingerprint=scope.metric_definition_fingerprint,
         )
         results = aggregate_metrics(
             db,

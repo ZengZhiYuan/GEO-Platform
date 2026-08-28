@@ -137,7 +137,6 @@ def _seed_base_run(db: Session) -> dict:
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
-        brand_scope_version="v1",
         fact_integrity_status="pending",
         completed_at=completed_at,
         finished_at=completed_at,

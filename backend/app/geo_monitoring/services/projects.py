@@ -67,23 +67,19 @@ def list_projects(
 
 def _validate_run_after_create_preconditions(
     monitor_setup: MonitorSetupSave,
-    prompt_set,
 ) -> None:
-    if prompt_set.prompt_count <= 0:
+    if not monitor_setup.ai_questions:
         raise BusinessException(
             message="创建后运行需要至少一个监测问题",
             code=40901,
             status_code=409,
         )
-    if not monitor_setup.activate_prompt_set:
-        raise BusinessException(message="创建后运行需要激活问题集", code=40055)
 
 
 # 一步创建项目并保存监测设置，失败时不留下半成品项目
 def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     from app.geo_monitoring.services import monitor_setup as monitor_setup_service
     from app.geo_monitoring.services import runs as run_service
-    from app.geo_monitoring.services.prompts import activate_prompt_set
     from app.geo_monitoring.schemas import MonitorRunOut
 
     project = MonitorProject(**payload.project.model_dump(), status="active")
@@ -91,23 +87,19 @@ def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     try:
         project_repo.add(db, project)
         db.flush()
-        setup_result = monitor_setup_service.persist_monitor_setup(
+        # 创建后运行的前置问题校验先于配置持久化：空问题直接 40901，
+        # 不进入会因"首次保存必须提供有效问题"被拒绝的 persist 流程。
+        if payload.run_after_create and not payload.monitor_setup.ai_questions:
+            raise BusinessException(
+                message="创建后运行需要至少一个监测问题",
+                code=40901,
+                status_code=409,
+            )
+        monitor_setup_service.persist_monitor_setup(
             db, project, payload.monitor_setup
         )
-        prompt_set = setup_result.prompt_set
         if payload.run_after_create:
-            _validate_run_after_create_preconditions(
-                payload.monitor_setup, prompt_set
-            )
-        # 新项目无 active 集，changed_vs_active 恒为 True；仍保留判定以防御后续复用。
-        if (
-            payload.monitor_setup.activate_prompt_set
-            and setup_result.changed_vs_active
-            and prompt_set.status == "draft"
-            and prompt_set.prompt_count > 0
-        ):
-            db.flush()
-            activate_prompt_set(db, prompt_set.id, commit=False)
+            _validate_run_after_create_preconditions(payload.monitor_setup)
         if payload.run_after_create:
             db.flush()
             run_service.prepare_run_create(

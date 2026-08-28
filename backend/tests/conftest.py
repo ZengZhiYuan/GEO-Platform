@@ -161,6 +161,12 @@ def db(session_factory) -> Generator[Session, None, None]:
     )
 
     initialize_id_generator(session_factory)
+    # 预热号段缓冲：号段预留经独立会话提交共享连接（StaticPool 单连接），
+    # 若发生在测试中途，会使外层会话已打开的事务失效、后续写入落入 sqlite
+    # 自动提交并破坏回滚语义；fixture 期一次性领取，避免测试中途再预留。
+    from app.core.id_generator_runtime import next_segment_ids as _warm_segment_ids
+
+    _warm_segment_ids(1)
     session = session_factory()
     try:
         yield session
@@ -196,9 +202,15 @@ def client(session_factory) -> Generator[TestClient, None, None]:
         with TestClient(app) as test_client:
             # lifespan 用 SessionLocal 初始化号段生成器，对 :memory: 测试引擎失效；
             # 进入应用上下文后以测试 session_factory 重绑，供 API 创建 Observation 矩阵使用。
-            from app.core.id_generator_runtime import initialize_id_generator
+            from app.core.id_generator_runtime import (
+                initialize_id_generator,
+                next_segment_ids,
+            )
 
             initialize_id_generator(session_factory)
+            # 重绑后同样预热号段缓冲（见 db fixture 注释：避免测试中途预留
+            # 经独立会话提交共享连接破坏回滚语义）。
+            next_segment_ids(1)
             yield test_client
     finally:
         from app.core.id_generator_runtime import shutdown_id_generator

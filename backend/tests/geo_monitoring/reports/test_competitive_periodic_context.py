@@ -330,15 +330,23 @@ def test_data_scope_snapshot_contract(session_factory):
     assert "selection_rule" in scope
 
 
-def test_live_data_scope_snapshot_contains_v2_frozen_fields(session_factory):
-    """首次生成（实时路径）的快照必须写入 schema v2 双周期 Run 集合。"""
+def test_live_data_scope_snapshot_contains_v3_frozen_fields(session_factory):
+    """首次生成（实时路径）的快照必须写入 schema v3 双周期 Run 集合与品牌范围。"""
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as db:
         context = build_competitive_periodic_context(
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
         )
     scope = context["data_scope"]
-    assert scope["scope_schema_version"] == 2
+    assert scope["scope_schema_version"] == 3
+    # schema v3 追加：冻结品牌比较范围与指标定义指纹
+    assert scope["brand_comparison_scope"]["target"]["brand_role"] == "target"
+    assert scope["brand_comparison_scope"]["fingerprint"]
+    assert scope["metric_definition_fingerprint"]
+    from app.geo_monitoring.services.brand_scope import parse_brand_comparison_scope
+
+    parsed = parse_brand_comparison_scope(scope["brand_comparison_scope"])
+    assert parsed.target.display_name == "目标品牌"
     assert scope["current"]["run_ids"] == list(seed["current_run_ids"])
     assert scope["previous"]["run_ids"] == list(seed["previous_run_ids"])
     assert scope["current"]["data_completeness"] in {"complete", "partial"}

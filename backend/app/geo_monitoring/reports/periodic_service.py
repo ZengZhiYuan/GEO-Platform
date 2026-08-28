@@ -335,18 +335,67 @@ def _validate_regeneration_source(db: Session, source: GeoReport) -> None:
         ) from exc
 
 
+def _rebuild_child_snapshot(
+    db: Session,
+    project_id: int,
+    source: GeoReport,
+) -> dict | None:
+    """强制再生子版本快照：保留冻结 Run/Prompt/平台/周期与比较元数据，
+    按再生时点重新冻结当前品牌比较范围与指标定义指纹（schema v3）。
+
+    不简单 deepcopy 整个来源快照；来源为 legacy v2 时不回填 v2 父记录，
+    只在子版本写入 v3 字段。
+    """
+    if not isinstance(source.data_scope_snapshot, dict):
+        return deepcopy(source.data_scope_snapshot)
+    child = deepcopy(source.data_scope_snapshot)
+    from app.geo_monitoring.reports.competitive_periodic_scope import (
+        SCOPE_SCHEMA_VERSION,
+    )
+    from app.geo_monitoring.services.brand_scope import (
+        serialize_brand_comparison_scope,
+    )
+    from app.geo_monitoring.services.observation_scope import (
+        ObservationScopeRequest,
+        attach_brand_comparison_scope,
+        resolve_observation_scope,
+    )
+
+    child["scope_schema_version"] = SCOPE_SCHEMA_VERSION
+    prompt_ids = child.get("prompt_ids")
+    scope = resolve_observation_scope(
+        db,
+        ObservationScopeRequest(
+            project_id=project_id,
+            start_at=source.period_start,
+            end_at=source.period_end,
+            end_exclusive=True,
+            prompt_ids=tuple(prompt_ids) if prompt_ids else None,
+        ),
+    )
+    scope = attach_brand_comparison_scope(db, scope)
+    if scope.brand_comparison_scope is not None:
+        child["brand_comparison_scope"] = serialize_brand_comparison_scope(
+            scope.brand_comparison_scope
+        )
+        child["metric_definition_fingerprint"] = scope.metric_definition_fingerprint
+    return child
+
+
 def _create_child_generation(
     db: Session,
     project_id: int,
     request: PeriodicReportTriggerRequest,
     source: GeoReport,
 ) -> tuple[GeoReport, bool]:
-    """基于合格来源创建下一代版本：复制冻结快照与 LLM 审计，不触碰前驱。
+    """基于合格来源创建下一代版本：复制冻结 Run/Prompt/平台范围与 LLM 审计，
+    按再生时点重新冻结当前品牌比较范围（schema v3），不触碰前驱。
 
     新版本 generation_no = 前驱 + 1，supersedes_report_id 指向前驱；冻结
-    ``data_scope_snapshot`` 与报告 LLM 审计字段全部深拷贝（禁止共享可变对象），
-    文件名追加版本后缀，与旧文件 OSS 对象互不覆盖。返回 (报告行, 是否因并发
-    唯一键冲突回读合并了既有版本)。
+    Run/Prompt/平台/周期与比较元数据沿用来源，品牌比较范围与指标定义指纹
+    重新解析；报告 LLM 审计字段全部深拷贝（禁止共享可变对象），文件名追加
+    版本后缀，与旧文件 OSS 对象互不覆盖。返回 (报告行, 是否因并发唯一键
+    冲突回读合并了既有版本)。
     """
     next_no = (source.generation_no or 1) + 1
     report = GeoReport(
@@ -371,7 +420,7 @@ def _create_child_generation(
         period_end=source.period_end,
         generation_no=next_no,
         supersedes_report_id=source.id,
-        data_scope_snapshot=deepcopy(source.data_scope_snapshot),
+        data_scope_snapshot=_rebuild_child_snapshot(db, project_id, source),
         data_completeness=source.data_completeness,
         # 报告 LLM 审计复用：Worker 不得再次调用报告 LLM
         report_llm_input_snapshot=deepcopy(source.report_llm_input_snapshot),

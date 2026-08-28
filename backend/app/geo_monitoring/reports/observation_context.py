@@ -170,7 +170,11 @@ def _brand_metrics_summary(
     target_brand_id: int,
     target_brand_name: str,
 ) -> list[dict[str, Any]]:
-    rows = aggregate_brand_metrics(db, scope, list(_BRAND_METRIC_CODES), ())
+    from app.geo_monitoring.services.observation_readers import _with_target_alias
+
+    rows = _with_target_alias(
+        aggregate_brand_metrics(db, scope, list(_BRAND_METRIC_CODES), ()), scope
+    )
     by_brand: dict[str, dict[str, MetricAggregate]] = {}
     for key, agg in rows.items():
         if ":" not in key:
@@ -193,6 +197,14 @@ def _brand_metrics_summary(
     )
     key_to_id: dict[str, int] = {"target": target_brand_id}
     key_to_name: dict[str, str] = {"target": target_brand_name}
+    # 附加品牌范围的引擎键为 configured:{brand_id}；直接建立映射
+    from app.geo_monitoring.services.brand_scope import configured_metric_key
+
+    key_to_id.setdefault(configured_metric_key(target_brand_id), target_brand_id)
+    key_to_name.setdefault(configured_metric_key(target_brand_id), target_brand_name)
+    for brand_id, name in brand_names.items():
+        key_to_id.setdefault(configured_metric_key(int(brand_id)), int(brand_id))
+        key_to_name.setdefault(configured_metric_key(int(brand_id)), name)
     for row in scope_rows:
         key = "target" if row.brand_role == "target" else str(row.brand_key_snapshot)
         if row.configured_brand_id_snapshot is not None:
@@ -348,13 +360,25 @@ def _platform_rows_from_observation(
             prompt_ids=scope.prompt_ids,
             platform_codes=(code,),
             configured_brand_ids=scope.configured_brand_ids,
+            # 子 scope 复制品牌比较范围与指标定义指纹
+            brand_comparison_scope=scope.brand_comparison_scope,
+            metric_definition_fingerprint=scope.metric_definition_fingerprint,
         )
-        mention_map = aggregate_brand_metrics(
-            db, platform_scope, ["mention_rate"], ()
+        from app.geo_monitoring.services.observation_readers import (
+            _with_target_alias,
         )
-        target_mention = mention_map.get("target") or next(
-            iter(mention_map.values()), None
+
+        mention_map = _with_target_alias(
+            aggregate_brand_metrics(db, platform_scope, ["mention_rate"], ()),
+            platform_scope,
         )
+        from app.geo_monitoring.services.brand_scope import configured_metric_key
+
+        target_mention = (
+            mention_map.get(configured_metric_key(target_brand_id))
+            if target_brand_id
+            else None
+        ) or mention_map.get("target") or next(iter(mention_map.values()), None)
         # Fill sentiment num/den from metric engine outcomes when present
         quality = (
             target_mention.quality if target_mention is not None else None

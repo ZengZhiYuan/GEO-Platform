@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,6 +19,10 @@ from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
     Observation,
     ObservationAnalysisState,
+)
+from app.geo_monitoring.services.brand_scope import (
+    BrandComparisonScope,
+    resolve_current_brand_comparison_scope,
 )
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.prompt_taxonomy_filter import (
@@ -47,7 +52,7 @@ def _run_local_date(completed_at: datetime, timezone_name: str) -> date:
 @dataclass(frozen=True)
 class ScopeVersions:
     prompt_set_version: str
-    brand_scope_version: str | None
+    target_scope_version: str | None
     collection_source: str
     normalization_version: int | None
     metric_version: int | None
@@ -80,6 +85,10 @@ class ObservationScope:
     prompt_ids: tuple[int, ...] | None
     platform_codes: tuple[str, ...] | None
     configured_brand_ids: tuple[int, ...] | None
+    # 附加品牌比较范围（当前解析或报告冻结）与指标定义指纹；
+    # 手工构造平台/日期/Prompt 子 scope 时必须完整复制这两个字段。
+    brand_comparison_scope: BrandComparisonScope | None = None
+    metric_definition_fingerprint: str | None = None
 
     @property
     def data_fingerprint(self) -> str:
@@ -87,7 +96,24 @@ class ObservationScope:
 
     @property
     def scope_meta_fingerprint(self) -> str:
-        return self.eligible.scope_meta_fingerprint
+        """公共 Run 范围 + 品牌比较指纹 + 指标定义指纹的统一 meta 指纹。
+
+        未附加品牌范围时退化为公共 cohort meta 指纹（单品牌/目标品牌场景）。
+        """
+        if self.brand_comparison_scope is None and (
+            self.metric_definition_fingerprint is None
+        ):
+            return self.eligible.scope_meta_fingerprint
+        raw = "|".join(
+            (
+                self.eligible.scope_meta_fingerprint,
+                self.brand_comparison_scope.fingerprint
+                if self.brand_comparison_scope is not None
+                else "",
+                self.metric_definition_fingerprint or "",
+            )
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -241,6 +267,48 @@ def resolve_observation_scope(
         prompt_ids=prompt_ids,
         platform_codes=platform_codes,
         configured_brand_ids=brand_ids,
+    )
+
+
+def attach_brand_comparison_scope(
+    db: Session,
+    scope: ObservationScope,
+    *,
+    frozen_scope: BrandComparisonScope | None = None,
+) -> ObservationScope:
+    """在公共 cohort 之上附加品牌比较范围（两层范围，非两套查询引擎）。
+
+    ``frozen_scope`` 为报告/重试传入的冻结范围；普通 API 缺省解析查询时
+    当前生效的目标品牌 + active 未删除竞品。附加时同时冻结指标定义指纹，
+    供缓存键与报告快照审计。
+    """
+    from app.geo_monitoring.analysis.metric_registry import (
+        compute_metric_definition_fingerprint,
+    )
+
+    brand_scope = frozen_scope or resolve_current_brand_comparison_scope(
+        db, scope.project_id
+    )
+    return dataclasses.replace(
+        scope,
+        brand_comparison_scope=brand_scope,
+        metric_definition_fingerprint=(
+            scope.metric_definition_fingerprint
+            or compute_metric_definition_fingerprint()
+        ),
+    )
+
+
+def resolve_brand_observation_scope(
+    db: Session,
+    request: ObservationScopeRequest,
+    *,
+    frozen_brand_scope: BrandComparisonScope | None = None,
+) -> ObservationScope:
+    """竞品指标统一入口：公共 cohort 解析 + 品牌比较范围附加。"""
+    scope = resolve_observation_scope(db, request)
+    return attach_brand_comparison_scope(
+        db, scope, frozen_scope=frozen_brand_scope
     )
 
 
@@ -414,7 +482,7 @@ def _is_version_compatible(
 ) -> bool:
     if (
         run.prompt_set_version != versions.prompt_set_version
-        or run.brand_scope_version != versions.brand_scope_version
+        or run.target_scope_version != versions.target_scope_version
         or run.collection_source != versions.collection_source
         or run.normalization_version != versions.normalization_version
         or run.metric_version != versions.metric_version
@@ -437,7 +505,7 @@ def _versions_from_run(
 ) -> ScopeVersions:
     return ScopeVersions(
         prompt_set_version=run.prompt_set_version,
-        brand_scope_version=run.brand_scope_version,
+        target_scope_version=run.target_scope_version,
         collection_source=run.collection_source,
         normalization_version=run.normalization_version,
         metric_version=run.metric_version,
@@ -723,7 +791,7 @@ def _compute_fingerprints(
         version_part = "|".join(
             [
                 versions.prompt_set_version,
-                versions.brand_scope_version or "",
+                versions.target_scope_version or "",
                 versions.collection_source,
                 str(versions.normalization_version or ""),
                 str(versions.metric_version or ""),
@@ -812,7 +880,7 @@ def observation_scope_payload(
         "end_at": end_at,
         "timezone": timezone,
         "prompt_set_version": versions.prompt_set_version if versions else None,
-        "brand_scope_version": versions.brand_scope_version if versions else None,
+        "target_scope_version": versions.target_scope_version if versions else None,
         "collection_source": versions.collection_source if versions else None,
         "normalization_version": versions.normalization_version if versions else None,
         "metric_version": versions.metric_version if versions else None,

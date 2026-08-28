@@ -79,25 +79,32 @@ def _configure_molizhishu_runtime(session_factory, monkeypatch) -> None:
 
 
 def active_prompt_setup(client, project_id: int, prompt_count: int = 1) -> dict:
-    prompt_set = client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        json={"set_name": "调度提示词", "version_no": "v1"},
+    """通过 monitor-setup 直接建立 active PromptSet（Prompt 写 API 已删除）。"""
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "competitors": [],
+            "ai_questions": [
+                {
+                    "prompt_code": f"schedule_prompt_{index + 1}",
+                    "prompt_text": f"调度问题 {index + 1}",
+                }
+                for index in range(prompt_count)
+            ],
+            "selected_platform_codes": [],
+        },
+    ).json()
+    assert saved["code"] == 0, saved
+    active_id = saved["data"]["active_prompt_set_id"]
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{active_id}/prompts",
+        params={"page": 1, "page_size": 500},
     ).json()["data"]
-    prompt_ids = []
-    for index in range(prompt_count):
-        prompt = client.post(
-            f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
-            json={
-                "prompt_code": f"schedule_prompt_{index + 1}",
-                "prompt_text": f"调度问题 {index + 1}",
-                "sort_order": index,
-            },
-        ).json()["data"]
-        prompt_ids.append(prompt["id"])
-    activated = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
-    ).json()["data"]
-    return {"prompt_set": activated, "prompt_ids": prompt_ids}
+    prompt_ids = [item["id"] for item in listed["items"]]
+    prompt_set = dict(saved["data"])
+    prompt_set["id"] = active_id
+    return {"prompt_set": prompt_set, "prompt_ids": prompt_ids}
 
 
 @pytest.fixture

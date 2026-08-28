@@ -166,7 +166,7 @@ def _seed_analysis_run(
         db.flush()
         run = MonitorRun(
             run_no="A13-1", project_id=project.id, prompt_set_id=prompt_set.id,
-            prompt_set_version="v1", brand_scope_version="bs-v1", collection_source="official",
+            prompt_set_version="v1", collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION, metric_version=CURRENT_METRIC_VERSION,
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION, fact_integrity_status="passed",
             platform_codes=["qwen"], status="completed", collection_status="completed",
