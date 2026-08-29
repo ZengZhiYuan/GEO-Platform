@@ -2916,3 +2916,61 @@ def test_source_type_trends_and_urls_observation_facts(session_factory):
         assert project_urls["urls"]["items"][0]["citation_count"] == 2
     finally:
         _shutdown_ids()
+
+
+def test_project_source_urls_prompt_ids_filter(client, session_factory):
+    """project-level source-urls 支持 prompt_ids，与 source-analysis 同口径过滤。
+
+    prompt_a 持有 news.example.com×2 / blog.example.com×1；prompt_b 仅
+    gov.example.cn。按 prompt 过滤后 URL 明细引用数与主接口站点矩阵一致。
+    """
+    seeded = _seed_observation_source_project(session_factory, with_running=False)
+    try:
+        base = (
+            f"/api/geo-monitoring/projects/{seeded['project_id']}"
+            "/source-analysis"
+        )
+        run_id = seeded["run_id"]
+        prompt_a, prompt_b = seeded["prompt_ids"]
+
+        # 主接口按 prompt_a 过滤：news.example.com 站点 link_count=2
+        summary = client.get(
+            base,
+            params={"run_id": run_id, "prompt_ids": [prompt_a]},
+        ).json()
+        assert summary["code"] == 0, summary
+        site_by_domain = {
+            site["domain"]: site for site in summary["data"]["sites"]["items"]
+        }
+        assert site_by_domain["news.example.com"]["link_count"] == 2
+
+        urls = client.get(
+            f"{base}/source-urls",
+            params={
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "prompt_ids": [prompt_a],
+            },
+        ).json()
+        assert urls["code"] == 0, urls
+        data = urls["data"]
+        assert data["has_citation_data"] is True
+        assert data["urls"]["total"] == 1
+        assert data["urls"]["items"][0]["url"] == "https://news.example.com/a"
+        assert data["urls"]["items"][0]["citation_count"] == 2
+
+        # 过滤到不含该域名的 prompt → 与主接口一致的空结果
+        filtered = client.get(
+            f"{base}/source-urls",
+            params={
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "prompt_ids": [prompt_b],
+            },
+        ).json()
+        assert filtered["code"] == 0, filtered
+        assert filtered["data"]["urls"]["items"] == []
+        assert filtered["data"]["urls"]["total"] == 0
+        assert filtered["data"]["has_citation_data"] is False
+    finally:
+        _shutdown_ids()
