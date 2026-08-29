@@ -1,3 +1,7 @@
+import pytest
+from types import SimpleNamespace
+
+
 def test_get_monitor_setup_empty(client, project_id):
     response = client.get(
         f"/api/geo-monitoring/projects/{project_id}/monitor-setup"
@@ -859,6 +863,539 @@ def _save_setup(client, project_id, payload):
         f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
         json=payload,
     ).json()
+
+
+# ---------- 语义差异化保存：审计快照与 no-op / 竞品隔离回归 ----------
+
+
+def _load_target_brand(db, project_id):
+    from app.geo_monitoring.models import Brand
+    from sqlalchemy import select
+
+    return db.execute(
+        select(Brand).where(
+            Brand.project_id == project_id,
+            Brand.brand_type == "target",
+            Brand.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
+def _load_active_prompt_set(db, project_id):
+    from app.geo_monitoring.models import PromptSet
+    from sqlalchemy import select
+
+    return db.execute(
+        select(PromptSet).where(
+            PromptSet.project_id == project_id,
+            PromptSet.status == "active",
+            PromptSet.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+
+
+def _load_brand_alias_audit_rows(db, brand_id):
+    """品牌别名审计行：主键、匹配语义、软删/启用状态与审计时间（按 id 稳定排序）。"""
+    from app.geo_monitoring.models import BrandAlias
+    from sqlalchemy import select
+
+    rows = (
+        db.execute(
+            select(BrandAlias)
+            .where(BrandAlias.brand_id == brand_id)
+            .order_by(BrandAlias.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return tuple(
+        (
+            row.id,
+            row.alias_name,
+            row.enabled,
+            row.is_deleted,
+            row.deleted_at,
+            row.updated_at,
+        )
+        for row in rows
+    )
+
+
+def _load_keyword_audit_rows(db, project_id):
+    """核心词审计行：主键、业务字段、软删状态与审计时间（含软删行，按 id 稳定排序）。"""
+    from app.geo_monitoring.models import CoreKeyword
+    from sqlalchemy import select
+
+    rows = (
+        db.execute(
+            select(CoreKeyword)
+            .where(CoreKeyword.project_id == project_id)
+            .order_by(CoreKeyword.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return tuple(
+        (
+            row.id,
+            row.keyword,
+            row.description,
+            row.sort_order,
+            row.enabled,
+            row.is_deleted,
+            row.deleted_at,
+            row.updated_at,
+        )
+        for row in rows
+    )
+
+
+def _load_prompt_audit_rows(db, prompt_set_id):
+    """Prompt 行审计：主键、定义字段、软删状态与审计时间（含软删行，按 id 稳定排序）。"""
+    from app.geo_monitoring.models import Prompt
+    from sqlalchemy import select
+
+    rows = (
+        db.execute(
+            select(Prompt)
+            .where(Prompt.prompt_set_id == prompt_set_id)
+            .order_by(Prompt.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return tuple(
+        (
+            row.id,
+            row.prompt_code,
+            row.prompt_text,
+            row.prompt_type,
+            row.sort_order,
+            row.is_deleted,
+            row.deleted_at,
+            row.updated_at,
+        )
+        for row in rows
+    )
+
+
+def _load_competitor_audit_rows(db, project_id):
+    """竞品审计行：主键、状态、软删与生效代次、审计时间（含 disabled/软删行）。"""
+    from app.geo_monitoring.models import Brand
+    from sqlalchemy import select
+
+    rows = (
+        db.execute(
+            select(Brand)
+            .where(
+                Brand.project_id == project_id,
+                Brand.brand_type == "competitor",
+            )
+            .order_by(Brand.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return tuple(
+        (
+            row.id,
+            row.brand_name,
+            row.status,
+            row.is_deleted,
+            row.deleted_at,
+            row.activation_generation,
+            row.updated_at,
+        )
+        for row in rows
+    )
+
+
+def _active_competitor_names(rows):
+    return [
+        row[1] for row in rows if not row[3] and row[2] == "active"
+    ]
+
+
+def _deleted_competitor_names(rows):
+    return [row[1] for row in rows if row[3]]
+
+
+def _configuration_audit_snapshot(session_factory, project_id: int) -> dict[str, object]:
+    """保存前后全量配置审计快照：业务表主键、语义字段、软删状态与审计时间。
+
+    同时包含 active 与软删行，避免实现通过重建行掩盖无意义更新。
+    """
+    from app.geo_monitoring.models import MonitorProject
+
+    with session_factory() as db:
+        project = db.get(MonitorProject, project_id)
+        target = _load_target_brand(db, project_id)
+        active = _load_active_prompt_set(db, project_id)
+        return {
+            "project": (
+                project.updated_at,
+                tuple(project.default_platform_codes),
+                project.target_scope_version,
+            ),
+            "target": (
+                target.id,
+                target.updated_at,
+                target.brand_name,
+                target.official_domain,
+            ),
+            "aliases": _load_brand_alias_audit_rows(db, target.id),
+            "keywords": _load_keyword_audit_rows(db, project_id),
+            "active_prompt_set": (
+                active.id,
+                active.version_no,
+                active.definition_fingerprint,
+                active.updated_at,
+            ),
+            "prompts": _load_prompt_audit_rows(db, active.id),
+            "competitors": _load_competitor_audit_rows(db, project_id),
+        }
+
+
+def test_save_monitor_setup_identical_payload_is_persistent_noop(
+    client, project_id, session_factory
+):
+    """完全相同的全量请求：任何业务表审计时间、主键与语义字段都不得变化。"""
+    _seed_setup_platforms(session_factory)
+    payload = _full_setup_payload()
+    assert _save_setup(client, project_id, payload)["code"] == 0
+    before = _configuration_audit_snapshot(session_factory, project_id)
+
+    assert _save_setup(client, project_id, payload)["code"] == 0
+
+    assert _configuration_audit_snapshot(session_factory, project_id) == before
+
+
+def test_save_monitor_setup_platform_reorder_is_persistent_noop(
+    client, project_id, session_factory
+):
+    """两个有效平台仅交换数组顺序：语义 no-op，不更新审计时间、不滚版本。"""
+    _seed_setup_platforms(session_factory)
+    payload = _full_setup_payload(
+        selected_platform_codes=[
+            "molizhishu_deepseek_web",
+            "molizhishu_doubao_web",
+        ],
+        deep_thinking_enabled_by_platform={"molizhishu_deepseek_web": True},
+        search_enabled_by_platform={
+            "molizhishu_deepseek_web": True,
+            "molizhishu_doubao_web": True,
+        },
+    )
+    assert _save_setup(client, project_id, payload)["code"] == 0
+    before = _configuration_audit_snapshot(session_factory, project_id)
+
+    reordered = _full_setup_payload(
+        selected_platform_codes=[
+            "molizhishu_doubao_web",
+            "molizhishu_deepseek_web",
+        ],
+        deep_thinking_enabled_by_platform={"molizhishu_deepseek_web": True},
+        search_enabled_by_platform={
+            "molizhishu_deepseek_web": True,
+            "molizhishu_doubao_web": True,
+        },
+    )
+    second = _save_setup(client, project_id, reordered)
+
+    assert second["code"] == 0, second
+    assert _configuration_audit_snapshot(session_factory, project_id) == before
+
+
+def test_save_monitor_setup_competitor_delete_preserves_definition_and_target_scope(
+    client, project_id, session_factory
+):
+    """仅删除竞品：PromptSet、定义指纹、Prompt 行与 target_scope_version 全部不变。"""
+    _seed_setup_platforms(session_factory)
+    assert _save_setup(client, project_id, _full_setup_payload())["code"] == 0
+    before = _configuration_audit_snapshot(session_factory, project_id)
+
+    result = _save_setup(client, project_id, _full_setup_payload(competitors=[]))
+
+    assert result["code"] == 0
+    after = _configuration_audit_snapshot(session_factory, project_id)
+    assert after["active_prompt_set"] == before["active_prompt_set"]
+    assert after["prompts"] == before["prompts"]
+    assert after["project"] == before["project"]
+    assert after["target"] == before["target"]
+    assert after["aliases"] == before["aliases"]
+    assert after["keywords"] == before["keywords"]
+    assert _active_competitor_names(after["competitors"]) == []
+    assert _deleted_competitor_names(after["competitors"]) == ["竞品A"]
+
+
+@pytest.fixture
+def seeded_setup(client, project_id, session_factory):
+    """已保存完整五维配置的项目（供服务层候选 / 差异单测使用）。"""
+    _seed_setup_platforms(session_factory)
+    result = _save_setup(client, project_id, _full_setup_payload())
+    assert result["code"] == 0, result
+    return SimpleNamespace(project_id=project_id)
+
+
+def _build_diff_for_payload(db, project_id, payload):
+    """构造现状 → 候选 → 差异（服务层只读计划阶段；不写库）。"""
+    from app.geo_monitoring.schemas import MonitorSetupSave
+    from app.geo_monitoring.services.monitor_setup import (
+        _build_monitor_setup_candidate,
+        _diff_monitor_setup,
+        _load_monitor_setup_state,
+    )
+
+    state = _load_monitor_setup_state(db, project_id)
+    candidate = _build_monitor_setup_candidate(
+        db,
+        state.project,
+        MonitorSetupSave.model_validate(payload),
+    )
+    return _diff_monitor_setup(state, candidate)
+
+
+def test_monitor_setup_diff_marks_competitor_only_change_without_definition_roll(
+    session_factory, seeded_setup
+):
+    """仅删除竞品：竞品变化为真，定义与目标范围版本不变，但要求失效缓存。"""
+    with session_factory() as db:
+        diff = _build_diff_for_payload(
+            db, seeded_setup.project_id, _full_setup_payload(competitors=[])
+        )
+
+    assert diff.competitors_changed is True
+    assert diff.definition_changed is False
+    assert diff.target_scope_changed is False
+    assert diff.cache_invalidation_required is True
+
+
+def test_monitor_setup_diff_normalizes_equivalent_definition_values(
+    session_factory, seeded_setup
+):
+    """重复平台、重复 / 乱序品牌词规范化后不构成定义或目标范围变化。"""
+    payload = _full_setup_payload(
+        selected_platform_codes=[
+            "molizhishu_deepseek_web",
+            "molizhishu_deepseek_web",
+        ],
+        brand={
+            "brand_name": "宋城演艺",
+            "official_domain": "https://www.songcn.com",
+            "description": "文旅演艺集团",
+            "brand_words": ["宋城演艺", "宋城", "宋城"],
+        },
+    )
+    with session_factory() as db:
+        diff = _build_diff_for_payload(db, seeded_setup.project_id, payload)
+
+    assert diff.definition_changed is False
+    assert diff.platforms_changed is False
+    assert diff.target_changed is False
+    assert diff.target_scope_changed is False
+
+
+def test_monitor_setup_diff_question_change_implies_definition_roll(
+    session_factory, seeded_setup
+):
+    """问题数组顺序变化（位置派生 code / sort_order）是真实定义变化。"""
+    payload = _full_setup_payload(
+        ai_questions=list(reversed(_full_setup_payload()["ai_questions"]))
+    )
+    with session_factory() as db:
+        diff = _build_diff_for_payload(db, seeded_setup.project_id, payload)
+
+    assert diff.questions_changed is True
+    assert diff.definition_changed is True
+
+
+def test_monitor_setup_diff_target_brand_change_implies_scope_and_definition_roll(
+    session_factory, seeded_setup
+):
+    """目标品牌标准名变化：target_scope_changed 与 definition_changed 同时为真。"""
+    payload = _full_setup_payload()
+    payload["brand"]["brand_name"] = "宋城演艺集团"
+    with session_factory() as db:
+        diff = _build_diff_for_payload(db, seeded_setup.project_id, payload)
+
+    assert diff.target_scope_changed is True
+    assert diff.definition_changed is True
+
+
+def test_monitor_setup_diff_core_keyword_change_implies_definition_roll(
+    session_factory, seeded_setup
+):
+    """核心词描述变化必然使 definition_changed 为真。"""
+    payload = _full_setup_payload()
+    payload["core_keywords"][0]["description"] = "文旅演艺相关（更新）"
+    with session_factory() as db:
+        diff = _build_diff_for_payload(db, seeded_setup.project_id, payload)
+
+    assert diff.core_keywords_changed is True
+    assert diff.definition_changed is True
+
+
+def test_monitor_setup_diff_platform_change_implies_definition_roll(
+    session_factory, seeded_setup
+):
+    """平台集合变化必然使 definition_changed 为真。"""
+    payload = _full_setup_payload(
+        selected_platform_codes=[
+            "molizhishu_deepseek_web",
+            "molizhishu_doubao_web",
+        ]
+    )
+    with session_factory() as db:
+        diff = _build_diff_for_payload(db, seeded_setup.project_id, payload)
+
+    assert diff.platforms_changed is True
+    assert diff.definition_changed is True
+
+
+def test_save_monitor_setup_identical_payload_skips_cache_invalidation(
+    client, project_id, session_factory, monkeypatch
+):
+    """完全 no-op 保存不失效 analytics cache；首次保存必须失效。"""
+    import app.geo_monitoring.services.monitor_setup as monitor_setup_module
+
+    calls: list[int] = []
+    monkeypatch.setattr(
+        monitor_setup_module,
+        "invalidate_project_scope_cache",
+        lambda project_id: calls.append(project_id),
+    )
+    _seed_setup_platforms(session_factory)
+    payload = _full_setup_payload()
+    assert _save_setup(client, project_id, payload)["code"] == 0
+    assert calls == [project_id]
+
+    calls.clear()
+    assert _save_setup(client, project_id, payload)["code"] == 0
+    assert calls == []
+
+
+def test_save_monitor_setup_logs_structured_semantic_diff(
+    client, project_id, session_factory, caplog
+):
+    """每次保存输出结构化 info 日志：diff 布尔、指纹前缀与 PromptSet 复用信息。"""
+    import logging
+
+    from app.geo_monitoring.services import monitor_setup as monitor_setup_module
+
+    _seed_setup_platforms(session_factory)
+    payload = _full_setup_payload()
+    with caplog.at_level(logging.INFO, logger=monitor_setup_module.__name__):
+        assert _save_setup(client, project_id, payload)["code"] == 0
+        assert _save_setup(client, project_id, payload)["code"] == 0
+
+    records = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("monitor_setup persisted")
+    ]
+    assert len(records) == 2
+    first, second = records
+    assert first.definition_changed is True
+    assert first.prompt_set_reused is False
+    assert first.project_id == project_id
+    assert first.new_fingerprint_prefix
+    assert second.definition_changed is False
+    assert second.competitors_changed is False
+    assert second.prompt_set_reused is True
+    assert second.prompt_set_id == first.prompt_set_id
+    assert second.old_fingerprint_prefix == second.new_fingerprint_prefix
+
+
+def test_save_monitor_setup_warns_when_competitor_and_definition_change_together(
+    client, project_id, session_factory, caplog
+):
+    """竞品变化同时定义变化：记录 warning 诊断（客户端序列化问题信号）。"""
+    import logging
+
+    from app.geo_monitoring.services import monitor_setup as monitor_setup_module
+
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+
+    questions = _echo_questions(first["data"])
+    questions[0]["prompt_text"] = "推荐国内有哪些必看的文旅演艺项目？"
+    competitor = dict(first["data"]["competitors"][0])
+    competitor["competitor_words"] = ["竞品A", "CompA", "竞品甲"]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=monitor_setup_module.__name__):
+        second = _save_setup(
+            client,
+            project_id,
+            _full_setup_payload(ai_questions=questions, competitors=[competitor]),
+        )
+    assert second["code"] == 0, second
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith(
+            "monitor_setup competitor change with definition change"
+        )
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].definition_changed is True
+    assert warnings[0].competitors_changed is True
+
+
+def test_save_monitor_setup_fullwidth_alias_equivalents_are_persistent_noop(
+    client, project_id, session_factory
+):
+    """全角/半角等价品牌别名（NFKC/casefold 归一化）重排后保存为语义 no-op。"""
+    _seed_setup_platforms(session_factory)
+    payload = _full_setup_payload(
+        brand={
+            "brand_name": "宋城演艺",
+            "official_domain": "https://www.songcn.com",
+            "description": "文旅演艺集团",
+            "brand_words": ["宋城", "SONGCITY"],
+        }
+    )
+    assert _save_setup(client, project_id, payload)["code"] == 0
+    before = _configuration_audit_snapshot(session_factory, project_id)
+
+    equivalent = _full_setup_payload(
+        brand={
+            "brand_name": "宋城演艺",
+            "official_domain": "https://www.songcn.com",
+            "description": "文旅演艺集团",
+            "brand_words": ["ＳＯＮＧＣＩＴＹ", "宋城"],
+        }
+    )
+    second = _save_setup(client, project_id, equivalent)
+
+    assert second["code"] == 0, second
+    assert _configuration_audit_snapshot(session_factory, project_id) == before
+
+
+def test_save_monitor_setup_identical_payload_reuses_legacy_empty_fingerprint_active_set(
+    client, project_id, session_factory
+):
+    """definition_fingerprint 为空的历史 active 集：相同保存复用，不强制创建新版本。"""
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+
+    from app.geo_monitoring.models import PromptSet
+    from sqlalchemy import select
+
+    with session_factory() as db:
+        active = db.execute(
+            select(PromptSet).where(PromptSet.id == active_id)
+        ).scalar_one()
+        active.definition_fingerprint = None
+        db.commit()
+
+    second = _save_setup(client, project_id, _full_setup_payload())
+
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] == active_id
 
 
 def _frequency(name, cron_expr):
