@@ -1477,12 +1477,17 @@ def get_project_source_urls(
     run_id: int | None = None,
     run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
+    prompt_ids: Collection[int] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    """项目级期间 URL 下钻：ObservationScope 内规范化 URL 去重并累加引用次数。"""
+    """项目级期间 URL 下钻：ObservationScope 内规范化 URL 去重并累加引用次数。
+
+    ``prompt_ids`` 与 source-analysis 同口径：按 ``Observation.prompt_id``
+    过滤引用并参与 scope 解析，保证下钻明细与主接口数据一致。
+    """
     requested_domain = normalize_domain(domain)
     if not requested_domain:
         raise BusinessException(code=422, message="domain 参数非法")
@@ -1494,7 +1499,7 @@ def get_project_source_urls(
         run_id=run_id,
         run_ids=run_ids,
         platform_codes=platform_codes,
-        prompt_ids=None,
+        prompt_ids=prompt_ids,
         start_at=start_at,
         end_at=end_at,
     )
