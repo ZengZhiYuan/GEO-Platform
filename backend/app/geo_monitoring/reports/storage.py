@@ -53,7 +53,8 @@ from app.geo_monitoring.reports.report_source_optimization import (
     build_report_source_optimization_fact_snapshot,
     build_report_source_optimization_section,
     canonical_json_hash,
-    generate_report_source_optimization,
+    generate_report_source_optimization_issue,
+    generate_report_source_optimization_plan,
 )
 from app.geo_monitoring.reports.template_registry import (
     COMPETITIVE_PERIODIC_V2,
@@ -411,12 +412,15 @@ def _resolve_report_llm_client(
     )
 
 
-# 二期竞争周期报告：冻结 LLM 输入 → 事务外调用 → 短事务持久化校验结果。
-# 幂等可重试：结果已存在直接返回；输入缺失时用传入的 context（或自行构建）构造
-# 脱敏事实包并落库（input/hash/schema）；无候选信源时不调用 LLM
-# （渲染 not_configured 完成语义）。调用方（渲染路径）传入已构建的 context，
+# 二期竞争周期报告：冻结 LLM 输入 → 事务外「一次规划 + 每问题一次 detail」→
+# JSON 检查点短事务持久化。
+# 幂等可重试：完整结果（v1 或 v2 status=complete）直接返回；in_progress 检查点
+# 复用 planner 与已完成问题，只调用缺失问题；输入缺失时用传入的 context
+# （或自行构建）构造脱敏事实包并落库（input/hash/schema）；无候选信源时不调用
+# LLM（渲染 not_configured 完成语义）。调用方（渲染路径）传入已构建的 context，
 # 保证首次生成只构建一次第 1/2 章事实，不重复聚合。
-# LLM 调用、Chromium 与 OSS 均不得位于数据库长事务内；重试只复用已保存的输入与结果。
+# LLM 调用、Chromium 与 OSS 均不得位于数据库长事务内；任一问题失败时报告进入
+# 既有 failed 状态，不渲染、不上传缺项 PDF，已校验问题保留在检查点中。
 def _ensure_competitive_report_llm_result(
     db: Session,
     report: GeoReport,
@@ -426,8 +430,13 @@ def _ensure_competitive_report_llm_result(
     # 缺失结果（如来源无候选信源的合法场景）时渲染 not_configured 提示。
     if report.supersedes_report_id is not None:
         return
-    if report.report_llm_result_json is not None:
-        return
+    result_json = report.report_llm_result_json
+    if result_json is not None:
+        # 完整 v1（历史 Schema 1.0）或 status=complete 的 v2：直接返回，不再调用 LLM
+        if report.report_llm_schema_version == "1.0" or "priority_rows" in result_json:
+            return
+        if result_json.get("status") == "complete":
+            return
     if report.report_llm_input_snapshot is None:
         if context is None:
             options: dict = {}
@@ -458,7 +467,8 @@ def _ensure_competitive_report_llm_result(
 
     async def _run_with_close():
         try:
-            return await generate_report_source_optimization(
+            await _ensure_competitive_report_llm_result_async(
+                db=db,
                 report=report,
                 fact_snapshot=report.report_llm_input_snapshot,
                 llm_client=llm_client,
@@ -469,10 +479,81 @@ def _ensure_competitive_report_llm_result(
             # 任务，loop 关闭后报 "Event loop is closed"（worker-report 报错回归）。
             await llm_client.aclose()
 
-    validated, result = asyncio.run(_run_with_close())
-    # 只持久化经 validate 的 JSON；成功结果与输入快照同存一行，重试不再调用 LLM
-    report.report_llm_result_json = validated
-    report.report_llm_model = result.model
+    asyncio.run(_run_with_close())
+
+
+# 事务外执行「规划 → 逐问题 → 完成校验」；每个已校验问题立即追加检查点并
+# 短事务提交，任一失败由既有异常路径标记 failed。LLM 客户端只创建一次。
+async def _ensure_competitive_report_llm_result_async(
+    db: Session,
+    report: GeoReport,
+    fact_snapshot: dict[str, Any],
+    llm_client,
+) -> None:
+    from app.geo_monitoring.reports.report_source_optimization import (
+        validate_report_source_optimization_checkpoint,
+    )
+
+    result_json = report.report_llm_result_json or {}
+    if result_json.get("schema_version") != "2.0":
+        # 无检查点：事务外调用 planner，校验后保存 in_progress 检查点并提交
+        plan_result, result = await generate_report_source_optimization_plan(
+            report=report,
+            fact_snapshot=fact_snapshot,
+            llm_client=llm_client,
+        )
+        checkpoint = {
+            "schema_version": REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
+            "status": "in_progress",
+            "overall_analysis": plan_result["overall_analysis"],
+            "issue_plan": plan_result["issue_plan"],
+            "issues": [],
+        }
+        report.report_llm_result_json = checkpoint
+        report.report_llm_model = result.model
+        db.commit()
+        result_json = checkpoint
+
+    plan_items = list(result_json.get("issue_plan") or [])
+    accepted = list(result_json.get("issues") or [])
+    saved_keys = {str(item.get("source_key")) for item in accepted if item.get("source_key")}
+    model_name = report.report_llm_model
+    for plan_item in plan_items:
+        source_key = str(plan_item.get("source_key") or "")
+        if source_key in saved_keys:
+            continue
+        validated, result = await generate_report_source_optimization_issue(
+            report=report,
+            fact_snapshot=fact_snapshot,
+            plan_item=plan_item,
+            accepted_issues=accepted,
+            llm_client=llm_client,
+        )
+        issue = {"source_key": source_key, "priority": plan_item.get("priority"), **validated}
+        accepted.append(issue)
+        # 校验成功后立即追加并短事务提交（已校验问题不因后续失败丢失）
+        report.report_llm_result_json = {
+            **report.report_llm_result_json,
+            "issues": accepted,
+        }
+        report.report_llm_model = result.model
+        model_name = result.model
+        db.commit()
+
+    # 全部项齐全：整体 fail-closed 校验后置 complete 并提交
+    checkpoint = {
+        "schema_version": REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
+        "status": "complete",
+        "overall_analysis": report.report_llm_result_json["overall_analysis"],
+        "issue_plan": plan_items,
+        "issues": accepted,
+    }
+    validate_report_source_optimization_checkpoint(
+        checkpoint_json=checkpoint,
+        fact_snapshot=fact_snapshot,
+    )
+    report.report_llm_result_json = checkpoint
+    report.report_llm_model = model_name
     report.report_llm_generated_at = now_store()
     db.commit()
 
@@ -511,6 +592,7 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
         context["source_optimization"] = build_report_source_optimization_section(
             fact_snapshot=report.report_llm_input_snapshot,
             result_json=report.report_llm_result_json,
+            schema_version=report.report_llm_schema_version,
         )
     if not is_regenerated:
         # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。

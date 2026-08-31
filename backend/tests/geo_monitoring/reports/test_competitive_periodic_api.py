@@ -334,46 +334,57 @@ def test_v2_generation_pipeline_chromium_failure_marks_failed(
 # ---------- 报告 LLM 信源优化：Worker 冻结、调用、复用与失败处理 ----------
 
 
-def _seed_v2_works_with_events(session_factory, project_id: int) -> None:
-    """为二期项目登记一篇本期发布作品 + 一条引用事件（travel.example）。"""
+def _seed_v2_works_with_events(
+    session_factory,
+    project_id: int,
+    domains: list[str] | None = None,
+    *,
+    run_id: int | None = None,
+) -> None:
+    """为二期项目登记本期发布作品 + 引用事件（默认 travel.example；可多域名多候选）。
+
+    ``run_id`` 必须传报告选中 Run 的真实 ID（作品引用按报告 Run 并集过滤）。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
     from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
 
     sh = ZoneInfo("Asia/Shanghai")
+    domains = domains or ["travel.example"]
     with session_factory() as db:
-        work = TrackedWork(
-            project_id=project_id,
-            title="旅行站作品",
-            source_url="https://travel.example/in-period",
-            normalized_url="https://travel.example/in-period",
-            url_match_version=1,
-            url_match_hash="hash-work",
-            normalized_domain="travel.example",
-            source_name="旅行站",
-            source_type="ota_travel",
-            published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=sh),
-            published_at_source="article_record",
-            link_status="normal",
-        )
-        db.add(work)
-        db.flush()
-        db.add(
-            WorkCitationEvent(
+        for index, domain in enumerate(domains):
+            name = domain.split(".")[0]
+            work = TrackedWork(
                 project_id=project_id,
-                work_id=work.id,
-                observation_id=work.id * 100 + 1,
-                run_id=1,
-                prompt_id=1,
-                platform_code="qwen",
-                business_at=datetime(2026, 8, 13, 9, 0, 0, tzinfo=sh),
-                stat_date=datetime(2026, 8, 13).date(),
-                matched_citation_count=1,
-                projection_version=1,
-                source_fact_schema_version=1,
+                title=f"{name}站作品",
+                source_url=f"https://{domain}/in-period",
+                normalized_url=f"https://{domain}/in-period",
+                url_match_version=1,
+                url_match_hash=f"hash-{domain}",
+                normalized_domain=domain,
+                source_name=f"{name}站",
+                source_type="ota_travel",
+                published_at=datetime(2026, 8, 12, 10, 0, 0, tzinfo=sh),
+                published_at_source="article_record",
+                link_status="normal",
             )
-        )
+            db.add(work)
+            db.flush()
+            db.add(
+                WorkCitationEvent(
+                    project_id=project_id,
+                    work_id=work.id,
+                    observation_id=work.id * 100 + index + 1,
+                    run_id=run_id or 1,
+                    prompt_id=1,
+                    platform_code="qwen",
+                    business_at=datetime(2026, 8, 13, 9, 0, 0, tzinfo=sh),
+                    stat_date=datetime(2026, 8, 13).date(),
+                    matched_citation_count=1,
+                    projection_version=1,
+                    source_fact_schema_version=1,
+                )
+            )
         db.commit()
 
 
@@ -397,18 +408,30 @@ def _make_v2_report(db, seed: dict) -> GeoReport:
 
 
 class _FakeReportLLM:
-    """报告专用 Fake LLM：从请求事实包派生合法结构化输出（不访问网络）。
+    """报告专用 Fake LLM：按 template_key 派发 plan / issue（不访问网络）。
 
-    通过 ``resolve_agent_llm_client`` 注入 storage；可配置返回 failure、抛出异常
-    或输出候选外信源。
+    通过 ``_resolve_report_llm_client`` 注入 storage；可配置返回 failure、抛出异常、
+    规划候选外信源，或指定某个 issue 的前若干次返回校验失败输出。
     """
 
-    def __init__(self, *, failure=None, raises=None, unknown_source=False):
+    def __init__(
+        self,
+        *,
+        failure=None,
+        raises=None,
+        unknown_source=False,
+        fail_last_issue=False,
+        fail_issue_attempts=1,
+    ):
         self.call_count = 0
         self.last_request = None
+        self.requests = []
         self._failure = failure
         self._raises = raises
         self._unknown_source = unknown_source
+        self._fail_last_issue = fail_last_issue
+        self._fail_issue_left = fail_issue_attempts
+        self._planned_keys: list[str] = []
 
     def __call__(self, *args, **kwargs):
         return self
@@ -417,47 +440,71 @@ class _FakeReportLLM:
     async def aclose(self) -> None:
         return None
 
+    def _issue_output(self, source_key: str, platforms: list[str]) -> dict:
+        return {
+            "problem": f"{source_key} 当前引用集中且覆盖不足，需要补齐内容",
+            "how_to_optimize": f"建议在 {source_key} 发布专题文章并补充问答内容",
+            "article_plan": [
+                f"在 {source_key} 发布目的地攻略",
+                f"在 {source_key} 发布实用问答",
+            ],
+            "expected_platforms": platforms,
+            "recommendation": (
+                f"建议优先补齐 {source_key} 高频问题对应内容以提升引用覆盖"
+            ),
+        }
+
     async def generate_structured(self, request):
+        from app.geo_monitoring.agents.schemas import (
+            ReportSourceOptimizationIssueOutput,
+            ReportSourceOptimizationPlanOutput,
+        )
+
         self.call_count += 1
+        self.requests.append(request)
         self.last_request = request
         if self._raises is not None:
             raise self._raises
         if self._failure is not None:
             return self._failure
-        from app.geo_monitoring.agents.schemas import ReportSourceOptimizationOutput
-
-        facts = json.loads(request.variables["fact_snapshot_json"])
-        candidates = facts["source_candidates"]
-        first = candidates[0]
-        source_key = "unknown.example" if self._unknown_source else first["source_key"]
-        platforms = first.get("platform_codes") or []
-        parsed = ReportSourceOptimizationOutput.model_validate(
-            {
-                "overall_analysis": "基于第 1、2 章事实的总体判断",
-                "priority_rows": [
-                    {
-                        "source_key": source_key,
-                        "priority": "P0",
-                        "core_problem": "引用集中",
-                        "expected_platforms": platforms,
-                        "expected_metric": "建议目标",
-                    }
-                ],
-                "source_strategies": [
-                    {
-                        "source_key": source_key,
-                        "source_problem": "信源问题",
-                        "how_to_optimize": "怎么优化",
-                        "article_plan": ["文旅攻略主题"],
-                        "expected_platforms": platforms,
-                        "expected_metric": "目标值",
-                    }
-                ],
-            }
-        )
+        if request.template_key == "report_source_optimization_plan":
+            facts = json.loads(request.variables["fact_snapshot_json"])
+            candidates = facts["source_candidates"]
+            source_keys = [str(c["source_key"]) for c in candidates]
+            self._planned_keys = list(source_keys)
+            if self._unknown_source:
+                # 规划候选外信源 → 规划校验失败，报告 failed
+                source_keys = ["unknown.example"]
+            parsed = ReportSourceOptimizationPlanOutput.model_validate(
+                {
+                    "overall_analysis": "基于第 1、2 章事实的总体判断",
+                    "issue_plan": [
+                        {
+                            "source_key": key,
+                            "priority": "P0" if index == 0 else "P1",
+                        }
+                        for index, key in enumerate(source_keys)
+                    ],
+                }
+            )
+        else:
+            candidate = json.loads(request.variables["source_candidate_json"])
+            source_key = str(candidate["source_key"])
+            platforms = candidate.get("platform_codes") or []
+            issue = self._issue_output(source_key, platforms)
+            if (
+                self._fail_last_issue
+                and self._planned_keys
+                and source_key == self._planned_keys[-1]
+                and self._fail_issue_left > 0
+            ):
+                self._fail_issue_left -= 1
+                # 校验失败：问题不点名信源
+                issue["problem"] = "当前引用集中且覆盖不足，需要补齐内容"
+            parsed = ReportSourceOptimizationIssueOutput.model_validate(issue)
         return AgentLLMResult(
             parsed=parsed,
-            prompt_version="1.0.0",
+            prompt_version="2.0.0",
             input_metadata={},
             model="fake-report-model",
             prompt_tokens=10,
@@ -469,14 +516,14 @@ class _FakeReportLLM:
 def test_v2_worker_persists_frozen_input_and_validated_llm_result(
     db, session_factory, report_storage, monkeypatch
 ):
-    """Worker：先冻结脱敏输入，再调用报告 LLM，成功后落结构化结果并渲染上传。"""
+    """Worker：先冻结脱敏输入，再调用规划 + 单问题 LLM，成功后落完整检查点并渲染上传。"""
     import app.geo_monitoring.reports.storage as storage_mod
     from app.geo_monitoring.reports.report_source_optimization import (
         REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
     )
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     fake_llm = _FakeReportLLM()
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     monkeypatch.setattr(
@@ -489,10 +536,17 @@ def test_v2_worker_persists_frozen_input_and_validated_llm_result(
     assert out.status == "completed"
     assert out.report_llm_input_hash and len(out.report_llm_input_hash) == 64
     assert out.report_llm_schema_version == REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION
-    assert out.report_llm_result_json["priority_rows"][0]["source_key"] == "travel.example"
-    assert out.report_llm_result_json["overall_analysis"] == "基于第 1、2 章事实的总体判断"
+    result = out.report_llm_result_json
+    assert result["schema_version"] == "2.0"
+    assert result["status"] == "complete"
+    assert result["issues"][0]["source_key"] == "travel.example"
+    assert result["overall_analysis"] == "基于第 1、2 章事实的总体判断"
     assert out.report_llm_model == "fake-report-model"
-    assert fake_llm.call_count == 1
+    # 一次规划 + 每问题一次 detail（单候选 → 共 2 次调用）
+    assert [r.template_key for r in fake_llm.requests] == [
+        "report_source_optimization_plan",
+        "report_source_optimization_issue",
+    ]
     assert len(fake.uploads) == 1
     # 输入快照不含完整 URL / Prompt 原文
     raw_input = json.dumps(out.report_llm_input_snapshot, ensure_ascii=False)
@@ -500,16 +554,143 @@ def test_v2_worker_persists_frozen_input_and_validated_llm_result(
         assert forbidden not in raw_input
 
 
+def test_v2_worker_calls_planner_once_and_each_issue_once(
+    db, session_factory, report_storage, monkeypatch
+):
+    """两个候选：一次规划 + 每问题一次 detail；单个 detail 请求只含一个候选信源。"""
+    import app.geo_monitoring.reports.storage as storage_mod
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_v2_works_with_events(
+        session_factory,
+        seed["project_id"],
+        domains=["travel.example", "news.example"],
+        run_id=seed["current_run_ids"][0],
+    )
+    fake_llm = _FakeReportLLM()
+    monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
+    monkeypatch.setattr(
+        storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2"
+    )
+    report = _make_v2_report(db, seed)
+
+    fake = _FakeOSS()
+    out = process_report_generation(db, report.id, oss_client=fake, storage=report_storage)
+    assert out.status == "completed"
+    keys = [r.template_key for r in fake_llm.requests]
+    assert keys == [
+        "report_source_optimization_plan",
+        "report_source_optimization_issue",
+        "report_source_optimization_issue",
+    ]
+    result = out.report_llm_result_json
+    assert sorted(item["source_key"] for item in result["issues"]) == [
+        "news.example",
+        "travel.example",
+    ]
+    for request in fake_llm.requests[1:]:
+        candidate = json.loads(request.variables["source_candidate_json"])
+        assert candidate["source_key"] in ("travel.example", "news.example")
+        assert "source_candidates" not in request.variables["source_candidate_json"]
+        assert "travel.example" not in request.request_id
+        assert "news.example" not in request.request_id
+
+
+def test_v2_issue_failure_keeps_first_issue_failed_no_upload(
+    db, session_factory, report_storage, monkeypatch
+):
+    """任一问题校验失败：报告 failed、不上传缺项 PDF，已校验问题保留在检查点。"""
+    import app.geo_monitoring.reports.storage as storage_mod
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_v2_works_with_events(
+        session_factory,
+        seed["project_id"],
+        domains=["travel.example", "news.example"],
+        run_id=seed["current_run_ids"][0],
+    )
+    fake_llm = _FakeReportLLM(fail_last_issue=True)
+    monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
+    monkeypatch.setattr(
+        storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2"
+    )
+    report = _make_v2_report(db, seed)
+
+    fake = _FakeOSS()
+    out = process_report_generation(db, report.id, oss_client=fake, storage=report_storage)
+    assert out.status == "failed"
+    result = out.report_llm_result_json
+    assert result["status"] == "in_progress"
+    plan_keys = [item["source_key"] for item in result["issue_plan"]]
+    saved_keys = [item["source_key"] for item in result["issues"]]
+    # 已校验问题保留；最后一个规划问题校验失败，不保存
+    assert saved_keys == plan_keys[:1]
+    assert fake.uploads == []
+
+
+def test_v2_retry_resumes_checkpoint_and_only_calls_missing_issue(
+    db, session_factory, report_storage, monkeypatch
+):
+    """报告级重试：复用规划与已完成问题，只补缺失问题，不重跑 planner。"""
+    import app.geo_monitoring.reports.storage as storage_mod
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_v2_works_with_events(
+        session_factory,
+        seed["project_id"],
+        domains=["travel.example", "news.example"],
+        run_id=seed["current_run_ids"][0],
+    )
+    fake_llm = _FakeReportLLM(fail_last_issue=True, fail_issue_attempts=1)
+    monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
+    monkeypatch.setattr(
+        storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2"
+    )
+    report = _make_v2_report(db, seed)
+
+    first = process_report_generation(
+        db, report.id, oss_client=_FakeOSS(), storage=report_storage
+    )
+    assert first.status == "failed"
+    first_plan = [
+        item["source_key"] for item in first.report_llm_result_json["issue_plan"]
+    ]
+    first_saved = [
+        item["source_key"] for item in first.report_llm_result_json["issues"]
+    ]
+    assert first_saved == first_plan[:1]
+
+    second = process_report_generation(
+        db, report.id, oss_client=_FakeOSS(), storage=report_storage
+    )
+    assert second.status == "completed"
+    result = second.report_llm_result_json
+    assert result["status"] == "complete"
+    assert sorted(item["source_key"] for item in result["issues"]) == [
+        "news.example",
+        "travel.example",
+    ]
+    # 第二次只调用缺失问题，不重跑 planner、不重复已完成问题
+    # （第一次尝试 = plan + 成功 issue + 失败 issue，共 3 个请求）
+    second_keys = [r.template_key for r in fake_llm.requests[3:]]
+    assert second_keys == ["report_source_optimization_issue"]
+    missing = first_plan[1]
+    second_candidate = json.loads(
+        fake_llm.requests[-1].variables["source_candidate_json"]
+    )
+    assert second_candidate["source_key"] == missing
+
+
 def test_v2_retry_after_pdf_failure_reuses_saved_llm_result(
     db, session_factory, report_storage, monkeypatch
 ):
-    """PDF 渲染失败重试：复用已保存的 LLM 结果，不重复调用 LLM（不重复付费）。"""
+    """PDF 渲染失败重试：复用已保存的完整 LLM 结果，不重复调用 LLM（不重复付费）。"""
     from app.geo_monitoring.reports.html_to_pdf import HtmlToPdfError
 
     import app.geo_monitoring.reports.storage as storage_mod
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     fake_llm = _FakeReportLLM()
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     attempts = {"n": 0}
@@ -527,12 +708,12 @@ def test_v2_retry_after_pdf_failure_reuses_saved_llm_result(
     assert first.status == "failed"
     assert first.report_llm_input_snapshot is not None
     assert first.report_llm_result_json is not None
-    assert fake_llm.call_count == 1
+    assert fake_llm.call_count == 2
 
     second = process_report_generation(db, report.id, oss_client=_FakeOSS(), storage=report_storage)
     assert second.status == "completed"
-    assert second.report_llm_result_json["priority_rows"][0]["source_key"] == "travel.example"
-    assert fake_llm.call_count == 1  # 重试未再次调用 LLM
+    assert second.report_llm_result_json["issues"][0]["source_key"] == "travel.example"
+    assert fake_llm.call_count == 2  # 重试未再次调用 LLM
 
 
 def test_v2_llm_failure_marks_report_failed_and_never_uploads(
@@ -543,7 +724,7 @@ def test_v2_llm_failure_marks_report_failed_and_never_uploads(
     from app.geo_monitoring.agents.llm import AgentLLMFailure
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     failure = AgentLLMFailure(
         error_code="parse_failed",
         error_message="无法解析",
@@ -575,7 +756,7 @@ def test_v2_llm_transport_error_marks_report_failed(
     from app.geo_monitoring.agents.llm import AgentLLMError, AgentLLMErrorCategory
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     error = AgentLLMError(
         "transport timeout", category=AgentLLMErrorCategory.TIMEOUT, attempts=2
     )
@@ -598,7 +779,7 @@ def test_v2_unconfigured_agent_llm_marks_report_failed(
     from app.geo_monitoring.agents.llm import UnconfiguredAgentLLMClient
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     monkeypatch.setattr(
         storage_mod,
         "resolve_agent_llm_client",
@@ -621,7 +802,7 @@ def test_v2_llm_switch_disabled_with_candidates_marks_report_failed(
     from app.core.config import get_settings
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     fake_llm = _FakeReportLLM()
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     get_settings.cache_clear()
@@ -646,7 +827,7 @@ def test_v2_unknown_candidate_output_marks_report_failed(
     import app.geo_monitoring.reports.storage as storage_mod
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     fake_llm = _FakeReportLLM(unknown_source=True)
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     report = _make_v2_report(db, seed)
@@ -696,7 +877,7 @@ def test_v2_first_generation_builds_context_once(
     import app.geo_monitoring.reports.storage as storage_mod
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     fake_llm = _FakeReportLLM()
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     monkeypatch.setattr(
@@ -723,7 +904,7 @@ def test_v2_existing_oss_id_skips_llm_and_only_confirms(
     import app.geo_monitoring.reports.storage as storage_mod
 
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_v2_works_with_events(session_factory, seed["project_id"])
+    _seed_v2_works_with_events(session_factory, seed["project_id"], run_id=seed["current_run_ids"][0])
     rendered = []
 
     def forbid_llm(*_args, **_kwargs):

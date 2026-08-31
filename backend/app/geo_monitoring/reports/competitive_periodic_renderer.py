@@ -4,10 +4,14 @@
 共用 REPORT_PDF_ENGINE / REPORT_PDF_RENDER_TIMEOUT_MS / REPORT_CHROMIUM_EXECUTABLE_PATH。
 在二期尚无章节等价的 ReportLab 模板前，Chromium 失败时异常向上抛（进入既有失败 /
 重试流程），绝不调用 ``pdf_renderer.render_pdf()`` 触发非等价的 ReportLab 兜底。
+``render_competitive_html`` 返回前执行业务可见禁用词最终防线（预览与正式 PDF
+共用同一出口），禁用词常量与 Prompt 输出校验共用
+``report_source_optimization.REPORT_FORBIDDEN_VISIBLE_TERMS``。
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,9 @@ from app.geo_monitoring.reports.competitive_periodic_context import (
     _parse_decimal,
 )
 from app.geo_monitoring.reports.html_to_pdf import render_pdf_from_html
+from app.geo_monitoring.reports.report_source_optimization import (
+    REPORT_FORBIDDEN_VISIBLE_TERMS,
+)
 
 _TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates" / "report"
 _COMPETITIVE_JINJA_ENV = Environment(
@@ -50,10 +57,29 @@ _PDF_MARGIN = {
 }
 
 
+class CompetitivePeriodicRenderError(RuntimeError):
+    """二期报告包含禁止展示的技术状态或模板元数据。"""
+
+
+def validate_competitive_report_business_copy(html: str) -> None:
+    """渲染出口最终防线：业务报告不得包含禁用技术状态词或模板元数据。
+
+    复用 Prompt 输出校验的同一个 ``REPORT_FORBIDDEN_VISIBLE_TERMS`` 词表；
+    异常不记录命中的原始上下文，避免把 LLM 原文写入日志。
+    """
+    for term in REPORT_FORBIDDEN_VISIBLE_TERMS:
+        if re.search(term, html, flags=re.IGNORECASE):
+            raise CompetitivePeriodicRenderError(
+                "报告包含不允许展示的技术状态或模板元数据"
+            )
+
+
 def render_competitive_html(context: dict[str, Any]) -> str:
-    """渲染二期 HTML（预览与 PDF 共用同一渲染源）。"""
+    """渲染二期 HTML（预览与 PDF 共用同一渲染源），返回前执行禁用词防线。"""
     template = _COMPETITIVE_JINJA_ENV.get_template(TEMPLATE_NAME)
-    return template.render(**context)
+    html = template.render(**context)
+    validate_competitive_report_business_copy(html)
+    return html
 
 
 def build_competitive_footer_template(context: dict[str, Any]) -> str:

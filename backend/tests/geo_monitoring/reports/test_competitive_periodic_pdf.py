@@ -145,3 +145,35 @@ def test_pdf_smoke_a4_multipage_with_real_chromium(session_factory):
     ):
         assert expected in text, f"PDF 文本缺少: {expected}"
     assert "第 " in text and " 页" in text  # 页脚页码
+
+
+def _context_with_v2_source_optimization(session_factory) -> dict:
+    from tests.geo_monitoring.reports.test_competitive_periodic_html import (
+        _context_with_v2_source_optimization as _build,
+    )
+
+    return _build(session_factory)
+
+
+def test_pdf_html_source_uses_business_advice_copy(session_factory, monkeypatch):
+    """PDF 渲染源为业务文案校验通过的 HTML：统一标签、无模板元数据。"""
+    captured: dict = {}
+
+    def fake_render(html, **kwargs):
+        captured["html"] = html
+        return b"%PDF-v2"
+
+    monkeypatch.setattr(v2_renderer, "render_pdf_from_html", fake_render)
+    context = _context_with_v2_source_optimization(session_factory)
+    html = render_competitive_html(context)
+    content = render_competitive_periodic_pdf(html, context)
+    assert content == b"%PDF-v2"
+    assert "预期上升平台" in captured["html"]
+    assert "怎么优化" in captured["html"]
+    for forbidden in (
+        "建议目标",
+        "模板：competitive_periodic_v2",
+        "核心问题",
+        "信源问题",
+    ):
+        assert forbidden not in captured["html"]

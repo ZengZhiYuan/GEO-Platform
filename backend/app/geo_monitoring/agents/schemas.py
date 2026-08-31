@@ -6,6 +6,8 @@ from enum import StrEnum
 
 from typing import Any
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -131,6 +133,8 @@ class ReportSourceOptimizationStrategy(BaseModel):
 
 
 class ReportSourceOptimizationOutput(BaseModel):
+    """v1 整章输出：仅供历史 Schema 1.0 持久化结果只读适配，不再发起调用。"""
+
     model_config = ConfigDict(extra="forbid")
 
     overall_analysis: str = Field(min_length=1, max_length=2000)
@@ -142,6 +146,63 @@ class ReportSourceOptimizationOutput(BaseModel):
     )
 
 
+class ReportSourceOptimizationPlanItem(BaseModel):
+    """规划输出项：只确定信源与优先级，不含任何 detail 文案。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_key: str = Field(min_length=1, max_length=255)
+    priority: ReportSourceOptimizationPriority
+
+
+class ReportSourceOptimizationPlanOutput(BaseModel):
+    """一次规划调用输出：总体分析 + 问题清单（1～20 条）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_analysis: str = Field(min_length=1, max_length=2000)
+    issue_plan: list[ReportSourceOptimizationPlanItem] = Field(
+        min_length=1, max_length=20
+    )
+
+
+class ReportSourceOptimizationIssueOutput(BaseModel):
+    """单问题 detail 调用输出：五项业务内容（不含 source_key / priority）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    problem: str = Field(min_length=8, max_length=1000)
+    how_to_optimize: str = Field(min_length=8, max_length=1000)
+    article_plan: list[str] = Field(min_length=1, max_length=3)
+    expected_platforms: list[str] = Field(min_length=1, max_length=20)
+    recommendation: str = Field(min_length=8, max_length=1000)
+
+
+class ReportSourceOptimizationIssueItem(ReportSourceOptimizationIssueOutput):
+    """检查点中已保存的问题：在 detail 输出基础上带 source_key 与 priority。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_key: str = Field(min_length=1, max_length=255)
+    priority: ReportSourceOptimizationPriority
+
+
+class ReportSourceOptimizationCheckpoint(BaseModel):
+    """v2 JSON 检查点：in_progress 期间逐问题追加，全部完成后置 complete。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["2.0"]
+    status: Literal["in_progress", "complete"]
+    overall_analysis: str = Field(min_length=1, max_length=2000)
+    issue_plan: list[ReportSourceOptimizationPlanItem] = Field(
+        min_length=1, max_length=20
+    )
+    issues: list[ReportSourceOptimizationIssueItem] = Field(
+        default_factory=list, max_length=20
+    )
+
+
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
@@ -149,5 +210,6 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "cluster_evaluation_tags": EvaluationTagsLLMOutput,
     "classify_domain_source_types": DomainSourceTypeLLMOutput,
     "extract_brand_sentiment_phrases": BrandSentimentPhrasesLLMOutput,
-    "report_source_optimization": ReportSourceOptimizationOutput,
+    "report_source_optimization_plan": ReportSourceOptimizationPlanOutput,
+    "report_source_optimization_issue": ReportSourceOptimizationIssueOutput,
 }
