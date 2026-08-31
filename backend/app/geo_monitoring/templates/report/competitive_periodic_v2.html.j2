@@ -322,7 +322,7 @@
 
   <!-- 3 指标分析（优化哪个信源） -->
   <h2 id="s3">3. 指标分析（优化哪个信源）</h2>
-  <p class="note">信源、类型与当前引用来自监测域确定性事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；「建议目标」不是已实现指标。</p>
+  <p class="note">信源、类型与当前引用来自监测事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；建议仅供后续优化执行参考。</p>
   {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
   {% if source_optimization.overall_analysis %}
   <h3>总体分析</h3>
@@ -330,19 +330,19 @@
   {% endif %}
 
   <h3>3.1 本期优化优先级</h3>
-  {% if source_optimization.priority_rows %}
+  {% if source_optimization.issues %}
   <table>
-    <thead><tr><th style="width:9%">优先级</th><th style="width:16%">信源</th><th style="width:13%">类型</th><th class="num" style="width:9%">当前引用</th><th>核心问题</th><th style="width:14%">预期拉动平台</th><th style="width:15%">建议目标</th></tr></thead>
+    <thead><tr><th style="width:9%">优先级</th><th style="width:16%">信源</th><th style="width:13%">类型</th><th class="num" style="width:9%">当前引用</th><th>问题</th><th style="width:14%">预期上升平台</th><th style="width:15%">建议</th></tr></thead>
     <tbody>
-      {% for row in source_optimization.priority_rows %}
+      {% for row in source_optimization.issues %}
       <tr>
         <td><span class="prio">{{ row.priority }}</span></td>
         <td>{{ row.source_name or row.source_key }}</td>
         <td>{{ row.source_type_name or row.source_type or '—' }}</td>
         <td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td>
-        <td>{{ row.core_problem }}</td>
+        <td>{{ row.problem }}</td>
         <td>{{ row.expected_platforms_text or '—' }}</td>
-        <td><span class="tag tag-metric">建议目标</span> {{ row.expected_metric }}</td>
+        <td>{{ row.recommendation }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -352,18 +352,18 @@
   {% endif %}
 
   <h3>3.2 逐信源优化方案</h3>
-  {% if source_optimization.strategy_cards %}
-  {% for card in source_optimization.strategy_cards %}
+  {% if source_optimization.issues %}
+  {% for card in source_optimization.issues %}
   <div class="card">
     <h4>{{ card.source_name or card.source_key }}</h4>
     <table>
       <thead><tr><th style="width:22%">项</th><th>内容</th></tr></thead>
       <tbody>
-        <tr><td>信源问题</td><td>{{ card.source_problem }}</td></tr>
+        <tr><td>问题</td><td>{{ card.problem }}</td></tr>
         <tr><td>怎么优化</td><td>{{ card.how_to_optimize }}</td></tr>
         <tr><td>发什么文章</td><td>{{ card.article_plan | join('；') if card.article_plan else '—' }}</td></tr>
-        <tr><td>预期上升的平台</td><td>{{ card.expected_platforms_text or '—' }}</td></tr>
-        <tr><td>建议目标</td><td><span class="tag tag-metric">建议目标</span> {{ card.expected_metric }}</td></tr>
+        <tr><td>预期上升平台</td><td>{{ card.expected_platforms_text or '—' }}</td></tr>
+        <tr><td>建议</td><td>{{ card.recommendation }}</td></tr>
       </tbody>
     </table>
   </div>
@@ -376,7 +376,7 @@
     {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
     数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
     作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}<br />
-    来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析　·　模板：competitive_periodic_v2
+    来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析
   </footer>
 </article>
 </body>

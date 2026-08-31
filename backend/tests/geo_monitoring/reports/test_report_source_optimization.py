@@ -1,7 +1,8 @@
-"""报告 LLM 信源优化服务测试：事实包、结构化校验、候选越界与展示转换。
+"""报告 LLM 信源优化服务测试：事实包、规划/单问题调用、确定性质量校验与展示转换。
 
 覆盖：Schema 注册、输入 hash、合法输出、未知字段、候选外信源/平台、重复信源、
-非法优先级、超长文本、LLM 失败转换、开关关闭、无候选完成语义与展示合并。
+非法优先级、禁用技术状态词、占位文案、重复句/分句、建议语气、LLM 失败转换、
+开关关闭、无候选完成语义、v1 只读适配与 v2 issues 展示。
 测试输入与 fake LLM 仅使用脱敏聚合事实，不含完整 Prompt、回答正文或完整 URL。
 """
 
@@ -12,6 +13,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.geo_monitoring.agents.llm import (
     AgentLLMError,
@@ -21,19 +23,22 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents.schemas import (
     OUTPUT_SCHEMAS,
+    ReportSourceOptimizationIssueOutput,
     ReportSourceOptimizationOutput,
+    ReportSourceOptimizationPlanOutput,
 )
 from app.geo_monitoring.reports.report_source_optimization import (
     NO_PUBLISHED_SOURCE_MESSAGE,
     REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
-    REPORT_SOURCE_OPTIMIZATION_TEMPLATE_KEY,
     ReportSourceOptimizationError,
     ReportSourceOptimizationValidationError,
     build_report_source_optimization_fact_snapshot,
     build_report_source_optimization_section,
     canonical_json_hash,
-    generate_report_source_optimization,
-    validate_report_source_optimization,
+    generate_report_source_optimization_issue,
+    generate_report_source_optimization_plan,
+    validate_report_source_optimization_issue,
+    validate_report_source_optimization_plan,
 )
 
 _REPORT = SimpleNamespace(id=1, project_id=7, tenant_id=None)
@@ -75,6 +80,51 @@ def _valid_facts() -> dict:
     }
 
 
+def _valid_plan_output() -> dict:
+    return {
+        "overall_analysis": "本期整体优化方向以补齐引用短板为主",
+        "issue_plan": [{"source_key": "travel.example", "priority": "P0"}],
+    }
+
+
+def _valid_issue_output() -> dict:
+    return {
+        "problem": "travel.example 当前引用主要来自单一平台，覆盖不足",
+        "how_to_optimize": "建议在 travel.example 补充目的地专题与实用问答内容",
+        "article_plan": ["发布目的地选择方法文章", "发布高频问题实用问答"],
+        "expected_platforms": ["qwen"],
+        "recommendation": "建议优先补齐高频问题对应内容以提升引用覆盖",
+    }
+
+
+def _valid_v2_facts() -> dict:
+    return {
+        "schema_version": "2.0",
+        "report": {"report_id": 1, "template_code": "competitive_periodic_v2"},
+        "chapter1_metrics": {
+            "platform_snapshots": [
+                {"platform_code": "qwen", "platform_name": "通义千问"},
+                {"platform_code": "deepseek", "platform_name": "DeepSeek"},
+            ],
+        },
+        "chapter2_work_citations": {},
+        "source_candidates": [
+            {
+                "source_key": "travel.example",
+                "source_name": "旅行站",
+                "source_type": "ota_travel",
+                "source_type_name": "OTA/旅行平台",
+                "work_count": 2,
+                "cited_work_count": 1,
+                "citation_count": 3,
+                "citation_rate": 0.5,
+                "citing_prompt_count": 2,
+                "platform_codes": ["qwen"],
+            }
+        ],
+    }
+
+
 def _result_model(**overrides) -> AgentLLMResult:
     defaults = {
         "parsed": ReportSourceOptimizationOutput.model_validate(_valid_result()),
@@ -84,6 +134,38 @@ def _result_model(**overrides) -> AgentLLMResult:
         "prompt_tokens": 10,
         "completion_tokens": 20,
         "raw_text": json.dumps(_valid_result(), ensure_ascii=False),
+    }
+    defaults.update(overrides)
+    return AgentLLMResult(**defaults)
+
+
+def _issue_result_model(**overrides) -> AgentLLMResult:
+    defaults = {
+        "parsed": ReportSourceOptimizationIssueOutput.model_validate(
+            _valid_issue_output()
+        ),
+        "prompt_version": "2.0.0",
+        "input_metadata": {},
+        "model": "fake-report-model",
+        "prompt_tokens": 10,
+        "completion_tokens": 20,
+        "raw_text": json.dumps(_valid_issue_output(), ensure_ascii=False),
+    }
+    defaults.update(overrides)
+    return AgentLLMResult(**defaults)
+
+
+def _plan_result_model(**overrides) -> AgentLLMResult:
+    defaults = {
+        "parsed": ReportSourceOptimizationPlanOutput.model_validate(
+            _valid_plan_output()
+        ),
+        "prompt_version": "2.0.0",
+        "input_metadata": {},
+        "model": "fake-report-model",
+        "prompt_tokens": 10,
+        "completion_tokens": 20,
+        "raw_text": json.dumps(_valid_plan_output(), ensure_ascii=False),
     }
     defaults.update(overrides)
     return AgentLLMResult(**defaults)
@@ -105,10 +187,22 @@ class _FakeLLMClient:
 # ---------- Schema 注册与输入 hash ----------
 
 
-def test_schema_registered_in_output_schemas():
-    assert OUTPUT_SCHEMAS[REPORT_SOURCE_OPTIMIZATION_TEMPLATE_KEY] is (
-        ReportSourceOptimizationOutput
+def test_plan_and_issue_schemas_registered_in_output_schemas():
+    from app.geo_monitoring.agents.schemas import (
+        ReportSourceOptimizationIssueOutput,
+        ReportSourceOptimizationPlanOutput,
     )
+
+    assert (
+        OUTPUT_SCHEMAS["report_source_optimization_plan"]
+        is ReportSourceOptimizationPlanOutput
+    )
+    assert (
+        OUTPUT_SCHEMAS["report_source_optimization_issue"]
+        is ReportSourceOptimizationIssueOutput
+    )
+    # 旧整章 Prompt key 不再注册（不再发起整章请求）
+    assert "report_source_optimization" not in OUTPUT_SCHEMAS
 
 
 def test_canonical_json_hash_deterministic():
@@ -121,137 +215,294 @@ def test_canonical_json_hash_deterministic():
     assert len(canonical_json_hash(payload)) == 64
 
 
-# ---------- 结构化校验 ----------
-
-
-def test_validate_accepts_legal_output_and_sorts_by_priority():
-    result = _valid_result()
-    result["priority_rows"] = [
-        {**result["priority_rows"][0], "source_key": "travel.example", "priority": "P2"},
-        {
-            "source_key": "news.example",
-            "priority": "P0",
-            "core_problem": "问题二",
-            "expected_platforms": ["qwen"],
-            "expected_metric": "目标二",
-        },
-    ]
-    facts = {
-        "source_candidates": [
-            {"source_key": "travel.example", "platform_codes": ["qwen"]},
-            {"source_key": "news.example", "platform_codes": ["qwen"]},
-        ]
-    }
-    validated = validate_report_source_optimization(result_json=result, fact_snapshot=facts)
-    assert [r["priority"] for r in validated["priority_rows"]] == ["P0", "P2"]
-    assert validated["overall_analysis"] == "基于第 1、2 章事实的总体判断"
-
-
-def test_validate_rejects_unknown_field():
-    result = _valid_result()
-    result["extra_field"] = "未知字段"
-    with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
-
-
-def test_validate_rejects_source_and_platform_outside_fact_snapshot():
-    """候选外信源与候选外平台同时出现必须被拒绝（计划 Task 2 示例）。"""
-    result = {
-        "overall_analysis": "结论",
-        "priority_rows": [
+def test_issue_schema_rejects_blank_or_extra_content():
+    """单问题 Schema：extra=forbid；空白内容（min_length=8 由校验器执行）。"""
+    with pytest.raises(ValidationError):
+        ReportSourceOptimizationIssueOutput.model_validate(
             {
-                "source_key": "unknown.example",
-                "priority": "P0",
-                "core_problem": "问题",
-                "expected_platforms": ["deepseek"],
-                "expected_metric": "建议目标",
+                "problem": "travel.example 当前引用覆盖不足",
+                "how_to_optimize": "建议在 travel.example 补齐专题内容",
+                "article_plan": ["发布目的地选择方法与实用问答文章"],
+                "expected_platforms": ["qwen"],
+                "recommendation": "建议优先补齐高频问题对应内容",
+                "unexpected": "禁止",
             }
-        ],
-        "source_strategies": [],
-    }
-    with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
+        )
 
 
-def test_validate_rejects_duplicate_source_key_in_priority_rows():
-    result = _valid_result()
-    result["priority_rows"].append(
-        {
-            "source_key": "travel.example",
-            "priority": "P1",
-            "core_problem": "重复信源",
-            "expected_platforms": [],
-            "expected_metric": "目标",
-        }
+# ---------- 规划输出校验 ----------
+
+
+def test_plan_validation_accepts_legal_plan():
+    validated = validate_report_source_optimization_plan(
+        plan_json=_valid_plan_output(), fact_snapshot=_valid_v2_facts()
     )
+    assert validated["issue_plan"][0]["source_key"] == "travel.example"
+    assert validated["issue_plan"][0]["priority"] == "P0"
+    assert validated["overall_analysis"]
+
+
+def test_plan_validation_rejects_duplicate_source_key():
+    plan = _valid_plan_output()
+    plan["issue_plan"] = [
+        {"source_key": "travel.example", "priority": "P0"},
+        {"source_key": "travel.example", "priority": "P1"},
+    ]
+    with pytest.raises(ReportSourceOptimizationValidationError, match="重复"):
+        validate_report_source_optimization_plan(
+            plan_json=plan, fact_snapshot=_valid_v2_facts()
+        )
+
+
+def test_plan_validation_rejects_candidate_outside_facts():
+    plan = _valid_plan_output()
+    plan["issue_plan"] = [{"source_key": "unknown.example", "priority": "P0"}]
+    with pytest.raises(ReportSourceOptimizationValidationError, match="候选"):
+        validate_report_source_optimization_plan(
+            plan_json=plan, fact_snapshot=_valid_v2_facts()
+        )
+
+
+def test_plan_validation_rejects_invalid_priority():
+    plan = _valid_plan_output()
+    plan["issue_plan"] = [{"source_key": "travel.example", "priority": "P3"}]
     with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
+        validate_report_source_optimization_plan(
+            plan_json=plan, fact_snapshot=_valid_v2_facts()
+        )
 
 
-def test_validate_rejects_duplicate_source_key_in_strategies():
-    result = _valid_result()
-    result["source_strategies"].append(
-        {
-            "source_key": "travel.example",
-            "source_problem": "重复策略",
-            "how_to_optimize": "方案",
-            "article_plan": ["主题"],
-            "expected_platforms": [],
-            "expected_metric": "目标",
-        }
+def test_plan_validation_rejects_unknown_field():
+    plan = _valid_plan_output()
+    plan["unexpected"] = "禁止"
+    with pytest.raises(ReportSourceOptimizationValidationError):
+        validate_report_source_optimization_plan(
+            plan_json=plan, fact_snapshot=_valid_v2_facts()
+        )
+
+
+# ---------- 单问题输出校验 ----------
+
+
+def test_issue_validation_accepts_legal_output_and_trims():
+    issue = _valid_issue_output()
+    issue["problem"] = "  travel.example 当前引用主要来自单一平台，覆盖不足  "
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
     )
+    assert validated["problem"] == "travel.example 当前引用主要来自单一平台，覆盖不足"
+    assert validated["expected_platforms"] == ["qwen"]
+
+
+def test_issue_validation_rejects_platform_outside_report():
+    issue = _valid_issue_output()
+    issue["expected_platforms"] = ["doubao"]
+    with pytest.raises(ReportSourceOptimizationValidationError, match="平台"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+def test_issue_validation_rejects_empty_platforms():
+    issue = _valid_issue_output()
+    issue["expected_platforms"] = []
+    # Pydantic min_length=1 先拦截（too_short），同样 fail-closed 拒绝
     with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
 
 
-def test_validate_rejects_platform_outside_candidate_platforms():
-    result = _valid_result()
-    result["priority_rows"][0]["expected_platforms"] = ["doubao"]
+def test_issue_validation_rejects_extra_field():
+    issue = _valid_issue_output()
+    issue["unexpected"] = "禁止"
     with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
 
 
-def test_validate_rejects_invalid_priority():
-    result = _valid_result()
-    result["priority_rows"][0]["priority"] = "P3"
-    with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
+def test_issue_validation_rejects_forbidden_technical_term():
+    issue = _valid_issue_output()
+    issue["recommendation"] = "建议修复引用查询范围部分可用的问题"
+    with pytest.raises(ReportSourceOptimizationValidationError, match="禁用"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
 
 
-def test_validate_rejects_overlong_text():
-    result = _valid_result()
-    result["overall_analysis"] = "长" * 2001
-    with pytest.raises(ReportSourceOptimizationValidationError):
-        validate_report_source_optimization(result_json=result, fact_snapshot=_valid_facts())
+def test_issue_validation_rejects_vague_placeholder_text():
+    issue = _valid_issue_output()
+    issue["problem"] = "travel.example 相关数据暂无，待后续补充分析"
+    with pytest.raises(ReportSourceOptimizationValidationError, match="占位"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+def test_issue_validation_rejects_absolute_promise_wording():
+    issue = _valid_issue_output()
+    issue["recommendation"] = "建议按此方案执行，保证提升引用覆盖"
+    with pytest.raises(ReportSourceOptimizationValidationError, match="承诺"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+def test_issue_validation_rejects_non_advisory_recommendation():
+    issue = _valid_issue_output()
+    issue["recommendation"] = "本期已提升引用覆盖 10 个百分点"
+    with pytest.raises(ReportSourceOptimizationValidationError, match="建议语气"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+def test_issue_validation_rejects_problem_without_source_reference():
+    issue = _valid_issue_output()
+    issue["problem"] = "当前引用主要来自单一平台，覆盖不足且缺少问答内容"
+    with pytest.raises(ReportSourceOptimizationValidationError, match="信源"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+def test_issue_validation_rejects_duplicate_article_directions():
+    issue = _valid_issue_output()
+    issue["article_plan"] = ["发布目的地选择方法文章", " 发布目的地选择方法文章 "]
+    with pytest.raises(ReportSourceOptimizationValidationError, match="重复"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+@pytest.mark.parametrize("field", ["problem", "how_to_optimize", "recommendation"])
+def test_issue_validation_rejects_duplicate_normalized_text(field):
+    issue = _valid_issue_output()
+    issue[field] = "  travel.example 优化内容覆盖！  "
+    issue["article_plan"] = ["travel.example 优化内容覆盖"]
+    with pytest.raises(ReportSourceOptimizationValidationError, match="重复"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+        )
+
+
+def test_issue_validation_rejects_duplicate_across_accepted_issues():
+    accepted_issue = _valid_issue_output()
+    issue = _valid_issue_output()
+    issue["problem"] = accepted_issue["problem"] + "。"
+    with pytest.raises(ReportSourceOptimizationValidationError, match="重复"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[accepted_issue],
+        )
 
 
 # ---------- 报告 LLM 调用与失败转换 ----------
 
 
-def test_generate_returns_validated_result_and_audit_context():
-    client = _FakeLLMClient(result=_result_model())
+def test_generate_plan_returns_validated_result_and_audit_context():
+    client = _FakeLLMClient(result=_plan_result_model())
     validated, result = asyncio.run(
-        generate_report_source_optimization(
-            report=_REPORT, fact_snapshot=_valid_facts(), llm_client=client
+        generate_report_source_optimization_plan(
+            report=_REPORT, fact_snapshot=_valid_v2_facts(), llm_client=client
         )
     )
     assert result.model == "fake-report-model"
-    assert validated["priority_rows"][0]["source_key"] == "travel.example"
+    assert validated["issue_plan"][0]["source_key"] == "travel.example"
     request = client.requests[0]
-    assert request.template_key == REPORT_SOURCE_OPTIMIZATION_TEMPLATE_KEY
+    assert request.template_key == "report_source_optimization_plan"
     assert request.agent_code == "report_source_optimization"
-    assert request.request_id.startswith("report-1-source-optimization-")
+    assert request.request_id.startswith("report-1-source-optimization-plan-")
     assert request.failure_context.source.value == "geo_monitoring.report"
     assert request.failure_context.biz_type == "geo_report"
     assert request.failure_context.biz_id == "1"
     assert request.failure_context.project_id == 7
 
 
-def test_generate_converts_failure_to_error():
+def test_generate_issue_sends_exactly_one_candidate_per_request():
+    client = _FakeLLMClient(result=_issue_result_model())
+    validated, _ = asyncio.run(
+        generate_report_source_optimization_issue(
+            report=SimpleNamespace(id=9, project_id=1, tenant_id=1),
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+            llm_client=client,
+        )
+    )
+    assert validated["problem"]
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert request.template_key == "report_source_optimization_issue"
+    candidate = json.loads(request.variables["source_candidate_json"])
+    assert candidate["source_key"] == "travel.example"
+    assert "source_candidates" not in request.variables["source_candidate_json"]
+    # 单问题请求只携带该问题规划与已使用文案摘要，不携带其他候选信源数据
+    plan_item = json.loads(request.variables["issue_plan_json"])
+    assert plan_item["source_key"] == "travel.example"
+    used = json.loads(request.variables["used_texts_json"])
+    assert isinstance(used, list)
+    global_facts = json.loads(request.variables["global_facts_json"])
+    assert "source_candidates" not in global_facts
+
+
+def test_generate_issue_request_id_hides_raw_domain():
+    client = _FakeLLMClient(result=_issue_result_model())
+    asyncio.run(
+        generate_report_source_optimization_issue(
+            report=_REPORT,
+            fact_snapshot=_valid_v2_facts(),
+            plan_item={"source_key": "travel.example", "priority": "P0"},
+            accepted_issues=[],
+            llm_client=client,
+        )
+    )
+    request_id = client.requests[0].request_id
+    assert request_id.startswith("report-1-source-optimization-issue-")
+    assert "travel.example" not in request_id
+
+
+def test_generate_plan_converts_failure_to_error():
     failure = AgentLLMFailure(
         error_code="parse_failed",
         error_message="无法解析",
-        prompt_version="1.0.0",
+        prompt_version="2.0.0",
         input_metadata={},
         raw_text="{bad json",
         repair_attempted=True,
@@ -259,50 +510,61 @@ def test_generate_converts_failure_to_error():
     client = _FakeLLMClient(result=failure)
     with pytest.raises(ReportSourceOptimizationError):
         asyncio.run(
-            generate_report_source_optimization(
-                report=_REPORT, fact_snapshot=_valid_facts(), llm_client=client
+            generate_report_source_optimization_plan(
+                report=_REPORT, fact_snapshot=_valid_v2_facts(), llm_client=client
             )
         )
 
 
-def test_generate_converts_transport_error():
+def test_generate_issue_converts_transport_error():
     error = AgentLLMError(
         "timeout after retries", category=AgentLLMErrorCategory.TIMEOUT, attempts=2
     )
     client = _FakeLLMClient(raises=error)
     with pytest.raises(ReportSourceOptimizationError) as exc_info:
         asyncio.run(
-            generate_report_source_optimization(
-                report=_REPORT, fact_snapshot=_valid_facts(), llm_client=client
+            generate_report_source_optimization_issue(
+                report=_REPORT,
+                fact_snapshot=_valid_v2_facts(),
+                plan_item={"source_key": "travel.example", "priority": "P0"},
+                accepted_issues=[],
+                llm_client=client,
             )
         )
     assert "timeout" in str(exc_info.value)
 
 
-def test_generate_rejects_candidate_outside_facts():
-    result = _valid_result()
-    result["priority_rows"][0]["source_key"] = "unknown.example"
-    client = _FakeLLMClient(result=_result_model(parsed=ReportSourceOptimizationOutput.model_validate(result)))
+def test_generate_issue_rejects_candidate_outside_facts():
+    issue = _valid_issue_output()
+    client = _FakeLLMClient(result=_issue_result_model(parsed=ReportSourceOptimizationIssueOutput.model_validate(issue)))
     with pytest.raises(ReportSourceOptimizationError):
         asyncio.run(
-            generate_report_source_optimization(
-                report=_REPORT, fact_snapshot=_valid_facts(), llm_client=client
+            generate_report_source_optimization_issue(
+                report=_REPORT,
+                fact_snapshot=_valid_v2_facts(),
+                plan_item={"source_key": "unknown.example", "priority": "P0"},
+                accepted_issues=[],
+                llm_client=client,
             )
         )
 
 
-def test_generate_disabled_switch_raises_config_error(monkeypatch):
+def test_generate_issue_disabled_switch_raises_config_error(monkeypatch):
     from app.core.config import get_settings
 
     get_settings.cache_clear()
     monkeypatch.setenv("REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED", "false")
     get_settings.cache_clear()
     try:
-        client = _FakeLLMClient(result=_result_model())
+        client = _FakeLLMClient(result=_issue_result_model())
         with pytest.raises(ReportSourceOptimizationError) as exc_info:
             asyncio.run(
-                generate_report_source_optimization(
-                    report=_REPORT, fact_snapshot=_valid_facts(), llm_client=client
+                generate_report_source_optimization_issue(
+                    report=_REPORT,
+                    fact_snapshot=_valid_v2_facts(),
+                    plan_item={"source_key": "travel.example", "priority": "P0"},
+                    accepted_issues=[],
+                    llm_client=client,
                 )
             )
         assert "开关" in str(exc_info.value) or "ENABLED" in str(exc_info.value)
@@ -338,6 +600,26 @@ def _candidate_facts() -> dict:
     }
 
 
+def _v2_section_result() -> dict:
+    return {
+        "schema_version": "2.0",
+        "status": "complete",
+        "overall_analysis": "基于第 1、2 章事实的总体判断",
+        "issue_plan": [{"source_key": "travel.example", "priority": "P0"}],
+        "issues": [
+            {
+                "source_key": "travel.example",
+                "priority": "P0",
+                "problem": "travel.example 当前引用主要来自单一平台，覆盖不足",
+                "how_to_optimize": "建议在 travel.example 补充目的地专题与实用问答内容",
+                "article_plan": ["发布目的地选择方法文章", "发布高频问题实用问答"],
+                "expected_platforms": ["qwen"],
+                "recommendation": "建议优先补齐高频问题对应内容以提升引用覆盖",
+            }
+        ],
+    }
+
+
 def test_build_section_not_configured_without_result_and_candidates():
     section = build_report_source_optimization_section(
         fact_snapshot={"source_candidates": []}, result_json=None
@@ -346,33 +628,76 @@ def test_build_section_not_configured_without_result_and_candidates():
     assert section["status"]["reason_code"] == "no_published_source_candidates"
     assert section["note"] == NO_PUBLISHED_SOURCE_MESSAGE
     assert section["overall_analysis"] is None
-    assert section["priority_rows"] == []
-    assert section["strategy_cards"] == []
+    assert section["issues"] == []
 
 
-def test_build_section_merges_deterministic_and_llm_fields():
-    result = _valid_result()
+def test_build_section_v2_issues_merge_deterministic_and_llm_fields():
+    """v2 结果：3.1 与 3.2 复用同一 issues 对象，不再维护两套问题/建议文案。"""
     section = build_report_source_optimization_section(
-        fact_snapshot=_candidate_facts(), result_json=result
+        fact_snapshot=_candidate_facts(),
+        result_json=_v2_section_result(),
+        schema_version="2.0",
     )
     assert section["status"]["status"] == "complete"
     assert section["overall_analysis"] == "基于第 1、2 章事实的总体判断"
-    row = section["priority_rows"][0]
+    issue = section["issues"][0]
     # 确定性列来自事实快照
-    assert row["source_key"] == "travel.example"
-    assert row["source_name"] == "旅行站"
-    assert row["source_type"] == "ota_travel"
-    assert row["source_type_name"] == "OTA/旅行平台"
-    assert row["citation_count"] == 3
-    # LLM 只提供分析与建议字段
-    assert row["priority"] == "P0"
-    assert row["core_problem"] == "引用主要来自单一平台"
-    assert row["expected_platforms"] == ["qwen"]
-    assert row["expected_metric"] == "提升 DeepSeek 端引用覆盖"
-    card = section["strategy_cards"][0]
-    assert card["source_problem"] == "信源问题"
-    assert card["how_to_optimize"] == "怎么优化"
-    assert card["article_plan"] == ["文旅攻略主题"]
+    assert issue["source_key"] == "travel.example"
+    assert issue["source_name"] == "旅行站"
+    assert issue["source_type"] == "ota_travel"
+    assert issue["source_type_name"] == "OTA/旅行平台"
+    assert issue["citation_count"] == 3
+    # 五项业务内容来自同一对象
+    assert issue["priority"] == "P0"
+    assert issue["problem"]
+    assert issue["how_to_optimize"]
+    assert issue["article_plan"]
+    assert issue["expected_platforms"] == ["qwen"]
+    assert issue["recommendation"]
+    # 新文案：不再出现「建议目标」等旧标签
+    assert "建议目标" not in section["note"]
+    assert section["note"] == (
+        "信源、类型与当前引用来自监测事实；总体分析与建议由报告 LLM 基于"
+        "第 1、2 章事实生成；建议仅供后续优化执行参考。"
+    )
+
+
+def test_build_section_adapts_legacy_v1_result_readonly():
+    """历史 Schema 1.0 结果：按 source_key 连接 priority_rows 与 source_strategies。"""
+    result = _valid_result()
+    result["source_strategies"][0]["expected_metric"] = "策略目标值"
+    section = build_report_source_optimization_section(
+        fact_snapshot=_candidate_facts(),
+        result_json=result,
+        schema_version="1.0",
+    )
+    assert section["status"]["status"] == "complete"
+    assert section["overall_analysis"] == "基于第 1、2 章事实的总体判断"
+    issue = section["issues"][0]
+    # problem 优先取 source_problem，缺失时取 core_problem
+    assert issue["problem"] == "信源问题"
+    # recommendation 优先取策略 expected_metric，缺失时取优先级行 expected_metric
+    assert issue["recommendation"] == "策略目标值"
+    assert issue["how_to_optimize"] == "怎么优化"
+    assert issue["article_plan"] == ["文旅攻略主题"]
+    assert issue["priority"] == "P0"
+    # 只读适配不改写原始结果
+    assert result["source_strategies"][0]["expected_metric"] == "策略目标值"
+
+
+def test_build_section_v1_falls_back_to_priority_row_fields():
+    """v1 策略缺失问题/建议时回退到优先级行字段。"""
+    result = _valid_result()
+    result["source_strategies"][0].pop("source_problem")
+    result["source_strategies"][0].pop("expected_metric")
+    section = build_report_source_optimization_section(
+        fact_snapshot=_candidate_facts(),
+        result_json=result,
+        schema_version="1.0",
+    )
+    issue = section["issues"][0]
+    assert issue["problem"] == "引用主要来自单一平台"
+    assert issue["recommendation"] == "提升 DeepSeek 端引用覆盖"
 
 
 def test_build_section_raises_when_candidates_but_no_result():
@@ -482,7 +807,9 @@ def test_fact_snapshot_has_fixed_root_nodes_and_candidates():
     candidate = snapshot["source_candidates"][0]
     assert candidate["source_key"] == "travel.example"
     assert candidate["citation_count"] == 3
-    assert snapshot["chapter2_work_citations"]["query_scope"] == "complete"
+    # 范围状态不再进入 LLM 事实包（底层 context 的同名字段保留）
+    assert "query_scope" not in snapshot["chapter2_work_citations"]
+    assert "data_scope" not in candidate
 
 
 def test_fact_snapshot_omits_sensitive_fields():
@@ -556,7 +883,7 @@ def test_fact_snapshot_from_real_context(session_factory, monkeypatch):
     assert candidate["source_key"] == "travel.example"
     assert candidate["source_name"] == "旅行站"
     assert candidate["citation_count"] == 1
-    assert candidate["data_scope"] == "complete"
+    assert "data_scope" not in candidate
     raw = json.dumps(snapshot, ensure_ascii=False)
     for forbidden in ("source_url", "normalized_url", "raw_text", "prompt_text"):
         assert forbidden not in raw
@@ -591,3 +918,14 @@ def test_fact_snapshot_truncates_candidates_over_input_limit():
     assert meta["candidate_retained_count"] < 60
     # 截断后整体仍不超 Agent LLM 全局输入上限
     assert len(json.dumps(snapshot, ensure_ascii=False)) < 12_000
+
+
+def test_fact_snapshot_omits_report_scope_statuses():
+    """事实包 Schema 2.0：不得再携带 query_scope / data_scope / partial / completed。"""
+    snapshot = build_report_source_optimization_fact_snapshot(
+        report=SimpleNamespace(id=1), context=_sample_context()
+    )
+    serialized = json.dumps(snapshot, ensure_ascii=False)
+    assert snapshot["schema_version"] == "2.0"
+    for forbidden in ("query_scope", "data_scope", "partial", "completed"):
+        assert forbidden not in serialized

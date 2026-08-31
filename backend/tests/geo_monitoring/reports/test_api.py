@@ -332,7 +332,14 @@ def test_periodic_api_create_is_async_and_never_calls_report_llm(
     monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
     monkeypatch.setattr(
         rso_module,
-        "generate_report_source_optimization",
+        "generate_report_source_optimization_plan",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("API 创建不得调用报告 LLM")
+        ),
+    )
+    monkeypatch.setattr(
+        rso_module,
+        "generate_report_source_optimization_issue",
         lambda *a, **k: (_ for _ in ()).throw(
             AssertionError("API 创建不得调用报告 LLM")
         ),

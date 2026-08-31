@@ -1035,7 +1035,7 @@ def build_competitive_periodic_context(
             period_start,
             period_end,
             timezone,
-            run_ids=_frozen_run_ids(snapshot),
+            run_ids=_report_citation_run_ids(snapshot),
         ),
         "work_citation_summary": _work_citation_summary_section(
             db,
@@ -1043,7 +1043,7 @@ def build_competitive_periodic_context(
             period_start,
             period_end,
             timezone,
-            run_ids=_frozen_run_ids(snapshot),
+            run_ids=_report_citation_run_ids(snapshot),
         ),
         "section_statuses": section_statuses,
     }
@@ -1062,14 +1062,21 @@ def build_competitive_periodic_context(
 
 
 
-def _frozen_run_ids(snapshot: CompetitiveScopeSnapshot) -> tuple[int, ...] | None:
-    """冻结路径的作品引用 Run 范围：当前 + 上一周期 Run 并集（供引用事件过滤）。
+def _report_citation_run_ids(snapshot: CompetitiveScopeSnapshot) -> tuple[int, ...]:
+    """报告作品引用 Run 范围：当前 + 上一周期已选 Run 的稳定去重并集。
 
-    实时路径（快照为实时构建）返回 None，作品引用章节按既有实时范围查询。
+    实时与冻结路径统一使用该并集（引用事件同时按报告时间窗过滤），保证同一
+    报告预览、重试与正式 PDF 的作品引用口径一致；业务报告不暴露 query_scope
+    等投影技术状态，底层通用作品引用服务与审计字段保持不变。
     """
-    if snapshot.combined_scope is None:
-        return None
-    return tuple(snapshot.combined_scope.eligible.run_ids)
+    run_ids: list[int] = []
+    for scope in (snapshot.current_scope, snapshot.previous_scope):
+        if scope is None:
+            continue
+        for run_id in scope.eligible.run_ids:
+            if run_id not in run_ids:
+                run_ids.append(run_id)
+    return tuple(run_ids)
 
 
 def _work_citation_summary_section(
@@ -1104,8 +1111,7 @@ def _source_optimization_placeholder() -> dict[str, Any]:
             "正式报告生成时形成信源优化分析",
         ).to_dict(),
         "overall_analysis": None,
-        "priority_rows": [],
-        "strategy_cards": [],
+        "issues": [],
         "note": "正式报告生成时形成信源优化分析",
     }
 
