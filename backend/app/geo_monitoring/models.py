@@ -191,8 +191,9 @@ class PromptSet(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Prompt 定义指纹（平台/目标品牌定义/核心词/问题有序元组），明确排除竞品；
-    # active 版本必填。checksum 继续作 Prompt 行内容审计值。
+    # Prompt 定义指纹（平台/目标品牌定义/核心词/问题有序元组），明确排除竞品
+    # 与目标品牌 description（生成域素材，品牌知识库维护）；active 版本必填。
+    # checksum 继续作 Prompt 行内容审计值。
     definition_fingerprint: Mapped[str | None] = mapped_column(
         String(64), nullable=True
     )

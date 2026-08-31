@@ -741,14 +741,14 @@ def _load_monitor_setup_state(
     keyword_rows = tuple(core_keyword_repo.list_all_for_project(db, project_id))
     active_set = _get_active_prompt_set(db, project_id)
     active_questions = load_active_definition_questions(db, project_id)
-    # 空指纹历史 active 集：从当前持久化定义重建后比较，不得以空指纹强制换版
-    fingerprint = None
-    if active_set is not None:
-        fingerprint = (
-            active_set.definition_fingerprint
-            if active_set.definition_fingerprint
-            else _rebuild_definition_fingerprint(db, project, active_questions)
-        )
+    # 存储指纹只作审计值，不作比较基准：始终按当前库内状态重建后比较，
+    # 任何旁路写入（如品牌知识库修改目标品牌 name/description）都不会让
+    # 过期指纹触发误换版
+    fingerprint = (
+        _rebuild_definition_fingerprint(db, project, active_questions)
+        if active_set is not None
+        else None
+    )
     schedules = tuple(
         sorted(
             tuple(
