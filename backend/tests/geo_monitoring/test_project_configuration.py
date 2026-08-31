@@ -156,8 +156,9 @@ class TestDefinitionFingerprint:
             target=_target(domain="https://other.example.com")
         )
 
-    def test_target_description_change_changes_fingerprint(self):
-        assert _fingerprint() != _fingerprint(target=_target(description="新描述"))
+    def test_target_description_change_does_not_change_fingerprint(self):
+        """品牌 description 属生成域素材：变化不进入定义指纹（不触发换版）。"""
+        assert _fingerprint() == _fingerprint(target=_target(description="新描述"))
 
     def test_target_brand_words_change_changes_fingerprint(self):
         assert _fingerprint() != _fingerprint(

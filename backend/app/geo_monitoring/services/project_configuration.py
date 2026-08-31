@@ -113,7 +113,8 @@ def compute_definition_fingerprint(
 ) -> str:
     """计算 Prompt 定义指纹；竞品不进入任何输入维度。
 
-    归一化规则：平台与品牌词排序去重；文本字段去首尾空白；问题文本沿用
+    目标品牌 ``description`` 属生成域素材（品牌知识库维护），不进入定义指纹；
+    其余归一化规则：平台与品牌词排序去重；文本字段去首尾空白；问题文本沿用
     ``normalize_answer_text`` 做空白收敛；核心词使用业务键文本而非 ORM ID；
     问题元组按 ``(sort_order, prompt_code)`` 稳定排序。
     """
@@ -151,7 +152,6 @@ def compute_definition_fingerprint(
         "target": {
             "brand_name": target.brand_name.strip(),
             "official_domain": _clean_optional(target.official_domain),
-            "description": _clean_optional(target.description),
             "brand_words": _normalized_brand_keys(target.enabled_brand_words),
         },
         "core_keywords": keywords_payload,

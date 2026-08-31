@@ -1887,6 +1887,122 @@ def test_save_monitor_setup_competitor_change_does_not_roll_version(
     assert fourth["data"]["active_prompt_set_id"] == old_active_id
 
 
+def test_save_monitor_setup_stale_stored_fingerprint_does_not_roll(
+    client, project_id, session_factory
+):
+    """品牌知识库旁路写入使存储指纹过期后：忠实快照 + 新增竞品保存不换版。
+
+    存储指纹只作审计值，不作为定义变化比较基准；过期指纹不得触发误换版。
+    """
+    from sqlalchemy import text
+
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+    stored_fingerprint = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    ).definition_fingerprint
+
+    # 模拟品牌知识库旁路写入：只改目标品牌行 description，不动 PromptSet
+    with session_factory() as db:
+        db.execute(
+            text(
+                "UPDATE geo_brand SET description = :desc "
+                "WHERE project_id = :pid AND brand_type = 'target'"
+            ),
+            {"desc": "知识库新介绍", "pid": project_id},
+        )
+        db.commit()
+
+    brand = dict(first["data"]["brand"])
+    brand["description"] = "知识库新介绍"
+    competitors = [dict(item) for item in first["data"]["competitors"]]
+    competitors.append({"brand_name": "新增竞品B", "competitor_words": ["新增竞品B"]})
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            brand=brand,
+            competitors=competitors,
+            ai_questions=_echo_questions(first["data"]),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] == active_id
+    # 存储指纹保持审计值，不被 no-op 保存改写
+    active_after = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    )
+    assert active_after.definition_fingerprint == stored_fingerprint
+
+
+def test_save_monitor_setup_brand_description_change_does_not_roll_version(
+    client, project_id, session_factory
+):
+    """品牌 description 变化：字段仍持久化，但不换版（description 不进定义指纹）。"""
+    from sqlalchemy import text
+
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+
+    brand = dict(first["data"]["brand"])
+    brand["description"] = "知识库新介绍"
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(
+            brand=brand,
+            ai_questions=_echo_questions(first["data"]),
+        ),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] == active_id
+    with session_factory() as db:
+        stored = db.execute(
+            text(
+                "SELECT description FROM geo_brand "
+                "WHERE project_id = :pid AND brand_type = 'target'"
+            ),
+            {"pid": project_id},
+        ).scalar()
+    assert stored == "知识库新介绍"
+
+
+def test_save_monitor_setup_identical_payload_noop_with_stale_stored_fingerprint(
+    client, project_id, session_factory
+):
+    """存储指纹被旁路写入过期时，全量重放保存仍为 no-op：不换版、不改写存储值。"""
+    from sqlalchemy import text
+
+    _seed_setup_platforms(session_factory)
+    first = _save_setup(client, project_id, _full_setup_payload())
+    assert first["code"] == 0, first
+    active_id = first["data"]["active_prompt_set_id"]
+
+    # 直接篡改存储指纹，模拟旁路写入（如品牌知识库改过 name/description 后未同步）
+    with session_factory() as db:
+        db.execute(
+            text("UPDATE geo_prompt_set SET definition_fingerprint = :fp WHERE id = :sid"),
+            {"fp": "0" * 64, "sid": active_id},
+        )
+        db.commit()
+
+    second = _save_setup(
+        client,
+        project_id,
+        _full_setup_payload(ai_questions=_echo_questions(first["data"])),
+    )
+    assert second["code"] == 0, second
+    assert second["data"]["active_prompt_set_id"] == active_id
+    active_after = _load_prompt_set(
+        session_factory, project_id=project_id, status="active"
+    )
+    assert active_after.definition_fingerprint == "0" * 64
+
+
 def test_save_monitor_setup_save_is_directly_active(
     client, project_id, session_factory
 ):
