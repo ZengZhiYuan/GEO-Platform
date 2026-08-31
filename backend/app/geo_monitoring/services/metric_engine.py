@@ -208,7 +208,10 @@ def aggregate_brand_metrics(
         out: dict[str, MetricAggregate] = {}
         for definition in definitions:
             brand_rows = _member_aggregates_from_stats(
-                definition, members, stats_by_scope[definition.sample_scope]
+                definition,
+                members,
+                stats_by_scope[definition.sample_scope],
+                quality=quality,
             )
             if len(metric_codes) == 1:
                 out.update(brand_rows)
@@ -264,6 +267,7 @@ def aggregate_brand_metrics_by_day(
     members = _brand_stat_members(scope)
     out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
     if members is not None:
+        quality_by_day = _sql_quality_by_day(db, scope)
         stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
         for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
             stats_by_scope[sample_scope] = _sql_member_day_stats_for_scope(
@@ -273,7 +277,10 @@ def aggregate_brand_metrics_by_day(
             day_stats = stats_by_scope[definition.sample_scope]
             for day, _run_ids in partitions:
                 day_rows = _member_aggregates_from_stats(
-                    definition, members, day_stats.get(day, {})
+                    definition,
+                    members,
+                    day_stats.get(day, {}),
+                    quality=quality_by_day.get(day, _empty_quality()),
                 )
                 if len(metric_codes) == 1:
                     out[day].update(day_rows)
@@ -1672,6 +1679,8 @@ def _member_aggregates_from_stats(
     definition: MetricDefinition,
     members: Sequence[_BrandMember],
     stats: Mapping[str, _BrandStat],
+    *,
+    quality: MetricQuality,
 ) -> dict[str, MetricAggregate]:
     """品牌专属分母聚合输出；无分母成员保留行并返回 null，不返回 0。"""
     executor = definition.executor_code
@@ -1705,7 +1714,7 @@ def _member_aggregates_from_stats(
                     numerator=Decimal(stat.mention_obs) if den else None,
                     denominator=None,
                     metric_value=None,
-                    quality=_empty_quality(),
+                    quality=quality,
                     **common,
                 )
             else:
@@ -1713,7 +1722,7 @@ def _member_aggregates_from_stats(
                     numerator=Decimal(stat.mention_obs),
                     denominator=sov_denominator,
                     metric_value=rate / sov_denominator,
-                    quality=_empty_quality(),
+                    quality=quality,
                     **common,
                 )
             continue
@@ -1723,7 +1732,7 @@ def _member_aggregates_from_stats(
                     numerator=None,
                     denominator=None,
                     metric_value=None,
-                    quality=_empty_quality(),
+                    quality=quality,
                     **common,
                 )
             else:
@@ -1731,7 +1740,7 @@ def _member_aggregates_from_stats(
                     numerator=Decimal(stat.rank_sum),
                     denominator=Decimal(stat.rank_count),
                     metric_value=Decimal(stat.rank_sum) / Decimal(stat.rank_count),
-                    quality=_empty_quality(),
+                    quality=quality,
                     **common,
                 )
             continue
@@ -1745,7 +1754,7 @@ def _member_aggregates_from_stats(
                 numerator=Decimal(count) if den else None,
                 denominator=None,
                 metric_value=Decimal(count) if den else None,
-                quality=_empty_quality(),
+                quality=quality,
                 **common,
             )
             continue
@@ -1766,7 +1775,7 @@ def _member_aggregates_from_stats(
                 numerator=None,
                 denominator=None,
                 metric_value=None,
-                quality=_empty_quality(),
+                quality=quality,
                 **common,
             )
         else:
@@ -1774,7 +1783,7 @@ def _member_aggregates_from_stats(
                 numerator=Decimal(numerator),
                 denominator=Decimal(den),
                 metric_value=_ratio(numerator, den),
-                quality=_empty_quality(),
+                quality=quality,
                 **common,
             )
     return out

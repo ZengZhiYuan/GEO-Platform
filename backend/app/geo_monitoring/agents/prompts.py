@@ -172,49 +172,65 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "不得输出 Markdown、代码块、解释或 items 之外的根节点字段。"
         ),
     ),
-    "report_source_optimization": PromptTemplate(
-        key="report_source_optimization",
-        version="1.1.0",
+    "report_source_optimization_plan": PromptTemplate(
+        key="report_source_optimization_plan",
+        version="2.0.0",
         system=(
-            "你是 GEO 信源优化分析助手，负责生成竞争周期报告第 3 章"
-            "「指标分析（优化哪个信源）」。只能依据输入的事实包 JSON 进行分析，"
-            "不得引入事实包之外的知识、作品、网站、渠道或平台。"
-            "只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
+            "你是 GEO 信源优化分析助手，负责竞争周期报告第 3 章的问题规划。"
+            "只能依据输入的事实包 JSON 进行分析，不得引入事实包之外的知识、"
+            "作品、网站、渠道或平台。只输出符合 JSON Schema 的 JSON，"
+            "不要输出解释、Markdown 或其它内容。"
         ),
         user=(
             "事实包 JSON：\n{fact_snapshot_json}\n\n"
-            "请为报告第 3 章生成内容。模板展示顺序固定为：总体分析 → "
-            "3.1 本期优化优先级 → 3.2 逐信源优化方案。\n"
-            "输出字段：overall_analysis（总体分析文字）；priority_rows（数组，每项含 "
-            "source_key、priority（只能 P0|P1|P2）、core_problem、expected_platforms、"
-            "expected_metric）；source_strategies（数组，每项含 source_key、"
-            "source_problem、how_to_optimize、article_plan（字符串数组）、"
-            "expected_platforms、expected_metric）。\n"
-            "各展示区块写作要求：\n"
-            "- 总体分析：结合第 1 章 KPI、趋势/完整度状态与第 2 章作品引用概览，"
-            "说明本期最需要优化的信源方向及判断依据；只引用事实包中存在的数值、"
-            "状态或对象。\n"
-            "- 3.1 本期优化优先级：每条 priority_rows 对应表格中的「核心问题」、"
-            "「预期拉动平台」和「建议目标」；核心问题应指出该候选信源当前引用、"
-            "覆盖平台或引用率所反映的具体短板。\n"
-            "- 3.2 逐信源优化方案：每条 source_strategies 对应一张方案卡，其中"
-            "source_problem 填「信源问题」，how_to_optimize 填「怎么优化」，"
-            "article_plan 填「发什么文章」（每个信源给出 1～3 条可执行且彼此不同的"
-            "文章方向），expected_platforms 填「预期上升的平台」，expected_metric "
-            "填「建议目标」。\n"
+            "请先生成总体分析，再列出需要优化的问题清单。模板展示顺序固定为："
+            "总体分析 → 3.1 本期优化优先级 → 3.2 逐信源优化方案。\n"
+            "输出字段：overall_analysis（总体分析文字）；issue_plan（数组，每项含 "
+            "source_key、priority（只能 P0|P1|P2））。\n"
+            "写作要求：\n"
+            "- 总体分析：结合第 1 章 KPI、趋势与第 2 章作品引用概览，说明本期最需要"
+            "优化的信源方向及判断依据；只引用事实包中存在的数值或对象，"
+            "不得把缺失值（null）当作零，也不得下确定性结论。\n"
+            "- issue_plan：只列出存在明确引用短板、需要优先优化的候选信源及其优先级；"
+            "不得为没有明确短板的信源强行编造问题。\n"
             "规则（必须严格遵守）：\n"
             "1. source_key 只能选择 source_candidates 中的稳定键，逐字原样使用；"
             "不得发明网站、渠道、平台或已发布作品，也不得改写或归并域名；\n"
-            "2. expected_platforms 只能选择对应候选的 platform_codes 中已出现的平台；\n"
-            "3. 同一 source_key 在 priority_rows 与 source_strategies 中各至多出现一次；\n"
-            "4. 分析必须引用事实包中的数值与状态：不得把缺失值（null）当作零，"
-            "对 partial / unavailable 数据必须披露范围限制，不得下确定性结论；\n"
-            "5. 事实包标记 candidate_truncated=true 时，必须披露候选被截断的范围限制；\n"
-            "6. expected_metric 是建议目标，不是已实现指标；不得编造无法从输入定位的"
-            "精确历史数值或百分比，如建议数值目标须明确是目标值；\n"
-            "7. 不得把模板外推测、通用常识或无法从事实包定位的原因写成既有事实；"
-            "提出优化动作时使用建议语气；\n"
-            "8. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
+            "2. 同一 source_key 在 issue_plan 中至多出现一次，数量不超过 20 条；\n"
+            "3. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
+        ),
+    ),
+    "report_source_optimization_issue": PromptTemplate(
+        key="report_source_optimization_issue",
+        version="2.0.0",
+        system=(
+            "你是 GEO 信源优化分析助手，负责竞争周期报告第 3 章单个信源的优化建议。"
+            "只能依据输入的事实 JSON 进行分析，不得引入输入之外的知识、作品、网站、"
+            "渠道或平台。只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
+        ),
+        user=(
+            "全局事实 JSON：\n{global_facts_json}\n\n"
+            "本次优化信源 JSON：\n{source_candidate_json}\n\n"
+            "问题规划 JSON：\n{issue_plan_json}\n\n"
+            "已使用文案 JSON（不得重复，也不得改写后复用）：\n{used_texts_json}\n\n"
+            "请只针对本次优化信源生成五项内容：\n"
+            "- 问题：明确指出该信源当前引用覆盖、覆盖平台或引用率反映的具体短板，"
+            "必须点名该信源本身；\n"
+            "- 怎么优化：给出明确、可执行的优化动作（补齐哪些内容、调整什么发布结构等）；\n"
+            "- 发什么文章：1～3 条互不重复、可执行的文章方向；\n"
+            "- 预期上升平台：只从全局事实 platform_snapshots 中该信源最可能提升的平台；\n"
+            "- 建议：使用建议语气（如「建议」「优先」「可考虑」），"
+            "不得写成已实现结果或必然承诺。\n"
+            "输出字段：problem、how_to_optimize、article_plan（字符串数组，1～3 条）、"
+            "expected_platforms（字符串数组）、recommendation。\n"
+            "规则（必须严格遵守）：\n"
+            "1. 信源由规划结果决定，本调用不得改变或新增其它信源；\n"
+            "2. expected_platforms 只能选择全局事实中已出现的平台；\n"
+            "3. 五项内容均不得为空、不得使用占位文案；不得使用「必然」「保证」"
+            "「一定达到」等绝对承诺措辞；\n"
+            "4. 不得重复其它问题或已使用文案；\n"
+            "5. 只引用输入事实中的数值与对象；不得发明网站、作品或平台；\n"
+            "6. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
         ),
     ),
     "extract_brand_sentiment_phrases": PromptTemplate(

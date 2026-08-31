@@ -111,9 +111,37 @@ def test_sample_core_keyword_dialogs(session_factory):
         ("品类词总对话数", 2),
         ("未分组总对话数", 2),
     ]
+    platform_coverage = {
+        row["platform_code"]: row["analysis"]["valid_answer_count"]
+        for row in context["platform_snapshots"]["platforms"]
+    }
+    # 8 条原始回答中 p-brand-2 的 qwen 回答无效，仅剩 7 条有效回答。
+    assert coverage["valid_answer_count"] == 7
+    assert platform_coverage == {"qwen": 3, "deepseek": 4}
+    assert sum(platform_coverage.values()) == coverage["valid_answer_count"]
     assert "exclusions" not in coverage
     assert "citation_source_count" not in coverage
     assert "prompt_set_count" in coverage  # 封面仍使用
+
+
+def test_sample_and_platform_coverage_match_valid_observations(session_factory):
+    """竞品范围下，报告覆盖样本必须保留真实有效回答计数。"""
+    seed, context = _weekly_context(session_factory)
+
+    coverage = context["sample_coverage"]
+    platform_coverage = {
+        row["platform_code"]: row["analysis"]["valid_answer_count"]
+        for row in context["platform_snapshots"]["platforms"]
+    }
+
+    # 默认种子：本期 1 个 Run × 2 个平台 × 1 个 Prompt，均为有效回答。
+    assert coverage["valid_answer_count"] == 2
+    assert platform_coverage == {"qwen": 1, "deepseek": 1}
+    assert sum(platform_coverage.values()) == coverage["valid_answer_count"]
+    assert sum(item["count"] for item in coverage["core_keyword_dialogs"]) == (
+        coverage["valid_answer_count"]
+    )
+    assert coverage["run_count"] == len(seed["current_run_ids"])
 
 
 def test_competitor_board_rows_carry_top1_rate(session_factory):
@@ -792,3 +820,54 @@ def test_competitor_summary_tie_outputs_flat_sentence():
     )
     assert "本品牌与竞品「竞品A」提及率持平（80%）" in summary
     assert "落后" not in summary
+
+
+def test_report_work_citations_use_selected_run_union(session_factory, monkeypatch):
+    """实时报告的作品引用章节使用报告选中 Run 的稳定去重并集（当前+上期），
+    而非按实时投影水位解析范围。"""
+    from app.geo_monitoring.reports.competitive_periodic_context import (
+        build_competitive_periodic_context,
+    )
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    captured: list[tuple[int, ...]] = []
+
+    def fake_section(*args, run_ids=None, **kwargs):
+        captured.append(tuple(run_ids or ()))
+        return {
+            "status": {"status": "complete", "reason_code": "complete", "reason": ""},
+            "overview": None,
+            "source_stats": [],
+            "works": [],
+            "samples": [],
+            "query_scope": None,
+        }
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.competitive_periodic_work_citations.build_work_citation_section",
+        fake_section,
+    )
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.competitive_periodic_work_citations.build_work_citation_summary_section",
+        lambda *args, run_ids=None, **kwargs: {
+            "status": {"status": "complete", "reason_code": "complete", "reason": ""},
+            "summary": [],
+            "suggestions": [],
+            "trend": None,
+            "basis": "计算数据",
+        },
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    expected = tuple(
+        dict.fromkeys(
+            [
+                *context["data_scope"]["current"]["run_ids"],
+                *context["data_scope"]["previous"]["run_ids"],
+            ]
+        )
+    )
+    assert expected  # 两期均应有有效 Run
+    assert captured == [expected]

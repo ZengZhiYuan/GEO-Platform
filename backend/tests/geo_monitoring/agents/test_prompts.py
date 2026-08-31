@@ -137,38 +137,21 @@ def test_generate_competitors_prompt_requires_comparable_real_brands():
     assert "不得超过 5 个" in user_prompt
 
 
-def test_report_source_optimization_prompt_aligns_with_current_chapter_three_template():
-    system_prompt, user_prompt, version = render_prompt(
-        "report_source_optimization",
-        {
-            "fact_snapshot_json": json.dumps(
-                {
-                    "source_candidates": [
-                        {"source_key": "travel.example", "platform_codes": ["qwen"]}
-                    ]
-                },
-                ensure_ascii=False,
-            )
-        },
-    )
+def test_report_source_optimization_prompts_are_itemized_and_business_facing():
+    """规划 Prompt 只选问题与优先级；单问题 Prompt 覆盖五项业务标签且无技术状态词。"""
+    from app.geo_monitoring.agents.prompts import PROMPT_TEMPLATES
 
-    assert version == "1.1.0"
-    assert "travel.example" in user_prompt
-    assert "source_candidates" in user_prompt
-    assert "3.1 本期优化优先级" in user_prompt
-    assert "3.2 逐信源优化方案" in user_prompt
-    assert "总体分析" in user_prompt
-    assert "核心问题" in user_prompt
-    assert "怎么优化" in user_prompt
-    assert "发什么文章" in user_prompt
-    assert "预期上升的平台" in user_prompt
-    assert "建议目标" in user_prompt
-    assert "1～3 条" in user_prompt
-    assert "不得发明网站、渠道、平台或已发布作品" in user_prompt
-    assert "expected_platforms" in user_prompt
-    assert "expected_metric" in user_prompt
-    assert "partial" in user_prompt and "unavailable" in user_prompt
-    assert "只输出符合 JSON Schema 的 JSON" in system_prompt
+    plan_prompt = PROMPT_TEMPLATES["report_source_optimization_plan"].user
+    issue_prompt = PROMPT_TEMPLATES["report_source_optimization_issue"].user
+    for label in ("问题", "怎么优化", "发什么文章", "预期上升平台", "建议"):
+        assert label in issue_prompt
+    for forbidden in ("建议目标", "partial", "completed", "query_scope"):
+        assert forbidden not in plan_prompt
+        assert forbidden not in issue_prompt
+    assert "issue_plan" in plan_prompt
+    assert "source_candidate_json" in issue_prompt
+    assert PROMPT_TEMPLATES["report_source_optimization_plan"].version == "2.0.0"
+    assert PROMPT_TEMPLATES["report_source_optimization_issue"].version == "2.0.0"
 
 
 def test_classify_domain_source_types_prompt_enforces_items_root_object():

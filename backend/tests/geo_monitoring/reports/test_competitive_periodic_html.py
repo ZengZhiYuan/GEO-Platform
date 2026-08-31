@@ -257,8 +257,12 @@ def _set_projection_read(monkeypatch, enabled: bool) -> None:
     get_settings.cache_clear()
 
 
-def _seed_cited_works(session_factory, project_id: int, prompt_id: int) -> None:
-    """7 篇作品：1 篇上周发布本周被引 6 次 + 6 篇本周发布（引用 5..0 次）。"""
+def _seed_cited_works(
+    session_factory, project_id: int, prompt_id: int, run_id: int
+) -> None:
+    """7 篇作品：1 篇上周发布本周被引 6 次 + 6 篇本周发布（引用 5..0 次）。
+
+    ``run_id`` 必须是报告选中 Run 的真实 ID（作品引用按报告 Run 并集过滤）。"""
     from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
     from zoneinfo import ZoneInfo
 
@@ -291,7 +295,7 @@ def _seed_cited_works(session_factory, project_id: int, prompt_id: int) -> None:
                     project_id=project_id,
                     work_id=w.id,
                     observation_id=w.id * 1000 + obs_seq[0],
-                    run_id=1,
+                    run_id=run_id,
                     prompt_id=prompt_id,
                     platform_code="qwen",
                     business_at=when,
@@ -326,7 +330,12 @@ def test_html_work_details_limited_and_sample_cards(session_factory, monkeypatch
     """2.3 仅渲染 5 行 + 节选说明；2.4 卡片含非上周新发标记、发布平台、URL、问题清单。"""
     _set_projection_read(monkeypatch, False)
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
-    _seed_cited_works(session_factory, seed["project_id"], seed["prompt_ids"][0])
+    _seed_cited_works(
+        session_factory,
+        seed["project_id"],
+        seed["prompt_ids"][0],
+        seed["current_run_ids"][0],
+    )
     with session_factory() as db:
         context = build_competitive_periodic_context(
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
@@ -348,3 +357,93 @@ def test_html_work_details_limited_and_sample_cards(session_factory, monkeypatch
     # 范围相关文本不再出现
     assert "query_scope" not in html
     assert "引用范围" not in html
+
+
+def _context_with_v2_source_optimization(session_factory) -> dict:
+    """注入 v2 issues 形式的第 3 章 section（与 Worker 持久化结果同构）。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    context["source_optimization"] = {
+        "status": {
+            "status": "complete",
+            "reason_code": "complete",
+            "reason": "信源优化分析完整",
+        },
+        "overall_analysis": "本期整体优化方向以补齐引用短板为主",
+        "issues": [
+            {
+                "source_key": "travel.example",
+                "source_name": "旅行站",
+                "source_type": "ota_travel",
+                "source_type_name": "OTA/旅行平台",
+                "citation_count": 3,
+                "priority": "P0",
+                "problem": "travel.example 当前引用主要来自单一平台，覆盖不足",
+                "how_to_optimize": "建议在 travel.example 补充目的地专题与实用问答内容",
+                "article_plan": ["发布目的地选择方法文章", "发布高频问题实用问答"],
+                "expected_platforms": ["qwen"],
+                "expected_platforms_text": "通义千问",
+                "recommendation": "建议优先补齐高频问题对应内容以提升引用覆盖",
+            }
+        ],
+        "note": (
+            "信源、类型与当前引用来自监测事实；总体分析与建议由报告 LLM 基于"
+            "第 1、2 章事实生成；建议仅供后续优化执行参考。"
+        ),
+    }
+    return context
+
+
+def test_html_uses_business_advice_labels_and_hides_template_metadata(session_factory):
+    """第 3 章统一业务标签：问题 / 怎么优化 / 发什么文章 / 预期上升平台 / 建议。"""
+    html = render_competitive_html(
+        _context_with_v2_source_optimization(session_factory)
+    )
+    for expected in ("问题", "怎么优化", "发什么文章", "预期上升平台", "建议"):
+        assert expected in html
+    for forbidden in (
+        "核心问题",
+        "信源问题",
+        "预期拉动平台",
+        "预期上升的平台",
+        "建议目标",
+        "模板：competitive_periodic_v2",
+        "partial",
+        "completed",
+        "query_scope",
+        "查询范围为",
+    ):
+        assert forbidden not in html, f"业务报告不得出现: {forbidden}"
+    # 3.1 与 3.2 复用同一问题对象（同文案只出现两次：表格行 + 方案卡）
+    problem_text = "travel.example 当前引用主要来自单一平台，覆盖不足"
+    assert html.count(problem_text) == 2
+    recommendation = "建议优先补齐高频问题对应内容以提升引用覆盖"
+    assert html.count(recommendation) == 2
+    # 页脚保留来源列表且不含模板代码
+    assert "来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析" in html
+    assert "模板：" not in html
+
+
+def test_html_render_rejects_forbidden_visible_terms(session_factory):
+    """渲染出口最终防线：LLM 内容命中禁用词时拒绝交付（预览与 PDF 共用）。"""
+    from app.geo_monitoring.reports.competitive_periodic_renderer import (
+        CompetitivePeriodicRenderError,
+    )
+
+    context = _context_with_v2_source_optimization(session_factory)
+    context["source_optimization"]["issues"][0]["recommendation"] = "建议目标：提升引用覆盖"
+    with pytest.raises(CompetitivePeriodicRenderError):
+        render_competitive_html(context)
+
+
+def test_html_render_uses_shared_forbidden_terms_constant():
+    """Prompt 输出校验与渲染防线复用同一禁用词常量，不维护两套词表。"""
+    import app.geo_monitoring.reports.competitive_periodic_renderer as renderer_mod
+    from app.geo_monitoring.reports.report_source_optimization import (
+        REPORT_FORBIDDEN_VISIBLE_TERMS,
+    )
+
+    assert renderer_mod.REPORT_FORBIDDEN_VISIBLE_TERMS is REPORT_FORBIDDEN_VISIBLE_TERMS

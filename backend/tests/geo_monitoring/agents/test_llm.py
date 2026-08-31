@@ -156,6 +156,49 @@ def test_openai_chat_transport_disables_sdk_retries(monkeypatch):
     assert captured["max_retries"] == 0
 
 
+def test_agent_llm_client_aclose_closes_transport():
+    closed: list[bool] = []
+
+    class _ClosingTransport(FakeTransport):
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    client = _client(_ClosingTransport(responses=[]))
+
+    asyncio.run(client.aclose())
+
+    assert closed == [True]
+
+
+def test_agent_llm_client_aclose_noop_when_transport_has_no_aclose():
+    # DashScope 传输层无异步 HTTP 客户端；close 应为空操作且不抛错
+    client = _client(FakeTransport(responses=[]))
+
+    asyncio.run(client.aclose())
+
+
+def test_openai_chat_transport_aclose_closes_sdk_client(monkeypatch):
+    closed: list[bool] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+    transport = llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    asyncio.run(transport.aclose())
+
+    assert closed == [True]
+
+
 def test_success_structured_output():
     transport = FakeTransport(
         [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]

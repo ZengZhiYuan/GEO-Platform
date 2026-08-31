@@ -17,7 +17,7 @@ from tests.geo_monitoring.reports._competitive_periodic_seeds import (
     seed_competitive_periodic_project,
 )
 def test_context_accepts_validated_section_via_options(session_factory):
-    """Worker 注入已校验的第 3 章 section：确定性列与 LLM 分析原样进入 context。"""
+    """Worker 注入已校验的第 3 章 section（v2 issues）：确定性列与 LLM 分析原样进入 context。"""
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     section = {
         "status": {
@@ -26,7 +26,7 @@ def test_context_accepts_validated_section_via_options(session_factory):
             "reason": "信源优化分析完整",
         },
         "overall_analysis": "基于第 1、2 章事实的总体判断",
-        "priority_rows": [
+        "issues": [
             {
                 "source_key": "travel.example",
                 "source_name": "旅行站",
@@ -34,13 +34,15 @@ def test_context_accepts_validated_section_via_options(session_factory):
                 "source_type_name": "OTA/旅行平台",
                 "citation_count": 3,
                 "priority": "P0",
-                "core_problem": "引用集中",
+                "problem": "travel.example 引用集中，覆盖不足",
+                "how_to_optimize": "建议在 travel.example 补齐专题内容",
+                "article_plan": ["发布目的地选择方法文章"],
                 "expected_platforms": ["qwen"],
-                "expected_metric": "建议目标",
+                "expected_platforms_text": "通义千问",
+                "recommendation": "建议优先补齐高频问题对应内容",
             }
         ],
-        "strategy_cards": [],
-        "note": "「建议目标」不是已实现指标",
+        "note": "信源、类型与当前引用来自监测事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；建议仅供后续优化执行参考。",
     }
     with session_factory() as db:
         context = build_competitive_periodic_context(
@@ -54,9 +56,10 @@ def test_context_accepts_validated_section_via_options(session_factory):
     assert context["source_optimization"]["overall_analysis"] == (
         "基于第 1、2 章事实的总体判断"
     )
-    row = context["source_optimization"]["priority_rows"][0]
+    row = context["source_optimization"]["issues"][0]
     assert row["source_key"] == "travel.example"
     assert row["citation_count"] == 3
+    assert row["recommendation"]
 
 
 def test_preview_context_does_not_import_report_llm_service(session_factory):
@@ -80,7 +83,12 @@ def test_context_build_never_calls_report_llm(session_factory, monkeypatch):
     def _forbid(*_args, **_kwargs):
         raise AssertionError("context 构建不得调用报告 LLM service")
 
-    monkeypatch.setattr(rso_module, "generate_report_source_optimization", _forbid)
+    monkeypatch.setattr(
+        rso_module, "generate_report_source_optimization_plan", _forbid
+    )
+    monkeypatch.setattr(
+        rso_module, "generate_report_source_optimization_issue", _forbid
+    )
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as db:
         context = build_competitive_periodic_context(
