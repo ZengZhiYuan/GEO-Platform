@@ -10,6 +10,16 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.geo_monitoring.agents.llm import (
+    AgentLLMError,
+    AgentLLMErrorCategory,
+    AgentLLMResult,
+)
+from app.geo_monitoring.agents.schemas import ReportSourceOptimizationOutput
+from app.geo_monitoring.reports import storage as storage_module
+from app.geo_monitoring.reports.report_source_optimization import (
+    ReportSourceOptimizationError,
+)
 from app.geo_monitoring.reports.storage import (
     GeoReport,
     PathTraversalError,
@@ -113,3 +123,133 @@ def test_purge_expired_reports_skips_retained(session_factory, report_storage, t
         assert db.get(GeoReport, retained.id).is_deleted is False
         assert report_storage.read_bytes(retained.relative_storage_path) == b"keep"
         assert not report_storage.resolve_path(expired.relative_storage_path).exists()
+
+
+# ---------- 报告 LLM 客户端显式关闭 ----------
+# 回归：worker-report 曾出现 openai SDK 的 AsyncHttpxClientWrapper.__del__ 在
+# GC 时把 aclose() 排成未回收任务，报 "Task exception was never retrieved /
+# Event loop is closed"。修复要求 LLM 调用结束后在同一事件循环内显式关闭
+# AsyncOpenAI 客户端，__del__ 不再创建任务。
+
+
+def _source_optimization_context() -> dict:
+    return {
+        "report_meta": {},
+        "data_scope": {},
+        "overview": {},
+        "periodic_comparison": {},
+        "trend_series": {},
+        "platform_snapshots": {},
+        "competitor_board": {},
+        "work_citation_tracking": {
+            "source_stats": [
+                {"source_key": "travel.example", "platform_codes": ["qwen"]},
+            ],
+        },
+    }
+
+
+def _source_optimization_result() -> dict:
+    return {
+        "overall_analysis": "基于第 1、2 章事实的总体判断",
+        "priority_rows": [
+            {
+                "source_key": "travel.example",
+                "priority": "P0",
+                "core_problem": "引用主要来自单一平台",
+                "expected_platforms": ["qwen"],
+                "expected_metric": "提升 DeepSeek 端引用覆盖",
+            }
+        ],
+        "source_strategies": [
+            {
+                "source_key": "travel.example",
+                "source_problem": "信源问题",
+                "how_to_optimize": "怎么优化",
+                "article_plan": ["文旅攻略主题"],
+                "expected_platforms": ["qwen"],
+                "expected_metric": "建议目标值",
+            }
+        ],
+    }
+
+
+class _RecordingCloseClient:
+    def __init__(self, closed: list[bool]) -> None:
+        self.closed = closed
+
+    async def generate_structured(self, request):
+        return AgentLLMResult(
+            parsed=ReportSourceOptimizationOutput.model_validate(
+                _source_optimization_result()
+            ),
+            prompt_version="v1",
+            input_metadata={},
+            model="fake-model",
+            prompt_tokens=None,
+            completion_tokens=None,
+            raw_text="{}",
+        )
+
+    async def aclose(self) -> None:
+        self.closed.append(True)
+
+
+def test_ensure_competitive_report_llm_result_closes_client_after_generation(
+    session_factory, monkeypatch
+):
+    closed: list[bool] = []
+    monkeypatch.setattr(
+        storage_module,
+        "_resolve_report_llm_client",
+        lambda: _RecordingCloseClient(closed),
+    )
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        storage_module._ensure_competitive_report_llm_result(
+            db, report, context=_source_optimization_context()
+        )
+        assert report.report_llm_result_json is not None
+    assert closed == [True]
+
+
+def test_ensure_competitive_report_llm_result_closes_client_on_llm_failure(
+    session_factory, monkeypatch
+):
+    closed: list[bool] = []
+
+    class _FailingCloseClient:
+        async def generate_structured(self, request):
+            raise AgentLLMError(
+                "provider down", category=AgentLLMErrorCategory.PROVIDER
+            )
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(
+        storage_module,
+        "_resolve_report_llm_client",
+        lambda: _FailingCloseClient(),
+    )
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        with pytest.raises(ReportSourceOptimizationError):
+            storage_module._ensure_competitive_report_llm_result(
+                db, report, context=_source_optimization_context()
+            )
+    assert closed == [True]

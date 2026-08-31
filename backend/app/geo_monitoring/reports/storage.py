@@ -455,13 +455,21 @@ def _ensure_competitive_report_llm_result(
         # 无已发布作品引用事实：保留 result=None，渲染「缺少已发布作品引用事实」
         return
     llm_client = _resolve_report_llm_client()
-    validated, result = asyncio.run(
-        generate_report_source_optimization(
-            report=report,
-            fact_snapshot=report.report_llm_input_snapshot,
-            llm_client=llm_client,
-        )
-    )
+
+    async def _run_with_close():
+        try:
+            return await generate_report_source_optimization(
+                report=report,
+                fact_snapshot=report.report_llm_input_snapshot,
+                llm_client=llm_client,
+            )
+        finally:
+            # 同一事件循环内显式关闭 AsyncOpenAI 客户端：未关闭而 GC 时，
+            # openai AsyncHttpxClientWrapper.__del__ 会把 aclose() 排成未回收
+            # 任务，loop 关闭后报 "Event loop is closed"（worker-report 报错回归）。
+            await llm_client.aclose()
+
+    validated, result = asyncio.run(_run_with_close())
     # 只持久化经 validate 的 JSON；成功结果与输入快照同存一行，重试不再调用 LLM
     report.report_llm_result_json = validated
     report.report_llm_model = result.model

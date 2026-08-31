@@ -413,6 +413,10 @@ class _FakeReportLLM:
     def __call__(self, *args, **kwargs):
         return self
 
+    # 与 AgentLLMClient 关闭契约一致：storage 在调用后于同一事件循环内关闭客户端
+    async def aclose(self) -> None:
+        return None
+
     async def generate_structured(self, request):
         self.call_count += 1
         self.last_request = request
