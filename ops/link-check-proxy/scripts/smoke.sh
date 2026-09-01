@@ -2,7 +2,7 @@
 #
 # GEO 作品引用链接验活受控代理 —— 受控验收 smoke（设计 §15 / 计划 Task 12）
 #
-# 运行位置：授权 Linux 生产机（合并 Compose 的项目目录）；不在容器内运行，
+# 运行位置：授权 Linux 生产机（docker-compose.yml 项目目录）；不在容器内运行，
 # 不会被复制进最终镜像（镜像只 COPY 编译产物）。
 #
 # 安全性契约：
@@ -27,7 +27,8 @@
 #   SMOKE_PROXY_URL        代理地址（默认 http://link-check-proxy:4750）
 #   SMOKE_DEADLINE_KEYS    容器内密钥文件路径
 #                          （默认 /run/secrets/link_check_deadline_keys）
-#   SMOKE_COMPOSE_ARGS     compose 参数（默认 "-f docker-compose.yml -f docker-compose.link-check-proxy.yml"）
+#   SMOKE_COMPOSE_ARGS     compose 参数（默认空：代理与专用 Worker 已内置在
+#                          docker-compose.yml，直接使用单文件）
 #   LINK_CHECK_FIREWALL_BACKEND  iptables | nftables（--with-firewall 时必填）
 #   LINK_CHECK_CONTROL_ALLOW_FILE  control allow 文件路径
 #                                  （默认 /etc/link-check-proxy/link-check-control.allow）
@@ -43,7 +44,7 @@ set -euo pipefail
 
 PROXY_URL="${SMOKE_PROXY_URL:-http://link-check-proxy:4750}"
 DEADLINE_KEYS="${SMOKE_DEADLINE_KEYS:-/run/secrets/link_check_deadline_keys}"
-COMPOSE_ARGS_STR="${SMOKE_COMPOSE_ARGS:--f docker-compose.yml -f docker-compose.link-check-proxy.yml}"
+COMPOSE_ARGS_STR="${SMOKE_COMPOSE_ARGS:-}"
 read -r -a COMPOSE_ARGS <<<"${COMPOSE_ARGS_STR}"
 CONTROL_ALLOW_FILE="${LINK_CHECK_CONTROL_ALLOW_FILE:-/etc/link-check-proxy/link-check-control.allow}"
 WITH_FIREWALL=0

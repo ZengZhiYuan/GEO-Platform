@@ -259,6 +259,8 @@ sha256sum "$PROXY_PACKAGE_PATH" > "$PROXY_CHECKSUM_PATH"
             }
             steps {
                 script {
+                    // 代理容器不随 stop 列表停止（避免中断链接检查）；up 单独执行，
+                    // 镜像 digest 未变化时 compose 视为 no-op，不重建不中断。
                     def restartServices = [
                         'worker-collection',
                         'worker-work-tracking',
@@ -447,11 +449,28 @@ if ! [[ "${LINK_CHECK_PROXY_IMAGE:-}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
 fi
 export LINK_CHECK_PROXY_IMAGE
 echo "代理镜像 digest 已批准：$LINK_CHECK_PROXY_IMAGE"
+
+# 代理与专用 Worker 的 deadline 密钥文件必须已配置且存在（compose secret
+# 挂载要求；缺失时容器启动失败，提前给出清晰错误）。路径值在远端 .env。
+if ! grep -q '^LINK_CHECK_DEADLINE_KEYS_FILE=' .env; then
+    echo "ERROR: 远端 .env 缺少 LINK_CHECK_DEADLINE_KEYS_FILE（deadline 签名密钥文件路径），代理与专用 Worker 无法启动"
+    exit 1
+fi
+KEYS_FILE="$(sed -n 's/^LINK_CHECK_DEADLINE_KEYS_FILE=//p' .env | tail -n 1 | tr -d '"')"
+if [[ -z "$KEYS_FILE" || ! -f "$KEYS_FILE" ]]; then
+    echo "ERROR: deadline 密钥文件不存在或不可读：${KEYS_FILE:-<empty>}（LINK_CHECK_DEADLINE_KEYS_FILE）"
+    exit 1
+fi
+
 docker compose config --quiet
 check_no_running_geo_tasks
+# 代理容器不随 stop 列表停止（避免中断链接检查）；up 单独执行，镜像 digest
+# 未变化时 compose 视为 no-op，不重建不中断。worker-work-link-check 的
+# depends_on: link-check-proxy: service_healthy 保证代理健康后才启动专用 Worker。
 docker compose stop $RESTART_BACKGROUND_SERVICES
 # 禁止迁移容器继承 SSH heredoc 的 stdin，避免吞掉后续 Compose 发布命令。
 docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head </dev/null
+docker compose up -d --no-build --pull never link-check-proxy
 docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES
 docker compose up -d --no-build --pull never api
 docker compose ps

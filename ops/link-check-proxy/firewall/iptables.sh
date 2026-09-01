@@ -20,8 +20,8 @@
 #                                 （默认 /etc/link-check-proxy/link-check-control.nft）
 #   LINK_CHECK_WAIT_IP_SECONDS     等待固定容器 IP 出现的秒数（默认 90；0 = 不等待）
 #
-# 固定拓扑事实（Task 10 Compose 覆盖文件，变更时必须同步
-# docker-compose.link-check-proxy.yml 与 nftables.nft）：
+# 固定拓扑事实（Task 10 Compose 内置定义，2026-09-01 起位于 docker-compose.yml，
+# 变更时必须同步 docker-compose.yml 与 nftables.nft）：
 #   control 172.30.249.0/29  -> worker 172.30.249.2（仅 allow 集合 + established/related）
 #   client  172.30.250.0/29  -> worker 172.30.250.2、proxy 172.30.250.3（仅 worker->proxy:4750 与 established/related）
 #   egress  172.30.251.0/29  -> proxy 172.30.251.3（仅 TCP 80/443 且目的不在 reserved）
@@ -31,7 +31,7 @@
 
 set -euo pipefail
 
-# ---- 拓扑常量（必须与 docker-compose.link-check-proxy.yml 一致）----
+# ---- 拓扑常量（必须与 docker-compose.yml 一致）----
 NET_CONTROL="172.30.249.0/29"
 IP_WORKER_CONTROL="172.30.249.2"
 NET_CLIENT="172.30.250.0/29"
@@ -224,11 +224,11 @@ preflight_networks() {
   for net in link-check-control link-check-client link-check-egress; do
     actual=$(resolve_net "$net")
     if [[ -z "$actual" ]]; then
-      die "docker 网络 $net 不存在（docker network ls 未找到匹配名，实际名可能带 Compose 项目前缀，先 docker compose up -f docker-compose.yml -f docker-compose.link-check-proxy.yml）"
+      die "docker 网络 $net 不存在（docker network ls 未找到匹配名，实际名可能带 Compose 项目前缀，先 docker compose up）"
     fi
     real_nets[$net]=$actual
     if ! subnet=$(docker_network_subnet "$actual"); then
-      die "docker 网络 $net 不存在（实际名 $actual，先 docker compose up -f docker-compose.yml -f docker-compose.link-check-proxy.yml）"
+      die "docker 网络 $net 不存在（实际名 $actual，先 docker compose up）"
     fi
     if [[ "$subnet" != "${EXPECTED_SUBNETS[$net]}" ]]; then
       die "docker 网络 $net 实际子网 $subnet 与预期 ${EXPECTED_SUBNETS[$net]} 不一致，禁止安装"

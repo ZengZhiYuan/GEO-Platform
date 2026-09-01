@@ -553,7 +553,7 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 ### 链接验活受控代理部署
 
-链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.link-check-proxy.yml` 覆盖文件定义（与 `docker-compose.yml` 合并使用，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。
+链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.yml` 直接编排（2026-09-01 起并入基础编排，原 `docker-compose.link-check-proxy.yml` 覆盖文件已删除，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。Jenkinsfile 构建流水线会自动把本次构建的代理镜像 digest 写入部署目录 `.env` 的 `LINK_CHECK_PROXY_IMAGE`，并随后台服务一并拉起代理，无需手工合并 Compose。
 
 **前置条件：**
 
@@ -564,15 +564,15 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 **密钥文件：** deadline 签名密钥文件（严格 JSON：`active_key_id` + `keys`，secret 为无填充 Base64URL 的 32 字节）由 Docker secret 挂载：宿主机文件路径由 `LINK_CHECK_DEADLINE_KEYS_FILE` 指定，容器内挂载到 `/run/secrets/link_check_deadline_keys`（容器内权限 0444）；宿主机源文件与 control allow 文件必须 root-only（组/其他不可写）。生产启用链接检查时 `WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE` 必填（`APP_ENV=prod` fail-fast）；env_file 会把该键带入所有服务的 Settings，但文件只在专用 Worker preflight 与代理启动时读取。密钥轮换：写入新密钥（新旧并存、`active_key_id` 指向新键）→ 代理与 Worker preflight 加载新旧密钥并通过健康检查 → 确认新签名生效后移除旧密钥；代理和 Worker 在密钥文件更新后重启生效。
 
-**合并 Compose 启动（固定 IP、secret 与健康检查依赖由覆盖文件提供）：**
+**Compose 启动（固定 IP、secret 与健康检查依赖由 `docker-compose.yml` 内置定义提供；Jenkinsfile 流水线部署会自动拉起代理，手工运维可用以下命令）：**
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml config --quiet
-docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml up -d link-check-proxy
-docker compose -f docker-compose.yml -f docker-compose.link-check-proxy.yml ps link-check-proxy
+docker compose config --quiet
+docker compose up -d link-check-proxy
+docker compose ps link-check-proxy
 ```
 
-**发布顺序（固定）：** 保持 `WORK_TRACKING_LINK_CHECK_ENABLED=false` → 检查 Compose ≥ 2.33.1、firewall backend、路由与网段冲突 → 构建、扫描并签署固定 digest 的代理镜像 → 准备 Docker secret，用 `docker compose ... config` 验证合并结果与网络成员 → 安装对应 backend（`LINK_CHECK_FIREWALL_BACKEND=iptables|nftables`）的规则并验证 Worker 仍可访问必要依赖 → 仅启动代理等待健康检查通过 → 从受控测试容器执行公网、SSRF、端口、签名、慢流和多跳验收（`ops/link-check-proxy/scripts/smoke.sh`）→ 下发应用配置并重建 `worker-work-link-check` → 确认 Worker 固定 IP、默认路由、代理头和队列消费 → 观察失败率、超时、拒绝、队列积压和状态写回后再完成发布。
+**发布顺序（固定）：** 保持 `WORK_TRACKING_LINK_CHECK_ENABLED=false` → 检查 Compose ≥ 2.33.1、firewall backend、路由与网段冲突 → 构建、扫描并签署固定 digest 的代理镜像 → 准备 Docker secret（`.env` 配置 `LINK_CHECK_PROXY_IMAGE` 与 `LINK_CHECK_DEADLINE_KEYS_FILE`），用 `docker compose config` 验证解析与网络成员 → 安装对应 backend（`LINK_CHECK_FIREWALL_BACKEND=iptables|nftables`）的规则并验证 Worker 仍可访问必要依赖 → 仅启动代理等待健康检查通过 → 从受控测试容器执行公网、SSRF、端口、签名、慢流和多跳验收（`ops/link-check-proxy/scripts/smoke.sh`）→ 下发应用配置并重建 `worker-work-link-check` → 确认 Worker 固定 IP、默认路由、代理头和队列消费 → 观察失败率、超时、拒绝、队列积压和状态写回后再完成发布。
 
 **指标与日志：** 代理指标和结构化日志至少包含请求总数、允许/拒绝数、拒绝原因、DNS 失败、签名失败、硬超时、当前 HTTP 请求数、当前 CONNECT 隧道数、限流次数；标签不得包含完整 URL、query、签名、密钥或高基数 `check_id`。代理不可达、签名门禁失败、DNS 失败、硬超时、限流和防火墙拒绝均按请求失败（`request_failed`）处理，不直接证明作品 URL 无效，也不写 redirect/canonical 别名。
 
