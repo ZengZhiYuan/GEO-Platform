@@ -553,7 +553,7 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 ### 链接验活受控代理部署
 
-链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.yml` 直接编排（2026-09-01 起并入基础编排，原 `docker-compose.link-check-proxy.yml` 覆盖文件已删除，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。Jenkinsfile 构建流水线会自动把本次构建的代理镜像 digest 写入部署目录 `.env` 的 `LINK_CHECK_PROXY_IMAGE`，并随后台服务一并拉起代理，无需手工合并 Compose。
+链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.yml` 直接编排（2026-09-01 起并入基础编排，原 `docker-compose.link-check-proxy.yml` 覆盖文件已删除，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。Jenkinsfile 构建流水线会自动把本次构建的代理镜像 digest 写入部署目录 `.env` 的 `LINK_CHECK_PROXY_IMAGE`，并随后台服务一并拉起代理，无需手工合并 Compose。**测试环境首次部署的完整操作步骤（环境检查、密钥生成、防火墙安装、验收与回滚命令）见 `docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md`。**
 
 **前置条件：**
 
