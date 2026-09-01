@@ -19,18 +19,18 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
-from app.geo_generate.agents.chromium_process_runtime import (
+from app.geo_generate.clients.chromium_process_runtime import (
     get_process_playwright_runtime,
     run_on_process_loop,
 )
-from app.geo_generate.agents.doh_resolver import DohDnsResolver
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import (
+from app.geo_generate.clients.doh_resolver import DohDnsResolver
+from app.geo_generate.clients.fetch_security import UrlSecurityPolicy
+from app.geo_generate.clients.fetch_tool import (
     FetchOutcome,
     TieredUrlFetcher,
 )
-from app.geo_generate.agents.playwright_runtime import PlaywrightRuntime
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.clients.playwright_runtime import PlaywrightRuntime
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboResult,
     ComboUrlInput,
@@ -42,17 +42,15 @@ from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
-from app.geo_generate.services.prompts import (
+from app.geo_generate.services.skeleton.prompts import (
     SKELETON_SYNTHESIZE_PROMPT_VERSION,
-    build_skeleton_synthesize_json_user_prompt,
     build_skeleton_synthesize_markdown_user_prompt,
 )
-from app.geo_generate.services.skeleton_context_budget import (
+from app.geo_generate.services.skeleton.context_budget import (
     fit_urls_to_context_budget,
 )
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
-from app.geo_generate.services.skeleton_selection import select_combo_urls
-from app.geo_generate.services.skeleton_synthesize import synthesize_combo
+from app.geo_generate.services.skeleton.selection import select_combo_urls
+from app.geo_generate.services.skeleton.synthesize import synthesize_combo
 from app.geo_monitoring.models import MonitorProject
 
 logger = logging.getLogger(__name__)
@@ -93,27 +91,9 @@ _DEFAULT_MAX_PROMPT_CHARS = 60_000
 
 _DNS_RESOLVER = DohDnsResolver()
 
-# 预算拟合阶段 markdown prompt 的 guide_json 占位：拟合发生在 JSON 阶段产出之前，
-# 用最小合法 v2 GuideJson 近似 prompt 长度（真实 markdown prompt 在合成时带完整
-# guide_json，逐节正文更长，此处仅需量级相当即可，超规格就淘汰，不影响淘汰正确性）。
-# 占位包含一个 H3 且文本长度贴近典型单节，避免系统性低估含三级标题的正常 payload
-# （SPEC §12）。
-_FIT_GUIDE_JSON: dict[str, Any] = {
-    "schema_version": 2,
-    "title_pattern": "2026 北京三日游全攻略：路线、美食与避坑清单",
-    "sections": [
-        {
-            "heading_pattern": "为什么北京适合安排三日行程",
-            "purpose": "说明北京核心景点分布与市区交通方式，回答读者为何选择三日游以及如何规划更高效",
-            "subsections": [
-                {
-                    "heading_pattern": "三日行程的整体节奏安排",
-                    "purpose": "给出三天行程的总体结构，让读者先建立完整预期再进入逐日细节",
-                }
-            ],
-        }
-    ],
-}
+# 预算拟合：骨架合成已单阶段化（一次调用直接产出简短 Markdown 骨架），
+# 拟合只按该阶段 prompt 长度估算（含正文渲染）；两个回调传同一 builder，
+# 等价于「单阶段 prompt 不超过预算」的单约束拟合（SPEC §12）。
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,15 +436,15 @@ async def _execute_combo_logic(
     fetched = await asyncio.gather(*(_fetch_one(item) for item in snapshots))
     bodies = {url: text for url, text in fetched if text is not None}
 
-    # 3) 预算淘汰：JSON / Markdown 两阶段使用同一最终 URL 集
+    # 3) 预算淘汰：骨架 Markdown 单阶段使用同一最终 URL 集
     final_urls = fit_urls_to_context_budget(
         combo.urls,
         bodies,
-        build_json_prompt=lambda urls: build_skeleton_synthesize_json_user_prompt(
+        build_json_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
             combo=combo, urls=urls, bodies=bodies
         ),
         build_markdown_prompt=lambda urls: build_skeleton_synthesize_markdown_user_prompt(
-            combo=combo, urls=urls, bodies=bodies, guide_json=GuideJson(**_FIT_GUIDE_JSON)
+            combo=combo, urls=urls, bodies=bodies
         ),
         max_prompt_chars=max_prompt_chars,
     )
@@ -832,7 +812,6 @@ def execute_combo_task(
     session_factory: Callable[[], Session],
     task_id: int,
     *,
-    agent_model: Any | None = None,
     fetcher_factory: FetcherFactory | None = None,
     chromium_provider: Callable[[], PlaywrightRuntime] | None = None,
     settings: Any | None = None,

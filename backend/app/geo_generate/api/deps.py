@@ -42,7 +42,7 @@ def get_knowledge_base_client():
     客户端生命周期集中在本依赖收口，路由与业务服务不得手动 close。
     """
     from app.core.exceptions import BusinessException
-    from app.geo_generate.services.knowledge_base import (
+    from app.geo_generate.services.knowledge.client import (
         HttpKnowledgeBaseClient,
         KnowledgeBaseNotConfiguredError,
     )

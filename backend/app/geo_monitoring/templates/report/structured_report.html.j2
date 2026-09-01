@@ -324,18 +324,6 @@
             </div>
           {%- endif -%}
         </section>
-      {%- elif section.code == "platform_gap_cards" -%}
-        <section class="block" data-code="{{ section.code }}">
-          <h2>{{ section.title }}<span class="h2-sub">来自各平台 Agent 洞察与改进建议</span></h2>
-          {%- for card in section.data.cards -%}
-            <div class="panel accent" style="margin-top:10px;">
-              <h3>{{ card.platform_name or card.platform_code }} 平台洞察</h3>
-              {%- if card.summary %}<p>{{ card.summary }}</p>{% endif -%}
-              {%- for gap in card.key_gaps %}<p><span class="pill">差距</span> {{ gap }}</p>{% endfor -%}
-              {%- for sug in card.suggestions %}<p><span class="pill">建议</span> {{ sug.title }} — {{ sug.detail }}</p>{% endfor -%}
-            </div>
-          {%- endfor -%}
-        </section>
       {%- elif section.code == "sentiment_analysis" -%}
         <section class="block" data-code="{{ section.code }}">
           <h2>{{ section.title }}<span class="h2-sub">基于各平台正/中/负情感率聚合</span></h2>

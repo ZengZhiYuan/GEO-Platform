@@ -238,7 +238,10 @@ def test_collection_terminal_auto_enqueues_analysis_once(
     assert maybe_enqueue_run_analysis(seeded["run_id"]) is False
 
 
-def test_analyze_run_persists_fact_insight(collection_env, session_factory):
+def test_analyze_run_completes_without_persisting_platform_insight(
+    collection_env, session_factory
+):
+    """成功分析不再写入已废止的 PlatformInsight，状态为 completed。"""
     from app.geo_monitoring.observation_models import PlatformInsight
     from tests.geo_monitoring.observation_factories import init_segment_ids
 
@@ -254,14 +257,13 @@ def test_analyze_run_persists_fact_insight(collection_env, session_factory):
             select(PlatformInsight).where(PlatformInsight.run_id == seeded["run_id"])
         ).scalars().all()
         assert run.analysis_status == "completed"
-        assert len(rows) == 1
-        assert rows[0].platform_code == "qwen"
-        assert rows[0].status == "success"
+        assert rows == []
 
 
-def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
+def test_analyze_run_llm_not_configured_keeps_completed_without_platform_insight(
     session_factory, stub_broker, tmp_path, monkeypatch
 ):
+    """Agent LLM 未配置时品牌情感失败不降级主 Run，也不写旧洞察。"""
     monkeypatch.setenv("AGENT_LLM_BASE_URL", "")
     monkeypatch.setenv("AGENT_LLM_API_KEY", "")
     monkeypatch.setenv("AGENT_LLM_MODEL", "")
@@ -282,14 +284,13 @@ def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
 
     with session_factory() as db:
         run = db.get(MonitorRun, seeded["run_id"])
-        assert run.analysis_status == "partial_success"
-        assert (run.result_json or {}).get("analysis_error")
+        assert run.analysis_status == "completed"
+        assert (run.result_json or {}).get("analysis_error") is None
 
         rows = db.execute(
             select(PlatformInsight).where(PlatformInsight.run_id == seeded["run_id"])
         ).scalars().all()
-        assert len(rows) == 1
-        assert rows[0].status == "failed"
+        assert rows == []
 
         from app.geo_monitoring.services.analysis import AgentExecution
 
@@ -300,8 +301,8 @@ def test_analyze_run_records_fact_insight_when_agent_llm_not_configured(
             )
         ).scalar_one_or_none()
         assert orchestrator is not None
-        assert orchestrator.status == "failed"
-        assert orchestrator.error_message
+        assert orchestrator.status == "success"
+        assert orchestrator.error_message is None
 
 
 def test_analyze_run_records_sanitized_error_on_unexpected_failure(
@@ -669,7 +670,13 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         seeded = _seed_run(db, platforms=("qwen",), with_valid_answers=True)
 
     with session_factory() as db:
-        begin_run_analysis(db, seeded["run_id"])
+        run = begin_run_analysis(db, seeded["run_id"])
+        # 新契约：认领后持有 execution token，写阶段以它做 fencing（stale 接管后
+        # 旧 worker 的写会被 AnalysisExecutionFenced 拦截）
+        from app.geo_monitoring.services.analysis import read_analysis_runtime
+
+        execution_token = read_analysis_runtime(run).get("execution_token")
+        assert execution_token
 
     # 记录 begin 写入的真实 started_at
     with session_factory() as db:
@@ -682,7 +689,12 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         begin_started_at = orch_after_begin.started_at
 
     with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=FakeLLMClient())
+        result = run_analysis(
+            db,
+            seeded["run_id"],
+            llm_client=FakeLLMClient(),
+            execution_token=execution_token,
+        )
 
     terminal_status = result["analysis_status"]
     assert terminal_status in {"completed", "partial_success"}
@@ -704,6 +716,137 @@ def test_successful_analysis_finalizes_orchestrator_execution(session_factory):
         assert orch.finished_at is not None
         # 保留 begin 认领时的真实开始时间
         assert orch.started_at == begin_started_at
+
+def test_analyze_run_superseded_execution_exits_without_overwriting(
+    session_factory, monkeypatch
+):
+    """旧 worker 分析被新执行接管（fenced）时安全退出，不写失败状态。
+
+    stale 自动重入队后旧 worker 仍在执行：其 run_analysis 在写阶段被
+    AnalysisExecutionFenced 拦截。Actor 不得经 record_run_analysis_error 把
+    新执行的 running 状态改写为 failed，也不得残留 analysis_error。
+    """
+    from app.geo_monitoring.services.analysis_guard import AnalysisExecutionFenced
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        db.commit()
+
+    def _fenced_run_analysis(db, run_id, **_kwargs):
+        raise AnalysisExecutionFenced("analysis execution superseded")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", _fenced_run_analysis
+    )
+
+    analyze_run.fn(seeded["run_id"])  # 不抛异常：旧 worker 安全退出
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        # begin 认领的 running 保持原状，未被错误改写为 failed
+        assert run.analysis_status == "running"
+        assert run.error_message is None
+        assert (run.result_json or {}).get("analysis_error") is None
+
+
+def test_analyze_run_publish_superseded_skips_integrity_publish(
+    session_factory, monkeypatch
+):
+    """分析结束到完整性发布之间被接管时，旧 worker 不得发布或改写完整性状态。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    published: list[int] = []
+
+    def _fake_run_analysis(db, run_id, **_kwargs):
+        # 模拟接管发生在分析完成之后、发布之前：另一会话轮换 execution token
+        with session_factory() as rotate_db:
+            run = rotate_db.get(MonitorRun, run_id)
+            result_json = dict(run.result_json or {})
+            runtime = dict(result_json.get("analysis_runtime") or {})
+            runtime["execution_token"] = "tok-superseding"
+            result_json["analysis_runtime"] = runtime
+            run.result_json = result_json
+            rotate_db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def _fake_publish(db, run_id: int):
+        published.append(run_id)
+        run = db.get(MonitorRun, run_id)
+        run.fact_integrity_status = "passed"
+        db.commit()
+        return run
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", _fake_run_analysis
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        _fake_publish,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    assert published == []  # 被接管的旧 worker 不发布
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.fact_integrity_status == "pending"  # 完整性状态不被旧 worker 改写
+
+
+def test_analyze_run_publish_failure_superseded_keeps_integrity_pending(
+    session_factory, monkeypatch
+):
+    """发布失败兜底同样受 token 保护：接管后不得把新执行的完整性状态写成 failed。"""
+    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
+
+    def _fake_run_analysis(db, run_id, **_kwargs):
+        with session_factory() as rotate_db:
+            run = rotate_db.get(MonitorRun, run_id)
+            result_json = dict(run.result_json or {})
+            runtime = dict(result_json.get("analysis_runtime") or {})
+            runtime["execution_token"] = "tok-superseding"
+            result_json["analysis_runtime"] = runtime
+            run.result_json = result_json
+            rotate_db.commit()
+        return {"analysis_status": "completed", "skip_reason": None}
+
+    def _boom_publish(db, run_id):
+        raise RuntimeError("integrity publish boom after takeover")
+
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.run_analysis", _fake_run_analysis
+    )
+    monkeypatch.setattr(
+        "app.worker.actors.analysis.publish_run_after_integrity_check",
+        _boom_publish,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_run(db, platforms=("qwen",))
+        run = db.get(MonitorRun, seeded["run_id"])
+        run.status = "completed"
+        run.analysis_status = "skipped"
+        run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
+        run.fact_integrity_status = "pending"
+        db.commit()
+
+    analyze_run.fn(seeded["run_id"])
+
+    with session_factory() as db:
+        run = db.get(MonitorRun, seeded["run_id"])
+        assert run.fact_integrity_status == "pending"  # 未被兜底改写为 failed
+
 
 def _enable_analytics_cache_settings(monkeypatch, tmp_path, **overrides):
     from app.core.config import get_settings

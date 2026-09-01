@@ -20,10 +20,6 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents.schemas import (
     BrandSentimentPhrasesLLMOutput,
-    InsightSummaryOutput,
-    RecommendationIntent,
-    RecommendationIntentOutput,
-    RiskAssessmentOutput,
 )
 from app.core.id_generator_runtime import next_segment_ids, shutdown_id_generator
 from app.geo_monitoring.models import (
@@ -148,25 +144,7 @@ class FakeDomainClassifierLLM:
                 raw_text=None,
                 repair_attempted=False,
             )
-        if request.template_key == "classify_recommendation":
-            parsed = RecommendationIntentOutput(
-                intent=RecommendationIntent.RECOMMEND,
-                confidence=0.9,
-                evidence="推荐目标品牌。",
-            )
-        elif request.template_key == "assess_risk":
-            parsed = RiskAssessmentOutput(
-                level="low",
-                topics=["信源"],
-                summary="整体风险可控。",
-            )
-        elif request.template_key == "generate_insights":
-            parsed = InsightSummaryOutput(
-                platform_summary="平台表现稳定。",
-                key_gaps=[],
-                suggestions=[],
-            )
-        elif request.template_key == "extract_brand_sentiment_phrases":
+        if request.template_key == "extract_brand_sentiment_phrases":
             parsed = BrandSentimentPhrasesLLMOutput(items=[])
         else:
             parsed = DomainSourceTypeLLMOutput(
@@ -1295,3 +1273,200 @@ def test_source_only_classifier_degradation_keeps_partial_success(session_factor
             )
         ).scalar_one()
         assert execution.status == "failed"
+
+
+def _seed_resolve_project(db, *, official_domain: str | None = None) -> int:
+    project = MonitorProject(
+        project_name="域名解析测试项目",
+        status="active",
+        official_domain=official_domain,
+    )
+    db.add(project)
+    db.flush()
+    return project.id
+
+
+def _seed_resolve_cache(db, *, domain: str, source_type: str) -> None:
+    db.add(
+        DomainSourceType(
+            domain=domain,
+            source_type=source_type,
+            classification_source="llm",
+            classifier_version=CLASSIFIER_VERSION,
+            model_name="test-model",
+            classified_at=datetime.now(timezone.utc),
+        )
+    )
+
+
+def test_resolve_source_types_cache_then_rule_then_other(db) -> None:
+    from app.geo_monitoring.services.domain_source_types import (
+        resolve_source_types_for_domains,
+    )
+
+    project_id = _seed_resolve_project(db)
+    _seed_resolve_cache(db, domain="cached.example.com", source_type="news_media")
+    db.commit()
+
+    result = resolve_source_types_for_domains(
+        db,
+        project_id,
+        {"cached.example.com", "bilibili.com", "unknown-example-xyz.com"},
+    )
+    assert result["cached.example.com"] == ("news_media", CLASSIFIER_VERSION)
+    assert result["bilibili.com"] == ("content_social", None)
+    assert result["unknown-example-xyz.com"] == ("other", None)
+
+
+def test_resolve_source_types_official_domain_wins_over_cache(db) -> None:
+    from app.geo_monitoring.services.domain_source_types import (
+        resolve_source_types_for_domains,
+    )
+
+    project_id = _seed_resolve_project(db, official_domain="brand.example.com")
+    _seed_resolve_cache(
+        db, domain="brand.example.com", source_type="content_social"
+    )
+    db.commit()
+
+    result = resolve_source_types_for_domains(db, project_id, {"brand.example.com"})
+    assert result["brand.example.com"] == ("enterprise_official", None)
+
+
+def test_resolve_source_types_brand_official_domain(db) -> None:
+    from app.geo_monitoring.services.domain_source_types import (
+        resolve_source_types_for_domains,
+    )
+
+    project_id = _seed_resolve_project(db)
+    db.add(
+        Brand(
+            project_id=project_id,
+            brand_name="目标品牌",
+            brand_type="target",
+            official_domain="brand-2.example.com",
+            status="active",
+        )
+    )
+    db.commit()
+
+    result = resolve_source_types_for_domains(db, project_id, {"brand-2.example.com"})
+    assert result["brand-2.example.com"] == ("enterprise_official", None)
+
+
+def test_classifier_backfill_emits_single_update(session_factory):
+    """分类回写必须合并为单条 UPDATE（CASE 表达式）。
+
+    死锁回归（psycopg2 DeadlockDetected, e3q8）：分析阶段同一 Run 可能被并发
+    执行（stale 自动重入队 / 补录 force 重算），两个分类进程 LLM 结果不同会
+    产生不同分批；分批多条 UPDATE 的加锁顺序随分桶顺序变化，并发时循环等待
+    同一批引用行导致死锁。单条 UPDATE 全量行按一致顺序加锁，并发只能排队。
+    """
+    from sqlalchemy import event as sa_event
+
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec("brand.example.com", "https://brand.example.com/a"),
+                _CitationSpec("news.cn", "https://news.cn/a"),
+                _CitationSpec("gov.cn", "https://gov.cn/a"),
+            ],
+        )
+        db.add_all(
+            [
+                DomainSourceType(
+                    domain="news.cn",
+                    source_type="news_media",
+                    classification_source="llm",
+                    classifier_version=CLASSIFIER_VERSION,
+                    model_name="test-model",
+                    classified_at=datetime.now(timezone.utc),
+                ),
+                DomainSourceType(
+                    domain="gov.cn",
+                    source_type="government_official",
+                    classification_source="llm",
+                    classifier_version=CLASSIFIER_VERSION,
+                    model_name="test-model",
+                    classified_at=datetime.now(timezone.utc),
+                ),
+            ]
+        )
+        db.commit()
+        engine = db.get_bind()
+
+    captured: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        sql = str(statement).lstrip()
+        if sql.startswith("UPDATE geo_observation_citation"):
+            captured.append(sql)
+
+    sa_event.listen(engine, "before_cursor_execute", _capture)
+    try:
+        with session_factory() as db:
+            classify_run_source_types(db, seeded["run_id"], llm_client=None)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", _capture)
+
+    updates = [sql for sql in captured if "SET source_type" in sql]
+    assert len(updates) == 1, f"期望单条 UPDATE 合并回写，实际 {len(updates)} 条"
+    assert "CASE" in updates[0]
+    with session_factory() as db:
+        types = _source_types_by_domain(db, seeded["run_id"])
+        assert types["brand.example.com"] == "enterprise_official"
+        assert types["news.cn"] == "news_media"
+        assert types["gov.cn"] == "government_official"
+
+
+def test_resolve_source_types_ignores_soft_deleted_cache(db) -> None:
+    from app.geo_monitoring.services.domain_source_types import (
+        resolve_source_types_for_domains,
+    )
+
+    project_id = _seed_resolve_project(db)
+    row = DomainSourceType(
+        domain="deleted.example.com",
+        source_type="news_media",
+        classification_source="llm",
+        classifier_version=CLASSIFIER_VERSION,
+        model_name="test-model",
+        classified_at=datetime.now(timezone.utc),
+    )
+    db.add(row)
+    db.flush()
+    row.is_deleted = True
+    db.commit()
+
+    result = resolve_source_types_for_domains(db, project_id, {"deleted.example.com"})
+    assert result["deleted.example.com"] == ("other", None)
+
+
+def test_resolve_source_types_cache_lookup_is_single_query(db) -> None:
+    from sqlalchemy import event
+
+    from app.geo_monitoring.services.domain_source_types import (
+        resolve_source_types_for_domains,
+    )
+
+    project_id = _seed_resolve_project(db)
+    _seed_resolve_cache(db, domain="a.example.com", source_type="news_media")
+    _seed_resolve_cache(db, domain="b.example.com", source_type="local_life")
+    db.commit()
+
+    hits: list[str] = []
+
+    def _record(conn, cursor, statement, parameters, context, executemany) -> None:
+        if "geo_domain_source_type" in str(statement):
+            hits.append(str(statement))
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        resolve_source_types_for_domains(
+            db, project_id, {"a.example.com", "b.example.com"}
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    assert len(hits) == 1

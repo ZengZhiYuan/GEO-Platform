@@ -149,14 +149,19 @@ def _parse_yuanbao_credentials(value: Any) -> list[YuanbaoCredential]:
     return credentials
 
 
-# 确保报告存储目录存在，不存在则递归创建
-def _ensure_report_storage_dir(value: str) -> str:
+# 确保目录存在，不存在则递归创建（报告/运行轨迹等存储目录通用）
+def _ensure_dir(value: str, *, label: str) -> str:
     path = Path(value)
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise ValueError(f"REPORT_STORAGE_DIR is not creatable: {exc}") from exc
+        raise ValueError(f"{label} is not creatable: {exc}") from exc
     return value
+
+
+# 确保报告存储目录存在，不存在则递归创建
+def _ensure_report_storage_dir(value: str) -> str:
+    return _ensure_dir(value, label="REPORT_STORAGE_DIR")
 
 
 # 将空白字符串规范化为 None
@@ -287,6 +292,9 @@ class Settings(BaseSettings):
     WORK_TRACKING_IMPORT_MAX_ROWS: int = Field(default=1000, ge=1, le=1000)
     WORK_TRACKING_EXPORT_MAX_WORKS: int = Field(default=10000, ge=1)
     WORK_TRACKING_EXPORT_MAX_EVENTS: int = Field(default=50000, ge=1)
+    # 新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 域名分类
+    # 并写回 geo_domain_source_type 缓存表；关闭时未命中域名直接落 other
+    WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED: bool = True
     WORK_TRACKING_LINK_CHECK_ENABLED: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
@@ -323,7 +331,6 @@ class Settings(BaseSettings):
     WORK_CITATION_FINE_GRAINED_LOCK_ENABLED: bool = False
     WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
     WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
-    WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
     # 全局活动上限与 P0/P1 保留槽位：三者必须满足 P0 + P1 == MAX_IN_FLIGHT
     WORK_CITATION_PROJECTION_MAX_IN_FLIGHT: int = Field(default=8, ge=1, le=64)
     WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS: int = Field(default=7, ge=0, le=64)
@@ -343,11 +350,8 @@ class Settings(BaseSettings):
         default=120, ge=1, le=86400
     )
     WORK_CITATION_RUN_MAX_AFFECTED_WORKS: int = Field(default=2000, ge=1)
-    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）
-    WORK_CITATION_MAINTENANCE_ENABLED: bool = True
-    WORK_CITATION_MAINTENANCE_HOUR: int = Field(default=4, ge=0, le=23)
-    WORK_CITATION_MAINTENANCE_MINUTE: int = Field(default=0, ge=0, le=59)
-    WORK_CITATION_MAINTENANCE_TIMEZONE: str = "Asia/Shanghai"
+    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）；
+    # 时间与启用由 geo_schedule 平台行控制（Task 16 已删除旧时刻 Settings 键）。
     WORK_CITATION_MAINTENANCE_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
     WORK_CITATION_MAINTENANCE_MAX_CANDIDATES: int = Field(default=5000, ge=1)
     WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=4, ge=1, le=20)
@@ -454,8 +458,12 @@ class Settings(BaseSettings):
     HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES: int = 1048576
     HTTP_REQUEST_LOG_SENSITIVE_FIELDS: str = ""
 
-    # 分析可靠性：running 卡死的 stale 判定与自动重试上限
-    ANALYSIS_STALE_SECONDS: int = 900
+    # 分析可靠性：running 卡死的 stale 判定与自动重试上限。
+    # 必须 >= analyze_run actor 的 time_limit（3600000ms）：低于 time_limit 时，
+    # 仍在正常运行（未超时被杀）的分析会被误判 stale 重复入队，同一 Run 并发
+    # 分析在引用回写阶段曾触发 PostgreSQL 死锁（见
+    # docs/change-notes/analysis-stage-citation-backfill-deadlock.md）。
+    ANALYSIS_STALE_SECONDS: int = 3600
     ANALYSIS_MAX_AUTO_RETRIES: int = 3
     # 分析 Agent LLM 最大并发数：仅作用于推荐分类 / 平台洞察 / 品牌情绪的
     # 平台级与品牌级并发；配置为 1 时严格恢复串行执行。
@@ -495,6 +503,13 @@ class Settings(BaseSettings):
     SCHEDULER_ENABLED: bool = False
     SCHEDULER_TIMEZONE: str = "Asia/Shanghai"
     SCHEDULER_POLL_SECONDS: int = 30
+    # 调度执行日志租约（秒）：started 日志写入 lease_expires_at = now + 该值；
+    # 到期后仅由恢复器收敛为 dispatch_outcome_unknown，迟到回调不得覆盖终态。
+    SCHEDULE_EXECUTION_LEASE_SECONDS: int = Field(default=60, ge=10, le=600)
+    # 执行日志物理保留天数：终态日志超过保留期后由维护任务分批清理。
+    SCHEDULE_EXECUTION_LOG_RETENTION_DAYS: int = Field(default=90, gt=0)
+    # 清理 Worker 单批物理删除的执行日志行数上限。
+    SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE: int = Field(default=1000, ge=1, le=10000)
 
     # 报告
     REPORT_STORAGE_DIR: str = "./data/reports"
@@ -506,6 +521,12 @@ class Settings(BaseSettings):
     REPORT_CHROMIUM_EXECUTABLE_PATH: str = ""
     REPORT_PDF_RENDER_TIMEOUT_MS: int = 30000
     REPORT_PREVIEW_ENABLED: bool = True
+    # 报告 LLM 信源优化分析（competitive_periodic_v2 第 3 章）：报告专用开关、
+    # 超时与有限重试；provider / base URL / 模型 / 密钥仍只来自 AGENT_LLM_*。
+    # 有可分析信源但开关关闭时报告失败，不得静默交付空的第 3 章。
+    REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED: bool = True
+    REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS: int = Field(default=90, gt=0)
+    REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
 
     # OSS 报告存储（新报告统一 OSS-only）。
     # 登录时按 Postman 同口径运行时加密：账号密码 + RSA 公钥 → AES 请求体 + encrypt-key。
@@ -543,9 +564,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_KB_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
-    # 生成域信源文章骨架分析（LangGraph ReAct；凭证复用 GEO_GENERATE_LLM_*）
+    # 生成域信源文章骨架分析（确定性管线；凭证复用 GEO_GENERATE_LLM_*）
     GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
-    GEO_GENERATE_SKELETON_WINDOW_DAYS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
@@ -553,8 +573,6 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
     GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
-    GEO_GENERATE_SKELETON_AGENT_MAX_STEPS: int = Field(default=100, gt=0)
-    GEO_GENERATE_SKELETON_LLM_MODEL: str = ""
     # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
     GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
     # 骨架分析定时批次的项目级触发间隔（天）
@@ -571,9 +589,19 @@ class Settings(BaseSettings):
     )
     GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2700, gt=0)
     GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
-    GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
+    # 调和批次大小（业务内部执行参数）；调和触发时间由 geo_schedule 平台行
+    # skeleton.reconciliation 控制（Task 16 已删除旧间隔 Settings 键）。
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
+
+    # 生成文章工作台（LangGraph agentic RAG；凭证复用 GEO_GENERATE_LLM_*）
+    # agent 循环预算（映射 recursion_limit）；Actor 墙钟为兜底，两者职责不混用
+    GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS: int = Field(default=25, ge=1)
+    GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS: int = Field(default=1800, gt=0)
+    # agent 运行轨迹日志：默认开启，每篇文章写一个纯文本轨迹文件；目录不可用时
+    # 仅告警（轨迹丢失不影响生成业务与服务启动），生产应急可关闭
+    GEO_GENERATE_AGENT_TRACE_ENABLED: bool = True
+    GEO_GENERATE_AGENT_TRACE_DIR: str = "/app/logs/geo-generate/article_agent_trace"
 
     # 业务 API 鉴权（O7）
     API_AUTH_ENABLED: bool = False
@@ -738,6 +766,21 @@ class Settings(BaseSettings):
     def validate_report_storage_dir(cls, value: str) -> str:
         return _ensure_report_storage_dir(value)
 
+    @field_validator("GEO_GENERATE_AGENT_TRACE_DIR")
+    @classmethod
+    def validate_agent_trace_dir(cls, value: str) -> str:
+        # 轨迹目录是辅助诊断日志：不可创建/不可写只告警，不阻止服务启动与生成
+        try:
+            Path(value).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.warning(
+                "GEO_GENERATE_AGENT_TRACE_DIR is not creatable: %s; "
+                "agent trace will not be persisted",
+                value,
+                exc_info=True,
+            )
+        return value
+
     @field_validator(
         "COLLECTION_REQUEST_TIMEOUT_SECONDS",
         "COLLECTION_MAX_ATTEMPTS",
@@ -761,14 +804,12 @@ class Settings(BaseSettings):
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
         "GEO_GENERATE_SKELETON_TOP_SOURCES",
-        "GEO_GENERATE_SKELETON_WINDOW_DAYS",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
         "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES",
         "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS",
-        "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS",
         "GEO_GENERATE_SKELETON_SELECT_K",
         "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS",
         "GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS",
@@ -776,9 +817,10 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
-        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
+        "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_REASON_CONCURRENCY",
         "ANALYSIS_STALE_SECONDS",
@@ -788,6 +830,8 @@ class Settings(BaseSettings):
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS",
         "OSS_CONNECT_TIMEOUT_SECONDS",
         "OSS_READ_TIMEOUT_SECONDS",
     )
@@ -1187,6 +1231,14 @@ class Settings(BaseSettings):
                 "enabled": self.SCHEDULER_ENABLED,
                 "timezone": self.SCHEDULER_TIMEZONE,
                 "poll_seconds": self.SCHEDULER_POLL_SECONDS,
+                # 只输出数值，不输出任何 payload 或执行日志正文
+                "execution_lease_seconds": self.SCHEDULE_EXECUTION_LEASE_SECONDS,
+                "execution_log_retention_days": (
+                    self.SCHEDULE_EXECUTION_LOG_RETENTION_DAYS
+                ),
+                "execution_log_purge_batch_size": (
+                    self.SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE
+                ),
             },
             "report": {
                 "storage_dir": self.REPORT_STORAGE_DIR,
@@ -1195,6 +1247,13 @@ class Settings(BaseSettings):
                 "pdf_engine": self.REPORT_PDF_ENGINE,
                 "pdf_enable_fallback": self.REPORT_PDF_ENABLE_FALLBACK,
                 "preview_enabled": self.REPORT_PREVIEW_ENABLED,
+                "source_optimization_llm": {
+                    # 报告专用 LLM 配置只暴露开关/超时/重试；
+                    # 不输出 API key、base URL 或模型（来自 AGENT_LLM_*）
+                    "enabled": self.REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED,
+                    "timeout_seconds": self.REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS,
+                    "max_attempts": self.REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS,
+                },
                 "oss": {
                     "base_url": self.OSS_BASE_URL or None,
                     "purpose_code": self.OSS_UPLOAD_PURPOSE_CODE,

@@ -15,6 +15,10 @@ from app.geo_monitoring.repositories import platforms as platform_repo
 from app.geo_monitoring.repositories import prompts as prompt_repo
 from app.geo_monitoring.repositories import runs as run_repo
 from app.geo_monitoring.schemas import RunCreate, RunDetailRead, RunProgressOut
+from app.geo_monitoring.services.project_configuration import (
+    lock_project_configuration,
+    sync_target_scope_version,
+)
 from app.geo_monitoring.services.projects import require_active_project, require_monitoring_not_paused
 from app.geo_monitoring.services.platforms import MolizhishuPlatformMapping
 from app.geo_monitoring.services.tenant_access import (
@@ -136,9 +140,16 @@ def _validate_provider_mode_for_resolved_platforms(
 
 
 def prepare_run_create(db: Session, payload: RunCreate):
-    """校验并解析创建运行所需的项目、问题集、提示词与平台，不落库。"""
-    project = require_active_project(db, payload.project_id)
+    """校验并解析创建运行所需的项目、问题集、提示词与平台，不落库。
+
+    与 Monitor Setup 保存共用项目配置行锁：随后的事务内冻结
+    target_scope_version 与品牌范围快照只能看到配置变更前或后的完整状态。
+    """
+    require_active_project(db, payload.project_id)
+    project = lock_project_configuration(db, payload.project_id)
     require_monitoring_not_paused(project)
+    # 兼容遗留项目缺 token：锁内按当前目标品牌语义补齐，供 Run 冻结
+    sync_target_scope_version(db, project)
     prompt_set = _resolve_prompt_set(db, project.id, payload.prompt_set_id)
     prompts = _enabled_prompts(db, prompt_set.id)
     platform_codes = payload.platform_codes
@@ -478,6 +489,7 @@ def create_run(db: Session, payload: RunCreate) -> MonitorRun:
     run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
     run.normalization_version = CURRENT_NORMALIZATION_VERSION
     run.metric_version = CURRENT_METRIC_VERSION
+    run.target_scope_version = project.target_scope_version
     run.fact_integrity_status = "pending"
     stamp_tenant_fields(run)
     try:

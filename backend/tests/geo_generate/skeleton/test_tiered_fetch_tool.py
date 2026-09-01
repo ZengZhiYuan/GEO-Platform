@@ -6,10 +6,10 @@ import asyncio
 
 import httpx
 
-from app.geo_generate.agents import fetch_tool as fetch_tool_mod
-from app.geo_generate.agents.fetch_security import UrlSecurityPolicy
-from app.geo_generate.agents.fetch_tool import TieredUrlFetcher
-from app.geo_generate.agents.playwright_runtime import PlaywrightFetchError, RenderedPage
+from app.geo_generate.clients import fetch_tool as fetch_tool_mod
+from app.geo_generate.clients.fetch_security import UrlSecurityPolicy
+from app.geo_generate.clients.fetch_tool import TieredUrlFetcher
+from app.geo_generate.clients.playwright_runtime import PlaywrightFetchError, RenderedPage
 
 URL = "https://example.com/a"
 

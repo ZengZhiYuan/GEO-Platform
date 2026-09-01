@@ -16,7 +16,6 @@ from app.core.timezone import now_store
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.error_summary import build_error_summary
-from app.geo_generate.services.prompts import SKELETON_PROMPT_VERSION
 from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
 )
@@ -61,35 +60,25 @@ def create_skeleton_run(
 
     cfg = _resolve_settings(settings)
     moment = now or now_store()
-    window_days = _settings_int(cfg, "GEO_GENERATE_SKELETON_WINDOW_DAYS", 30)
     top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 20)
+    # 数据窗口与定时批次触发间隔共用同一配置：窗口 = 一个调度周期
+    window_days = _settings_int(
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+    )
     window_end = moment
     window_start = moment - timedelta(days=window_days)
 
     classify_model = _settings_str(cfg, "GEO_GENERATE_LLM_MODEL", "").strip()
-    agent_model = _settings_str(cfg, "GEO_GENERATE_SKELETON_LLM_MODEL", "").strip()
-    if not agent_model:
-        agent_model = classify_model
 
     params = {
         "classify_model": classify_model,
-        "agent_model": agent_model,
         "classify_batch_size": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE", 200
-        ),
-        "agent_max_steps": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_AGENT_MAX_STEPS", 100
         ),
         # 每个 combo 最多入选并尝试抓取的 URL 数（快照冻结，combo Worker 只读）
         "select_k": _settings_int(cfg, "GEO_GENERATE_SKELETON_SELECT_K", 30),
         "fetch_timeout_seconds": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", 20
-        ),
-        "playwright_timeout_seconds": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS", 30
-        ),
-        "playwright_concurrency": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", 3
         ),
         "fetch_max_bytes": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000
@@ -98,7 +87,6 @@ def create_skeleton_run(
             cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000
         ),
         "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
-        "prompt_version": SKELETON_PROMPT_VERSION,
         "window_days": window_days,
         "top_n": top_n,
     }

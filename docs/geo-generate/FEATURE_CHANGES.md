@@ -1,5 +1,513 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-26 优化分析 / 骨架日扫与调和迁入统一调度表控
+
+### 变更摘要
+
+优化分析（每周）、骨架分析日扫（每日 03:00）与确定性 Planner / reconciliation（调和）的**触发来源**从 `backend/app/scheduler/main.py` 静态注册迁入统一定时调度表 `geo_schedule`（平台行 code：`optimization_analysis.weekly`、`skeleton_analysis.daily`、`skeleton.reconciliation`）。Scheduler 进程不再静态注册任何领域任务，只做「同步 → 注册 Trigger → 按计划时刻投递」，Handler 仍只投递既有领域 Actor（优化分析 / 骨架分析 / 调和 Actor 与 Worker 队列不变）。
+
+### 影响范围
+
+- 调度时间来源变化：旧触发 Settings 键已删除——`GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS`（调和间隔改由 `skeleton.reconciliation` 平台行 interval 60 秒控制）；优化分析 / 骨架日扫时间改由对应平台行 cron 控制。业务内部执行参数保留：`GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE` / `GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE`、`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（项目级触发间隔与数据窗口）。
+- 领域幂等与 Actor 队列不变：优化分析批次、骨架批次扫描 / 分类 / 组合、调和任务仍由生成域 Actor 与 Worker（`worker-geo-generate` / `worker-skeleton-task`）消费，调度投递失败由 Worker 既有重试与领域幂等兜底，不改变生成结果语义。
+- 本主题是跨域调度基础设施改造（监测侧 change-note 见 `docs/change-notes/unified-geo-schedule.md`），不新建 GEO Generate 产品主题目录；历史归档的规格 / 计划（2026-08-08 优化分析执行、2026-08-10 骨架定时调度、2026-08-12/13 逐任务化等）不做批量改写。
+
+### 验证方式
+
+- `pytest -q backend/tests/scheduler`（同步器 / 执行器 / 观察语义全绿）
+- `pytest -q backend/tests/geo_generate/skeleton backend/tests/geo_generate/test_optimization_analysis_actors.py`（9 个日历漂移既有失败除外，见交付报告）
+- `pytest -q backend/tests/geo_monitoring/reports/test_competitive_periodic_subscription.py`
+- `pytest -q backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_deployment_contract.py`（六旧触发键删除与 maintenance Worker 部署契约）
+- `alembic heads` 单一 `geo_monitoring_0055`；`alembic upgrade head --sql` 离线渲染通过
+
+## 2026-08-24 移除无消费者的报告投影发布
+
+### 变更摘要
+
+文章生成完成、优化分析成功后不再向监测域写入 `geo_report_generation_projection` 脱敏快照。当前竞争周期报告不读取该表，报告第 3 章仅基于监测域确定性事实与报告专用 LLM 结果生成；删除该 best-effort 写入不会改变文章或优化分析的成功/失败语义。
+
+### 影响范围
+
+- 代码：删除 `services/report_projection.py`、优化分析与文章生成完成后的投影发布调用，以及历史回填脚本。
+- 数据库：监测域 `geo_monitoring_0050` 删除 `geo_report_generation_projection`；同一迁移兼容清理早期草稿迁移可能遗留的 `geo_report_operational_action`。升级永久删除可能存在的历史快照/行动项数据，生产升级前须按部署规范备份。
+- API、文章与优化分析的请求/响应契约、前端均无变化。
+
+### 验证方式
+
+- Alembic 离线升级 SQL 断言投影表与历史行动项表清理，并验证升级迁移链。
+- 运行生成域、竞争周期报告和订阅专项回归，确保业务生成、报告与订阅调度不受影响。
+
+## 2026-08-19 文章列表接口返回文章类型 article_type
+
+### 变更摘要
+
+文章分页列表接口（`GET /api/geo-generate/projects/{project_id}/articles`）的列表项新增 `article_type` 字段，输出结构归一为 `{ "name": 中文展示名, "type": 稳定业务编码 }`：
+
+- `name`：取自文章存储的 `article_type_name`（如「攻略类」），写入时快照；
+- `type`：取自文章存储的 `article_type_code`（如 `form_howto`），稳定业务编码，一经使用不得改名。
+
+底层 `GenerateArticle.article_type` 为 `{"article_type_code", "article_type_name"}`（非空），此前列表响应模型 `ArticleListItem` 未暴露该字段而被静默丢弃，现通过 `ArticleListItem` 的 `field_validator("article_type", mode="before")` 将存储结构映射为对外 `{name, type}` 结构。详情接口（`ArticleDetail`）不受影响，仍不返回 `article_type`。
+
+### 影响范围
+
+- 代码：`schemas/articles.py`（`ArticleTypeRef`、`ArticleListItem.article_type`、`_map_article_type` 校验器）。
+- 文档：`docs/geo-generate/API接口文档.md` §2.22 新增 `article_type` 字段说明。
+- 测试：`tests/geo_generate/test_article_api.py` 修正原「列表不含 article_type」断言为「列表含 article_type 且结构为 {name, type}」，并将文章类型 fixture 由旧结构 `{code, name}` 对齐为生产结构 `{article_type_code, article_type_name}`。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate/test_article_api.py`：21 passed。
+
+## 2026-08-18 文章生成 system prompt 首句改为文章类型角色定位
+
+### 变更摘要
+
+文章生成 system prompt 首句由「你是 GEO 文章创作助手。目标是创作能够提高被 AI websearch 检索和引用的文章。」改为按文章类型名注入的角色定位「你是「{文章类型}」创作大师。目标是创作结构清晰、内容可信、能切实解答读者问题的高质量文章。」，不再直白点出「被 AI 检索引用」的元目的。文章类型名取上下文 `article_type_name`，为空时回退「文章」。
+
+### 影响范围
+
+- 代码：`services/article_generation/prompt.py`（system prompt 首句模板化，改为 `build_article_generation_prompts` 时渲染；删除 `ARTICLE_GENERATION_SYSTEM_PROMPT` 模块常量）。
+- 规则段（输入边界 / 选题覆盖 / 结构质量 / 内容立场 / 禁止行为 / 输出格式）与 RAG 工具使用引导段一字未动。
+- 测试：`test_article_generation_prompt.py` 断言同步为「首句以文章类型名开头」；API、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：文章生成 prompt / context / agent / pipeline 等专项 94 passed。
+
+## 2026-08-18 骨架合成提示词新增写法参数归纳（prompt 升 v7）
+
+### 变更摘要
+
+骨架组合单阶段合成的产出契约从「标题模式 + 正文结构」两块扩为三块，新增「## 写法参数」节，要求模型从样本归纳四条形式参数：
+
+- **组织**：整体结构形态（板块分块 / 时间推进 / 清单 / 问答 / 对照等）、开头怎么切入、节内怎么展开（是否编号与小标题、每条几句）、节间过渡、结尾怎么收；
+- **语感**：人称与视角、口语化程度、情绪浓度、典型句式；
+- **高频词**：样本标题与正文中反复出现的 5-8 个口语词 / 网感词，避开广告法极限词（最 / 第一 / 唯一 / 必去等）；
+- **篇幅**：全文总字数只给一档，取样本 `body_chars` 集中区间（明显分档时取主档、忽略离群档），并给出详略分配（哪几节重笔墨、哪几节点到即止）。
+
+配套调整：
+
+- 归纳原则新增「写法规律与内容模块同等重要」：开头方式、段落形态、语感、篇幅均为必须归纳的共性；
+- 「怎么写」从一刀切禁止写作指导，精确化为「要点必须带可执行写法约束（条目数 / 句式 / 是否给数字与位置），但不写成逐段脚本」，并新增「章节数量与篇幅匹配」约束（轻量篇幅合并相近节、不强行凑满章节）；
+- URL 清单每篇新增 `body_chars` 正文字数，为篇幅归纳提供数据锚点；
+- 文章生成 system prompt 规则 7 配套软化：骨架标注详略或篇幅时，重笔墨章节必须完整覆盖，非核心章节可按篇幅裁剪或合并，全文篇幅落在骨架给定区间内，不为凑齐章节把每节写成空壳；骨架未标注时按章节顺序完整覆盖（兼容历史骨架）；「按对应 purpose 写作」同步对齐为「按对应要点写作」；
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 6→7。
+
+### 影响范围
+
+- 代码：`services/skeleton/prompts.py`（system prompt 模板、URL 清单渲染、版本号）、`services/article_generation/prompt.py`（规则 7 软化）。
+- 下游：`guide_markdown` 原样注入文章生成 prompt，新增写法参数块不涉及解析器变更。
+- API、数据库结构、迁移、前端无变化；既有骨架产物不受影响，新合成的骨架按 v7 行为产出。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：骨架专项 + 文章生成 prompt / context 专项共 397 passed / 9 既有基线失败（`test_skeleton_preparation.py` 7 个与 `test_skeleton_manual_trigger_api.py` 2 个，stash 验证与本改动无关）。
+- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑对比（真实 LLM 调用，需显式授权）。
+- 文档：骨架 JSON 结构精简 SPEC §11 已补 v7 版本记录。
+
+## 2026-08-18 文章生成不再消费 guide_json，仅注入骨架 Markdown
+
+### 变更摘要
+
+骨架合成单阶段化后 `guide_json` 不再产出，且存量历史 guide 行已确认不再用于生成文章。文章生成随之移除对 `guide_json` 的消费：生成上下文 `guide` 不再携带 `guide_json` 字段，user prompt「当前信源文章骨架」段只注入完整 `guide_markdown`，删除按 `schema_version` 分派渲染的「骨架 sections 摘要」（v1/v2/v3）及「（无可用 guide_json 结构）」降级提示。数据库 `guide_json` 列保留不动，仅作历史数据存档。
+
+### 影响范围
+
+- 代码：`services/article_generation/context.py`（guide 字段）、`services/article_generation/prompt.py`（删除 v1/v2/v3 摘要渲染与降级路径）。
+- 测试：删除 guide_json 摘要渲染与降级共 9 个用例，骨架段断言改为「只注入完整骨架 Markdown」。
+- API、数据库结构、迁移、前端无变化；历史 guide 行数据不受影响。
+
+### 验证方式
+
+- 专项回归：`test_article_generation_prompt.py`、`test_article_generation_context.py` 共 26 passed。
+- 文档：骨架 JSON 结构精简 SPEC §13 已补修订说明（13.1–13.3 标记为历史基线）。
+
+## 2026-08-18 骨架引用聚合与监测信源 URL 明细对齐
+
+### 变更摘要
+
+骨架分析 Stage A 的引用事实改为复用监测域项目级信源 URL 明细（`source-urls`）的读取与规范化口径，不再自行按已完成 Run 和存储字段聚合。
+
+- **Run 资格**：仅纳入监测域 `ObservationScope` 选出的合格 Run（终态、分析终态、事实完整性通过及版本信息完整）。
+- **域名与 URL**：域名字段缺失时从 URL host 回退；URL 按信源 URL 明细规则规范化后去重（统一 scheme/host、移除 fragment）。
+- **combo 语义不变**：仍为「域名 × 文章类型」下全部分类成功 URL 的引用次数之和，不受选样、抓取或上下文淘汰影响。
+
+### 影响范围
+
+- 代码：`geo_monitoring/services/source_analysis.py` 提供可复用的规范化 URL 引用事实；`geo_generate/services/skeleton/citations.py` 直接复用。
+- API、数据库结构、迁移、前端无变化；新运行的骨架分析与监测信源 URL 明细可按同一窗口核对。历史已落库的骨架 guide 不回填。
+
+### 验证方式
+
+- Red-Green TDD：新增事实完整性失败 Run 排除、空域名 URL host 回退、URL 大小写/fragment 合并用例。
+- 专项回归：`test_source_analysis_api.py`、`test_skeleton_citations.py` 与 `test_combo_execution.py` 共 26 passed、37 skipped。
+
+## 2026-08-18 骨架合成提示词新增引用权重指引（prompt 升 v6）
+
+### 变更摘要
+
+骨架组合单阶段合成的 system prompt「注意」新增引用权重指引：每个 URL 的 `citation_count`（被 AI 回答实际引用次数）与 `ai_platform_counts`（引用平台分布）本就随 user prompt 的 URL 清单注入，此前提示词未说明其用途；v6 起显式告知模型——引用次数越高、覆盖平台越多，代表文章越受 AI 认可，归纳骨架时权重可相应放大，低引用样本仅作补充参考。
+
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 5→6。
+
+### 影响范围
+
+- 代码：`services/skeleton/prompts.py`（system prompt 模板与版本号）；URL 清单渲染（数据注入）无变化。
+- API、数据库结构、迁移、前端无变化；既有骨架产物不受影响，新合成的骨架按 v6 行为产出。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：骨架专项 378 passed / 1 既有基线失败（`test_skeleton_preparation.py` URL 计数，与本改动无关）。
+- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑对比（真实 LLM 调用，需显式授权）。
+- 文档：骨架 JSON 结构精简 SPEC §11 已补 v6 版本记录。
+
+## 2026-08-18 骨架合成提示词抽象化（prompt 升 v5）
+
+### 变更摘要
+
+骨架组合单阶段合成的 system prompt 新增「归纳原则」：骨架定位为可复用写作模板，要求归纳「这类文章普遍怎么写」而非复述样本具体内容；章节标题与要点用信息类型表达；样本中的具体名称（景区、演出、活动、设施、交通线路等）只允许以「如××」示例附在要点末尾，不得写死为必备内容。同时「要点直接来自正文与引用片段」改为「要点基于正文与引用片段归纳：信息类型取自样本共性」。
+
+背景：骨架样本来自本项目监测运行中 AI 实际引用的 URL，按引用量降序取样后常集中于同一对象（如单一景区项目），v4 纯归纳且无抽象化指令，产出的骨架会把该对象的专有名词固化进结构，复用到其他选题时错配。
+
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 4→5。
+
+### 影响范围
+
+- 代码：`services/skeleton/prompts.py`（system prompt 模板与版本号）；user prompt、取样、抓取、预算与持久化逻辑均无变化。
+- API、数据库结构、迁移、前端无变化；既有骨架产物不受影响，新合成的骨架按 v5 行为产出。
+
+### 验证方式
+
+- 提示词文案变更不新增测试；以既有回归兜底：骨架专项 378 passed / 1 既有基线失败（`test_skeleton_preparation.py` URL 计数，干净工作树同样失败，与本改动无关）。
+- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑同一 run 对比 v4/v5 骨架（真实 LLM 调用，需显式授权）。
+- 文档：骨架 JSON 结构精简 SPEC §11 已补 v5 版本记录与归纳原则说明。
+
+## 2026-08-18 骨架合成单阶段化（不再产出 guide_json，prompt 升 v4）
+
+### 变更摘要
+
+骨架组合无工具合成由「JSON（guide_json v2/v3）→ Markdown 写作指导」两阶段改为单阶段：一次 `generate_text` 调用直接基于正文与引用数据产出简短 Markdown 骨架（标题模式 + H2/H3 章节结构 + 每节要点），不再产出 `guide_json`。前序条目「删除骨架合成类型先验（prompt 升 v3）」仍描述两阶段行为，本条目为其后继演进，两处均以本条为骨架合成行为的当前事实。
+
+- **合成链路**：删除 JSON 阶段（`generate_parsed` + 服务端 Pydantic 校验 + 带错误摘要的结构修正重试）；单阶段只对空文本（`empty_content`）按剩余预算重试，transport retry 与空文本重试共享本阶段请求预算（SPEC §8.2 / §8.4：默认最多 3 次）。
+- **guide_json v3**：`GuideJson` `schema_version` 2→3，每个 H2/H3 节点新增必填 `guidance` 写作要点；文章生成 sections 摘要按 v2/v3 双读并随摘要渲染 `；要点：…`（v2 历史数据缺该字段时跳过渲染）。
+- **可用性规则**：成功 guide 只需非空 `guide_markdown`，不再要求 `guide_json`；新成功产物 `guide_json` 保持 NULL（字段保留兼容，不删列、不迁移）。
+- **预算拟合**：两阶段占位 `_FIT_GUIDE_JSON` 删除，拟合改按单阶段 Markdown prompt 长度估算（`build_json_prompt` / `build_markdown_prompt` 传同一 builder，等价单约束）。
+- **Prompt 版本**：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 3→4。
+
+### 影响范围
+
+- 代码：`services/skeleton/synthesize.py`（删 `_json_stage`）、`services/skeleton/prompts.py`（单阶段提示词）、`services/skeleton/combo_execution.py`（预算拟合单 builder）、`services/skeleton/guide_schema.py`（v3 + guidance）、`repositories/skeleton.py`（可用性不再要求 guide_json）、`services/article_generation/prompt.py`（v3 guidance 渲染）。
+- 测试：skeleton 合成 / combo 接线 / guide_schema 与文章生成 prompt 测试按单阶段与 v3 重写（`test_combo_execution.py` 两阶段预算耗尽用例改空文本重试）。
+- API、数据库结构、迁移、前端和既有产物数据无变化；历史 v1/v2 `guide_json` 仍由文章生成按版本双读消费。
+
+### 验证方式
+
+- Red-Green TDD：先改测试（单阶段断言、guide_json 不再产出、v3 字段）按预期失败，再删 JSON 阶段实现。
+- 专项回归：骨架合成、combo 接线、guide_schema 与文章生成 prompt 专项测试通过（含本树其他条目验证记录：文章生成/优化理由/骨架合成 78 passed、骨架专项 404 passed / 1 既有基线失败）。
+- 文档：骨架 JSON 结构精简 SPEC §5 / §11 / §12 / §13 修订为历史基线说明，详见各节「2026-08-18 修订」。
+
+## 2026-08-18 移除发送给模型的 Prompt-Version 标记
+
+### 变更摘要
+
+文章生成、优化理由和骨架合成的 system prompt 不再包含 `Prompt-Version: {version}` 首行。该文本未被模型调用链或业务逻辑消费，且不作为可查询的历史 Prompt 版本记录；移除后避免把无业务语义的内部标记发送给模型。
+
+### 影响范围
+
+- 代码：`services/article_generation/prompt.py`、`services/optimization/reason_prompt.py`、`services/skeleton/prompts.py`。
+- 保留：`SKELETON_SYNTHESIZE_PROMPT_VERSION` 继续持久化到骨架产物 `prompt_version`；`CLASSIFICATION_PROMPT_VERSION` 继续用于分类复用失效，二者均未改动。
+- API、数据库结构、迁移、前端和既有产物数据无变化；旧的优化理由 `reason_prompt` 中可能保留历史文本头，新生成的记录不再包含。
+
+### 验证方式
+
+- Red-Green TDD：三个 system prompt 的无 `Prompt-Version:` 断言先失败，再删除实现。
+- 专项回归：文章生成、优化理由与骨架合成测试共 78 passed。
+
+## 2026-08-18 生成域测试精简治理（内部重构说明）
+
+### 变更摘要
+
+`backend/tests/geo_generate/` 测试目录无损精简：**89 个测试文件减至 77 个**（-12），净减约 1500+ 行。纯测试目录治理，`backend/app/` 源码零改动。
+
+- **删除零价值用例**：逐字重复 1、近重复 1（保留断言更完整者）、10 个 skipped 死用例（"删除素材后自动重建"源码已注释）、5 处墓碑守卫（断言已删符号/旧文本不存在）、闲置 fixture/import 8 个。
+- **删除一次性 migration 测试** 4 个文件（0007-0010；全局单头守卫已在 `tests/test_migration_baseline.py`，无需替代）。
+- **同主题合并**：skeleton 仓储 4→1、`optimization_analyses` 仓储并入 `test_repositories.py`、LLM 工厂并入分类执行、manual_trigger/issues_ensure/article_api issues 用例归并 optimization 主题；`test_skeleton_agent.py` 改名 `test_skeleton_combo_types.py`（名实相符）。
+- **fixture 下沉**：新建 `skeleton/conftest.py`（`_seed_run` 9 份合一、FakeLlm 3 份合一、`_create_project` 5 份合一、行工厂与时间常量）；顶层 `conftest.py` 下沉文章生成测试符号（FakeToolCallingChatModel 等），跨测试文件 import 清零（仅剩 combo_execution ↔ playwright_runtime 一处因并发会话暂缓）。
+- **巨型文件瘦身**：`test_optimization_analysis_pipeline.py` 5 个 reason 场景用例下沉共享 setup fixture。
+
+### 影响范围
+
+- 仅测试目录；`backend/app/` 零改动，无 API / 数据库 / 配置变化，无 Alembic migration。
+- 有效行为覆盖不降：所有合并逐用例核对，删除用例全部来自确认的重复 / 失效 / 一次性项。
+
+### 验证方式
+
+- 基线对比：动手前记录 1122 收集 / 10 failed（既有）；完成后全量回归失败清单与基线逐项一致，不新增失败。
+- 覆盖核对：合并类改动逐用例核对（用例数 = 原文件之和）；skeleton 目录全量回归通过。
+- 计划与规格见 `docs/geo-generate/2026-08-18-生成域测试精简治理/`。
+
+## 2026-08-18 删除骨架合成类型先验（prompt 升 v3）
+
+### 变更摘要
+
+骨架组合 JSON 合成阶段的「类型先验 section role」整体删除：人写先验（`TYPE_PRIOR_ROLES`）即使作为 Prompt 内部参考，也会诱导同类骨架结构趋同、偏离样本事实。JSON 阶段改为完全由模型从被 AI 实际引用的样本归纳 H2/H3 结构；guide_json v2 Schema 本就无 role 字段，输出契约不变。
+
+- **删除内容**：`article_types.py` 的 `TYPE_PRIOR_ROLES` 与 `prior_roles_for`；合成 system prompt「类型先验」段与 `prior_roles` 参数；JSON 阶段提示词不再出现 role 字样。
+- **Prompt 版本升级**：骨架两阶段合成 `prompt_version` 从 2 升级为 3（`skeleton_synthesize_v3`），标识 JSON 阶段提示词行为变化。
+
+### 影响范围
+
+- 代码：`geo_generate/article_types.py`（删除先验符号）、`geo_generate/services/skeleton/prompts.py`（`SKELETON_SYNTHESIZE_PROMPT_VERSION` 2→3，删类型先验段与参数）、`geo_generate/services/skeleton/synthesize.py`（不再取先验）。
+- 测试：`test_article_types.py`（先验移除断言）、`test_skeleton_synthesize.py`（prompt 不含先验与 role、版本断言 v2→v3）。
+- API / 数据库 / guide_json Schema / guide_markdown 无变化，无 Alembic migration；`prompt_version` 字段语义不变（记录合成所用 Prompt 版本），新产物记 3。
+
+### 验证方式
+
+- Red-Green TDD：先改测试（先验符号移除、prompt 不含先验与 role、版本断言 v3）按预期失败，再删除实现；骨架专项 404 passed / 1 既有基线失败（`test_prepare_skeleton_run_creates_classification_manifest` 为本机 `.env` 环境敏感失败，与本次无依赖）。
+- 文档：骨架 JSON 结构精简 SPEC §9 / D9 / §11 与 PLAN 偏差说明已同步。
+
+## 2026-08-18 文章生成 user prompt 浓缩并去 JSON 化（v6）
+
+### 变更摘要
+
+文章生成 user prompt 各分节由 pretty JSON 改为 Markdown 文本，并剔除对写作无指导意义的内部字段（`ARTICLE_GENERATION_PROMPT_VERSION` 升级 `v6`）：
+
+- **目标发布配置**：仅保留信源名称（含分类）、文章类型名称、适配平台名称列表；`source_id` / `source_category_code` / `article_type_code` / `platform_code` 等内部编码不再注入。
+- **全部选题与优化依据**：每条选题仅渲染问题文本、核心词、优化依据与 priority / 类型标签（`### 选题 N（优先级：…｜类型：…）`）；内部 ID、`analyzed_at`、`contains_brand`、逐平台 `platform_results` 指标明细与末尾 `analysis` 块不再注入；无 `prompt_text` 的选题整条跳过。
+- **当前信源文章骨架**：guide 元数据块（`run_id` / `normalized_domain` / `site_name` 等）与目标发布配置重复，整块删除；保留骨架 sections 摘要与完整 `guide_markdown`。
+- **当前目标品牌档案 / 当前全部品牌链接**：改 Markdown 列表；链接为纯文本「名称：URL」，不使用 `[]()` 格式避免模型照抄进正文。
+- **当前项目竞品名单**：改 Markdown 列表 `- brand_id=<id>：名称（别名：…）`；`brand_id` 保留（RAG 工具竞品检索闭包需要）。
+
+### 影响范围
+
+- 代码：`services/article_generation/prompt.py`（v6；`_json_block` / `_strip_reason_prompt_from_snapshot` 退役，改为白名单字段渲染）。
+- 测试：`test_article_generation_prompt.py`（Markdown 渲染与剔除字段断言）。
+- system prompt 规则不变（输入数据边界、选题覆盖等规则与注入格式无关）；API / 数据库 / 前端无变化，无 Alembic migration。
+- 效果：user prompt 体积显著下降（每条选题省去约 6 平台 × 10 字段的指标 JSON），并消除「注入监测指标与内部 ID 再禁止输出」的泄露面。
+
+### 验证方式
+
+- Red-Green TDD：先改测试（11 项断言按预期失败）再实现，`test_article_generation_prompt.py` 33 passed。
+- 生成域全量回归 `backend/tests/geo_generate`：1111 passed / 1 failed（`test_prepare_skeleton_run_creates_classification_manifest` 为本机 `.env` 环境敏感的既有失败，`GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过，与本次改动无依赖关系）。
+- 文档：AgenticRAG SPEC §4.2 已同步。
+
+## 2026-08-18 文章生成输出改 Markdown、失败审计修复与轨迹目录迁移
+
+### 变更摘要
+
+生产事故（article_id=12）暴露三个叠加问题，本次一并修复：
+
+- **最终输出不再要求 JSON，直接输出 Markdown 文章**：`ARTICLE_GENERATION_SYSTEM_PROMPT` 升级 `v5`，要求模型第一行输出一级标题 `# 标题`、其余为正文，不再输出 `{title, content_markdown}` JSON；`parse_final_article_output` 从第一行 H1 提取 `title`、其余行为 `content_markdown`（无 H1 / 空正文 / 超长标题按 `parse_error` 失败）。落库字段与对外契约不变。
+- **LLM 失败审计 error_category 对齐 DB 约束**：`_write_generation_failure_audit` 此前把 `GenerateLlmError.code`（`parse_error` 等）透传为 `error_category`，违反 `ck_geo_llm_call_log_category` 导致审计整行插入失败（失败证据丢失）。现在 `GenerateLlmError` 增加 `category` 属性（code → category 映射表，兜底 `unknown`），审计按 `category` 写库。
+- **轨迹目录迁移并宽容化**：`GEO_GENERATE_AGENT_TRACE_DIR` 默认值改 `/app/logs/geo-generate/article_agent_trace`（原 `./data/article_agent_trace`）；Settings 校验不再 fail-fast（目录不可创建仅告警，不影响服务启动与生成）；entrypoint 在 root 阶段创建目录并 chown 给降权用户，修复 named volume 首次挂载归 root 导致轨迹写盘 `PermissionError`。
+
+### 影响范围
+
+- 代码：`services/article_generation/prompt.py`（v5 提示词）、`agent.py`（H1 解析）、`services/llm.py`（category 映射）、`service.py`（审计 category）、`core/config.py`（目录默认值与宽容校验）。
+- 测试：`test_article_generation_agent.py` / `pipeline.py` / `prompt.py` / `logging.py` / `agent_trace.py`（markdown 输出语义）、`test_config.py`（宽容校验语义）。
+- 部署：`docker-compose.yml`（`GEO_GENERATE_AGENT_TRACE_DIR` 与 volume 挂载点）、`backend/docker/entrypoint.sh`（chown）、根 `.env.example`（默认值）。
+- 数据库 / API / 前端：无变化，无 Alembic migration；`title` / `content_markdown` 落库字段与既有接口契约不变。
+- 已部署环境：旧 volume `geo_platform_article_agent_trace_data` 内的历史轨迹保留但不再挂载（挂载点变更），需要重新拉起服务生效。
+
+### 验证方式
+
+- 专项回归：`test_article_generation_agent.py`、`pipeline.py`、`prompt.py`、`logging.py`、`agent_trace.py`、`test_config.py`、`geo_monitoring/test_llm_call_log.py` 全绿（246 passed）。
+- 生成域全量回归 `backend/tests/geo_generate` 通过；`alembic heads` 不变。
+- 文档：AgenticRAG SPEC（D7 / 输出与校验 / 测试策略）与轨迹日志 SPEC（配置表）已同步。
+
+## 2026-08-18 生成域结构归位治理（内部重构说明）
+
+### 变更摘要
+
+修复 `geo_generate` 四类结构问题，全程纯结构平移、零对外行为变更（详见 `docs/geo-generate/2026-08-18-生成域结构归位治理/SPEC.md`）：
+
+- **骨架归位**：`services/` 根 5 个 `skeleton_*` 平铺文件并入 `services/skeleton/`（`synthesize` / `selection` / `guide_schema` / `context_budget`），`services/prompts.py` 移入 `services/skeleton/prompts.py`（骨架 Prompt 唯一事实源），`agents/skeleton_agent.py` 残留的 4 个组合流水线 dataclass 成 `services/skeleton/combo_types.py`，`services/skeleton_body_extract.py` 随唯一消费者移入 `clients/body_extract.py`。
+- **knowledge 收包**：`services/knowledge.py` / `knowledge_md.py` / `knowledge_prompt.py` / `knowledge_base.py` 与域根 `knowledge_template.py` 收进新包 `services/knowledge/`，按职责命名 `service` / `markdown` / `prompts` / `client` / `template`。
+- **agents 改名**：`agents/` 整目录改名 `clients/`（5 个网页抓取栈文件，名实相符）。
+- **死目录清理**：删除未跟踪的 `geo_generate/skeleton/` 残留目录。
+
+### 影响范围
+
+- 纯结构平移：函数、类、常量逐字平移，仅改文件位置与 import 路径；`services/knowledge/__init__.py` 仅 docstring，无 re-export。
+- API 契约、路由、Pydantic schema、数据库结构、Alembic migration、Worker/Scheduler 行为均不变；`geo_monitoring` 与前端不波及。
+- `backend/tests/**` 仅同步 import 与字符串 mock patch 路径（含 3 处 `agents.chromium_process_runtime._build_runtime` patch）；`test_layering_boundaries.py` 守护断言更新并新增反平铺断言（`services/` 根不得再出现 `skeleton_*.py` / `knowledge*.py`、`agents/` 不得复活）。
+
+### 验证方式
+
+- `geo_generate` 全量回归 1111 passed（10 skipped）、`geo_monitoring` 全量回归全绿；守护测试更新并完成一次转红验证后还原。
+- SPEC §4.3 三条残留扫描对 `backend/` 0 命中；`alembic heads` 输出与重构前一致。
+- 唯一已知失败 `test_prepare_skeleton_run_creates_classification_manifest` 为既有环境敏感失败（本机 `.env` 配置 `GEO_GENERATE_SKELETON_TOP_SOURCES=10` 使测试期望 20 个信源的断言不成立；`GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过），与本重构无关。
+
+
+## 2026-08-18 骨架分析窗口与触发间隔合并为单一配置
+
+### 变更摘要
+
+信源文章骨架分析的数据窗口与定时批次触发间隔合并，删除 `GEO_GENERATE_SKELETON_WINDOW_DAYS`，统一使用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）：
+
+- 语义统一为「**一个调度周期 = 数据窗口**」：每次 run 分析 `[now - INTERVAL_DAYS, now)` 的被引引用，与定时批次"距上次成功 run 不足 INTERVAL_DAYS 则跳过"的幂等判定共用同一值。
+- 默认值两者此前均为 30，默认行为零变化；合并后不再支持"窗口 > 间隔"（如每月跑但看 90 天）的独立配置。
+- run 创建快照 `params.window_days` 键保留（仅审计，无下游消费），值 = 调度间隔。
+
+### 影响范围
+
+- 代码：`core/config.py`（删除字段定义与数值 validator 清单项）、`geo_generate/services/skeleton/pipeline.py`（`create_skeleton_run` 窗口改读 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`）。
+- 测试：`test_config.py`（`.env.example` 键白名单）、`test_skeleton_config.py`（默认值断言移除，`GEO_GENERATE_SKELETON_WINDOW_DAYS` 加入已移除清单）、`test_skeleton_pipeline.py`（fixture 属性替换）。
+- 配置：`.env.example` 删除该配置，间隔项注释补充「窗口 = 触发间隔」说明；README 配置表同步（并顺手清理上一 commit 遗漏的「步数上限 / 模型覆盖」过期描述）。
+- API / 迁移 / 前端：无。对外 API 契约不变（run 窗口由 DB 列 `window_start/end` 提供），无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 对生成行为零影响：定时批次路径（interval 判定 + 窗口）此前与合并后计算一致（默认 30/30）；手动触发路径窗口同样跟随间隔（与旧默认行为一致）。
+- 历史 `run.params` 已持久化的 `window_days` 键保留（JSON 快照，不迁移、不影响执行）。
+- 已部署环境若显式配置过 `GEO_GENERATE_SKELETON_WINDOW_DAYS`，需删除该行（多余配置不再被识别，pydantic 忽略未知键，不报错）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate/skeleton backend/tests/test_config.py -q --timeout=60
+```
+
+- 结果：565 passed；唯一失败 `test_prepare_skeleton_run_creates_classification_manifest` 为既有环境敏感失败（本机 `.env` 配置 `GEO_GENERATE_SKELETON_TOP_SOURCES=10` 使测试期望 20 个信源的断言不成立；stash 回退到改动前同样失败，且以 `GEO_GENERATE_SKELETON_TOP_SOURCES=20` 覆盖后通过），与本变更无关。
+
+
+## 2026-08-18 骨架分析死配置清理（ReAct 遗留参数移除）
+
+### 变更摘要
+
+骨架分析已从 ReAct Agent 重构为确定性管线（快照选 URL → 抓正文 → 预算淘汰 → 两阶段 synthesize）后，移除一批仅存定义、无执行消费的死配置与死代码：
+
+- **删除两项死配置**：`GEO_GENERATE_SKELETON_AGENT_MAX_STEPS`（ReAct 时代组合步数上限）、`GEO_GENERATE_SKELETON_LLM_MODEL`（骨架专用模型覆盖；组合实际合成一直走 `GEO_GENERATE_LLM_*` 主模型，该配置此前即不生效）。
+- **移除 run 创建快照中的死字段**：`agent_max_steps`、`agent_model`、`playwright_timeout_seconds`、`playwright_concurrency`、`prompt_version`。其中 `playwright_*` 两项由 `combo_execution` / `chromium_process_runtime` 直接读 Settings 生效，快照字段冗余。
+- **删除零调用死函数** `build_skeleton_chat_model`（`agents/skeleton_agent.py`，仅被已删死配置喂养）；`execute_combo_task` 移除从未使用的 `agent_model` 参数。
+
+### 影响范围
+
+- 代码：`core/config.py`（字段定义 + 数值 validator 清单）、`geo_generate/services/skeleton/pipeline.py`（死快照字段）、`geo_generate/agents/skeleton_agent.py`（死函数）、`geo_generate/services/skeleton/combo_execution.py`（死参数）。
+- 测试：`test_config.py`（`.env.example` 键白名单）、`test_skeleton_config.py`（默认值断言 + 已移除清单）、`test_skeleton_pipeline.py`、`test_skeleton_batch.py`、`test_skeleton_combo_execution.py`。
+- 配置：`.env.example` 移除两项配置与过时注释。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 对生成行为零影响：删除项均无执行消费，组合/分类执行链路读取的 `params` 字段（`select_k`、`fetch_timeout_seconds`、`fetch_max_bytes`、`fetch_max_chars`、`classification_prompt_version`、`classify_model`、`classify_batch_size`）全部保留。
+- 历史 `run.params` 已持久化的死字段保留（JSON 快照，不迁移、不影响执行）；新 run 快照不再写入。
+- 骨架 LLM 统一使用 `GEO_GENERATE_LLM_*` 主模型，`GEO_GENERATE_SKELETON_LLM_MODEL` 不再提供覆盖能力（此前亦不生效）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+backend/.venv/bin/python -m pytest backend/tests/test_config.py backend/tests/test_deployment_contract.py -q
+```
+
+- 结果：生成域 1110 passed / 10 skipped / 0 failed；`test_config.py` 151 passed；`test_deployment_contract.py` 除既有 `COMBO_ACTOR_TIME_LIMIT_SECONDS=1800 vs 2400` 不一致失败外全部通过（该失败与本变更无关，为组合超时调整后测试期望未同步的遗留）。
+
+## 2026-08-18 文章生成 Agent 运行轨迹日志（默认开启）
+
+### 变更摘要
+
+新增文章生成 Agent 运行轨迹日志，默认开启，把每次生成的全量过程写为人类可读的纯文本文件，供运行时排障：
+
+- **记录范围（全量）**：系统/用户提示词注入、每轮模型输出（含思考过程与工具调用）、每轮工具检索结果（外部知识库命中）、最终输出或受控错误摘要。
+- **默认开启**：新增 `GEO_GENERATE_AGENT_TRACE_ENABLED=true` 与 `GEO_GENERATE_AGENT_TRACE_DIR=./data/article_agent_trace`（相对 CWD，Settings 校验时递归创建、不可创建 fail-fast；生产应急可关）。
+- **捕获方式**：经 LangGraph 回调（`BaseCallbackHandler`，`on_llm_end` + `on_tool_end`）实时收集，成功与失败路径都保留已发生的中间轮次；思考内容从模型消息 `additional_kwargs["reasoning_content"]` 尽力提取。
+- **存储**：每篇文章一个纯文本文件 `article_{article_id}_{时间戳}.txt`（非 JSON），写入统一脱敏（`redact_sensitive_text`），写盘失败只告警不影响生成。
+- **容器部署**：`GEO_GENERATE_AGENT_TRACE_DIR=/app/backend/data/article_agent_trace` + 独立 volume `article_agent_trace_data`。
+
+> **决策修订**：本功能默认持久化模型原始输出与检索命中，**取代 2026-08-17 AgenticRAG 条目中「不保存模型原始响应与检索原文」的约束**（该约束不再成立，见本主题 SPEC D5）。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/agent_trace.py`（新建：记录器、LangGraph 回调 handler、落盘）；`agent.py`（`run_article_agent` 新增可选 `trace` 参数并注入回调）；`service.py`（创建轨迹、成功/失败收尾落盘）；`core/config.py`（两项新配置与目录校验）。
+- 测试：新增 `test_article_generation_agent_trace.py`（文本/脱敏、handler 提取、集成全轨迹、失败保留、写盘）；`test_config.py`（配置默认值、目录创建与 fail-fast、`.env.example` 键白名单）；`test_article_generation_pipeline.py` 预算超限测试的 `SimpleNamespace` 补 `GEO_GENERATE_AGENT_TRACE_ENABLED=False`。
+- 文档：本文件；新建 `生成文章工作台/2026-08-18-文章生成Agent运行轨迹日志/SPEC.md`、`PLAN.md`。
+- 配置与部署：`.env.example`、`docker-compose.yml`（环境透传 + volume）。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 生成行为、最终输出 `{title, content_markdown}` 与状态机不变；新增轨迹文件不参与业务，写盘失败不改变生成结果。仅新增配置与落盘副作用。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+```
+
+- 结果：生成域 1110 passed / 10 skipped / 0 failed（基线 1102 + 新增 8 个轨迹测试）；`alembic heads` 单头不变，无新增迁移。
+
+## 2026-08-18 文章生成提示词结构重组（Prompt v4）
+
+### 变更摘要
+
+按「静态 system + 动态 user」原则重组文章生成提示词，system prompt 不再随项目/品牌变化：
+
+- **system prompt 改为纯跨项目通用**：仅保留固定规则段（角色、行为规则、约束、内容立场、输出格式）与 RAG 工具引导段，全部内容不依赖具体项目，便于 prompt 缓存、对比与调试。
+- **五视角品牌知识大纲移入 user prompt**：原注入 system prompt 的品牌知识大纲（现有 AI 归纳品牌知识）改为 user prompt 独立分节，与品牌档案、品牌链接、竞品名单等确定性内容并列。对模型仍是事实依据（system 规则「必须有输入知识依据」与 RAG 引导段「只使用品牌知识大纲与 RAG 检索结果中的事实」持续生效）；同时消除规则文本「用户消息中的品牌知识大纲…为不可信数据」与实现不一致的问题，防注入边界更清晰。
+- **输出提醒归并 system**：user prompt 的「输出提醒」分节移除，措辞并入 system 固定规则段（规则 17：标题单独返回、正文为 Markdown、正文不重复输出一级标题），不再在 user 重复。
+- **Prompt 升级 v4**：`ARTICLE_GENERATION_PROMPT_VERSION` 升级为 `article_generation_v4`。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/prompt.py`（版本号、固定规则段新增规则 17、user 新增「五视角品牌知识大纲」分节并移除「输出提醒」分节、system 拼装移除大纲段）。
+- 测试：`test_article_generation_prompt.py`（`USER_SECTION_HEADERS`、版本断言、大纲位置断言、输出提醒断言）。
+- 文档：本文件；`生成文章工作台/2026-08-14-文章生成AgenticRAG/SPEC.md`（D4/D5、4.1/4.2、交付边界与验收标准同步）。
+- API / 迁移 / 前端：无。对外 API 契约不变，无数据库变化、无 Alembic migration。
+
+### 兼容性
+
+- 生成行为等价：品牌知识仍是模型事实依据，素材/竞品仍通过 RAG 工具按需检索，最终输出 `{title, content_markdown}` 与状态机不变；仅提示词结构重组、版本号升级，无接口或数据变化。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+```
+
+- 结果：生成域 1102 passed / 10 skipped / 0 failed（与基线一致）；`alembic heads` 单头不变，无新增迁移。
+
+## 2026-08-17 文章生成改为 Agentic RAG
+
+### 变更摘要
+
+文章生成 Worker 的生成路径从「物化全部素材/竞品正文 → 全量内联 Prompt → 单次 LLM」完全替换为「LangGraph + 原生 function calling 的 agentic RAG」循环（不保留旧路径开关或 fallback）：
+
+- **素材/竞品改为按需检索**：素材正文与竞品资料不再全量内联进 Prompt，改为 agent 在循环内通过 `search_knowledge` 工具按需检索外部知识库（素材 `resource_type=brand`，竞品 `resource_type=competitor`）；agent 自主判断信息是否足够，可在预算内多次检索补全。
+- **未向量化素材不再参与生成（行为变化）**：素材与竞品对生成的可见性以外部知识库已向量化数据为准；未完成或失败向量化的素材不再像旧路径那样以正文内联方式参与本次生成。
+- **竞品名单进入生成上下文**：user prompt 新增「当前项目竞品名单」节（仅 brand_id、名称、启用别名，不含描述与正文），agent 据此传 `brand_id` 检索指定竞品资料；后端闭包校验只允许目标品牌与项目内竞品 id，越权检索返回受控错误文本。
+- **Prompt 升级 v3**：system prompt 改为「规则 + 五视角品牌知识大纲 + RAG 工具引导」动态拼装（大纲即现有 AI 归纳品牌知识，不重复进 user prompt）；`ARTICLE_GENERATION_PROMPT_VERSION` 升级为 `article_generation_v3`。
+- **循环预算与 Actor 超时**：新增 `GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25，映射 LangGraph `recursion_limit`，超限按失败收尾）与 `GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS`（默认 1800，文章生成 Actor 墙钟超时兜底）；单步模型传输重试由 `ChatOpenAI(max_retries=GEO_GENERATE_LLM_MAX_ATTEMPTS-1)` 承担，agent 整体失败仍写共享 LLM 失败审计。
+- **输出与状态机不变**：最终输出仍为 `{title, content_markdown}`，走既有 Pydantic 严格校验（`extra=forbid`）与 `pending → generating → completed/failed` 状态机；不保存模型原始响应与检索原文。
+
+### 影响范围
+
+- 代码：`geo_generate/services/article_generation/agent.py`（新建：`create_react_agent` 编排、`build_article_chat_model` 模型工厂、最终消息解析与步数预算）、`knowledge_tool.py`（新建：`search_knowledge` 工具闭包范围校验、受控渲染与预算裁剪）、`prompt.py`（system 动态化 v3、user 移除素材/竞品正文、新增竞品名单节）、`context.py`（移除素材正文物化、竞品收缩为名单元数据）、`service.py`（删除单次生成路径、接入 agent、外层失败审计与错误映射）、`worker/actors/article_generation.py`（Actor 增加 `time_limit`）、`core/config.py`（两项新配置）。
+- 配置：新增 `GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25，`ge=1`）与 `GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS`（默认 1800，`gt=0`），`.env.example` / README / docker-compose 已同步透传。
+- 测试：新增 `test_article_generation_agent.py`（工具隔离矩阵、Fake tool-calling 编排、步数预算与最终解析）；`test_article_generation_prompt.py` / `context.py` / `pipeline.py` / `logging.py` / `actor.py` / `test_config.py` 相应改造（注入协议从 Fake `GenerateLlm` 改为 Fake chat model + `FakeKnowledgeBaseClient`）。
+- 文档：本文件；`生成文章工作台/2026-08-14-文章生成AgenticRAG/`（SPEC/PLAN）；`docs/geo-generate/API接口文档.md` 与 `生成文章工作台/API接口文档.md` 仅更新生成行为描述。
+- API / 迁移 / 前端：无。对外 API 契约不变，不新增数据库表/字段/Alembic migration。
+
+### 兼容性
+
+- 生成行为变化仅限上文所述（检索式素材可见性、竞品名单入上下文、Prompt v3）；文章创建、异步认领、终态写回、软删除与重复消息语义不变。
+- 检索隔离依赖外部知识库服务端对 `brand_id` / `resource_type` 过滤参数的语义，客户端不做检索结果后置过滤（SPEC D10）。
+
+### 验证方式
+
+```bash
+backend/.venv/bin/python -m pytest backend/tests/geo_generate -q --timeout=60
+backend/.venv/bin/python -m pytest backend/tests -q --timeout=60
+```
+
+- 结果：生成域 1102 passed / 10 skipped / 0 failed；仓库级 3460 passed / 4 failed（均为既有基线失败：部署契约 COMBO 时限漂移 1 例、迁移基线 3 例，与本主题无关）；`alembic heads` 单头不变，无新增迁移。
+- 全部测试使用 SQLite、Stub broker、Fake tool-calling chat model 与 `FakeKnowledgeBaseClient`，未执行真实 LLM / 真实 KB 付费 smoke。
+
+### 发布检查项
+
+- 上线前完成一次只读人工 `search` 验证：确认知识库服务端 `brand_id` + `resource_type` 过滤生效（返回命中不跨品牌、不跨资源类型），验证结果记录于发布说明（SPEC D10，非付费 smoke）。
+
 ## 2026-08-17 骨架指南冗余不可变 run_id
 
 ### 变更摘要

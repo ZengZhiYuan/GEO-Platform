@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from fastapi.responses import Response
 from openpyxl import Workbook
@@ -51,8 +52,15 @@ def format_export_rate_percent(value: Any) -> str:
     return f"{percent}%"
 
 
+# 导出文件统一按上海时区展示（业务侧习惯显示时间）
+_EXPORT_TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+
 def format_export_datetime(value: Any) -> str:
-    """将 ISO8601 / datetime 格式化为导出用 YYYY-MM-DD HH:MM:SS。"""
+    """将 ISO8601 / datetime 格式化为导出用 YYYY-MM-DD HH:MM:SS。
+
+    存储为 UTC 的时间统一转换为上海时区（UTC+8）后展示，粒度到秒（无毫秒）。
+    """
     if value is None or value == "":
         return ""
     if isinstance(value, datetime):
@@ -65,7 +73,10 @@ def format_export_datetime(value: Any) -> str:
             dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
             return text
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        # 兼容 SQLite 测试库与无偏移字符串：视为已按 UTC 存储
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_EXPORT_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def rows_to_csv_text(headers: list[str], rows: Iterable[list[Any]]) -> str:

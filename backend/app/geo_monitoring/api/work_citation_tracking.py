@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.config import get_settings
 from app.core.exceptions import BusinessException
-from app.core.response import paginate, success
+from app.core.response import success
 from app.geo_monitoring.work_citation_schemas import (
     CitationTrackingSummaryResponse,
     DeleteTrackedWorkResponse,
@@ -93,14 +93,20 @@ def list_tracked_works(
     keyword: str | None = Query(None, max_length=100),
     source_keyword: str | None = Query(None, max_length=100),
     link_status: str | None = Query(None, pattern="^(normal|invalid)$"),
-    sort_by: str = Query("created_at", pattern="^(created_at|first_cited_at)$"),
+    sort_by: str = Query(
+        "created_at", pattern="^(created_at|first_cited_at|last_cited_at|citation_count)$"
+    ),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     page: int = Query(1, ge=1),
     page_size: WorkPageSize = Query(WorkPageSize.TEN),
-    allow_partial: bool = Query(False, description="查询越界时返回部分统计与 calculated_period"),
+    allow_partial: bool = Query(
+        False,
+        deprecated=True,
+        description="已废弃；始终返回 query_scope 所示的统一实际统计范围，不再影响结果",
+    ),
     db: Session = Depends(get_db),
 ) -> dict:
-    items, total = service.list_works(
+    result = service.list_works(
         db,
         project_id,
         start_at=start_at,
@@ -115,7 +121,15 @@ def list_tracked_works(
         page_size=int(page_size),
         allow_partial=allow_partial,
     )
-    return paginate(items, total, page, int(page_size))
+    return success(
+        {
+            "items": result.items,
+            "total": result.total,
+            "page": page,
+            "page_size": int(page_size),
+            "query_scope": result.query_scope.to_payload(),
+        }
+    )
 
 
 @router.post(
@@ -224,7 +238,11 @@ def get_tracked_work_detail(
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
     platform_codes: list[str] | None = Query(None),
-    allow_partial: bool = Query(False, description="查询越界时返回部分统计与 calculated_period"),
+    allow_partial: bool = Query(
+        False,
+        deprecated=True,
+        description="已废弃；始终返回 query_scope 所示的统一实际统计范围，不再影响结果",
+    ),
     db: Session = Depends(get_db),
 ) -> dict:
     return success(
@@ -255,7 +273,7 @@ def list_tracked_work_citations(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    items, total, projection = service.list_work_citations(
+    items, total, projection, query_scope = service.list_work_citations(
         db,
         project_id,
         work_id,
@@ -270,6 +288,7 @@ def list_tracked_work_citations(
         "total": total,
         "page": page,
         "page_size": page_size,
+        "query_scope": query_scope,
     }
     if projection is not None:
         # 证据分页保持精确事实行；coverage 状态随分页响应携带

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from sqlalchemy import select
 
@@ -20,10 +20,13 @@ from app.geo_generate.services.skeleton.reconciliation import (
     ReconciliationResult,
     reconcile_skeleton_tasks,
 )
+from tests.geo_generate.skeleton.conftest import (
+    NOW,
+    WINDOW_END,
+    WINDOW_START,
+    _seed_run,
+)
 
-NOW = datetime(2026, 8, 13, 12, 0, 0)
-WINDOW_START = datetime(2026, 7, 9)
-WINDOW_END = datetime(2026, 8, 9)
 STALE_AFTER = timedelta(seconds=300)
 CODE_HOWTO = "form_howto"
 CODE_FAQ = "form_faq"
@@ -42,24 +45,6 @@ def _snapshot_url(url: str) -> dict:
         "ai_platform_counts": {"deepseek": 1},
         "quoted_texts": [f"quote-{url}"],
     }
-
-
-def _seed_run(db, **overrides) -> SkeletonAnalysisRun:
-    run = skeleton_repo.create_run(
-        db,
-        project_id=overrides.pop("project_id", 1),
-        tenant_id=overrides.pop("tenant_id", 9),
-        window_start=WINDOW_START,
-        window_end=WINDOW_END,
-        top_n=overrides.pop("top_n", 30),
-        params=overrides.pop("params", {"classification_prompt_version": 1}),
-    )
-    for key, value in overrides.items():
-        setattr(run, key, value)
-    db.flush()
-    db.commit()
-    db.refresh(run)
-    return run
 
 
 def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:

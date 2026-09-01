@@ -81,6 +81,27 @@ def _create_pending_analysis(db, *, project_id: int, target_brand_id: int):
     )
 
 
+@pytest.fixture
+def pending_two_prompt_analysis(db):
+    """deepseek 平台 + 两个 prompt 的 pending 批次（reason 相关用例共享 setup）。
+
+    返回 ``(graph, prompt_ids, analysis)``；reason 场景用例复用，
+    各自的 monkeypatch / generator / 断言保持独立。
+    """
+    graph = seed_project_graph(
+        db, platform_codes=("deepseek",), prompts=_two_prompt_specs()
+    )
+    prompt_ids = [int(pid) for pid in graph["prompt_ids"]]
+    _seed_mention_cohorts_for_prompts(db, graph, prompt_ids)
+    analysis = _create_pending_analysis(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+    )
+    db.commit()
+    return graph, prompt_ids, analysis
+
+
 def _create_prior_succeeded(db, *, project_id: int, target_brand_id: int):
     end = DEFAULT_PERIOD_END - timedelta(days=7)
     return optimization_analyses.create_analysis(
@@ -1585,21 +1606,11 @@ def test_all_reasons_succeed_clears_error_summary(db, session_factory):
 
 
 def test_reason_model_mismatch_skips_issue_keeps_batch_succeeded(
-    db, session_factory, monkeypatch
+    db, session_factory, monkeypatch, pending_two_prompt_analysis
 ):
     """首胜模型锁定；后续模型不一致跳过该 issue，批次仍 succeeded。"""
-    graph = seed_project_graph(
-        db, platform_codes=("deepseek",), prompts=_two_prompt_specs()
-    )
-    prompt_ids = [int(pid) for pid in graph["prompt_ids"]]
+    graph, prompt_ids, analysis = pending_two_prompt_analysis
     first_id, mismatch_id = prompt_ids
-    _seed_mention_cohorts_for_prompts(db, graph, prompt_ids)
-    analysis = _create_pending_analysis(
-        db,
-        project_id=graph["project_id"],
-        target_brand_id=graph["target_brand_id"],
-    )
-    db.commit()
 
     import app.geo_generate.services.optimization.analysis as opt_mod
 
@@ -1646,21 +1657,11 @@ def test_reason_model_mismatch_skips_issue_keeps_batch_succeeded(
 
 
 def test_reason_model_mismatch_lock_only_after_successful_persist(
-    db, session_factory, monkeypatch
+    db, session_factory, monkeypatch, pending_two_prompt_analysis
 ):
     """首条落库失败不得锁定 reason_model；后续不同模型成功落库应成为首胜者。"""
-    graph = seed_project_graph(
-        db, platform_codes=("deepseek",), prompts=_two_prompt_specs()
-    )
-    prompt_ids = [int(pid) for pid in graph["prompt_ids"]]
+    graph, prompt_ids, analysis = pending_two_prompt_analysis
     first_id, second_id = prompt_ids
-    _seed_mention_cohorts_for_prompts(db, graph, prompt_ids)
-    analysis = _create_pending_analysis(
-        db,
-        project_id=graph["project_id"],
-        target_brand_id=graph["target_brand_id"],
-    )
-    db.commit()
 
     import app.geo_generate.services.optimization.analysis as opt_mod
 
@@ -1717,21 +1718,11 @@ def test_reason_model_mismatch_lock_only_after_successful_persist(
 
 
 def test_reason_model_mismatch_compensates_concurrent_persist_race(
-    db, session_factory, monkeypatch
+    db, session_factory, monkeypatch, pending_two_prompt_analysis
 ):
     """并发≥2：两模型均越过预检并落库时，后锁定者补偿删除，仅保留首胜模型。"""
-    graph = seed_project_graph(
-        db, platform_codes=("deepseek",), prompts=_two_prompt_specs()
-    )
-    prompt_ids = [int(pid) for pid in graph["prompt_ids"]]
+    graph, prompt_ids, analysis = pending_two_prompt_analysis
     first_id, second_id = prompt_ids
-    _seed_mention_cohorts_for_prompts(db, graph, prompt_ids)
-    analysis = _create_pending_analysis(
-        db,
-        project_id=graph["project_id"],
-        target_brand_id=graph["target_brand_id"],
-    )
-    db.commit()
 
     import app.geo_generate.services.optimization.analysis as opt_mod
 
@@ -1810,21 +1801,11 @@ def test_reason_model_mismatch_compensates_concurrent_persist_race(
 
 
 def test_pipeline_exception_after_persisted_issue_finalizes_succeeded(
-    db, session_factory, monkeypatch
+    db, session_factory, monkeypatch, pending_two_prompt_analysis
 ):
     """理由阶段已落库 ≥1 条后未捕获异常：终态 succeeded，保留 issue，failed_prompts 含未完成项。"""
-    graph = seed_project_graph(
-        db, platform_codes=("deepseek",), prompts=_two_prompt_specs()
-    )
-    prompt_ids = [int(pid) for pid in graph["prompt_ids"]]
+    graph, prompt_ids, analysis = pending_two_prompt_analysis
     persisted_id, aborted_id = prompt_ids
-    _seed_mention_cohorts_for_prompts(db, graph, prompt_ids)
-    analysis = _create_pending_analysis(
-        db,
-        project_id=graph["project_id"],
-        target_brand_id=graph["target_brand_id"],
-    )
-    db.commit()
 
     import app.geo_generate.services.optimization.analysis as opt_mod
 
@@ -1885,20 +1866,10 @@ def test_pipeline_exception_after_persisted_issue_finalizes_succeeded(
 
 
 def test_pipeline_exception_after_persisted_all_clears_error_summary(
-    db, session_factory, monkeypatch
+    db, session_factory, monkeypatch, pending_two_prompt_analysis
 ):
     """全部 issue 已落库后 finalize 抛错：succeeded 且 error_summary 清空（无 aborted）。"""
-    graph = seed_project_graph(
-        db, platform_codes=("deepseek",), prompts=_two_prompt_specs()
-    )
-    prompt_ids = [int(pid) for pid in graph["prompt_ids"]]
-    _seed_mention_cohorts_for_prompts(db, graph, prompt_ids)
-    analysis = _create_pending_analysis(
-        db,
-        project_id=graph["project_id"],
-        target_brand_id=graph["target_brand_id"],
-    )
-    db.commit()
+    graph, prompt_ids, analysis = pending_two_prompt_analysis
 
     import app.geo_generate.services.optimization.analysis as opt_mod
 

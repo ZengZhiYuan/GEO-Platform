@@ -1,4 +1,4 @@
-"""项目报告中心 API 测试：分页 / 筛选 / 周期相交 / 新字段 / 租户校验。"""
+"""项目报告中心 API 测试：分页 / 筛选 / 周期相交 / 新字段 / 版本范围 / 租户校验。"""
 
 from __future__ import annotations
 
@@ -221,3 +221,139 @@ def test_unknown_project_rejected(client):
     resp = client.get("/api/geo-monitoring/projects/99999999/reports")
     body = resp.json()
     assert body["code"] != 0  # 监测项目不存在 / 租户校验失败
+
+
+# ---------- 版本字段与 version_scope ----------
+
+
+def _seed_generation_versions(session_factory, project_id, run_id):
+    """同逻辑周期写入 gen1（completed）与 gen2（pending）两个版本。"""
+    with session_factory() as db:
+        _insert_report(
+            db, project_id=project_id, run_id=None, report_id=201, fmt="pdf",
+            status="completed", report_type="weekly", template_code="competitive_periodic_v2",
+            period_start=WEEKLY_START, period_end=WEEKLY_END, oss_id="OSS-G1",
+            generation_no=1,
+        )
+        _insert_report(
+            db, project_id=project_id, run_id=None, report_id=202, fmt="pdf",
+            status="pending", report_type="weekly", template_code="competitive_periodic_v2",
+            period_start=WEEKLY_START, period_end=WEEKLY_END,
+            generation_no=2, supersedes_report_id=201,
+        )
+
+
+def test_report_payload_includes_generation_fields(
+    client, session_factory, project_id, analyzed_run
+):
+    """报告对象在列表响应中含 generation_no / supersedes_report_id / is_latest。"""
+    _seed_generation_versions(session_factory, project_id, analyzed_run["run_id"])
+    with session_factory() as db:
+        db.get(GeoReport, 202).status = "completed"
+        db.commit()
+    resp = client.get(f"/api/geo-monitoring/projects/{project_id}/reports")
+    items = resp.json()["data"]["items"]
+    by_id = {item["id"]: item for item in items}
+    assert set(by_id) == {201, 202}
+    gen1 = by_id[201]
+    gen2 = by_id[202]
+    assert gen1["generation_no"] == 1
+    assert gen1["supersedes_report_id"] is None
+    assert gen1["is_latest"] is False
+    assert gen2["generation_no"] == 2
+    assert gen2["supersedes_report_id"] == 201
+    assert gen2["is_latest"] is True
+
+
+def test_version_scope_all_defaults_and_latest(
+    client, session_factory, project_id, analyzed_run
+):
+    """默认 version_scope=all 返回全部版本；latest 只返回每逻辑周期最新版本。"""
+    _seed_generation_versions(session_factory, project_id, analyzed_run["run_id"])
+    resp = client.get(f"/api/geo-monitoring/projects/{project_id}/reports")
+    data = resp.json()["data"]
+    # 默认 all + status=completed：gen2 pending 被筛选掉，只留 gen1
+    assert data["total"] == 1
+    assert [item["id"] for item in data["items"]] == [201]
+    # 显式 all 等价默认（version_scope 参数本身不改变筛选）
+    resp_all = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "all", "status": "pending"},
+    )
+    data_all = resp_all.json()["data"]
+    assert data_all["total"] == 1
+    assert [item["id"] for item in data_all["items"]] == [202]
+    # latest：每逻辑周期只留 generation_no 最大的未删除版本
+    resp_latest = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "latest", "status": "pending"},
+    )
+    data_latest = resp_latest.json()["data"]
+    assert data_latest["total"] == 1
+    assert [item["id"] for item in data_latest["items"]] == [202]
+    assert data_latest["items"][0]["is_latest"] is True
+
+
+def test_version_scope_latest_applies_filters_before_dedup(
+    client, session_factory, project_id, analyzed_run
+):
+    """status 等筛选先执行，latest 再按逻辑周期归并：gen2 未完成时仍返回 gen1。"""
+    _seed_generation_versions(session_factory, project_id, analyzed_run["run_id"])
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "latest"},  # 默认 status=completed
+    )
+    data = resp.json()["data"]
+    assert data["total"] == 1
+    assert [item["id"] for item in data["items"]] == [201]  # gen2 pending 被筛选掉
+    assert data["items"][0]["is_latest"] is True
+    # gen2 完成后，latest + completed 切换为最新版本
+    with session_factory() as db:
+        db.get(GeoReport, 202).status = "completed"
+        db.commit()
+    resp2 = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "latest"},
+    )
+    data2 = resp2.json()["data"]
+    assert data2["total"] == 1
+    assert [item["id"] for item in data2["items"]] == [202]
+
+
+def test_version_scope_invalid_value_rejected(client, project_id):
+    """version_scope 不是 all/latest 时按既有 Pydantic 校验格式拒绝。"""
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "bogus"},
+    )
+    body = resp.json()
+    assert body["code"] == 422
+    assert body["message"] == "参数校验失败"
+
+
+def test_report_payload_omits_llm_audit_fields(
+    client, session_factory, project_id, analyzed_run
+):
+    """响应不输出 report_llm_* 内部审计字段。"""
+    with session_factory() as db:
+        _insert_report(
+            db, project_id=project_id, run_id=None, report_id=301, fmt="pdf",
+            status="completed", report_type="weekly",
+            period_start=WEEKLY_START, period_end=WEEKLY_END, oss_id="OSS-LLM",
+        )
+        report = db.get(GeoReport, 301)
+        report.report_llm_input_snapshot = {"schema_version": "1.0"}
+        report.report_llm_result_json = {"overall_analysis": "内部结论"}
+        report.report_llm_model = "internal-model"
+        db.commit()
+    resp = client.get(f"/api/geo-monitoring/projects/{project_id}/reports")
+    item = resp.json()["data"]["items"][0]
+    for key in (
+        "report_llm_input_snapshot",
+        "report_llm_input_hash",
+        "report_llm_schema_version",
+        "report_llm_result_json",
+        "report_llm_model",
+        "report_llm_generated_at",
+    ):
+        assert key not in item

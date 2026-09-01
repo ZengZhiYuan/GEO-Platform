@@ -12,7 +12,7 @@ from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.skeleton.citations import load_top_source_groups
 from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
-from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
+from app.geo_monitoring.models import MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
     CURRENT_METRIC_VERSION,
@@ -21,104 +21,9 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
 )
 from tests.geo_monitoring.observation_factories import ensure_fact_tables
+from tests.geo_generate.skeleton.conftest import _create_project, _seed_citations
 
 FIXED_NOW = datetime(2026, 8, 13, 12, 0, 0)
-
-
-def _create_project(db, *, name: str = "skel-prep") -> MonitorProject:
-    row = MonitorProject(project_name=name, status="active", tenant_id=100)
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
-
-
-def _seed_citations(
-    db,
-    *,
-    project_id: int,
-    domains: int,
-    urls_per_domain: int = 1,
-) -> None:
-    """写入 Stage A 实际查询的监测引用；domains=0 时不写引用。"""
-    if domains <= 0:
-        return
-    ensure_fact_tables(db)
-    prompt_set = PromptSet(
-        project_id=project_id,
-        set_name="skel-prep-cite",
-        version_no="v1",
-        status="active",
-    )
-    db.add(prompt_set)
-    db.flush()
-    prompt = Prompt(
-        prompt_set_id=prompt_set.id,
-        prompt_code="p-prep",
-        prompt_text="骨架初始化引用",
-    )
-    db.add(prompt)
-    db.flush()
-    completed_at = now_store() - timedelta(hours=1)
-    monitor_run = MonitorRun(
-        run_no=f"SKEL-PREP-{project_id}",
-        project_id=project_id,
-        prompt_set_id=prompt_set.id,
-        prompt_set_version="v1",
-        collection_source="official",
-        platform_codes=["deepseek"],
-        status="completed",
-        collection_status="completed",
-        analysis_status="completed",
-        completed_at=completed_at,
-        finished_at=completed_at,
-        total_tasks=1,
-        expected_query_count=1,
-        succeeded_tasks=1,
-        valid_answer_count=1,
-        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
-        normalization_version=CURRENT_NORMALIZATION_VERSION,
-        metric_version=CURRENT_METRIC_VERSION,
-    )
-    db.add(monitor_run)
-    db.flush()
-    obs = Observation(
-        id=next_segment_id(),
-        project_id=project_id,
-        run_id=monitor_run.id,
-        prompt_id=prompt.id,
-        platform_code="deepseek",
-        status="success",
-        is_valid=True,
-        contains_brand=False,
-        normalization_version=CURRENT_NORMALIZATION_VERSION,
-        collected_at=completed_at,
-    )
-    db.add(obs)
-    db.flush()
-    citation_no = 0
-    for domain_i in range(domains):
-        domain = f"src-{domain_i:02d}.example.com"
-        for url_i in range(urls_per_domain):
-            citation_no += 1
-            url = f"https://{domain}/p{url_i}"
-            db.add(
-                ObservationCitation(
-                    id=next_segment_id(),
-                    observation_id=obs.id,
-                    citation_no=citation_no,
-                    title=f"{domain} 标题{url_i}",
-                    url=url,
-                    domain=domain,
-                    normalized_url=url,
-                    normalized_domain=domain,
-                    site_name=f"站点{domain_i:02d}",
-                    quoted_text=f"片段-{domain}-{url_i}",
-                    is_citation=True,
-                    source_type="web",
-                )
-            )
-    db.commit()
 
 
 def _prepare(*args, **kwargs):
@@ -150,7 +55,7 @@ def test_prepare_skeleton_run_creates_classification_manifest(
         "app.geo_generate.services.skeleton.preparation.now_store",
         lambda: FIXED_NOW,
     )
-    project = _create_project(db)
+    project = _create_project(db, tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=20, urls_per_domain=3)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -166,12 +71,12 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     tasks = _tasks_for_run(db, run.id)
 
     assert result.status == "running"
-    assert result.source_count == 20
+    assert result.source_count == 10
     assert result.url_total == 60
     assert result.elapsed_ms >= 0
     assert result.run_id == run.id
     assert persisted.status == "running"
-    assert persisted.source_count == 20
+    assert persisted.source_count == 10
     assert persisted.url_total == 60
     assert persisted.params == frozen_params
     assert persisted.started_at == FIXED_NOW
@@ -191,7 +96,7 @@ def test_prepare_skeleton_run_creates_classification_manifest(
 
 
 def test_classification_snapshot_survives_source_data_mutation(db, session_factory):
-    project = _create_project(db, name="skel-snapshot")
+    project = _create_project(db, name="skel-snapshot", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=1, urls_per_domain=2)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -244,7 +149,7 @@ def test_prepare_zero_source_succeeds_without_tasks(db, session_factory, monkeyp
         "app.geo_generate.services.skeleton.preparation.now_store",
         lambda: FIXED_NOW,
     )
-    project = _create_project(db, name="skel-empty")
+    project = _create_project(db, name="skel-empty", tenant_id=100)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
 
@@ -273,7 +178,7 @@ def test_prepare_zero_source_succeeds_without_tasks(db, session_factory, monkeyp
 def test_stage_a_uncaught_exception_fails_run_without_tasks(
     db, session_factory, monkeypatch
 ):
-    project = _create_project(db, name="skel-stage-a-fail")
+    project = _create_project(db, name="skel-stage-a-fail", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=2, urls_per_domain=1)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -305,7 +210,7 @@ def test_stage_a_uncaught_exception_fails_run_without_tasks(
 
 
 def test_repeat_prepare_returns_skipped_without_duplicate_tasks(db, session_factory):
-    project = _create_project(db, name="skel-repeat")
+    project = _create_project(db, name="skel-repeat", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=2, urls_per_domain=1)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -325,7 +230,7 @@ def test_repeat_prepare_returns_skipped_without_duplicate_tasks(db, session_fact
 def test_stage_a_read_uses_separate_session_without_writes(
     db, session_factory, monkeypatch
 ):
-    project = _create_project(db, name="skel-readonly")
+    project = _create_project(db, name="skel-readonly", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=1, urls_per_domain=1)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -362,7 +267,7 @@ def test_stage_a_read_uses_separate_session_without_writes(
 def test_dispatch_runs_after_manifest_commit_and_survives_send_failure(
     db, session_factory
 ):
-    project = _create_project(db, name="skel-dispatch")
+    project = _create_project(db, name="skel-dispatch", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=3, urls_per_domain=1)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -411,7 +316,7 @@ def test_dispatch_helper_continues_remaining_ids_after_one_send_failure(
     from app.geo_generate.services.skeleton import preparation as prep_mod
     from app.worker.actors import skeleton_analysis as actor_mod
 
-    project = _create_project(db, name="skel-helper-send")
+    project = _create_project(db, name="skel-helper-send", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=3, urls_per_domain=1)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()
@@ -450,7 +355,7 @@ def test_dispatch_helper_continues_remaining_ids_after_one_send_failure(
 
 
 def test_result_counts_match_persisted_row(db, session_factory):
-    project = _create_project(db, name="skel-counts")
+    project = _create_project(db, name="skel-counts", tenant_id=100)
     _seed_citations(db, project_id=project.id, domains=4, urls_per_domain=2)
     run = create_skeleton_run(db, project_id=project.id)
     db.commit()

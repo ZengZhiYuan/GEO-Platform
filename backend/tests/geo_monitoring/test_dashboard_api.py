@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -295,7 +296,7 @@ def test_get_agent_executions(client, analyzed_run):
     assert body["code"] == 0
     assert body["data"]["total"] >= 1
     assert any(
-        item["agent_code"] == "classify_recommendation"
+        item["agent_code"] == "analysis_orchestrator"
         for item in body["data"]["items"]
     )
 
@@ -5602,7 +5603,6 @@ def observation_golden_project(client, session_factory):
                 project_id=project.id,
                 prompt_set_id=prompt_set.id,
                 prompt_set_version="v1",
-                brand_scope_version="bs-v1",
                 collection_source="official",
                 normalization_version=CURRENT_NORMALIZATION_VERSION,
                 metric_version=CURRENT_METRIC_VERSION,
@@ -5681,7 +5681,6 @@ def observation_golden_project(client, session_factory):
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -5857,7 +5856,6 @@ def _seed_dashboard_competitor_preview_prompt_filter_scope(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -5930,6 +5928,228 @@ def _mention_rate_by_brand(overview: dict[str, Any]) -> dict[int, tuple[str | No
         row["brand_id"]: (row["mention_rate"], row["mention_count"])
         for row in rows
     }
+
+
+@dataclass
+class CompatibleVersionedRuns:
+    project_id: int
+    start_at: str
+    end_at: str
+    all_run_ids: list[int]
+    current_prompt_id: int
+
+
+@pytest.fixture
+def compatible_versioned_runs(session_factory) -> CompatibleVersionedRuns:
+    """两 Run 五轴版本一致、但 Observations 关联旧 Prompt ID 的兼容场景。
+
+    当前 active PromptSet 使用新的 Prompt 行（无任何观测）；两条历史 Run 的
+    prompt_set_version 快照一致，观测均引用已归档 PromptSet 的旧 Prompt 行。
+    省略 prompt_ids 时大盘必须覆盖两条 Run；显式传当前 Prompt ID 时观测被
+    严格过滤为空（不得自动把新 Prompt ID 映射到历史 Prompt ID）。
+    """
+    from datetime import datetime, timezone
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+    )
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables
+
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        db.commit()
+    init_segment_ids(session_factory)
+    with session_factory() as db:
+        ensure_fact_tables(db)
+        project = MonitorProject(
+            project_name="compat-versioned",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="目标品牌CV",
+            brand_type="target",
+            status="active",
+        )
+        db.add(target)
+        db.flush()
+        old_set = PromptSet(
+            project_id=project.id,
+            set_name="历史集",
+            version_no="v0",
+            status="archived",
+            prompt_count=2,
+        )
+        db.add(old_set)
+        db.flush()
+        old_prompts = [
+            Prompt(
+                prompt_set_id=old_set.id,
+                prompt_code=f"cvh{index}",
+                prompt_text=f"历史问题{index}",
+                contains_brand=False,
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(2)
+        ]
+        db.add_all(old_prompts)
+        current_set = PromptSet(
+            project_id=project.id,
+            set_name="当前集",
+            version_no="v1",
+            status="active",
+            prompt_count=2,
+        )
+        db.add(current_set)
+        db.flush()
+        current_prompts = [
+            Prompt(
+                prompt_set_id=current_set.id,
+                prompt_code=f"cvc{index}",
+                prompt_text=f"当前问题{index}",
+                contains_brand=False,
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(2)
+        ]
+        db.add_all(current_prompts)
+        db.flush()
+        db.add(
+            AIPlatform(
+                platform_code="qwen",
+                platform_name="通义",
+                adapter_type="openai_compatible",
+                enabled=True,
+            )
+        )
+        db.flush()
+
+        def add_run(run_no: str, day: datetime) -> MonitorRun:
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project.id,
+                prompt_set_id=old_set.id,
+                prompt_set_version="v1",
+                collection_source="official",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=CURRENT_METRIC_VERSION,
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                fact_integrity_status="passed",
+                target_scope_version="tsv_compat_1",
+                platform_codes=["qwen"],
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=day,
+                finished_at=day,
+                total_tasks=2,
+                expected_query_count=2,
+                succeeded_tasks=2,
+                valid_answer_count=2,
+            )
+            db.add(run)
+            db.flush()
+            scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+            scope_by_brand_id = {
+                scope.configured_brand_id_snapshot: scope for scope in scopes
+            }
+            for prompt in old_prompts:
+                obs = Observation(
+                    id=next_segment_id(),
+                    project_id=project.id,
+                    run_id=run.id,
+                    prompt_id=prompt.id,
+                    platform_code="qwen",
+                    status="success",
+                    is_valid=True,
+                    contains_brand=False,
+                    raw_text=f"{run_no} 兼容历史回答",
+                    normalized_text=f"{run_no} 兼容历史回答",
+                    normalization_version=CURRENT_NORMALIZATION_VERSION,
+                    collected_at=day,
+                )
+                db.add(obs)
+                db.flush()
+                db.add(
+                    ObservationAnalysisState(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        observation_brand_id=None,
+                        analyzer_code="brand",
+                        status="success",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+                db.add(
+                    ObservationBrand(
+                        id=next_segment_id(),
+                        observation_id=obs.id,
+                        run_brand_scope_id=scope_by_brand_id[target.id].id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        first_position=0,
+                        rank_no=1,
+                        sentiment_label="positive",
+                        analysis_version=CURRENT_NORMALIZATION_VERSION,
+                    )
+                )
+            db.flush()
+            return run
+
+        run1 = add_run("CV-1", datetime(2026, 7, 1, 12, 0, 0))
+        run2 = add_run("CV-2", datetime(2026, 7, 2, 12, 0, 0))
+        db.commit()
+        return CompatibleVersionedRuns(
+            project_id=project.id,
+            start_at="2026-07-01T00:00:00",
+            end_at="2026-07-02T23:59:59",
+            all_run_ids=[run1.id, run2.id],
+            current_prompt_id=current_prompts[0].id,
+        )
+
+
+def test_dashboard_overview_without_prompt_ids_reads_compatible_historical_prompts(
+    client, compatible_versioned_runs
+):
+    """未传 prompt_ids：不按当前 active PromptSet 的 Prompt 主键过滤历史 Observation。"""
+    response = client.get(
+        f"/api/geo-monitoring/projects/{compatible_versioned_runs.project_id}/dashboard/overview",
+        params={
+            "start_at": compatible_versioned_runs.start_at,
+            "end_at": compatible_versioned_runs.end_at,
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    scope = body["data"]["data_scope"]
+    assert scope["run_ids"] == compatible_versioned_runs.all_run_ids
+    assert body["data"]["kpis"]["valid_answer_count"] > 0
+
+
+def test_dashboard_overview_explicit_prompt_ids_stays_strict(
+    client, compatible_versioned_runs
+):
+    """显式传当前 active Prompt ID：严格过滤，历史旧 Prompt 观测全部排除。"""
+    response = client.get(
+        f"/api/geo-monitoring/projects/{compatible_versioned_runs.project_id}/dashboard/overview",
+        params=[("prompt_ids", compatible_versioned_runs.current_prompt_id)],
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0
+    assert body["data"]["kpis"]["valid_answer_count"] == 0
 
 
 def test_dashboard_overview_competitor_preview_filters_prompt_ids_and_returns_all_configured_brands(
@@ -6096,7 +6316,6 @@ def _seed_dashboard_competitor_preview_daily_latest_scope(session_factory) -> di
                 project_id=project.id,
                 prompt_set_id=prompt_set.id,
                 prompt_set_version="v1",
-                brand_scope_version="bs-v1",
                 collection_source="official",
                 normalization_version=CURRENT_NORMALIZATION_VERSION,
                 metric_version=CURRENT_METRIC_VERSION,
@@ -6436,7 +6655,6 @@ def test_dashboard_analysis_and_daily_trend_share_metric_triplet(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -6662,7 +6880,7 @@ def test_scope_metadata_cache_changes_only_on_run_stage_transition(
         fixture.publish_running_run()
         db.commit()
         assert fixture.key() != first
-def test_run_analysis_uses_metric_engine_and_platform_insight_only(
+def test_run_analysis_uses_metric_engine_and_hides_platform_insight(
     client, observation_golden_project
 ):
     run_id = observation_golden_project["run_ids"][-1]
@@ -6670,10 +6888,8 @@ def test_run_analysis_uses_metric_engine_and_platform_insight_only(
     platform = data["platforms"][0]
     assert platform["platform_code"] == "qwen"
     assert isinstance(platform["brand_mention_rate"], str)
-    assert platform["improvement_json"] == {"summary": "ok"}
-    assert (platform.get("summary_json") or {}).get("risk") == "low"
-    # Must not treat insight JSON as KPI source
-    assert "brand_mention_rate" not in (platform.get("improvement_json") or {})
+    assert platform["improvement_json"] is None
+    assert platform["summary_json"] is None
 
 
 def test_overview_run_id_preserves_single_run_data_scope_mode(
@@ -6756,7 +6972,6 @@ def test_project_trends_observation_default_per_platform_emits_platform_series(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -6945,7 +7160,6 @@ def test_project_trends_comprehensive_rank_no_valid_answer_no_crash(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -7059,7 +7273,6 @@ def _seed_dashboard_molizhishu_unknown_brand_ranks_first(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="molizhishu",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,

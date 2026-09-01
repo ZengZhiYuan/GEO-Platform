@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import Counter, defaultdict
+import logging
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -12,11 +13,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.core.timezone import now_store
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
@@ -37,6 +39,8 @@ from app.geo_monitoring.services.analysis import (
     build_run_analysis_failure_context,
 )
 from app.geo_monitoring.services.metadata import resolve_display_source_type
+
+logger = logging.getLogger(__name__)
 
 SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE = "source_domain_classifier"
 CLASSIFIER_VERSION = "domain-source-type-v1.1.0"
@@ -257,16 +261,8 @@ def _load_valid_cache(db: Session, domains: set[str]) -> dict[str, str]:
     return {row.domain: row.source_type for row in rows}
 
 
-def _load_official_domains(db: Session, run_id: int) -> set[str]:
-    project_id = db.execute(
-        select(MonitorRun.project_id).where(
-            MonitorRun.id == run_id,
-            MonitorRun.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
-    if project_id is None:
-        return set()
-
+def _load_official_domains_by_project(db: Session, project_id: int) -> set[str]:
+    """加载项目与 active 品牌的官网域名（规范化后）。"""
     project_domain = db.execute(
         select(MonitorProject.official_domain).where(MonitorProject.id == project_id)
     ).scalar_one_or_none()
@@ -282,6 +278,18 @@ def _load_official_domains(db: Session, run_id: int) -> set[str]:
         if domain := normalize_domain(raw):
             domains.add(domain)
     return domains
+
+
+def _load_official_domains(db: Session, run_id: int) -> set[str]:
+    project_id = db.execute(
+        select(MonitorRun.project_id).where(
+            MonitorRun.id == run_id,
+            MonitorRun.is_deleted.is_(False),
+        )
+    ).scalar_one_or_none()
+    if project_id is None:
+        return set()
+    return _load_official_domains_by_project(db, project_id)
 
 
 def _matches_known_domain(domain: str, known: set[str]) -> bool:
@@ -309,6 +317,160 @@ def classify_domain_by_rule(domain: str, official_domains: set[str]) -> str | No
     if _matches_known_domain(domain, official_domains):
         return "enterprise_official"
     return None
+
+
+def _resolve_source_types_with_unknown(
+    db: Session,
+    project_id: int,
+    domains: set[str],
+) -> tuple[dict[str, tuple[str, str | None]], set[str]]:
+    """批量解析域名分类，并返回未命中官方/缓存/规则的域名集合。
+
+    解析优先级 官方域名→缓存→规则→other；classifier_version 仅缓存命中时有值。
+    缓存查询不按 classifier_version 过滤，仅过滤软删除（与链接检查回填口径一致）。
+    只读，不写缓存表。
+    """
+    if not domains:
+        return {}, set()
+    official = _load_official_domains_by_project(db, project_id)
+    cache_rows = db.execute(
+        select(DomainSourceType).where(
+            DomainSourceType.domain.in_(domains),
+            DomainSourceType.is_deleted.is_(False),
+        )
+    ).scalars()
+    cache_by_domain = {
+        row.domain: (row.source_type, row.classifier_version) for row in cache_rows
+    }
+
+    result: dict[str, tuple[str, str | None]] = {}
+    unknown: set[str] = set()
+    for domain in domains:
+        if _matches_known_domain(domain, official):
+            result[domain] = ("enterprise_official", None)
+            continue
+        if domain in cache_by_domain:
+            result[domain] = cache_by_domain[domain]
+            continue
+        rule_type = classify_domain_by_rule(domain, official)
+        if rule_type:
+            result[domain] = (rule_type, None)
+            continue
+        unknown.add(domain)
+        result[domain] = ("other", None)
+    return result, unknown
+
+
+def resolve_source_types_for_domains(
+    db: Session,
+    project_id: int,
+    domains: set[str],
+) -> dict[str, tuple[str, str | None]]:
+    """批量解析域名分类（官方域名→缓存→规则→other），只读，不写缓存表。"""
+    resolved, _ = _resolve_source_types_with_unknown(db, project_id, domains)
+    return resolved
+
+
+@dataclass(frozen=True)
+class WorkDomainClassificationResult:
+    """作品新增/导入场景域名分类结果与 LLM 审计摘要。
+
+    - ``by_domain``：全量 domain -> (source_type, classifier_version)；LLM 结果为
+      (type, CLASSIFIER_VERSION)，官方/规则为 (type, None)，缓存命中为缓存值，
+      LLM 失败降级为 ("other", None)。
+    - 其余字段为 LLM 调用审计（无 run 上下文，不写 AgentExecution，仅日志）。
+    """
+
+    by_domain: dict[str, tuple[str, str | None]]
+    llm_classified_count: int
+    llm_call_count: int
+    model_name: str | None
+    degraded_count: int
+    degraded_domains: tuple[str, ...]
+    llm_batch_diagnostics: tuple[dict[str, Any], ...]
+
+
+def classify_domains_for_work_creation(
+    db: Session,
+    project_id: int,
+    domains_with_titles: dict[str, list[str]],
+    *,
+    llm_client: _LLMClientProtocol,
+    max_batch_domains: int = _DEFAULT_MAX_BATCH_DOMAINS,
+    max_batch_chars: int = _DEFAULT_MAX_BATCH_CHARS,
+) -> WorkDomainClassificationResult:
+    """作品新增/导入场景域名分类：官方域名→缓存→规则→LLM→other。
+
+    仅对未命中官方/缓存/规则的域名调用 LLM（缓存中已有 other 条目视为命中，
+    不重复分类）；LLM 分类成功的域名写入 geo_domain_source_type
+    （classification_source='llm'）并 commit。调用方保证在创建事务提交后调用
+    本函数（LLM 不进长事务）。批量域名一次聚合调用（分批阈值内单次请求）。
+    """
+    resolved, unknown = _resolve_source_types_with_unknown(
+        db, project_id, set(domains_with_titles)
+    )
+    cache_rows: dict[str, tuple[str, str, str | None]] = {}
+    llm_classified: dict[str, str] = {}
+    failed_domains: set[str] = set()
+    llm_calls = 0
+    model_name: str | None = None
+    batch_diagnostics: list[dict[str, Any]] = []
+    if unknown:
+        samples = [
+            _DomainSample(
+                domain=domain,
+                platform_codes=set(),
+                site_names=Counter(),
+                sample_titles=list(domains_with_titles[domain][:_MAX_TITLES_PER_DOMAIN]),
+            )
+            for domain in sorted(unknown)
+        ]
+        context = LLMCallContext.new(
+            source=LLMFailureSource.GEO_MONITORING_WORK_SOURCE_CLASSIFY,
+            operation=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
+            biz_type="tracked_work",
+            biz_id=str(project_id),
+            project_id=project_id,
+        )
+        llm_classified, failed_domains, llm_calls, model_name, batch_diagnostics = asyncio.run(
+            _classify_unknown_domains_with_llm(
+                llm_client,
+                samples,
+                run_id=0,  # 占位；request_id_prefix 提供时请求 run_id 为 None
+                project_id=project_id,
+                max_batch_domains=max_batch_domains,
+                max_batch_chars=max_batch_chars,
+                request_id_prefix=f"project-{project_id}-work-create",
+                failure_context=context,
+            )
+        )
+    by_domain: dict[str, tuple[str, str | None]] = dict(resolved)
+    for domain, source_type in llm_classified.items():
+        by_domain[domain] = (source_type, CLASSIFIER_VERSION)
+        cache_rows[domain] = (source_type, "llm", model_name)
+    for domain in failed_domains:
+        by_domain[domain] = ("other", None)
+    if failed_domains:
+        # 结构化降级审计（无 run 上下文，不写 AgentExecution）
+        logger.warning(
+            "work_domain_llm_classifier degraded=%d domains=%s llm_calls=%d classified=%d",
+            len(failed_domains),
+            ",".join(sorted(failed_domains)),
+            llm_calls,
+            len(llm_classified),
+        )
+    if cache_rows:
+        _upsert_cache(db, cache_rows, now=now_store())
+        db.commit()
+    return WorkDomainClassificationResult(
+        by_domain=by_domain,
+        llm_classified_count=len(llm_classified),
+        llm_call_count=llm_calls,
+        model_name=model_name,
+        degraded_count=len(failed_domains),
+        degraded_domains=tuple(sorted(failed_domains)),
+        llm_batch_diagnostics=tuple(batch_diagnostics),
+    )
 
 
 def _split_batches(
@@ -509,7 +671,12 @@ async def _classify_unknown_domains_with_llm(
     tenant_id: int | None = None,
     max_batch_domains: int,
     max_batch_chars: int,
+    request_id_prefix: str | None = None,
+    failure_context: LLMCallContext | None = None,
 ) -> tuple[dict[str, str], set[str], int, str | None, list[dict[str, Any]]]:
+    # 作品等无 run 场景必须同时提供 request_id 前缀与 failure_context；
+    # 均不提供时保持采集阶段 run 上下文行为。
+    assert (request_id_prefix is None) == (failure_context is None)
     classified: dict[str, str] = {}
     failed: set[str] = set()
     model_name: str | None = None
@@ -531,14 +698,18 @@ async def _classify_unknown_domains_with_llm(
             },
             output_schema=DomainSourceTypeLLMOutput,
             agent_code=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
-            request_id=f"run-{run_id}-source-domain-classifier-{batch_index}",
-            failure_context=build_run_analysis_failure_context(
+            request_id=(
+                f"{request_id_prefix if request_id_prefix is not None else f'run-{run_id}'}"
+                f"-source-domain-classifier-{batch_index}"
+            ),
+            failure_context=failure_context
+            or build_run_analysis_failure_context(
                 operation=SOURCE_DOMAIN_CLASSIFIER_AGENT_CODE,
                 run_id=run_id,
                 project_id=project_id,
                 tenant_id=tenant_id,
             ),
-            run_id=run_id,
+            run_id=None if request_id_prefix is not None else run_id,
             platform_code=None,
             extra_body={"enable_thinking": False},
             enable_json_mode=True,
@@ -670,7 +841,13 @@ def _backfill_current_run(
     run_id: int,
     classifications: dict[str, str],
 ) -> None:
-    """将分类结果回写当前 Run 的 ObservationCitation.source_type（读取回退单一化）。"""
+    """将分类结果回写当前 Run 的 ObservationCitation.source_type（读取回退单一化）。
+
+    全部引用行合并为单条 UPDATE（CASE 表达式），按一致顺序一次性加锁：同一 Run
+    被并发分析（stale 自动重入队 / 补录 force 重算）时，分批多条 UPDATE 的加锁
+    顺序随分桶变化，两个进程会循环等待同一批引用行触发 PostgreSQL 死锁
+    （psycopg2 DeadlockDetected, e3q8）。单条语句只能串行排队，不再死锁。
+    """
     if not classifications:
         return
     rows = db.execute(
@@ -682,17 +859,24 @@ def _backfill_current_run(
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .where(Observation.run_id == run_id)
     ).all()
-    ids_by_source_type: dict[str, list[int]] = defaultdict(list)
+    id_to_source_type: dict[int, str] = {}
     for citation_id, domain, url in rows:
         resolved = domain_from_citation(domain, url)
         if resolved and resolved in classifications:
-            ids_by_source_type[classifications[resolved]].append(citation_id)
-    for source_type, citation_ids in ids_by_source_type.items():
-        db.execute(
-            update(ObservationCitation)
-            .where(ObservationCitation.id.in_(citation_ids))
-            .values(source_type=source_type)
+            id_to_source_type[citation_id] = classifications[resolved]
+    if not id_to_source_type:
+        return
+    db.execute(
+        update(ObservationCitation)
+        .where(ObservationCitation.id.in_(id_to_source_type))
+        .values(
+            source_type=case(
+                id_to_source_type,
+                value=ObservationCitation.id,
+                else_=ObservationCitation.source_type,
+            )
         )
+    )
 
 
 def _build_classifier_error_message(summary: DomainSourceTypeSummary) -> str | None:
@@ -771,6 +955,7 @@ def classify_run_source_types(
     run_id: int,
     *,
     llm_client: _LLMClientProtocol,
+    execution_token: str | None = None,
     max_batch_domains: int = _DEFAULT_MAX_BATCH_DOMAINS,
     max_batch_chars: int = _DEFAULT_MAX_BATCH_CHARS,
 ) -> DomainSourceTypeSummary:
@@ -818,6 +1003,15 @@ def classify_run_source_types(
         sample for domain, sample in samples.items() if domain not in classifications
     ]
     if unknown_samples:
+        # LLM 节点入口的前置 token 检查：已被 stale 接管的新执行取代时立即中止，
+        # 不消耗本已沉没的 LLM 调用（写阶段另有锁内校验兜底 takeover 后接管的窗口）
+        from app.geo_monitoring.services.analysis_guard import (
+            require_execution_token,
+        )
+
+        require_execution_token(db, run_id, execution_token)
+        # 前置检查本身会开启读事务；LLM await 期间不得持有 DB 事务，立即关闭
+        db.rollback()
         llm_classified, failed_domains, llm_calls, model_name, batch_diagnostics = asyncio.run(
             _classify_unknown_domains_with_llm(
                 llm_client,
@@ -874,16 +1068,51 @@ def classify_run_source_types(
         repaired_or_reconciled_count=repaired_or_reconciled_count,
         llm_batch_diagnostics=tuple(batch_diagnostics),
     )
-    _upsert_cache(db, cache_rows, now=finished_at)
-    _backfill_current_run(db, run_id, classifications)
-    _upsert_classifier_execution(
+    persist_classified_run_write(
         db,
+        run_id,
+        execution_token,
         summary,
+        classifications,
+        cache_rows,
         started_at=started_at,
         finished_at=finished_at,
     )
-    db.commit()
     return summary
+
+
+def persist_classified_run_write(
+    db: Session,
+    run_id: int,
+    execution_token: str | None,
+    summary: DomainSourceTypeSummary,
+    classifications: dict[str, str],
+    cache_rows: dict[str, tuple[str, str, str | None]],
+    *,
+    started_at: datetime,
+    finished_at: datetime,
+) -> None:
+    """把已完成的 LLM 分类结果做短事务持久化（缓存 upsert + 引用回写 + 执行记录）。
+
+    与计算阶段（含 LLM）拆开：同一份分类结果可安全重试持久化而不重复调用
+    LLM。写事务在 PostgreSQL advisory lock（按 run_id 命名空间）内串行化同一
+    Run 的并发写，并校验 ``execution_token`` 仍为当前执行；stale 接管后旧
+    worker 被 fence（``AnalysisExecutionFenced``），不写引用/缓存/执行记录。
+    DeadlockDetected（40P01）仅重试本短事务，指数退避、有限次数。
+    """
+    from app.geo_monitoring.services.analysis_guard import persist_analysis_write
+
+    def _write(db: Session) -> None:
+        _upsert_cache(db, cache_rows, now=finished_at)
+        _backfill_current_run(db, run_id, classifications)
+        _upsert_classifier_execution(
+            db,
+            summary,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+    persist_analysis_write(db, run_id, execution_token, _write)
 
 
 def build_classified_observation_citations(

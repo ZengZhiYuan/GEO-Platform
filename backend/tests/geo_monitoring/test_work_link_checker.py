@@ -810,7 +810,6 @@ def _projection_link_settings() -> SimpleNamespace:
     """开启投影代际合并的链接检查设置。"""
     values = SimpleNamespace(**vars(_link_settings()))
     values.WORK_CITATION_PROJECTION_ENABLED = True
-    values.WORK_CITATION_MAINTENANCE_TIMEZONE = "Asia/Shanghai"
     values.WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY = 1
     values.WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS = 1
     return values
@@ -1465,3 +1464,263 @@ def test_first_transient_failure_keeps_checking_and_lease_prevents_duplicate_fet
         assert work.consecutive_failures == 1
         assert work.next_check_at is not None
     assert calls == 1
+
+
+def test_article_record_published_at_not_overwritten_by_json_ld(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """导入的发稿时间（article_record，优先级最高）不被链接检查的 json_ld 降级覆盖。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        work.published_at = datetime.fromisoformat("2026-08-10T02:00:00+00:00").replace(
+            tzinfo=None
+        )
+        work.published_at_source = "article_record"
+        db.commit()
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=200,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+            metadata=WorkPageMetadata(
+                published_at=datetime.fromisoformat("2026-08-11T09:30:00+08:00"),
+                published_at_source="json_ld",
+            ),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.published_at_source == "article_record"
+        assert work.published_at == datetime(2026, 8, 10, 2, 0)
+
+
+# ---------------------------------------------------------------------------
+# Task 10：维护时区显式透传 + 迁出 Scheduler 的扫描/复查派发链路
+# ---------------------------------------------------------------------------
+
+
+def utc(
+    year: int,
+    month: int,
+    day: int,
+    hour: int = 0,
+    minute: int = 0,
+    second: int = 0,
+) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def settings(monkeypatch) -> SimpleNamespace:
+    """可变 Settings 命名空间：链接检查能力开关打开，其余复制真实配置。"""
+    from app.core.config import get_settings
+    from app.geo_monitoring.services import work_link_checker
+
+    values = SimpleNamespace(**get_settings().model_dump())
+    values.WORK_CITATION_TRACKING_ENABLED = True
+    values.WORK_TRACKING_LINK_CHECK_ENABLED = True
+    values.WORK_TRACKING_LINK_CHECK_RECHECK_DAYS = 1
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: values)
+    return values
+
+
+@pytest.fixture
+def dispatch_token() -> str:
+    return "tok-maintenance-2026-08-26"
+
+
+def _claimable_tracked_work(session_factory, project_id, dispatch_token: str) -> int:
+    """带 dispatch token 的作品：链接检查可经 token CAS 认领。"""
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.link_check_dispatch_token = dispatch_token
+        db.commit()
+    return work_id
+
+
+@pytest.fixture
+def work_id(session_factory, project_id, dispatch_token) -> int:
+    return _claimable_tracked_work(session_factory, project_id, dispatch_token)
+
+
+def load_work(db, work_id: int) -> TrackedWork:
+    return db.get(TrackedWork, work_id)
+
+
+def _success_fetch(_url) -> WorkLinkFetchResult:
+    return WorkLinkFetchResult(
+        status_code=200,
+        final_url="https://short.example/article",
+        redirect_urls=(),
+        metadata=WorkPageMetadata(),
+    )
+
+
+def test_link_check_next_boundary_uses_message_timezone_not_legacy_setting(
+    monkeypatch, settings, work_id, dispatch_token, db, session_factory
+) -> None:
+    """下一次每日边界来自消息时区；旧 Settings 键已删除仍正常（设计 §13.1）。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "now_store", lambda: utc(2026, 8, 25, 21, 0))
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _success_fetch)
+
+    execute_work_link_check(
+        work_id=work_id,
+        dispatch_token=dispatch_token,
+        maintenance_date="2026-08-26",
+        maintenance_timezone="Asia/Shanghai",
+    )
+    # SQLite 回读 naive，经 from_store 归一化到 aware UTC 后比较
+    assert from_store(load_work(db, work_id).next_check_at) == utc(2026, 8, 26, 20, 0)
+
+
+def test_link_check_next_boundary_falls_back_to_constant_without_timezone(
+    monkeypatch, settings, work_id, dispatch_token, db, session_factory
+) -> None:
+    """None 时区回退模块常量（与旧默认一致），不读取已删除的旧 Settings 键。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "now_store", lambda: utc(2026, 8, 25, 21, 0))
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _success_fetch)
+
+    execute_work_link_check(work_id=work_id, dispatch_token=dispatch_token)
+    assert from_store(load_work(db, work_id).next_check_at) == utc(2026, 8, 26, 20, 0)
+
+
+def test_work_link_scan_callback_threads_maintenance_timezone(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """迁出 Scheduler 的扫描回调：显式时区写进消息 kwargs（Task 10 链路）。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent = []
+
+    def _fake_send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    monkeypatch.setattr(check_tracked_work_link, "send", _fake_send)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    work_id = _create_tracked_work(session_factory, project_id)
+
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory,
+        maintenance_timezone="Asia/Tokyo",
+    )
+    assert dispatched == 1
+    assert len(sent) == 1
+    assert len(sent[0][0]) == 2  # (work_id, dispatch_token)
+    assert sent[0][0][0] == work_id
+    assert sent[0][1] == {"maintenance_timezone": "Asia/Tokyo"}
+
+
+def test_work_link_scan_callback_keeps_legacy_message_shape_without_timezone(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """无显式时区时保持旧消息形态：2 位置参数、无 kwargs（旧静态 Job 兼容）。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent = []
+
+    def _fake_send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    monkeypatch.setattr(check_tracked_work_link, "send", _fake_send)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    _create_tracked_work(session_factory, project_id)
+
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+    assert dispatched == 1
+    assert len(sent[0][0]) == 2
+    assert sent[0][1] == {}
+
+
+def _scan_dispatch_settings() -> SimpleNamespace:
+    """扫描/周期复查派发所需能力开关与批量参数。"""
+    return SimpleNamespace(
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+        WORK_TRACKING_LINK_CHECK_JITTER_SECONDS=7200,
+        WORK_CITATION_MAINTENANCE_MAX_CANDIDATES=5000,
+    )
+
+
+def _recheckable_work(
+    session_factory,
+    project_id,
+    next_check_at: datetime,
+    *,
+    source_url: str = "https://short.example/article",
+) -> int:
+    work_id = _create_tracked_work(session_factory, project_id, source_url=source_url)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.last_checked_at = now_utc() - timedelta(days=1)
+        work.next_check_at = next_check_at
+        db.commit()
+    return work_id
+
+
+def test_dispatch_periodic_link_rechecks_threads_timezone(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """周期复查派发：时区作为第 4 个消息参数，jitter 与日期保持。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent = []
+
+    def _fake_send_with_options(*, args, delay):
+        sent.append({"args": args, "delay": delay})
+
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", _fake_send_with_options)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    boundary = utc(2026, 8, 26, 4, 0)
+    work_id = _recheckable_work(
+        session_factory, project_id, next_check_at=boundary - timedelta(hours=1)
+    )
+    future_id = _recheckable_work(
+        session_factory,
+        project_id,
+        next_check_at=boundary + timedelta(hours=1),
+        source_url="https://short.example/future",
+    )
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=date(2026, 8, 26),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Tokyo",
+    )
+    assert dispatched == 1
+    assert len(sent) == 1
+    assert sent[0]["args"][0] == work_id
+    assert sent[0]["args"][2] == "2026-08-26"
+    assert sent[0]["args"][3] == "Asia/Tokyo"
+    assert sent[0]["delay"] > 0
+
+    with session_factory() as check_db:
+        reserved = check_db.get(TrackedWork, work_id)
+        assert reserved.link_check_dispatch_token is not None
+        not_reserved = check_db.get(TrackedWork, future_id)
+        assert not_reserved.link_check_dispatch_token is None

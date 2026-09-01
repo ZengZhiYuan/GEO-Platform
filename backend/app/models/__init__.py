@@ -2,5 +2,6 @@
 
 from app.core.database import Base
 from app.models.base import BaseModel
+from app.models.schedule import GeoSchedule, GeoScheduleExecutionLog
 
-__all__ = ["Base", "BaseModel"]
+__all__ = ["Base", "BaseModel", "GeoSchedule", "GeoScheduleExecutionLog"]

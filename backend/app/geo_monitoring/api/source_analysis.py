@@ -197,10 +197,14 @@ def get_project_source_urls(
     platform_codes: list[str] | None = Query(None),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
+    prompt_ids = normalize_id_list(prompt_ids)
     data = source_analysis_service.get_project_source_urls(
         db,
         project_id,
@@ -209,6 +213,7 @@ def get_project_source_urls(
         platform_codes=platform_codes,
         start_at=start_at,
         end_at=end_at,
+        prompt_ids=prompt_ids,
         page=page,
         page_size=page_size,
     )

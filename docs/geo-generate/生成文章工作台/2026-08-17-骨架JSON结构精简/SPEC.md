@@ -51,7 +51,7 @@
 | D6 | 每个 H2/H3 节点只包含 `heading_pattern` 与 `purpose`；H2 可选包含 `subsections` |
 | D7 | 叶子 H2 的空 `subsections` 在模型内部按空列表处理，序列化与持久化时省略 |
 | D8 | 删除 `order`、`role`、`fill`、`citation_hotspot`、`dropped_from_prior`、`overall_fill_guidance`、`source_observations` |
-| D9 | 类型先验 role 只作为合成 Prompt 的内部结构参考，不进入 v2 JSON，也不约束输出枚举 |
+| D9 | 类型先验 role 已整体删除：不进入合成 Prompt，JSON 阶段结构完全由模型从被引样本归纳（2026-08-18 修订，prompt 升 v3） |
 | D10 | 详细写作指导由 Markdown 阶段直接基于原始正文、引用元数据、`quoted_texts` 和 v2 骨架归纳 |
 | D11 | 历史 v1 数据不迁移、不回填；文章生成阶段按版本双读 v1/v2 |
 | D12 | 未识别或畸形 JSON 不阻断完整 `guide_markdown` 的降级消费 |
@@ -84,6 +84,8 @@
 - 对外 API 契约变化。
 
 ## 5. 目标流程
+
+2026-08-18 修订：骨架合成已单阶段化——一次 `generate_text` 调用直接产出简短 Markdown 骨架（标题模式 + H2/H3 章节结构 + 每节要点），不再产出 `guide_json`。下方两阶段流程、第 6 节起的 v2 契约及第 10 节 JSON 校验均为历史基线描述，当前行为以 FEATURE_CHANGES「骨架合成单阶段化」条目为准。
 
 ```text
 原始组合上下文 + URL 正文 + 引用元数据
@@ -212,16 +214,16 @@ Markdown 阶段不得依赖已删除的 v1 字段。它必须直接从原始组�
 
 ## 9. 类型先验
 
-现有文章类型先验仍可作为 JSON 合成 Prompt 的内部结构参考，例如攻略类的 hook / steps / cautions / faq、资讯报道类的 news_lead / opinion / closing。
+2026-08-18 修订：类型先验 section role 已整体删除（`TYPE_PRIOR_ROLES` / `prior_roles_for` 移除，合成 Prompt 版本升 `skeleton_synthesize_v3`），不再注入 JSON 合成 Prompt。
 
-这些内部 role：
+删除理由：先验是「人写的静态结构猜测」，即使措辞为内部参考也会诱导模型输出与先验趋同的结构；而组合样本是真实被引数据，JSON 阶段应完全由模型从样本归纳 H2/H3 结构。guide_json v2 Schema 本就无 role 字段，删除不影响输出契约。
+
+删除前（v2 保留期间）的内部 role 约束：
 
 - 不进入 v2 JSON。
 - 不作为 JSON Schema 枚举。
 - 不要求一个 role 对应一个 section。
 - 不限制模型根据成功样本调整 H2/H3 数量和标题模式。
-
-本主题不要求重命名或重构 `TYPE_PRIOR_ROLES`，避免扩大与 JSON 契约无关的范围。
 
 ## 10. 校验与规范化序列化
 
@@ -246,7 +248,7 @@ helper 使用 Pydantic JSON mode 并排除默认值，使默认空 `subsections`
 
 ## 11. Prompt 版本与行为
 
-骨架两阶段合成 Prompt 版本从 `skeleton_synthesize_v1` 升级为 `skeleton_synthesize_v2`，持久化的整数 `prompt_version` 同步从 1 升级为 2。
+骨架两阶段合成 Prompt 版本从 `skeleton_synthesize_v1` 升级为 `skeleton_synthesize_v2`，持久化的整数 `prompt_version` 同步从 1 升级为 2。2026-08-18 删除类型先验后再升级为 `skeleton_synthesize_v3`（整数 `prompt_version` 3），标识 JSON 阶段提示词行为变化。2026-08-18 单阶段化后再升级为 `skeleton_synthesize_v4`（整数 `prompt_version` 4），标识「JSON + Markdown 两阶段」改为「单阶段 Markdown 骨架」的提示词行为变化；`Prompt-Version` 文本头已移除，版本仅持久化到产物 `prompt_version`。2026-08-18 抽象化修订后再升级为 `skeleton_synthesize_v5`（整数 `prompt_version` 5）：新增「归纳原则」，要求骨架抽象为可复用写作模板、样本中的具体名称仅以「如××」示例附在要点末尾，防止样本集中于同一对象（如同一景区）时骨架固化为该对象的复盘。同日再升级为 `skeleton_synthesize_v6`（整数 `prompt_version` 6）：「注意」新增引用权重指引——每个 URL 的 `citation_count` / `ai_platform_counts` 本就随清单注入，v6 起显式告知模型引用次数越高、覆盖平台越多代表文章越受 AI 认可，归纳权重可相应放大，低引用样本仅作补充参考。同日再升级为 `skeleton_synthesize_v7`（整数 `prompt_version` 7）：产出契约从「标题模式 + 正文结构」两块扩为三块，新增「## 写法参数」节——组织（整体结构形态 / 开头切入 / 节内展开 / 过渡 / 结尾）、语感（人称视角 / 口语化程度 / 情绪浓度 / 典型句式）、高频词（样本标题与正文反复出现的 5-8 个口语词，避开广告法极限词）、篇幅（全文总字数只给一档，取样本 body_chars 集中区间、明显分档时取主档，含详略分配）；归纳原则新增「写法规律与内容模块同等重要」；「怎么写」从「不写成逐段的写作指导」精确化为「要点必须带可执行写法约束（条目数 / 句式 / 是否给数字与位置），但不写成逐段脚本」，并新增「章节数量与篇幅匹配」约束（轻量篇幅合并相近节、不凑满章节）；URL 清单每篇新增 `body_chars` 正文字数，作为篇幅归纳的数据锚点。配套地，文章生成 system prompt 规则 7 从「按骨架顺序全量生成 H2/H3」软化为「重笔墨章节必须完整覆盖，非核心章节可按骨架篇幅参数裁剪或合并，全文篇幅落在骨架给定区间内；骨架未标注详略或篇幅时按章节顺序完整覆盖」，并把已过时的「按对应 purpose 写作」对齐为「按对应要点写作」。
 
 JSON 阶段提示词必须明确：
 
@@ -255,7 +257,7 @@ JSON 阶段提示词必须明确：
 - `sections` 是 H2，`subsections` 是 H3。
 - 没有真实层级依据时不强制拆分 H3。
 - 不输出 Markdown 标题标记。
-- 类型先验仅供结构参考，不输出 role。
+- 不注入类型先验 role（v3 起），H2/H3 结构完全由被引样本归纳。
 
 Markdown 阶段提示词必须明确：
 
@@ -263,7 +265,11 @@ Markdown 阶段提示词必须明确：
 - 从原始正文与 `quoted_texts` 独立归纳已从 JSON 删除的详细写法。
 - 不得把共同特征表述为已证明的因果关系。
 
+2026-08-18 修订：单阶段化后以上两条「阶段提示词」清单为两阶段时期历史基线；当前单阶段 Markdown 提示词（v5 起）必须额外明确归纳原则——骨架是可复用写作模板，归纳「这类文章普遍怎么写」而非复述样本具体内容；章节标题与要点用信息类型表达；样本中的具体名称（景区、演出、活动、设施、交通线路等）仅以「如××」示例附在要点末尾，不写死为必备内容。v7 起产出契约扩为三块：标题模式、写法参数（组织 / 语感 / 高频词 / 篇幅四条形式参数）、正文结构；写法规律与内容模块同等重要，均为必须归纳的共性。
+
 ## 12. 上下文预算占位
+
+2026-08-18 修订：骨架合成单阶段化后不再有 JSON 产出，预算拟合的 `_FIT_GUIDE_JSON` 占位已删除；`fit_urls_to_context_budget` 的两个回调传入同一单阶段 Markdown prompt builder，等价于「单阶段 prompt 不超过预算」的单约束拟合。下方占位要求为两阶段时期的历史基线。
 
 预算拟合发生在真实 JSON 产出前，仍需使用最小合法 `GuideJson` 估算 Markdown 阶段 Prompt 长度。占位 payload 必须：
 
@@ -276,9 +282,13 @@ Markdown 阶段提示词必须明确：
 
 ## 13. 文章生成兼容
 
+2026-08-18 修订：骨架合成单阶段化后 `guide_json` 不再产出，且已确认存量历史 guide 行不再用于生成文章——文章生成上下文的 `guide` 不再携带 `guide_json`，「当前信源文章骨架」段只注入完整 `guide_markdown`，不再按 `schema_version` 分派渲染 sections 摘要，也不再有「（无可用 guide_json 结构）」降级提示。下方 13.1–13.3 为两阶段时期的历史基线描述，仅用于理解存量数据。
+
 文章生成读取数据库中的原始 dict，并按 `schema_version` 分派：
 
-### 13.1 v2
+### 13.1 v2 / v3
+
+2026-08-18 修订：`schema_version` 2 与 3 共用同一渲染（v3 额外携带节级 `guidance` 写作要点，可读时随摘要渲染 `；要点：…`；v2 历史数据缺该字段则跳过）。
 
 - 展示并消费 `title_pattern`。
 - 按数组索引渲染 H2，例如 `1.`、`2.`。

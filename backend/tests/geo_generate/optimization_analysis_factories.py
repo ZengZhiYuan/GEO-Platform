@@ -10,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_id
+from app.core.timezone import now_store
+from app.geo_generate.models import OptimizationAnalysis, OptimizationIssue
 from app.geo_monitoring.models import AIPlatform, Brand, MonitorProject, MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -27,6 +29,73 @@ from tests.geo_monitoring.observation_factories import ensure_fact_tables
 DEFAULT_PERIOD_END = datetime(2026, 8, 8, 6, 0, 0)
 DEFAULT_COMPLETED_AT = datetime(2026, 8, 5, 12, 0, 0)
 OUT_OF_WINDOW_COMPLETED_AT = datetime(2026, 7, 20, 12, 0, 0)
+
+
+def create_analysis(
+    db: Session,
+    *,
+    project_id: int,
+    target_brand_id: int,
+    period_end: datetime,
+    monitor_run_ids: list[int],
+    status: str = "succeeded",
+    completed_at: datetime | None = None,
+    tenant_id: int = 100,
+) -> OptimizationAnalysis:
+    """构造 OptimizationAnalysis 批次行（未 commit，调用方 flush）。
+
+    提炼自 test_article_api 的 issues 用例；工作台 issues 用例复用。
+    """
+    period_start = period_end - timedelta(days=7)
+    row = OptimizationAnalysis(
+        project_id=project_id,
+        target_brand_id=target_brand_id,
+        period_start=period_start,
+        period_end=period_end,
+        monitor_run_ids=monitor_run_ids,
+        status=status,
+        started_at=period_end,
+        completed_at=completed_at if completed_at is not None else period_end,
+        tenant_id=tenant_id,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def create_issue(
+    db: Session,
+    *,
+    analysis_id: int,
+    project_id: int,
+    prompt_id: int,
+    platform_results: list[dict],
+    tenant_id: int = 100,
+) -> OptimizationIssue:
+    """构造 OptimizationIssue 行（未 commit，调用方 flush）。
+
+    提炼自 test_article_api 的 issues 用例；工作台 issues 用例复用。
+    """
+    row = OptimizationIssue(
+        analysis_id=analysis_id,
+        project_id=project_id,
+        prompt_id=prompt_id,
+        prompt_text=f"问题 Prompt {prompt_id}",
+        prompt_type="category_recommendation",
+        prompt_type_label="品类推荐",
+        core_keyword_id=21,
+        core_keyword="亲子游",
+        contains_brand=False,
+        platform_results=platform_results,
+        reason_prompt={"system": "s", "user": "u"},
+        optimization_reason="需要补充权威信源",
+        priority="high",
+        analyzed_at=now_store(),
+        tenant_id=tenant_id,
+    )
+    db.add(row)
+    db.flush()
+    return row
 
 # Observation 唯一键为 (run_id, prompt_id, platform_code)，多样本必须跨 Run cohort。
 
@@ -141,7 +210,6 @@ def create_eligible_run(
         project_id=project_id,
         prompt_set_id=prompt_set_id,
         prompt_set_version="v1",
-        brand_scope_version="bs-v1",
         collection_source="official",
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,

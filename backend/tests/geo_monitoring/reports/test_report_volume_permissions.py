@@ -1,7 +1,8 @@
 """OSS 报告存储下的容器入口测试。
 
 报告生成直接上传 OSS，不再写入本地 ``REPORT_STORAGE_DIR``。镜像与入口脚本不得创建、探测或
-变更报告挂载目录权限；入口脚本仅负责将应用进程降权到 ``appuser``。
+变更报告挂载目录权限；入口脚本仅负责创建 geo-generate 文章轨迹日志目录（非报告存储）、
+将应用进程降权到 ``appuser``。
 """
 
 from __future__ import annotations
@@ -34,14 +35,17 @@ def test_entrypoint_script_exists_and_is_posix_sh():
 
 def test_entrypoint_does_not_touch_report_storage_dir():
     text = _read(ENTRYPOINT)
-    for forbidden in (
-        "REPORT_STORAGE_DIR",
-        "mkdir -p",
-        "write_probe",
-        "chown",
-        "chmod",
-    ):
-        assert forbidden not in text
+    # 报告直接上传 OSS：入口脚本不得出现报告存储目录或写探测
+    assert "REPORT_STORAGE_DIR" not in text
+    assert "write_probe" not in text
+    # 允许的文件系统变更仅限 geo-generate 文章轨迹日志目录（非报告存储）：
+    # 任何 mkdir/chown/chmod 行必须指向该轨迹目录。
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("mkdir ", "chown ", "chmod ")):
+            assert "/app/logs/geo-generate/article_agent_trace" in stripped, (
+                f"入口脚本不得对报告/非轨迹目录执行文件系统变更: {stripped}"
+            )
 
 
 def test_entrypoint_drops_privilege_without_volume_initialization():

@@ -30,6 +30,22 @@ logger = logging.getLogger(__name__)
 TModel = TypeVar("TModel", bound=BaseModel)
 
 
+# error_code -> 失败审计 error_category（必须落在 ck_geo_llm_call_log_category
+# 集合内）；未命中兜底 unknown。code 是开放错误标识，category 是封闭审计分类。
+_CATEGORY_BY_CODE = {
+    "parse_error": "parse",
+    "empty_content": "parse",
+    "missing_message_content": "parse",
+    "schema_validation_failed": "validation",
+    "timeout": "timeout",
+    "rate_limit": "rate_limited",
+    "upstream_5xx": "provider",
+    "request_error": "provider",
+    "connection_error": "network",
+    "budget_exceeded": "unknown",
+}
+
+
 class GenerateLlmError(Exception):
     """生成域 LLM 调用失败。"""
 
@@ -46,6 +62,11 @@ class GenerateLlmError(Exception):
         self.code = code
         # 可选错误摘要：供调用方做 JSON 结构修正重试；不含超长原始内容
         self.detail = detail
+
+    @property
+    def category(self) -> str:
+        """失败审计 error_category（ck_geo_llm_call_log_category 允许集合）。"""
+        return _CATEGORY_BY_CODE.get(self.code, "unknown")
 
 
 class GenerateLlmNotConfiguredError(GenerateLlmError):

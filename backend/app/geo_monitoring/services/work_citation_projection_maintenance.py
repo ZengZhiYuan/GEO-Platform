@@ -32,12 +32,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import Select, and_, func, or_, select, true, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.timezone import now_utc, store_to_utc
+from app.core.timezone import now_store, store_to_utc
 from app.geo_monitoring.models import (
     TrackedWork,
     WorkCitationDaily,
@@ -64,13 +64,21 @@ _ANALYSIS_READY = ("completed", "partial_success")
 
 @dataclass(frozen=True, slots=True)
 class MaintenanceResult:
-    """一次维护轮次的统计结果。"""
+    """一次维护轮次的统计结果。
+
+    ``maintenance_date`` / ``maintenance_boundary`` 来自调度行计划时刻与
+    显式时区（设计 §13.1，Task 10）；``lease_acquired`` 表示本轮是否持有
+    全局单实例租约（False 表示租约被他实例持有而跳过）。
+    """
 
     run_states_created: int
     work_states_created: int
     reconcile_candidates: int
     link_checks_dispatched: int
     cursor_exhausted: bool
+    maintenance_date: date | None = None
+    maintenance_boundary: datetime | None = None
+    lease_acquired: bool = True
 
 
 def _settings():
@@ -723,14 +731,23 @@ def _run_reconcile(
 def run_work_citation_daily_maintenance(
     session_factory: sessionmaker,
     *,
+    planned_fire_time: datetime,
+    schedule_timezone: str,
     now: datetime | None = None,
 ) -> MaintenanceResult:
-    """每日 04:00 维护入口（设计 §10.3）。
+    """每日 04:00 维护入口（设计 §10.3，Task 10 改造）。
 
-    流程：单实例租约 → 到期 URL 周期复查投递（04:00~06:00 确定性抖动）→
-    Run/作品缺失状态补建（keyset 游标逐批）→ 增量对账（差异转 P3 请求或
-    stale）→ 整轮成功才推进水位并释放租约。任何阶段 token 失效立即停止；
-    预算耗尽告警并保留游标/水位，下一轮继续。
+    ``planned_fire_time`` 与 ``schedule_timezone`` 由调度行经 Handler → Actor
+    消息显式透传（设计 §13.1）：维护业务日期取计划时刻在调度时区的本地日期，
+    维护边界取计划时刻本身（通常为 04:00 本地）；不读取旧
+    ``WORK_CITATION_MAINTENANCE_ENABLED/HOUR/MINUTE/TIMEZONE`` 第二门禁，
+    已投递维护不再被旧时刻开关静默跳过。时区非法直接抛
+    :class:`ValueError`（由执行器按 handler_pre_dispatch_failed 隔离）。
+
+    流程：单实例租约 → 到期 URL 周期复查投递（04:00~06:00 确定性抖动，携带
+    显式时区）→ Run/作品缺失状态补建（keyset 游标逐批）→ 增量对账（差异转
+    P3 请求或 stale）→ 整轮成功才推进水位并释放租约。任何阶段 token 失效
+    立即停止；预算耗尽告警并保留游标/水位，下一轮继续。
 
     租约不变量（review 1/5 固化）：租约只对入口时刻冻结的 ``now`` 计算，
     最长为「入口时刻 + 2 小时」；旧实例绝不会用活时钟自我延长（否则会挤占
@@ -738,16 +755,28 @@ def run_work_citation_daily_maintenance(
     ==1 失败）而停止。异常路径由 ``finally`` 按同一 token 守卫兜底释放
     （释放幂等：成功路径已释放则为 no-op），同窗口重试即可重新获取租约。
     """
-    from app.scheduler.jobs import dispatch_periodic_link_rechecks
+    from app.geo_monitoring.services.work_link_checker import (
+        dispatch_periodic_link_rechecks,
+    )
 
-    settings = _settings()
-    if not settings.WORK_CITATION_MAINTENANCE_ENABLED:
-        logger.info("work citation daily maintenance disabled by settings")
-        return MaintenanceResult(0, 0, 0, 0, False)
     if now is None:
-        now = now_utc()
+        now = now_store()
     elif now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    if planned_fire_time.tzinfo is None:
+        planned_fire_time = planned_fire_time.replace(tzinfo=timezone.utc)
+
+    try:
+        tz = ZoneInfo(schedule_timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(
+            f"invalid maintenance schedule timezone: {schedule_timezone}"
+        ) from exc
+    maintenance_date = planned_fire_time.astimezone(tz).date()
+    maintenance_boundary = planned_fire_time.astimezone(tz)
+    boundary_utc = maintenance_boundary.astimezone(timezone.utc)
+
+    settings = _settings()
 
     with session_factory() as db:
         token = _acquire_maintenance_lease(db, now)
@@ -756,28 +785,15 @@ def run_work_citation_daily_maintenance(
         logger.info(
             "work citation daily maintenance skipped: lease held by another instance"
         )
-        return MaintenanceResult(0, 0, 0, 0, False)
+        return MaintenanceResult(0, 0, 0, 0, False, lease_acquired=False)
 
     round_started = time.monotonic()
     try:
-        tz = ZoneInfo(settings.WORK_CITATION_MAINTENANCE_TIMEZONE)
-        local_now = now.astimezone(tz)
-        maintenance_date = local_now.date()
-        boundary = (
-            datetime(
-                local_now.year,
-                local_now.month,
-                local_now.day,
-                settings.WORK_CITATION_MAINTENANCE_HOUR,
-                settings.WORK_CITATION_MAINTENANCE_MINUTE,
-                tzinfo=tz,
-            ).astimezone(timezone.utc)
-        )
-
         link_checks = dispatch_periodic_link_rechecks(
             session_factory=session_factory,
             maintenance_date=maintenance_date,
-            maintenance_boundary=boundary,
+            maintenance_boundary=boundary_utc,
+            maintenance_timezone=schedule_timezone,
         )
 
         budget = settings.WORK_CITATION_MAINTENANCE_MAX_CANDIDATES
@@ -821,6 +837,9 @@ def run_work_citation_daily_maintenance(
             reconcile_candidates=reconcile_candidates,
             link_checks_dispatched=link_checks,
             cursor_exhausted=run_exhausted and work_exhausted and not truncated,
+            maintenance_date=maintenance_date,
+            maintenance_boundary=maintenance_boundary,
+            lease_acquired=True,
         )
     except Exception:
         logger.exception("work citation daily maintenance failed")

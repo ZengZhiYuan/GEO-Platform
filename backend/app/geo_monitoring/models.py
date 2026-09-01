@@ -69,6 +69,10 @@ class MonitorProject(BaseModel):
     monitoring_paused: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
+    # 目标品牌识别兼容版本：仅目标品牌匹配语义变化时更新；竞品变化不得触碰
+    target_scope_version: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
 
 
 # 品牌：目标品牌、竞品或候选品牌，归属监测项目。
@@ -82,6 +86,10 @@ class Brand(BaseModel):
         ),
         CheckConstraint(
             "status IN ('active', 'disabled')", name="ck_geo_brand_status"
+        ),
+        CheckConstraint(
+            "activation_generation >= 1",
+            name="ck_geo_brand_activation_generation",
         ),
         Index("ix_geo_brand_project_type", "project_id", "brand_type"),
         Index(
@@ -108,6 +116,11 @@ class Brand(BaseModel):
         String(20), default="active", server_default="active", nullable=False
     )
     logo_oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 竞品生效代次：新建为 1；disabled/软删恢复各只在恢复时 +1；改名/别名不递增。
+    # 目标品牌固定为 1，不参与竞品范围判断。
+    activation_generation: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
 
 
 # 品牌别名：支持多种匹配模式的品牌识别变体。
@@ -172,15 +185,18 @@ class PromptSet(BaseModel):
     set_name: Mapped[str] = mapped_column(String(100), nullable=False)
     version_no: Mapped[str] = mapped_column(String(50), nullable=False)
     status: Mapped[str] = mapped_column(
-        String(20), default="draft", server_default="draft", nullable=False
+        String(20), default="active", server_default="active", nullable=False
     )
     prompt_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
     checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # monitor-setup 保存幂等化：该版本冻结的五维结构配置指纹（平台/目标品牌/竞品/
-    # 核心词）。NULL 表示未记录（存量版本），判定时按"已变化"处理，保持旧行为。
-    schema_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Prompt 定义指纹（平台/目标品牌定义/核心词/问题有序元组），明确排除竞品
+    # 与目标品牌 description（生成域素材，品牌知识库维护）；active 版本必填。
+    # checksum 继续作 Prompt 行内容审计值。
+    definition_fingerprint: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
     activated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -456,7 +472,8 @@ class MonitorRun(BaseModel):
         DateTime(timezone=True), nullable=True
     )
     # Expand：新事实 schema 版本与完整性门禁（旧 Run 可空）
-    brand_scope_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Run 创建时冻结的项目目标品牌识别兼容版本（新 Run 必填）
+    target_scope_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     fact_schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     normalization_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     metric_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -551,141 +568,6 @@ class DomainSourceType(BaseModel):
     )
 
 
-# 监测计划：按 cron 表达式定时触发项目监测运行。
-class MonitorSchedule(BaseModel):
-    __tablename__ = "geo_monitor_schedule"
-    __table_args__ = (
-        # 仅对有效行唯一：频次替换软删除旧行后允许同名新行插入，旧行保留执行日志
-        Index(
-            "uq_geo_monitor_schedule_project_name",
-            "project_id",
-            "name",
-            unique=True,
-            postgresql_where=text("is_deleted = false"),
-            sqlite_where=text("is_deleted = 0"),
-        ),
-        CheckConstraint(
-            "misfire_policy IN ('fire_once', 'ignore')",
-            name="ck_geo_monitor_schedule_misfire_policy",
-        ),
-        Index("ix_geo_monitor_schedule_project_enabled", "project_id", "enabled"),
-    )
-
-    project_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    name: Mapped[str] = mapped_column(String(100), nullable=False)
-    cron_expr: Mapped[str] = mapped_column(String(100), nullable=False)
-    timezone: Mapped[str] = mapped_column(
-        String(64), default="Asia/Shanghai", server_default="Asia/Shanghai", nullable=False
-    )
-    enabled: Mapped[bool] = mapped_column(
-        Boolean, default=True, server_default=text("true"), nullable=False
-    )
-    next_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    last_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    misfire_policy: Mapped[str] = mapped_column(
-        String(20), default="fire_once", server_default="fire_once", nullable=False
-    )
-
-
-# 调度执行日志：记录每次调度触发的开始/成功/跳过/失败状态，用于排查与幂等。
-class MonitorScheduleExecutionLog(BaseModel):
-    __tablename__ = "geo_monitor_schedule_execution_log"
-    __table_args__ = (
-        UniqueConstraint(
-            "idempotency_key",
-            name="uq_geo_schedule_execution_log_idempotency_key",
-        ),
-        CheckConstraint(
-            "status IN ('started', 'success', 'skipped', 'failed')",
-            name="ck_geo_schedule_execution_log_status",
-        ),
-        Index(
-            "ix_geo_schedule_execution_log_project_planned",
-            "project_id",
-            "planned_fire_time",
-        ),
-        Index(
-            "ix_geo_schedule_execution_log_schedule_planned",
-            "schedule_id",
-            "planned_fire_time",
-        ),
-        Index("ix_geo_schedule_execution_log_status", "status", "created_at"),
-    )
-
-    schedule_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_schedule.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    project_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_project.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    planned_fire_time: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
-    actual_fire_time: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
-    finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    status: Mapped[str] = mapped_column(
-        String(20),
-        default="started",
-        server_default="started",
-        nullable=False,
-    )
-    skip_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    run_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey("geo_monitor_run.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    blocking_run_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
-    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    details_json: Mapped[dict] = mapped_column(
-        JSON_VALUE,
-        default=dict,
-        server_default=text("'{}'"),
-        nullable=False,
-    )
-
-
-# 创建向导草稿：保存未完成的向导步骤数据，支持离开后恢复。
-class ProjectDraft(BaseModel):
-    __tablename__ = "geo_project_draft"
-    __table_args__ = (
-        CheckConstraint(
-            "current_step >= 1 AND current_step <= 3",
-            name="ck_geo_project_draft_current_step",
-        ),
-        Index("ix_geo_project_draft_key_updated", "draft_key", "updated_at"),
-    )
-
-    draft_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    current_step: Mapped[int] = mapped_column(
-        Integer, default=1, server_default="1", nullable=False
-    )
-    project_data: Mapped[dict] = mapped_column(
-        JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
-    )
-    monitor_setup_data: Mapped[dict] = mapped_column(
-        JSON_VALUE, default=dict, server_default=text("'{}'"), nullable=False
-    )
-
-
 # 作品引用追踪：项目内已发布作品及其可审计 URL 别名。
 class TrackedWork(BaseModel):
     """项目内需要追踪引用的已发布作品。"""
@@ -758,7 +640,7 @@ class TrackedWork(BaseModel):
     )
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
     normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
     url_match_version: Mapped[int] = mapped_column(
@@ -767,6 +649,7 @@ class TrackedWork(BaseModel):
     url_match_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    author: Mapped[str | None] = mapped_column(String(255), nullable=True)
     source_type: Mapped[str] = mapped_column(
         String(50), default="other", server_default="other", nullable=False
     )
@@ -1189,3 +1072,53 @@ class WorkCitationProjectProjectionState(TimestamptzBaseModel):
     reconcile_watermark_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class GeoReportTemplateSubscription(BaseModel):
+    """二期模板订阅：项目级自动生成配置（默认全量，订阅用于停用与范围配置）。
+
+    唯一键 (project_id, template_code, report_type)；二期仅允许
+    ``competitive_periodic_v2 + weekly``（服务与检查约束双重校验）。
+    ``prompt_ids`` 可空：为空表示该报告类型使用项目全部活跃 Prompt（默认全量）；
+    非空时二期报告仅统计勾选的问题。停用（enabled=false）项目不生成，
+    不删除历史 PDF；一期全项目周期任务不受本表影响。
+    """
+
+    __tablename__ = "geo_report_template_subscription"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "template_code",
+            "report_type",
+            name="uq_geo_report_template_subscription",
+        ),
+        CheckConstraint(
+            "template_code = 'competitive_periodic_v2'",
+            name="ck_geo_report_subscription_template",
+        ),
+        CheckConstraint(
+            "report_type IN ('weekly')",
+            name="ck_geo_report_subscription_type",
+        ),
+        Index(
+            "ix_geo_report_subscription_enabled",
+            "template_code",
+            "report_type",
+            "enabled",
+        ),
+        Index("ix_geo_report_subscription_tenant", "tenant_id"),
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    template_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    report_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    # 勾选的 Prompt ID 列表；空/None 表示默认全量（所有活跃 Prompt）
+    prompt_ids: Mapped[list | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    location_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    display_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    display_subtitle: Mapped[str | None] = mapped_column(String(255), nullable=True)

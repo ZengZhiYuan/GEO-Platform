@@ -25,7 +25,6 @@ from app.geo_monitoring.analysis.provider_rankings import (
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.observation_models import (
     CURRENT_NORMALIZATION_VERSION,
-    BrandIdentityAlias,
     Observation,
     ObservationAnalysisState,
     ObservationBrand,
@@ -36,7 +35,11 @@ from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.brand_facts import BrandFactInput
 from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
-from app.geo_monitoring.services.brand_matcher import match_brand_text
+from app.geo_monitoring.services.brand_matcher import (
+    match_brand_text,
+    normalize_brand_match_text,
+)
+from app.geo_monitoring.services.brand_scope import parse_match_aliases_snapshot
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
 
 # Run 级预加载的 AnalysisState 候选键（analyzer_code, observation_id）→ 行或 None（确认不存在）
@@ -214,46 +217,36 @@ def _configured_scopes(scopes: Sequence[RunBrandScope]) -> list[RunBrandScope]:
     return [scope for scope in scopes if scope.is_configured]
 
 
-def _load_frozen_aliases(
-    db: Session,
+def _load_snapshot_aliases(
     scopes: Sequence[RunBrandScope],
-) -> dict[int, list[BrandIdentityAlias]]:
-    identity_ids = [scope.brand_identity_id for scope in scopes]
-    if not identity_ids:
-        return {}
-    rows = list(
-        db.execute(
-            select(BrandIdentityAlias).where(
-                BrandIdentityAlias.brand_identity_id.in_(identity_ids)
+) -> dict[int, tuple[_FrozenMatchAlias, ...] | None]:
+    """解析各配置品牌的 Run 级匹配别名快照；NULL 表示上线前旧 Run。
+
+    只读 RunBrandScope.match_aliases_snapshot，不回查当前 Brand/BrandAlias，
+    也不读累计 BrandIdentityAlias。
+    """
+    parsed: dict[int, tuple[_FrozenMatchAlias, ...] | None] = {}
+    for scope in _configured_scopes(scopes):
+        items = parse_match_aliases_snapshot(scope.match_aliases_snapshot)
+        if items is None:
+            parsed[scope.id] = None
+            continue
+        canonical_key = normalize_brand_match_text(scope.display_name_snapshot)
+        aliases: list[_FrozenMatchAlias] = []
+        for item in items:
+            if item.source == "canonical":
+                continue
+            if item.normalized_key == canonical_key:
+                continue
+            aliases.append(
+                _FrozenMatchAlias(
+                    alias_name=item.raw_name,
+                    match_mode=item.match_mode,
+                    context_keywords=list(item.context_keywords),
+                )
             )
-        )
-        .scalars()
-        .all()
-    )
-    by_identity: dict[int, list[BrandIdentityAlias]] = {}
-    for row in rows:
-        by_identity.setdefault(row.brand_identity_id, []).append(row)
-    return by_identity
-
-
-def _frozen_match_aliases(
-    identity_aliases: Sequence[BrandIdentityAlias],
-    *,
-    display_name: str,
-) -> tuple[_FrozenMatchAlias, ...]:
-    aliases: list[_FrozenMatchAlias] = []
-    seen: set[str] = set()
-    for row in identity_aliases:
-        if row.alias_source == "canonical":
-            continue
-        key = row.raw_name.strip().casefold()
-        if not key or key in seen:
-            continue
-        if key == display_name.strip().casefold():
-            continue
-        seen.add(key)
-        aliases.append(_FrozenMatchAlias(alias_name=row.raw_name))
-    return tuple(aliases)
+        parsed[scope.id] = tuple(aliases)
+    return parsed
 
 
 def _match_configured_scopes(
@@ -261,22 +254,24 @@ def _match_configured_scopes(
     text: str,
     scopes: Sequence[RunBrandScope],
     *,
-    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
+    snapshot_aliases: Mapping[int, tuple[_FrozenMatchAlias, ...] | None] | None = None,
 ) -> dict[int, _ScopeMatchResult]:
-    """按 RunBrandScope snapshot + BrandIdentityAlias 匹配；不读 live Brand/Alias。"""
+    """按 RunBrandScope 冻结快照匹配；不读 live Brand/Alias 或累计别名。"""
     configured = _configured_scopes(scopes)
-    if aliases_by_identity is None:
-        aliases_by_identity = _load_frozen_aliases(db, configured)
+    if snapshot_aliases is None:
+        snapshot_aliases = _load_snapshot_aliases(configured)
     results: dict[int, _ScopeMatchResult] = {}
     for scope in configured:
-        frozen_aliases = _frozen_match_aliases(
-            aliases_by_identity.get(scope.brand_identity_id, ()),
-            display_name=scope.display_name_snapshot,
-        )
+        aliases = snapshot_aliases.get(scope.id)
+        if aliases is None:
+            raise ValueError(
+                f"Run 品牌范围缺少匹配别名快照: run_id={scope.run_id} "
+                f"scope_id={scope.id}"
+            )
         match = match_brand_text(
             text,
             canonical_name=scope.display_name_snapshot,
-            aliases=frozen_aliases,  # type: ignore[arg-type]
+            aliases=aliases,
         )
         results[scope.id] = _ScopeMatchResult(
             scope_id=scope.id,
@@ -291,22 +286,21 @@ def _build_provider_name_index_from_scopes(
     db: Session,
     scopes: Sequence[RunBrandScope],
     *,
-    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
+    snapshot_aliases: Mapping[int, tuple[_FrozenMatchAlias, ...] | None] | None = None,
 ) -> dict[str, int]:
-    """normalized provider name → configured_brand_id_snapshot（冻结别名）。"""
+    """normalized provider name → configured_brand_id_snapshot（Run 级快照）。"""
     configured = _configured_scopes(scopes)
-    if aliases_by_identity is None:
-        aliases_by_identity = _load_frozen_aliases(db, configured)
+    if snapshot_aliases is None:
+        snapshot_aliases = _load_snapshot_aliases(configured)
     index: dict[str, int] = {}
     for scope in configured:
         brand_id = scope.configured_brand_id_snapshot
         if brand_id is None:
             continue
         candidates = [scope.display_name_snapshot]
-        candidates.extend(
-            alias.raw_name
-            for alias in aliases_by_identity.get(scope.brand_identity_id, ())
-        )
+        parsed = parse_match_aliases_snapshot(scope.match_aliases_snapshot)
+        if parsed is not None:
+            candidates.extend(item.raw_name for item in parsed)
         for name in candidates:
             norm = normalize_provider_brand_name(name)
             if norm and norm not in index:
@@ -320,12 +314,12 @@ def _normalize_local_brand_facts(
     *,
     scopes: Sequence[RunBrandScope],
     analysis_version: int,
-    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
+    snapshot_aliases: Mapping[int, tuple[_FrozenMatchAlias, ...] | None] | None = None,
 ) -> list[ObservationBrand]:
     configured = _configured_scopes(scopes)
     text = observation.normalized_text or observation.raw_text or ""
     matches = _match_configured_scopes(
-        db, text, configured, aliases_by_identity=aliases_by_identity
+        db, text, configured, snapshot_aliases=snapshot_aliases
     )
     rank_items = [
         (
@@ -364,17 +358,17 @@ def _normalize_provider_brand_facts(
     *,
     scopes: Sequence[RunBrandScope],
     analysis_version: int,
-    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
+    snapshot_aliases: Mapping[int, tuple[_FrozenMatchAlias, ...] | None] | None = None,
 ) -> list[ObservationBrand]:
     configured = _configured_scopes(scopes)
     text = observation.normalized_text or observation.raw_text or ""
     matches = _match_configured_scopes(
-        db, text, configured, aliases_by_identity=aliases_by_identity
+        db, text, configured, snapshot_aliases=snapshot_aliases
     )
 
     payload = extract_provider_ranking_payload(observation.raw_response_json)
     brand_id_by_name = _build_provider_name_index_from_scopes(
-        db, configured, aliases_by_identity=aliases_by_identity
+        db, configured, snapshot_aliases=snapshot_aliases
     )
     target_scope = next(
         (scope for scope in configured if scope.brand_role == "target"),
@@ -386,7 +380,7 @@ def _normalize_provider_brand_facts(
             observation,
             scopes=scopes,
             analysis_version=analysis_version,
-            aliases_by_identity=aliases_by_identity,
+            snapshot_aliases=snapshot_aliases,
         )
 
     items = merge_provider_rankings(
@@ -508,7 +502,7 @@ def normalize_observation_brand_facts(
     commit_failed_state: bool = True,
     run: MonitorRun | None = None,
     scopes: Sequence[RunBrandScope] | None = None,
-    aliases_by_identity: Mapping[int, Sequence[BrandIdentityAlias]] | None = None,
+    snapshot_aliases: Mapping[int, tuple[_FrozenMatchAlias, ...] | None] | None = None,
     existing_state: Any = ANALYSIS_STATE_UNSEEN,
 ) -> list[ObservationBrand]:
     if run is None:
@@ -528,7 +522,7 @@ def normalize_observation_brand_facts(
                 run,
                 scopes=scopes,
                 analysis_version=analysis_version,
-                aliases_by_identity=aliases_by_identity,
+                snapshot_aliases=snapshot_aliases,
             )
         else:
             rows = _normalize_local_brand_facts(
@@ -536,7 +530,7 @@ def normalize_observation_brand_facts(
                 observation,
                 scopes=scopes,
                 analysis_version=analysis_version,
-                aliases_by_identity=aliases_by_identity,
+                snapshot_aliases=snapshot_aliases,
             )
         set_observation_analysis_state(
             db,
@@ -594,12 +588,13 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
     collection_source = run.collection_source or "official"
     analysis_version = run.normalization_version or CURRENT_NORMALIZATION_VERSION
 
-    # Run 级预加载：品牌 scope、冻结别名、引用骨架、brand/citation AnalysisState
-    # 各查一次；候选键全覆盖（未命中即确认不存在），不在 Observation 循环内重复查询。
+    # Run 级预加载：品牌 scope、Run 级匹配快照、引用骨架、brand/citation
+    # AnalysisState 各查一次；候选键全覆盖（未命中即确认不存在），
+    # 不在 Observation 循环内重复查询。
     scopes = brand_facts_repo.list_run_brand_scopes(db, run.id)
     if not scopes:
         scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
-    aliases_by_identity = _load_frozen_aliases(db, scopes)
+    snapshot_aliases = _load_snapshot_aliases(scopes)
     citations_by_observation: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for citation in db.execute(
         select(ObservationCitation).where(
@@ -649,7 +644,7 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
                     commit_failed_state=False,
                     run=run,
                     scopes=scopes,
-                    aliases_by_identity=aliases_by_identity,
+                    snapshot_aliases=snapshot_aliases,
                     existing_state=_existing_state("brand", observation_id),
                 )
         except Exception as exc:  # noqa: BLE001 — brand savepoint 已回滚

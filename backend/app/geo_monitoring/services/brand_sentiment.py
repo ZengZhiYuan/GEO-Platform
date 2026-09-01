@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.id_generator_runtime import next_segment_ids
+from app.core.timezone import format_utc_datetime, to_store
 from app.geo_monitoring.agents.concurrency import gather_bounded
 from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
@@ -290,26 +291,25 @@ def _disable_thinking_extra_body() -> dict[str, bool]:
 def _brand_terms_for_scope(
     scope: RunBrandScope,
     *,
-    brand_names: dict[int, str],
-    target_brand_id: int | None,
-    target_aliases: tuple[str, ...],
+    snapshot_aliases: tuple[Any, ...] | None = None,
     identity_aliases: Sequence[BrandIdentityAlias] = (),
 ) -> list[str]:
-    """构建品牌术语表；identity_aliases 为 Run 级预加载的 BrandIdentityAlias 列表。"""
+    """构建品牌术语表。
+
+    配置品牌只读 Run 级 ``match_aliases_snapshot`` 冻结别名（品牌名 + 快照条目），
+    不再用累计 BrandIdentityAlias 替代冻结别名；provider-only 身份仍可沿用其
+    既有 BrandIdentityAlias 事实。
+    """
     terms: list[str] = []
     display = (scope.display_name_snapshot or "").strip()
     if display:
         terms.append(display)
-    configured_id = scope.configured_brand_id_snapshot
-    if configured_id is not None:
-        name = (brand_names.get(configured_id) or "").strip()
-        if name and name not in terms:
-            terms.append(name)
-        if target_brand_id is not None and configured_id == target_brand_id:
-            for alias in target_aliases:
-                token = (alias or "").strip()
-                if token and token not in terms:
-                    terms.append(token)
+    if scope.is_configured:
+        for item in snapshot_aliases or ():
+            token = (getattr(item, "raw_name", "") or "").strip()
+            if token and token not in terms:
+                terms.append(token)
+        return terms
     for alias in identity_aliases:
         token = (alias.raw_name or "").strip()
         if token and token not in terms:
@@ -348,6 +348,7 @@ async def extract_observation_brand_sentiments_for_run(
     target_brand_id: int | None,
     target_aliases: tuple[str, ...],
     competitor_brand_ids: tuple[int, ...],
+    execution_token: str | None = None,
 ) -> dict[str, Any]:
     """新 schema：按已提及 ObservationBrand 提取情感事实。
 
@@ -355,8 +356,17 @@ async def extract_observation_brand_sentiments_for_run(
     BrandIdentityAlias 各一次）后立即结束事务；LLM 以
     ANALYSIS_LLM_MAX_CONCURRENCY 为上限受控并行，await 期间不持有 DB 事务；
     完成后串行落库，每个品牌短事务 commit。
+
+    ``execution_token`` 为本次分析认领时生成的执行 token：每个 LLM 后的短写
+    事务在 commit 前以 FOR UPDATE 校验仍持有当前 token（与认领行锁互斥，
+    原子），stale 接管发生在 LLM await 期间时旧 worker 的短语/标签/状态写入
+    被 fence（``AnalysisExecutionFenced``），不会删除或覆盖新执行的
+    BrandSentimentPhrase / sentiment_label / AnalysisState。不传则视为
+    legacy/测试直调（run 无 token 时放行）。
     """
     del competitor_brand_ids  # 预留；当前仅依赖 is_mentioned
+    # 品牌术语已统一改读 Run 冻结快照；调用方传入的 live 上下文参数仅保留签名兼容
+    del brand_names, target_brand_id, target_aliases
     # 事务 rollback 前物化 Run 上下文值，供 LLM 失败审计闭包使用
     run = db.get(MonitorRun, run_id)
     run_project_id = run.project_id if run is not None else None
@@ -399,11 +409,12 @@ async def extract_observation_brand_sentiments_for_run(
     ).scalars().all():
         brands_by_observation[brand_row.observation_id].append(brand_row)
 
-    # 批量预加载 BrandIdentityAlias（按 brand_identity_id 分组，不随 scope 数逐条查询）
+    # 批量预加载 provider-only 身份的 BrandIdentityAlias（按 brand_identity_id 分组，
+    # 不随 scope 数逐条查询）；配置品牌只读 Run 级 match_aliases_snapshot。
     identity_ids = {
         scope.brand_identity_id
         for scope in scopes.values()
-        if scope.brand_identity_id is not None
+        if scope.brand_identity_id is not None and not scope.is_configured
     }
     aliases_by_identity: dict[int, list[BrandIdentityAlias]] = defaultdict(list)
     for alias in db.execute(
@@ -412,6 +423,12 @@ async def extract_observation_brand_sentiments_for_run(
         )
     ).scalars().all():
         aliases_by_identity[alias.brand_identity_id].append(alias)
+    from app.geo_monitoring.services.brand_scope import parse_match_aliases_snapshot
+
+    snapshot_aliases_by_scope = {
+        scope_id: parse_match_aliases_snapshot(scope.match_aliases_snapshot)
+        for scope_id, scope in scopes.items()
+    }
 
     for observation in observations:
         answer_text = str(observation.normalized_text or "")
@@ -435,9 +452,7 @@ async def extract_observation_brand_sentiments_for_run(
             brand_terms = tuple(
                 _brand_terms_for_scope(
                     scope,
-                    brand_names=brand_names,
-                    target_brand_id=target_brand_id,
-                    target_aliases=target_aliases,
+                    snapshot_aliases=snapshot_aliases_by_scope.get(scope.id),
                     identity_aliases=aliases_by_identity.get(
                         scope.brand_identity_id, ()
                     ),
@@ -550,6 +565,16 @@ async def extract_observation_brand_sentiments_for_run(
         # 意外未覆盖的键返回哨兵，由仓储兜底查询。
         return existing_states.get((observation_id, brand_id), ANALYSIS_STATE_UNSEEN)
 
+    # 每个 LLM 后短写事务在 commit 前做锁内 token 校验（FOR UPDATE，与认领互斥）。
+    # 注意：此处不复用 persist_analysis_write 的 rollback+expire_all——brand_rows_by_id
+    # / existing_states 是批量预加载的 ORM 对象，逐 job 重查会退化回 N+1。
+    from app.geo_monitoring.services.analysis_guard import (
+        require_execution_token,
+    )
+
+    def _require_current_token() -> None:
+        require_execution_token(db, run_id, execution_token)
+
     extracted_count = 0
     failed_count = 0
 
@@ -559,6 +584,7 @@ async def extract_observation_brand_sentiments_for_run(
             skipped_count += 1
             db.rollback()
             continue
+        _require_current_token()
         persist_observation_brand_sentiment_failure(
             db,
             observation_id=skip.observation_id,
@@ -581,6 +607,7 @@ async def extract_observation_brand_sentiments_for_run(
             continue
 
         if isinstance(outcome, BaseException):
+            _require_current_token()
             persist_observation_brand_sentiment_failure(
                 db,
                 observation_id=job.observation_id,
@@ -596,6 +623,7 @@ async def extract_observation_brand_sentiments_for_run(
             continue
 
         if isinstance(outcome, AgentLLMFailure):
+            _require_current_token()
             persist_observation_brand_sentiment_failure(
                 db,
                 observation_id=job.observation_id,
@@ -629,6 +657,7 @@ async def extract_observation_brand_sentiments_for_run(
             answer_text=job.answer_text,
         )
         if parsed.items and not filtered:
+            _require_current_token()
             persist_observation_brand_sentiment_failure(
                 db,
                 observation_id=job.observation_id,
@@ -643,6 +672,7 @@ async def extract_observation_brand_sentiments_for_run(
             failed_count += 1
             continue
 
+        _require_current_token()
         persist_observation_brand_sentiment_success(
             db,
             observation_id=job.observation_id,
@@ -712,6 +742,23 @@ _SENTIMENT_QUERY_METRICS: tuple[str, ...] = (
 )
 
 
+def _require_aware_bound(value: datetime | None, *, name: str) -> datetime | None:
+    """校验时间入参必须带时区偏移，并归一化为 UTC aware。
+
+    裸时间（无 tzinfo）必须拒绝，防止被静默按项目本地时区解释；
+    带偏移时间（如 ``+08:00``）转为同一 UTC 绝对时刻后参与范围解析与回显。
+    """
+    from app.core.exceptions import BusinessException
+
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise BusinessException(
+            message=f"{name} 必须包含时区偏移（如 Z 或 +00:00）", code=422
+        )
+    return to_store(value)
+
+
 def _resolve_sentiment_observation_scope(
     db: Session,
     *,
@@ -722,6 +769,8 @@ def _resolve_sentiment_observation_scope(
     platform_codes: list[str] | None = None,
     prompt_ids: list[int] | None = None,
 ) -> tuple[Any, ObservationScope, dict[str, Any]]:
+    start_at = _require_aware_bound(start_at, name="start_at")
+    end_at = _require_aware_bound(end_at, name="end_at")
     platforms = _parse_platform_codes(platform_codes)
     prompts = _parse_prompt_ids(prompt_ids)
     project = require_active_project(db, project_id)
@@ -746,8 +795,8 @@ def _resolve_sentiment_observation_scope(
         scope,
         mode=mode,
         timezone=project.timezone,
-        start_at=start_at,
-        end_at=end_at,
+        start_at=format_utc_datetime(start_at) if start_at is not None else None,
+        end_at=format_utc_datetime(end_at) if end_at is not None else None,
     )
     return project, scope, data_scope
 
@@ -902,6 +951,10 @@ def get_brand_sentiment_trend(
             prompt_ids=scope.prompt_ids,
             platform_codes=scope.platform_codes,
             configured_brand_ids=scope.configured_brand_ids,
+            # 手工构造日期子 scope 必须复制品牌比较范围与指标定义指纹，
+            # 防止下游静默丢失口径。
+            brand_comparison_scope=scope.brand_comparison_scope,
+            metric_definition_fingerprint=scope.metric_definition_fingerprint,
         )
         results = aggregate_metrics(
             db,
@@ -1069,7 +1122,11 @@ def list_brand_sentiment_phrases(
                     }
                     for code, ids in sorted(bucket["platforms"].items())
                 ],
-                "latest_seen_at": bucket["latest_seen_at"],
+                "latest_seen_at": (
+                    format_utc_datetime(bucket["latest_seen_at"])
+                    if bucket["latest_seen_at"] is not None
+                    else None
+                ),
             }
         )
     items.sort(
@@ -1241,7 +1298,11 @@ def list_brand_sentiment_phrase_answers(
             {
                 "run_id": obs.run_id,
                 "run_no": run.run_no if run else None,
-                "run_completed_at": run.completed_at if run else None,
+                "run_completed_at": (
+                    format_utc_datetime(run.completed_at)
+                    if run is not None and run.completed_at is not None
+                    else None
+                ),
                 "platform_code": obs.platform_code,
                 "platform_name": platform_names.get(obs.platform_code, obs.platform_code),
                 "prompt_id": obs.prompt_id,

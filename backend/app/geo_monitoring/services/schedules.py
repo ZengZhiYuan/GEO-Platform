@@ -3,29 +3,43 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta, timezone
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.timezone import as_utc, get_store_timezone, now_store, to_store
-from app.geo_monitoring.models import (
-    MonitorProject,
-    MonitorRun,
-    MonitorSchedule,
-    MonitorScheduleExecutionLog,
-)
+from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.repositories import runs as run_repo
-from app.geo_monitoring.schemas import ScheduleCreate, ScheduleUpdate
+from app.geo_monitoring.schemas import (
+    ScheduleCreate,
+    ScheduleExecutionLogOut,
+    ScheduleOut,
+    ScheduleUpdate,
+)
+from app.geo_monitoring.services.project_configuration import (
+    lock_project_configuration,
+)
 from app.geo_monitoring.services.projects import (
     require_active_project,
     require_monitoring_not_paused,
 )
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
+from app.models.schedule import GeoSchedule, GeoScheduleExecutionLog
+from app.scheduler.trigger import (
+    InvalidScheduleConfig,
+    ScheduleConfigView,
+    compute_next_run_at,
+)
+
+logger = logging.getLogger(__name__)
 
 
 # 视为“运行中”的 Run 状态；同项目存在这些状态的 Run 时，调度触发将被跳过
@@ -56,27 +70,8 @@ def build_idempotency_key(schedule_id: int, planned_fire_time: datetime) -> str:
     return f"schedule:{schedule_id}:{stored_time.isoformat()}"
 
 
-# 计算 cron 在指定时区下的下一次触发时间（UTC）
-def compute_next_fire_time(
-    cron_expr: str,
-    tz_name: str,
-    *,
-    after: datetime | None = None,
-) -> datetime:
-    validate_cron_expr(cron_expr)
-    tz = get_zoneinfo(tz_name)
-    reference = as_utc(after or now_store()).astimezone(tz)
-    trigger = CronTrigger.from_crontab(cron_expr, timezone=tz)
-    next_fire = trigger.get_next_fire_time(None, reference)
-    if next_fire is None:
-        raise BusinessException(message="无法计算下次运行时间", code=40052)
-    if next_fire.tzinfo is None:
-        next_fire = next_fire.replace(tzinfo=tz)
-    return as_utc(next_fire)
-
-
 # 调度静态配置五元组；集合比对忽略数组顺序、ID、运行态与审计字段
-def _schedule_static_key(schedule: MonitorSchedule) -> tuple[str, str, str, bool, str]:
+def _schedule_static_key(schedule: GeoSchedule) -> tuple[str, str, str, bool, str]:
     return (
         schedule.name,
         schedule.cron_expr,
@@ -102,39 +97,90 @@ def _validate_frequency_payload(payload: ScheduleCreate) -> None:
     get_zoneinfo(payload.timezone)
 
 
-# 根据频次项构建 MonitorSchedule 并加入会话（不提交），首次触发时间已计算
+# 项目调度可更新字段白名单：分类/作用域/触发等通用字段仅由服务端注入，
+# 客户端 schema 继续只暴露五字段，未来新增内部字段也不会被透写
+PROJECT_SCHEDULE_MUTABLE_FIELDS = frozenset(
+    {"name", "cron_expr", "timezone", "enabled", "misfire_policy"}
+)
+
+
+# 项目调度的通用列过滤谓词（Release A §12.2/§16.2）：
+# 滚动期旧行分类字段为 NULL（scope_id 为空临时回退 project_id），
+# 按“NULL 或 project 分类”匹配；platform 行（scope_type/managed_by='platform'、
+# code 非空、tenant_id=NULL）被显式排除，不依赖 project_id=NULL 的偶然 fail-closed
+def project_schedule_predicate():
+    return and_(
+        GeoSchedule.is_deleted.is_(False),
+        or_(GeoSchedule.scope_type.is_(None), GeoSchedule.scope_type == "project"),
+        or_(GeoSchedule.managed_by.is_(None), GeoSchedule.managed_by == "project"),
+        or_(GeoSchedule.task_type.is_(None), GeoSchedule.task_type == "monitor_run"),
+    )
+
+
+# 项目调度的 scope 匹配条件：scope_type='project' 的通用 scope_id
+def project_schedule_scope_condition(project_id: int):
+    return GeoSchedule.scope_id == project_id
+
+
+# 组装项目通用字段 view 计算 provisional next_run_at（与同步器共用 trigger.py 纯函数）；
+# cron 语法非法映射 40050、时区名非法映射 40051（存量非法行启用/更新时不得 500），
+# 其余组合错误保持旧业务错误码 40052
+def _provisional_next_run(view: ScheduleConfigView) -> datetime:
+    try:
+        return compute_next_run_at(view, now_store())
+    except ZoneInfoNotFoundError as exc:
+        raise BusinessException(
+            message=f"无效时区: {view.timezone}", code=40051
+        ) from exc
+    except ValueError as exc:
+        raise BusinessException(
+            message=f"无效 cron 表达式: {view.cron_expr}", code=40050
+        ) from exc
+    except InvalidScheduleConfig as exc:
+        raise BusinessException(message="无法计算下次运行时间", code=40052) from exc
+
+
+# 根据频次项构建 GeoSchedule 并加入会话（不提交），首次触发时间已计算；
+# 注入固定项目分类与空 payload，code 保持 None，使该项目行只作为项目调度存在
 def _build_schedule_row(
     db: Session, project_id: int, payload: ScheduleCreate
-) -> MonitorSchedule:
-    schedule = MonitorSchedule(
-        project_id=project_id,
+) -> GeoSchedule:
+    schedule = GeoSchedule(
+        scope_id=project_id,
+        scope_type="project",
+        managed_by="project",
+        task_class="business",
+        task_type="monitor_run",
+        trigger_type="cron",
+        task_payload={},
+        code=None,
         name=payload.name,
         cron_expr=payload.cron_expr,
         timezone=payload.timezone,
         enabled=payload.enabled,
         misfire_policy=payload.misfire_policy.value,
-        next_run_at=to_store(
-            compute_next_fire_time(payload.cron_expr, payload.timezone)
-        ),
+    )
+    schedule.next_run_at = to_store(
+        _provisional_next_run(ScheduleConfigView.from_model(schedule))
     )
     db.add(schedule)
     return schedule
 
 
 # 软删除并禁用一条调度；旧行保留执行日志，不物理删除
-def _soft_delete_schedule(schedule: MonitorSchedule) -> None:
+def _soft_delete_schedule(schedule: GeoSchedule) -> None:
     schedule.is_deleted = True
     schedule.deleted_at = now_store()
     schedule.enabled = False
 
 
-# 无分页读取项目全部有效调度行
-def _list_active_schedules(db: Session, project_id: int) -> list[MonitorSchedule]:
+# 无分页读取项目全部有效调度行（仅项目谓词，平台行不进入）
+def _list_active_schedules(db: Session, project_id: int) -> list[GeoSchedule]:
     return list(
         db.execute(
-            select(MonitorSchedule).where(
-                MonitorSchedule.project_id == project_id,
-                MonitorSchedule.is_deleted.is_(False),
+            select(GeoSchedule).where(
+                project_schedule_scope_condition(project_id),
+                project_schedule_predicate(),
             )
         )
         .scalars()
@@ -143,16 +189,17 @@ def _list_active_schedules(db: Session, project_id: int) -> list[MonitorSchedule
 
 
 # 按 name ASC、id ASC 返回项目全部有效调度的五个静态配置字段
+# （仅项目谓词：平台行不得被 monitor_frequency 读取）
 def list_project_monitor_frequencies(
     db: Session, project_id: int
 ) -> list[dict[str, str | bool]]:
     rows = db.execute(
-        select(MonitorSchedule)
+        select(GeoSchedule)
         .where(
-            MonitorSchedule.project_id == project_id,
-            MonitorSchedule.is_deleted.is_(False),
+            project_schedule_scope_condition(project_id),
+            project_schedule_predicate(),
         )
-        .order_by(MonitorSchedule.name.asc(), MonitorSchedule.id.asc())
+        .order_by(GeoSchedule.name.asc(), GeoSchedule.id.asc())
     ).scalars().all()
     return [
         {
@@ -212,90 +259,8 @@ def reconcile_project_schedules(
     return True
 
 
-# 枚举时间窗口内所有 cron 触发时刻（UTC）
-def _iter_cron_fire_times(
-    cron_expr: str,
-    tz_name: str,
-    *,
-    start: datetime,
-    end: datetime,
-) -> list[datetime]:
-    tz = get_zoneinfo(tz_name)
-    trigger = CronTrigger.from_crontab(cron_expr, timezone=tz)
-    local_start = start.astimezone(tz)
-    local_end = end.astimezone(tz)
-    probe = local_start - timedelta(days=2)
-    previous: datetime | None = None
-    fire_times: list[datetime] = []
-    while True:
-        next_fire = trigger.get_next_fire_time(
-            previous,
-            probe if previous is None else previous + timedelta(seconds=1),
-        )
-        if next_fire is None or next_fire > local_end:
-            break
-        if next_fire >= local_start:
-            fire_times.append(as_utc(next_fire))
-        previous = next_fire
-    return fire_times
-
-
-# 将任意时刻对齐到不晚于该时刻的最近 cron 触发点
-def align_planned_fire_time(
-    schedule: MonitorSchedule, moment: datetime
-) -> datetime:
-    tz = get_zoneinfo(schedule.timezone)
-    local_moment = moment.astimezone(tz)
-    trigger = CronTrigger.from_crontab(schedule.cron_expr, timezone=tz)
-    probe = local_moment - timedelta(days=2)
-    previous: datetime | None = None
-    aligned: datetime | None = None
-    while True:
-        next_fire = trigger.get_next_fire_time(
-            previous,
-            probe if previous is None else previous + timedelta(seconds=1),
-        )
-        if next_fire is None or next_fire > local_moment:
-            break
-        aligned = next_fire
-        previous = next_fire
-    if aligned is None:
-        return as_utc(moment)
-    return as_utc(aligned)
-
-
-# 按 misfire 策略解析应补跑的最近一次计划触发时间
-def resolve_missed_fire_time(
-    schedule: MonitorSchedule,
-    last_run_at: datetime | None,
-    now: datetime,
-) -> datetime | None:
-    if schedule.misfire_policy == "ignore":
-        return None
-    upper_bound = align_planned_fire_time(
-        schedule, now - timedelta(seconds=1)
-    )
-    # 上次运行已覆盖该窗口则无需补跑
-    if last_run_at is not None and as_utc(last_run_at) >= upper_bound:
-        return None
-    start = (
-        as_utc(last_run_at) + timedelta(seconds=1)
-        if last_run_at is not None
-        else upper_bound - timedelta(days=1)
-    )
-    fire_times = _iter_cron_fire_times(
-        schedule.cron_expr,
-        schedule.timezone,
-        start=start,
-        end=upper_bound,
-    )
-    if not fire_times:
-        return None
-    return fire_times[-1]
-
-
 # 按幂等键查找已创建的调度运行；排除终态 failed 的 Run，使同一计划槽位在失败后可重试
-def _find_run_by_idempotency_key(db: Session, key: str) -> MonitorRun | None:
+def find_non_failed_run_by_schedule_key(db: Session, key: str) -> MonitorRun | None:
     return db.execute(
         select(MonitorRun).where(
             MonitorRun.is_deleted.is_(False),
@@ -305,7 +270,9 @@ def _find_run_by_idempotency_key(db: Session, key: str) -> MonitorRun | None:
     ).scalar_one_or_none()
 
 
-# 尝试获取 PostgreSQL 事务级 advisory 锁，非 PG 环境恒为 True
+# 尝试获取 PostgreSQL 事务级 advisory 锁（旧 fire_schedule 同款）：以幂等键哈希为
+# 锁键，串行化同槽位的「预检 + 创建 + subject 回填 + commit」事务，防止 dramatiq
+# at-least-once 下同键消息并发消费双建 MonitorRun；非 PG 环境恒为 True。
 def _try_acquire_schedule_lock(db: Session, idempotency_key: str) -> bool:
     bind = db.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
@@ -322,18 +289,24 @@ def _try_acquire_schedule_lock(db: Session, idempotency_key: str) -> bool:
     return True
 
 
-# 按 ID 查询监测调度，不存在则抛业务异常
-def get_schedule(db: Session, schedule_id: int) -> MonitorSchedule:
+# 按 ID 查询项目调度（仅项目谓词），不存在或非项目行一律业务 404；
+# 显式守卫先于租户校验，platform 行不落入 project_id=NULL 的偶然 fail-closed 路径
+def get_project_schedule(db: Session, schedule_id: int) -> GeoSchedule:
     schedule = db.execute(
-        select(MonitorSchedule).where(
-            MonitorSchedule.id == schedule_id,
-            MonitorSchedule.is_deleted.is_(False),
+        select(GeoSchedule).where(
+            GeoSchedule.id == schedule_id,
+            project_schedule_predicate(),
         )
     ).scalar_one_or_none()
     if schedule is None:
         raise BusinessException(message="监测调度不存在", code=40400)
-    ensure_project_tenant_access(db, schedule.project_id)
+    ensure_project_tenant_access(db, require_project_scope_id(schedule))
     return schedule
+
+
+# 按 ID 查询监测调度（兼容别名：调度触发/同步链路沿用旧名）
+def get_schedule(db: Session, schedule_id: int) -> GeoSchedule:
+    return get_project_schedule(db, schedule_id)
 
 
 # 分页列出项目下的监测调度
@@ -343,20 +316,20 @@ def list_schedules(
     project_id: int,
     page: int,
     page_size: int,
-) -> tuple[list[MonitorSchedule], int]:
+) -> tuple[list[GeoSchedule], int]:
     require_active_project(db, project_id)
     conditions = [
-        MonitorSchedule.project_id == project_id,
-        MonitorSchedule.is_deleted.is_(False),
+        project_schedule_scope_condition(project_id),
+        project_schedule_predicate(),
     ]
     total = db.scalar(
-        select(func.count()).select_from(MonitorSchedule).where(*conditions)
+        select(func.count()).select_from(GeoSchedule).where(*conditions)
     ) or 0
     items = list(
         db.execute(
-            select(MonitorSchedule)
+            select(GeoSchedule)
             .where(*conditions)
-            .order_by(MonitorSchedule.id.desc())
+            .order_by(GeoSchedule.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -375,26 +348,32 @@ def list_schedule_execution_logs(
     page_size: int,
     schedule_id: int | None = None,
     status: str | None = None,
-) -> tuple[list[MonitorScheduleExecutionLog], int]:
+) -> tuple[list[GeoScheduleExecutionLog], int]:
     require_active_project(db, project_id)
+    # 固定使用 scope 索引谓词（§6.5）：scope_type='project' AND scope_id=:project_id，
+    # 排序与 ix_geo_schedule_execution_log_scope_planned 一致
     conditions = [
-        MonitorScheduleExecutionLog.project_id == project_id,
-        MonitorScheduleExecutionLog.is_deleted.is_(False),
+        GeoScheduleExecutionLog.scope_type == "project",
+        GeoScheduleExecutionLog.scope_id == project_id,
+        GeoScheduleExecutionLog.is_deleted.is_(False),
     ]
     if schedule_id is not None:
-        conditions.append(MonitorScheduleExecutionLog.schedule_id == schedule_id)
+        conditions.append(GeoScheduleExecutionLog.schedule_id == schedule_id)
     if status is not None:
-        conditions.append(MonitorScheduleExecutionLog.status == status)
+        conditions.append(GeoScheduleExecutionLog.status == status)
     total = db.scalar(
         select(func.count())
-        .select_from(MonitorScheduleExecutionLog)
+        .select_from(GeoScheduleExecutionLog)
         .where(*conditions)
     ) or 0
     items = list(
         db.execute(
-            select(MonitorScheduleExecutionLog)
+            select(GeoScheduleExecutionLog)
             .where(*conditions)
-            .order_by(MonitorScheduleExecutionLog.id.desc())
+            .order_by(
+                GeoScheduleExecutionLog.planned_fire_time.desc(),
+                GeoScheduleExecutionLog.id.desc(),
+            )
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -404,10 +383,58 @@ def list_schedule_execution_logs(
     return items, total
 
 
+# 项目调度必须存在项目作用域：scope_type='project' 且 scope_id 非空
+# （0052 后项目行分类列均 NOT NULL；其余分类行不得走项目 API 路径）
+def require_project_scope_id(schedule: GeoSchedule) -> int:
+    if schedule.scope_type != "project" or schedule.scope_id is None:
+        raise BusinessException(message="监测调度缺少项目作用域", code=40400)
+    return schedule.scope_id
+
+
+# 项目调度对外输出：project_id 由通用 scope_id 映射，无旧列 fallback
+def project_schedule_out(schedule: GeoSchedule) -> ScheduleOut:
+    return ScheduleOut(
+        id=schedule.id,
+        project_id=require_project_scope_id(schedule),
+        name=schedule.name,
+        cron_expr=cast(str, schedule.cron_expr),
+        timezone=cast(str, schedule.timezone),
+        enabled=schedule.enabled,
+        misfire_policy=schedule.misfire_policy,
+        next_run_at=schedule.next_run_at,
+        last_run_at=schedule.last_run_at,
+        created_at=schedule.created_at,
+        updated_at=schedule.updated_at,
+    )
+
+
+# 项目调度执行日志对外输出：project_id 取 scope_id，
+# run_id/blocking_run_id 只认 subject_type='monitor_run' 的多态主体
+def project_execution_log_out(log: GeoScheduleExecutionLog) -> ScheduleExecutionLogOut:
+    return ScheduleExecutionLogOut(
+        id=log.id,
+        schedule_id=log.schedule_id,
+        project_id=cast(int, log.scope_id),
+        planned_fire_time=log.planned_fire_time,
+        actual_fire_time=log.actual_fire_time,
+        finished_at=log.finished_at,
+        status=log.status,
+        skip_reason=log.skip_reason,
+        run_id=int(log.subject_id) if log.subject_type == "monitor_run" and log.subject_id else None,
+        blocking_run_id=int(log.blocking_subject_id) if log.blocking_subject_type == "monitor_run" and log.blocking_subject_id else None,
+        idempotency_key=log.idempotency_key,
+        error_code=log.error_code,
+        error_message=log.error_message,
+        details_json=log.details_json,
+        created_at=log.created_at,
+        updated_at=log.updated_at,
+    )
+
+
 # 创建监测调度并计算首次 next_run_at
 def create_schedule(
     db: Session, project_id: int, payload: ScheduleCreate
-) -> MonitorSchedule:
+) -> GeoSchedule:
     require_active_project(db, project_id)
     _validate_frequency_payload(payload)
     schedule = _build_schedule_row(db, project_id, payload)
@@ -427,9 +454,17 @@ def create_schedule(
 # 更新调度配置，cron/时区变更时重算 next_run_at
 def update_schedule(
     db: Session, schedule_id: int, payload: ScheduleUpdate
-) -> MonitorSchedule:
+) -> GeoSchedule:
     schedule = get_schedule(db, schedule_id)
     data = payload.model_dump(exclude_unset=True)
+    # 显式白名单交集：分类/作用域等通用字段即使未来进入 schema 也不可被客户端透写；
+    # 显式 null 视为「不更新」并忽略，避免 setattr None 触发 NOT NULL IntegrityError
+    # 后被统一误报为 40904「调度名称已存在」（错误码失真）
+    data = {
+        field: value
+        for field, value in data.items()
+        if field in PROJECT_SCHEDULE_MUTABLE_FIELDS and value is not None
+    }
     if "misfire_policy" in data and data["misfire_policy"] is not None:
         data["misfire_policy"] = data["misfire_policy"].value
     for field, value in data.items():
@@ -438,9 +473,7 @@ def update_schedule(
         validate_cron_expr(schedule.cron_expr)
         get_zoneinfo(schedule.timezone)
         schedule.next_run_at = to_store(
-            compute_next_fire_time(
-                schedule.cron_expr, schedule.timezone
-            )
+            _provisional_next_run(ScheduleConfigView.from_model(schedule))
         )
     try:
         db.commit()
@@ -465,14 +498,12 @@ def delete_schedule(db: Session, schedule_id: int) -> None:
 # 启用或禁用调度，启用时重算 next_run_at
 def set_schedule_enabled(
     db: Session, schedule_id: int, enabled: bool
-) -> MonitorSchedule:
+) -> GeoSchedule:
     schedule = get_schedule(db, schedule_id)
     schedule.enabled = enabled
     if enabled:
         schedule.next_run_at = to_store(
-            compute_next_fire_time(
-                schedule.cron_expr, schedule.timezone
-            )
+            _provisional_next_run(ScheduleConfigView.from_model(schedule))
         )
     db.commit()
     db.refresh(schedule)
@@ -482,7 +513,7 @@ def set_schedule_enabled(
 # 创建 schedule 触发的 MonitorRun 并启动采集
 def _create_scheduled_run(
     db: Session,
-    schedule: MonitorSchedule,
+    schedule: GeoSchedule,
     *,
     idempotency_key: str,
     planned_fire_time_utc: datetime,
@@ -509,7 +540,7 @@ def _create_scheduled_run(
     )
     from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
 
-    project = require_active_project(db, schedule.project_id)
+    project = require_active_project(db, require_project_scope_id(schedule))
     platform_codes = (
         list(project.default_platform_codes)
         if project.default_platform_codes
@@ -562,6 +593,7 @@ def _create_scheduled_run(
     run.fact_schema_version = CURRENT_FACT_SCHEMA_VERSION
     run.normalization_version = CURRENT_NORMALIZATION_VERSION
     run.metric_version = CURRENT_METRIC_VERSION
+    run.target_scope_version = project.target_scope_version
     run.fact_integrity_status = "pending"
     stamp_tenant_fields(run)
     run_repo.add_run(db, run)
@@ -588,16 +620,9 @@ def _create_scheduled_run(
         platforms,
         matches,
     )
-    now_store_at = now_store()
-    # 更新调度上次/下次运行时间（均为 UTC 存储时刻）。
-    schedule.last_run_at = now_store_at
-    schedule.next_run_at = to_store(
-        compute_next_fire_time(
-            schedule.cron_expr,
-            schedule.timezone,
-            after=as_utc(now_store_at),
-        )
-    )
+    # 只更新调度上次运行时间（UTC 存储时刻）；next_run_at 由调度触发成功路径
+    # 推进（Task 8：Executor 与 Actor 均不写 next_run_at，同步器权威校正）。
+    schedule.last_run_at = now_store()
     if commit:
         db.commit()
         db.refresh(run)
@@ -609,7 +634,7 @@ def _create_scheduled_run(
 
 
 # 查询同项目下“运行中”的最近一条 Run
-def _find_running_project_run(db: Session, project_id: int) -> MonitorRun | None:
+def find_running_project_run(db: Session, project_id: int) -> MonitorRun | None:
     return db.execute(
         select(MonitorRun)
         .where(
@@ -622,211 +647,47 @@ def _find_running_project_run(db: Session, project_id: int) -> MonitorRun | None
     ).scalar_one_or_none()
 
 
-# 按幂等键查询调度执行日志
-def _get_execution_log_by_key(
-    db: Session,
-    idempotency_key: str,
-) -> MonitorScheduleExecutionLog | None:
-    return db.execute(
-        select(MonitorScheduleExecutionLog).where(
-            MonitorScheduleExecutionLog.idempotency_key == idempotency_key,
-            MonitorScheduleExecutionLog.is_deleted.is_(False),
-        )
-    ).scalar_one_or_none()
+# 按 ID 加载项目（含非活动状态）；不存在或已删除返回 None
+def load_project_including_inactive(db: Session, project_id: int) -> MonitorProject | None:
+    project = db.get(MonitorProject, project_id)
+    if project is None or project.is_deleted:
+        return None
+    return project
 
 
-# 创建一条 status=started 的调度执行日志
-def _create_execution_log(
-    db: Session,
-    schedule: MonitorSchedule,
-    *,
-    idempotency_key: str,
-    planned_fire_time: datetime,
-) -> MonitorScheduleExecutionLog:
-    from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
-
-    log = MonitorScheduleExecutionLog(
-        schedule_id=schedule.id,
-        project_id=schedule.project_id,
-        planned_fire_time=to_store(planned_fire_time),
-        actual_fire_time=now_store(),
-        status="started",
-        idempotency_key=idempotency_key,
-        details_json={},
-    )
-    stamp_tenant_fields(log)
-    db.add(log)
-    db.flush()
-    return log
+@dataclass(frozen=True, slots=True)
+class MonitorPreflightResult:
+    action: Literal["dispatch", "skip"]
+    skip_reason: str | None = None
+    blocking_run_id: int | None = None
 
 
-# 更新执行日志的终态字段（status/run_id/skip_reason/...）
-def _finish_execution_log(
-    log: MonitorScheduleExecutionLog,
-    *,
-    status: str,
-    run_id: int | None = None,
-    skip_reason: str | None = None,
-    blocking_run_id: int | None = None,
-    error_code: str | None = None,
-    error_message: str | None = None,
-    details_json: dict | None = None,
-) -> None:
-    log.status = status
-    log.run_id = run_id
-    log.skip_reason = skip_reason
-    log.blocking_run_id = blocking_run_id
-    log.error_code = error_code
-    log.error_message = error_message
-    log.details_json = details_json or log.details_json or {}
-    log.finished_at = now_store()
-
-
-# 跳过触发后，按当前时刻推进调度 next_run_at
-def _advance_schedule_after_skip(schedule: MonitorSchedule) -> None:
-    now_store_at = now_store()
-    schedule.next_run_at = to_store(
-        compute_next_fire_time(
-            schedule.cron_expr,
-            schedule.timezone,
-            after=as_utc(now_store_at),
-        )
-    )
-
-
-# 按计划触发时间幂等触发调度运行
-def fire_schedule(
-    db: Session,
-    schedule_id: int,
-    planned_fire_time: datetime,
-) -> MonitorRun | None:
-    """触发调度运行。
-
-    ``planned_fire_time`` 与 ``next_run_at`` 等字段均为 UTC 存储时刻。
-    返回创建/复用的 MonitorRun；若因同项目存在运行中 Run 而跳过，则返回 None 并写一条
-    ``skipped`` 调度执行日志。
-    """
-    schedule = get_schedule(db, schedule_id)
-    if not schedule.enabled:
-        raise BusinessException(message="监测调度未启用", code=40053)
-    project = require_active_project(db, schedule.project_id)
-    require_monitoring_not_paused(project)
-    normalized = align_planned_fire_time(schedule, planned_fire_time)
-    idempotency_key = build_idempotency_key(schedule.id, normalized)
-    # 已存在同幂等键运行则直接返回
-    existing = _find_run_by_idempotency_key(db, idempotency_key)
+# monitor_run 调度的只读预检（设计 §8）：项目暂停/非活动、同幂等键非失败 Run、
+# 同项目运行中 Run 均跳过；查询复用已有项目/Run 索引并返回单行上限
+def preflight_scheduled_monitor(
+    db: Session, *, project_id: int, idempotency_key: str
+) -> MonitorPreflightResult:
+    project = load_project_including_inactive(db, project_id)
+    if project is None:
+        # 防御分支：Executor 已对缺失项目写 failed(scope_not_found)，此路径不可达
+        return MonitorPreflightResult("skip", "project_inactive")
+    if project.monitoring_paused:
+        return MonitorPreflightResult("skip", "project_paused")
+    if project.status != "active":
+        return MonitorPreflightResult("skip", "project_inactive")
+    existing = find_non_failed_run_by_schedule_key(db, idempotency_key)
     if existing is not None:
-        return existing
-    # 同幂等键已有 skipped 日志，保持跳过语义，直接返回 None
-    existing_log = _get_execution_log_by_key(db, idempotency_key)
-    if existing_log is not None and existing_log.status == "skipped":
-        return None
-    if not _try_acquire_schedule_lock(db, idempotency_key):
-        existing = _find_run_by_idempotency_key(db, idempotency_key)
-        if existing is not None:
-            return existing
-        raise BusinessException(message="调度触发正在处理中", code=40905, status_code=409)
-
-    existing = _find_run_by_idempotency_key(db, idempotency_key)
-    if existing is not None:
-        return existing
-    log = _get_execution_log_by_key(db, idempotency_key)
-    if log is None:
-        log = _create_execution_log(
-            db,
-            schedule,
-            idempotency_key=idempotency_key,
-            planned_fire_time=normalized,
-        )
-    elif log.status == "skipped":
-        return None
-
-    blocking_run = _find_running_project_run(db, schedule.project_id)
-    if blocking_run is not None:
-        _advance_schedule_after_skip(schedule)
-        _finish_execution_log(
-            log,
-            status="skipped",
-            skip_reason="running_run_exists",
-            blocking_run_id=blocking_run.id,
-            details_json={
-                "blocking_run_status": blocking_run.status,
-                "planned_fire_time": normalized.astimezone(timezone.utc).isoformat(),
-            },
-        )
-        db.commit()
-        return None
-
-    committed = False
-    run: MonitorRun | None = None
-    try:
-        run = _create_scheduled_run(
-            db,
-            schedule,
-            idempotency_key=idempotency_key,
-            planned_fire_time_utc=normalized,
-            commit=False,
-        )
-        _finish_execution_log(log, status="success", run_id=run.id)
-        db.commit()
-        committed = True
-        db.refresh(run)
-        # _start_observation_collection 仅在事务提交后调用；与 services.runs 存在循环依赖，
-        # 故沿用与 _create_scheduled_run 一致的惰性导入方式。
-        from app.geo_monitoring.services.runs import _start_observation_collection
-
-        _start_observation_collection(db, run.id)
-        db.refresh(run)
-        return run
-    except Exception as exc:
-        if committed and run is not None:
-            # Run + success 日志已提交；_start_observation_collection 入队阶段失败（如 broker 不可用）。
-            # 此时 _start_observation_collection 已把 Run 提交为 collecting，且部分 observation
-            # 可能已进入 broker、会被 worker 消费并写入采集结果。因此不得把 Run 改成 failed
-            #（否则出现“failed Run 仍在产生结果”的不一致）；保留 collecting 真实状态，
-            # 仅在执行日志上记录入队失败供审计，由运行生命周期自然收尾。
-            _finish_execution_log(
-                log,
-                status="failed",
-                run_id=run.id,
-                error_code=exc.__class__.__name__,
-                error_message=str(exc),
-            )
-            db.commit()
-        else:
-            # 创建 Run 或提交事务失败：回滚已 flush 的 Run/任务/日志，再记录 failed 日志。
-            # 同一计划槽位重复失败时复用已存在的日志，避免 idempotency_key 唯一约束冲突
-            # 把真实异常掩盖成 IntegrityError。
-            from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
-
-            db.rollback()
-            failed_log = _get_execution_log_by_key(db, idempotency_key)
-            if failed_log is None:
-                failed_log = MonitorScheduleExecutionLog(
-                    schedule_id=schedule.id,
-                    project_id=schedule.project_id,
-                    planned_fire_time=to_store(normalized),
-                    actual_fire_time=now_store(),
-                    status="failed",
-                    idempotency_key=idempotency_key,
-                )
-                stamp_tenant_fields(failed_log)
-                db.add(failed_log)
-            failed_log.status = "failed"
-            failed_log.finished_at = now_store()
-            failed_log.error_code = exc.__class__.__name__
-            failed_log.error_message = str(exc)
-            failed_log.details_json = {
-                "planned_fire_time": normalized.astimezone(timezone.utc).isoformat(),
-            }
-            db.commit()
-        raise
+        return MonitorPreflightResult("skip", "running_run_exists", existing.id)
+    running = find_running_project_run(db, project_id)
+    if running is not None:
+        return MonitorPreflightResult("skip", "running_run_exists", running.id)
+    return MonitorPreflightResult("dispatch")
 
 
 # 立即手动触发一次调度运行（独立幂等键）
 def trigger_schedule_now(db: Session, schedule_id: int) -> MonitorRun:
     schedule = get_schedule(db, schedule_id)
-    project = require_active_project(db, schedule.project_id)
+    project = require_active_project(db, require_project_scope_id(schedule))
     require_monitoring_not_paused(project)
     now = now_store()
     manual_key = f"schedule:{schedule.id}:manual:{as_utc(now).isoformat()}"
@@ -836,3 +697,118 @@ def trigger_schedule_now(db: Session, schedule_id: int) -> MonitorRun:
         idempotency_key=manual_key,
         planned_fire_time_utc=as_utc(now),
     )
+
+
+# 回填执行日志的 subject 列（设计 §16.2-4）；不触碰状态/结束时间列，
+# 与 Executor 终态写顺序可互换
+def _backfill_monitor_subject(db: Session, execution_log_id: int, run_id: int) -> None:
+    from app.scheduler.execution_store import backfill_subject
+
+    backfill_subject(
+        db,
+        execution_log_id,
+        subject_type="monitor_run",
+        subject_id=str(run_id),
+    )
+
+
+# Worker 内执行被投递的 monitor_run 消息（Task 8）：重复只读预检后创建/复用
+# MonitorRun 并回填执行日志 subject；竞态冲突只写领域日志并返回，不触发重试。
+def execute_dispatched_monitor_run(
+    session_factory,
+    *,
+    schedule_id: int,
+    execution_log_id: int,
+    planned_fire_time: datetime,
+) -> MonitorRun | None:
+    idempotency_key = build_idempotency_key(schedule_id, planned_fire_time)
+    with session_factory() as db:
+        schedule = db.get(GeoSchedule, schedule_id)
+        if schedule is None or schedule.is_deleted:
+            logger.warning(
+                "monitor_run dispatch skipped: schedule %s not found", schedule_id
+            )
+            return None
+        project_id = require_project_scope_id(schedule)
+        # DB 级互斥（旧 fire_schedule 同款 advisory xact lock）：串行化同幂等键的
+        # 「预检 + 创建 + subject 回填 + commit」事务，防止 at-least-once 下同键
+        # 消息并发消费双建 MonitorRun。锁冲突说明同键正被另一 Worker 处理，
+        # 重查复用已创建的 Run，不做二次创建。
+        if not _try_acquire_schedule_lock(db, idempotency_key):
+            existing = find_non_failed_run_by_schedule_key(db, idempotency_key)
+            if existing is None:
+                logger.warning(
+                    "monitor_run dispatch skipped: schedule lock busy and no "
+                    "existing run for key %s",
+                    idempotency_key,
+                )
+                return None
+            run = existing
+            preflight_action = "skip"
+            logger.warning(
+                "monitor_run dispatch reused run %s after lock contention for "
+                "key %s",
+                run.id,
+                idempotency_key,
+            )
+        else:
+            preflight = preflight_scheduled_monitor(
+                db, project_id=project_id, idempotency_key=idempotency_key
+            )
+            preflight_action = preflight.action
+            if preflight.action == "skip":
+                if (
+                    preflight.skip_reason == "running_run_exists"
+                    and preflight.blocking_run_id is not None
+                ):
+                    # 同幂等键非失败 Run 已存在（重复消息）：复用并回填，不新建；
+                    # 否则为预检后出现的其他运行冲突，只写领域日志并返回。
+                    existing = find_non_failed_run_by_schedule_key(
+                        db, idempotency_key
+                    )
+                    if existing is not None:
+                        run = existing
+                        logger.warning(
+                            "monitor_run dispatch reused existing run %s for "
+                            "key %s (collection not restarted)",
+                            run.id,
+                            idempotency_key,
+                        )
+                    else:
+                        logger.warning(
+                            "monitor_run dispatch conflicted with running run %s",
+                            preflight.blocking_run_id,
+                        )
+                        return None
+                else:
+                    logger.warning(
+                        "monitor_run dispatch skipped: %s", preflight.skip_reason
+                    )
+                    return None
+            else:
+                try:
+                    run = _create_scheduled_run(
+                        db,
+                        schedule,
+                        idempotency_key=idempotency_key,
+                        planned_fire_time_utc=planned_fire_time,
+                        commit=False,
+                    )
+                except BusinessException as exc:
+                    # 预检后项目状态竞态（暂停/停用/配置变化）：只写领域日志，
+                    # 不触发 Broker 重试（与执行日志 success 状态保持一致）。
+                    logger.warning(
+                        "monitor_run dispatch aborted before run creation: %s", exc
+                    )
+                    return None
+        _backfill_monitor_subject(db, execution_log_id, run.id)
+        db.commit()
+        db.refresh(run)
+        # 仅新建路径启动采集；复用路径的运行已由首次创建启动（P2-4：锁冲突复用
+        # 分支与 running_run_exists 复用分支一致，不重启采集，只留日志）
+        if preflight_action == "dispatch":
+            from app.geo_monitoring.services.runs import _start_observation_collection
+
+            _start_observation_collection(db, run.id)
+            db.refresh(run)
+        return run

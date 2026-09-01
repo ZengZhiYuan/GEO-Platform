@@ -743,6 +743,7 @@ git diff -- \
 - JSON Schema 导出断言从子串扫描改为递归键名集合检查（docstring 中的「order」一词会误伤子串断言），更精确且语义不变。
 - 文章生成畸形降级用例中，无 `schema_version` 的畸形 fixture 补上 `schema_version=1`，以继续覆盖 v1 分派下的部分畸形 section 渲染路径。
 - `form_howto` 类型先验（hook/steps/cautions/faq）不进入 v2 schema，仅出现在提示词「内部结构参考」段；TYPE_PRIOR_ROLES 未重命名。
+- 2026-08-18 追加变更：类型先验整体删除（`TYPE_PRIOR_ROLES` / `prior_roles_for` 移除，合成 prompt 升 v3），见 SPEC §9 / D9 修订与 FEATURE_CHANGES；本节其余先验相关条目为 v2 当时的历史描述。
 
 ### 验证结果
 

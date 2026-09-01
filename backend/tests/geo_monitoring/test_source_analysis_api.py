@@ -707,10 +707,10 @@ def _seed_fact_insight_run(db) -> dict[str, Any]:
     return {"project_id": project.id, "run_id": run.id}
 
 
-def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
+def test_analyze_writes_no_legacy_source_stats_or_platform_insight(
     client, session_factory, monkeypatch
 ):
-    """/analyze 后分析写入只落 fact 洞察（PlatformInsight），不写 legacy SourceStat。
+    """/analyze 后不再写平台洞察，也不写 legacy SourceStat。
 
     Task 6 已删除 SourceStat 模型：断言类不存在，从结构上保证分析阶段不可能写
     legacy 信源统计行。site_name 落库行为由 ObservationCitation 规范化路径覆盖
@@ -735,15 +735,12 @@ def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
             assert not hasattr(analysis_module, "SourceStat")
             assert not hasattr(models_module, "SourceStat")
 
-            insight = (
+            assert (
                 db.query(PlatformInsight)
-                .filter(
-                    PlatformInsight.run_id == run_id,
-                    PlatformInsight.platform_code == "qwen",
-                )
-                .one()
+                .filter(PlatformInsight.run_id == run_id)
+                .all()
+                == []
             )
-            assert insight.status == "success"
     finally:
         shutdown_id_generator()
 
@@ -2573,7 +2570,6 @@ def _seed_observation_source_project(session_factory, *, with_running: bool = Tr
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=_CNV,
             metric_version=_CMV,
@@ -2698,7 +2694,6 @@ def _seed_observation_source_project(session_factory, *, with_running: bool = Tr
                 project_id=project.id,
                 prompt_set_id=prompt_set.id,
                 prompt_set_version="v1",
-                brand_scope_version="bs-v1",
                 collection_source="official",
                 normalization_version=_CNV,
                 metric_version=_CMV,
@@ -2917,5 +2912,63 @@ def test_source_type_trends_and_urls_observation_facts(session_factory):
         assert urls["urls"]["items"][0]["url"] == "https://news.example.com/a"
         assert project_urls["urls"]["total"] == 1
         assert project_urls["urls"]["items"][0]["citation_count"] == 2
+    finally:
+        _shutdown_ids()
+
+
+def test_project_source_urls_prompt_ids_filter(client, session_factory):
+    """project-level source-urls 支持 prompt_ids，与 source-analysis 同口径过滤。
+
+    prompt_a 持有 news.example.com×2 / blog.example.com×1；prompt_b 仅
+    gov.example.cn。按 prompt 过滤后 URL 明细引用数与主接口站点矩阵一致。
+    """
+    seeded = _seed_observation_source_project(session_factory, with_running=False)
+    try:
+        base = (
+            f"/api/geo-monitoring/projects/{seeded['project_id']}"
+            "/source-analysis"
+        )
+        run_id = seeded["run_id"]
+        prompt_a, prompt_b = seeded["prompt_ids"]
+
+        # 主接口按 prompt_a 过滤：news.example.com 站点 link_count=2
+        summary = client.get(
+            base,
+            params={"run_id": run_id, "prompt_ids": [prompt_a]},
+        ).json()
+        assert summary["code"] == 0, summary
+        site_by_domain = {
+            site["domain"]: site for site in summary["data"]["sites"]["items"]
+        }
+        assert site_by_domain["news.example.com"]["link_count"] == 2
+
+        urls = client.get(
+            f"{base}/source-urls",
+            params={
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "prompt_ids": [prompt_a],
+            },
+        ).json()
+        assert urls["code"] == 0, urls
+        data = urls["data"]
+        assert data["has_citation_data"] is True
+        assert data["urls"]["total"] == 1
+        assert data["urls"]["items"][0]["url"] == "https://news.example.com/a"
+        assert data["urls"]["items"][0]["citation_count"] == 2
+
+        # 过滤到不含该域名的 prompt → 与主接口一致的空结果
+        filtered = client.get(
+            f"{base}/source-urls",
+            params={
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "prompt_ids": [prompt_b],
+            },
+        ).json()
+        assert filtered["code"] == 0, filtered
+        assert filtered["data"]["urls"]["items"] == []
+        assert filtered["data"]["urls"]["total"] == 0
+        assert filtered["data"]["has_citation_data"] is False
     finally:
         _shutdown_ids()

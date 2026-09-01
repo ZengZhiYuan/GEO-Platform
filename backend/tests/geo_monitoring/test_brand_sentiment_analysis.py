@@ -21,10 +21,6 @@ from app.geo_monitoring.agents.schemas import (
     BrandSentimentPhrasesLLMOutput,
     DomainSourceTypeLLMItem,
     DomainSourceTypeLLMOutput,
-    InsightSummaryOutput,
-    RecommendationIntent,
-    RecommendationIntentOutput,
-    RiskAssessmentOutput,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -71,28 +67,6 @@ def test_derive_brand_sentiment_label(polarities, expected):
     assert derive_sentiment_label(make_phrases(polarities)) == expected
 
 
-def _risk_payload() -> dict[str, Any]:
-    return {
-        "level": "low",
-        "topics": ["visibility"],
-        "summary": "风险可控。",
-    }
-
-
-def _insight_payload() -> dict[str, Any]:
-    return {
-        "platform_summary": "表现稳定。",
-        "key_gaps": ["可见度可提升"],
-        "suggestions": [
-            {
-                "priority": "P1",
-                "title": "加强内容",
-                "detail": "补充权威信源。",
-            }
-        ],
-    }
-
-
 class SentimentFakeLLM:
     """可按 template / 平台 / 回答 / 品牌名控制品牌情绪提取结果。"""
 
@@ -130,31 +104,7 @@ class SentimentFakeLLM:
             if db.in_transaction():
                 self.llm_saw_open_transaction = True
         platform_code = request.variables.get("platform_code") or ""
-        if platform_code in self.fail_platforms and request.template_key in {
-            "classify_recommendation",
-            "assess_risk",
-            "generate_insights",
-        }:
-            return AgentLLMFailure(
-                error_code="provider_error",
-                error_message="platform llm failed",
-                prompt_version="1.0.0",
-                input_metadata={"platform_code": platform_code},
-                raw_text=None,
-                repair_attempted=False,
-            )
-
-        if request.template_key == "classify_recommendation":
-            parsed: Any = RecommendationIntentOutput(
-                intent=RecommendationIntent.RECOMMEND,
-                confidence=0.85,
-                evidence="明确推荐目标品牌。",
-            )
-        elif request.template_key == "assess_risk":
-            parsed = RiskAssessmentOutput.model_validate(_risk_payload())
-        elif request.template_key == "generate_insights":
-            parsed = InsightSummaryOutput.model_validate(_insight_payload())
-        elif request.template_key == "classify_domain_source_types":
+        if request.template_key == "classify_domain_source_types":
             import json
 
             parsed = DomainSourceTypeLLMOutput(
@@ -1006,7 +956,6 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=_CNV_bs,
             metric_version=_CMV_bs,
@@ -1141,7 +1090,6 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=_CNV_bs,
             metric_version=_CMV_bs,
@@ -1181,7 +1129,6 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=_CNV_bs,
             metric_version=_CMV_bs + 99,
@@ -1302,8 +1249,8 @@ def test_sentiment_running_and_incompatible_excluded_observation(client, session
         "/api/geo-monitoring/brand-sentiment/overview",
         params={
             "project_id": seeded["project_id"],
-            "start_at": "2026-07-16T00:00:00",
-            "end_at": "2026-07-16T23:59:59",
+            "start_at": "2026-07-16T00:00:00+00:00",
+            "end_at": "2026-07-16T23:59:59+00:00",
         },
     )
     data = response.json()["data"]
@@ -1367,10 +1314,44 @@ def test_sentiment_phrases_latest_seen_at_is_max_collected_at(client, session_fa
         and item["normalized_phrase"] == "归一positive"
     )
     assert positive["latest_seen_at"] is not None
+    # 出参必须归一化为 UTC Z；SQLite 下 naive 写入值视为已按 UTC 存储
+    assert positive["latest_seen_at"].endswith("Z"), positive["latest_seen_at"]
     assert (
-        _dt_bs.fromisoformat(positive["latest_seen_at"])
+        _dt_bs.fromisoformat(positive["latest_seen_at"]).replace(tzinfo=None)
         == _dt_bs(2026, 7, 16, 11, 30, 0)
     )
+
+
+def test_sentiment_scope_rejects_naive_time_bounds(client, session_factory):
+    """时间筛选必须带时区偏移，裸时间（无 tzinfo）返回 422。"""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-16T00:00:00",
+            "end_at": "2026-07-16T23:59:59",
+        },
+    )
+    assert response.json()["code"] == 422
+    assert "时区" in response.json()["message"]
+
+
+def test_sentiment_data_scope_echoes_normalized_utc(client, session_factory):
+    """data_scope 回显的 start_at/end_at 必须归一化为 UTC Z，不回显原偏移。"""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-16T00:00:00+08:00",
+            "end_at": "2026-07-17T00:00:00+08:00",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data_scope = response.json()["data"]["data_scope"]
+    assert data_scope["start_at"] == "2026-07-15T16:00:00Z"
+    assert data_scope["end_at"] == "2026-07-16T16:00:00Z"
 
 
 def test_sentiment_trend_daily_presence_observation(client, session_factory):
@@ -1380,8 +1361,8 @@ def test_sentiment_trend_daily_presence_observation(client, session_factory):
         "/api/geo-monitoring/brand-sentiment/trend",
         params={
             "project_id": seeded["project_id"],
-            "start_at": "2026-07-16T00:00:00",
-            "end_at": "2026-07-16T23:59:59",
+            "start_at": "2026-07-16T00:00:00+00:00",
+            "end_at": "2026-07-16T23:59:59+00:00",
         },
     )
     assert response.status_code == 200, response.text
@@ -1432,6 +1413,9 @@ def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
     assert item["answer_text"]
     assert str(item["answer_text"]).startswith("sent-")
     assert item["normalized_phrase"] == phrase
+    # run_completed_at 出参必须归一化为 UTC Z（seed 的 Run 均为终态）
+    assert item["run_completed_at"] is not None
+    assert item["run_completed_at"].endswith("Z"), item["run_completed_at"]
 
 
 
@@ -1579,7 +1563,14 @@ def test_sentiment_job_materialization_has_bounded_select_count(session_factory)
             finally:
                 event.remove(engine, "before_cursor_execute", _before)
 
-            assert counter.count <= 8, f"情感 job 物化读查询过多: {counter.count}"
+            # 契约：物化读查询固定上界（不随 Observation 数线性增长）+
+            # 每 job 写前 execution token 校验（fencing，审核 P1-1：接管发生在
+            # LLM await 期间时旧 worker 不得覆盖新执行的情感事实）。8 个 job
+            # = 8 次单行 PK 锁读；物化部分仍为固定 ~8。
+            job_count = 4 * 2  # 4 条 Observation × 目标/竞品 2 brand/job
+            assert counter.count <= 8 + job_count, (
+                f"情感 job 物化读查询过多: {counter.count}"
+            )
     finally:
         shutdown_id_generator()
 

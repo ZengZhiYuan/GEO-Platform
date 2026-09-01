@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from hashlib import sha256
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,6 +21,7 @@ from app.geo_monitoring.observation_models import (
 from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.repositories.observations import replace_rows_for_observation
 from app.geo_monitoring.services.brand_matcher import normalize_brand_match_text
+from app.geo_monitoring.services.brand_scope import build_match_aliases_snapshot
 
 
 @dataclass(frozen=True)
@@ -47,28 +47,6 @@ def list_run_brand_scopes(db: Session, run_id: int) -> list[RunBrandScope]:
         .scalars()
         .all()
     )
-
-
-def compute_brand_scope_version(
-    brands: list[Brand],
-    aliases_by_brand: dict[int, list[BrandAlias]],
-    *,
-    normalization_version: int,
-) -> str:
-    """由当时配置品牌 + 启用别名 + 归一化版本派生稳定 brand_scope_version。"""
-    parts: list[str] = [f"nv={normalization_version}"]
-    for brand in sorted(brands, key=lambda item: item.id):
-        alias_names = sorted(
-            alias.alias_name
-            for alias in aliases_by_brand.get(brand.id, ())
-            if alias.enabled and not alias.is_deleted
-        )
-        parts.append(
-            f"{brand.id}:{brand.brand_type}:{brand.brand_name}:{brand.status}:"
-            f"{','.join(alias_names)}"
-        )
-    digest = sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
-    return f"bs_{digest}"
 
 
 def _get_or_create_identity(
@@ -165,8 +143,33 @@ def _ensure_identity_aliases(
         existing_keys.add(key)
 
 
+def _load_scoped_brand_aliases(
+    db: Session, brand_ids: list[int]
+) -> dict[int, list[BrandAlias]]:
+    """一次性批量加载品牌别名（含禁用/软删行），避免逐品牌查询。"""
+    if not brand_ids:
+        return {}
+    rows = list(
+        db.execute(
+            select(BrandAlias)
+            .where(BrandAlias.brand_id.in_(brand_ids))
+            .order_by(BrandAlias.brand_id.asc(), BrandAlias.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    aliases_by_brand: dict[int, list[BrandAlias]] = {}
+    for row in rows:
+        aliases_by_brand.setdefault(row.brand_id, []).append(row)
+    return aliases_by_brand
+
+
 def freeze_run_brand_scope(db: Session, run: MonitorRun) -> list[RunBrandScope]:
-    """冻结目标品牌与 active 竞品到 RunBrandScope；重复调用幂等。"""
+    """冻结目标品牌与 active 竞品到 RunBrandScope；重复调用幂等。
+
+    冻结内容：配置品牌 ID、品牌身份 ID、角色、生效代次（目标固定 1）、
+    当时展示名与完整匹配别名快照（schema v1）。别名一次批量读取。
+    """
     existing = list_run_brand_scopes(db, run.id)
     if existing:
         return existing
@@ -186,19 +189,9 @@ def freeze_run_brand_scope(db: Session, run: MonitorRun) -> list[RunBrandScope]:
         for brand in brands
         if brand.brand_type in {"target", "competitor"} and brand.status == "active"
     ]
-    aliases_by_brand: dict[int, list[BrandAlias]] = {}
-    for brand in scoped:
-        aliases, _ = brand_repo.list_aliases(
-            db, brand_id=brand.id, page=1, page_size=500
-        )
-        aliases_by_brand[brand.id] = aliases
-
-    if run.brand_scope_version is None:
-        run.brand_scope_version = compute_brand_scope_version(
-            scoped,
-            aliases_by_brand,
-            normalization_version=normalization_version,
-        )
+    aliases_by_brand = _load_scoped_brand_aliases(
+        db, [brand.id for brand in scoped]
+    )
 
     rows: list[RunBrandScope] = []
     if not scoped:
@@ -252,6 +245,12 @@ def freeze_run_brand_scope(db: Session, run: MonitorRun) -> list[RunBrandScope]:
             brand_role=role,
             is_configured=True,
             is_active=True,
+            activation_generation_snapshot=(
+                1 if role == "target" else brand.activation_generation
+            ),
+            match_aliases_snapshot=build_match_aliases_snapshot(
+                brand, aliases_by_brand.get(brand.id, [])
+            ),
         )
         db.add(row)
         rows.append(row)

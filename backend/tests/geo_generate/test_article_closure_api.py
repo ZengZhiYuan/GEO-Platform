@@ -2,25 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-
 import pytest
 from pydantic import ValidationError
 
-from app.core.timezone import now_store
-from app.geo_generate.models import (
-    GenerateArticle,
-    OptimizationAnalysis,
-    OptimizationIssue,
-    SkeletonAnalysisRun,
-    SkeletonArticleGuide,
-    SkeletonTask,
-)
+from app.geo_generate.models import GenerateArticle
 from app.geo_generate.repositories import articles as article_repo
-from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.schemas.articles import (
     ArticleConfigCandidatesRequest,
     ArticleCreateRequest,
+)
+from tests.geo_generate.conftest import (
+    _seed_analysis_with_issue,
+    _seed_skeleton_run_with_guides,
+    seed_valid_generation_selection,
 )
 
 
@@ -68,100 +62,9 @@ def _candidates_url(project_id: int) -> str:
     return f"/api/geo-generate/projects/{project_id}/article-config-candidates"
 
 
-def _seed_analysis_with_issue(
-    db,
-    *,
-    project_id: int,
-    tenant_id: int,
-    platforms: list[dict],
-    status: str = "succeeded",
-    prompt_id: int = 1,
-):
-    now = now_store()
-    analysis = OptimizationAnalysis(
-        project_id=project_id,
-        tenant_id=tenant_id,
-        target_brand_id=1,
-        period_start=now - timedelta(days=7),
-        period_end=now,
-        monitor_run_ids=[],
-        status=status,
-        completed_at=now if status == "succeeded" else None,
-    )
-    db.add(analysis)
-    db.flush()
-    issue = OptimizationIssue(
-        analysis_id=analysis.id,
-        project_id=project_id,
-        tenant_id=tenant_id,
-        prompt_id=prompt_id,
-        prompt_text="q",
-        prompt_type="ask",
-        prompt_type_label="询问",
-        contains_brand=True,
-        platform_results=platforms,
-        reason_prompt={},
-        optimization_reason="r",
-        priority="high",
-        analyzed_at=now,
-    )
-    db.add(issue)
-    db.flush()
-    return analysis, issue
-
-
-def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guides: list[dict]):
-    now = now_store()
-    run = SkeletonAnalysisRun(
-        project_id=project_id,
-        tenant_id=tenant_id,
-        status="succeeded",
-        window_start=now - timedelta(days=30),
-        window_end=now,
-        top_n=30,
-        completed_at=now,
-    )
-    db.add(run)
-    db.flush()
-    for guide in guides:
-        combo_tasks = tasks_repo.insert_combo_tasks(
-            db,
-            [
-                {
-                    "run_id": run.id,
-                    "tenant_id": tenant_id,
-                    "kind": "combo",
-                    "normalized_domain": guide["normalized_domain"],
-                    "site_name": guide.get("site_name") or guide["normalized_domain"],
-                    "article_type_code": guide["article_type_code"],
-                    "article_type_name": guide.get("article_type_name")
-                    or guide["article_type_code"],
-                    "input_snapshot": {"urls": []},
-                    "status": "succeeded",
-                }
-            ],
-        )
-        db.add(
-            SkeletonArticleGuide(
-                skeleton_task_id=combo_tasks[0].id,
-                run_id=run.id,
-                tenant_id=tenant_id,
-                **{
-                    key: value
-                    for key, value in guide.items()
-                    if key
-                    not in {
-                        "normalized_domain",
-                        "site_name",
-                        "article_type_code",
-                        "article_type_name",
-                    }
-                },
-            )
-        )
-    db.flush()
-    return run
-
+def _article_count(db) -> int:
+    db.expire_all()
+    return db.query(GenerateArticle).count()
 
 def test_candidates_without_skeleton_run_returns_50346(client, target_brand, db):
     analysis, issue = _seed_analysis_with_issue(
@@ -281,7 +184,32 @@ def _valid_generate_body() -> dict:
     }
 
 
-def _seed_valid_generation_selection(db, target_brand):
+def test_candidates_without_skeleton_run_returns_50346(client, target_brand, db):
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    db.commit()
+    resp = client.post(
+        _candidates_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+        },
+    )
+    assert resp.status_code == 503
+    assert resp.json()["code"] == 50346
+
+
+def test_candidates_success_projects_skeleton_guides(client, target_brand, db):
     analysis, issue = _seed_analysis_with_issue(
         db,
         project_id=target_brand.project_id,
@@ -307,21 +235,63 @@ def _seed_valid_generation_selection(db, target_brand):
                 "status": "succeeded",
                 "citation_count": 5,
                 "ai_platform_counts": {"deepseek": 2, "doubao": 1},
-            }
+            },
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_news",
+                "article_type_name": "资讯报道类",
+                "status": "skipped",
+                "skip_reason": "all_fetch_failed",
+                "citation_count": 9,
+                "ai_platform_counts": {"deepseek": 4},
+            },
         ],
     )
-    return analysis, issue
+    db.commit()
+    resp = client.post(
+        _candidates_url(target_brand.project_id),
+        json={
+            "optimization_analysis_id": analysis.id,
+            "optimization_issue_ids": [issue.id],
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    sources = body["data"]["publication_sources"]
+    assert sources[0]["source_id"] == "keep.example"
+    assert sources[0]["source_category_code"] == "cited_web"
+    assert "form_news" not in {
+        t["article_type_code"] for t in sources[0]["article_types"]
+    }
 
 
-def _article_count(db) -> int:
-    db.expire_all()
-    return db.query(GenerateArticle).count()
+def test_candidates_invalid_schema_returns_422(client, target_brand):
+    resp = client.post(
+        _candidates_url(target_brand.project_id),
+        json={"optimization_analysis_id": 9001, "optimization_issue_ids": []},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["code"] == 422
+
+
+def test_candidates_cross_tenant_returns_40400(tenant_b_client, tenant_a_resources):
+    project_id = tenant_a_resources["project_id"]
+    resp = tenant_b_client.post(
+        _candidates_url(project_id),
+        json={"optimization_analysis_id": 9001, "optimization_issue_ids": [9101]},
+    )
+    assert resp.json()["code"] == 40400
+
+
+def _generate_url(project_id: int) -> str:
+    return f"/api/geo-generate/projects/{project_id}/generate-articles"
 
 
 def test_generate_creates_pending_articles_and_dispatches(
     client, target_brand, db, monkeypatch
 ):
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     sent: list[int] = []
     monkeypatch.setattr(
         "app.worker.actors.article_generation.generate_article.send",
@@ -357,7 +327,7 @@ def test_generate_creates_pending_articles_and_dispatches(
 
 
 def test_generate_rejects_stale_succeeded_analysis(client, target_brand, db, monkeypatch):
-    stale, issue = _seed_valid_generation_selection(db, target_brand)
+    stale, issue = seed_valid_generation_selection(db, target_brand)
     _seed_analysis_with_issue(
         db,
         project_id=target_brand.project_id,
@@ -398,7 +368,7 @@ def test_generate_rejects_stale_succeeded_analysis(client, target_brand, db, mon
 
 
 def test_generate_rejects_issue_from_other_analysis(client, target_brand, db, monkeypatch):
-    analysis_a, _issue_a = _seed_valid_generation_selection(db, target_brand)
+    analysis_a, _issue_a = seed_valid_generation_selection(db, target_brand)
     _analysis_b, issue_b = _seed_analysis_with_issue(
         db,
         project_id=target_brand.project_id,
@@ -438,7 +408,7 @@ def test_generate_rejects_issue_from_other_analysis(client, target_brand, db, mo
 
 
 def test_generate_rejects_unknown_source(client, target_brand, db, monkeypatch):
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     monkeypatch.setattr(
         "app.worker.actors.article_generation.generate_article.send",
         lambda article_id: None,
@@ -466,7 +436,7 @@ def test_generate_rejects_unknown_source(client, target_brand, db, monkeypatch):
 
 
 def test_generate_rejects_type_not_on_source(client, target_brand, db, monkeypatch):
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     monkeypatch.setattr(
         "app.worker.actors.article_generation.generate_article.send",
         lambda article_id: None,
@@ -494,7 +464,7 @@ def test_generate_rejects_type_not_on_source(client, target_brand, db, monkeypat
 
 
 def test_generate_rejects_missing_image(client, target_brand, db, monkeypatch):
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     monkeypatch.setattr(
         "app.worker.actors.article_generation.generate_article.send",
         lambda article_id: None,
@@ -523,7 +493,7 @@ def test_generate_rejects_missing_image(client, target_brand, db, monkeypatch):
 def test_generate_rejects_soft_deleted_image(client, target_brand, db, monkeypatch):
     from app.geo_generate.repositories import images as image_repo
 
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     image = image_repo.create_image(
         db,
         project_id=target_brand.project_id,
@@ -562,7 +532,7 @@ def test_generate_rejects_cross_brand_image(client, target_brand, db, monkeypatc
     from app.geo_generate.repositories import images as image_repo
     from app.geo_monitoring.models import Brand
 
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     competitor = Brand(
         project_id=target_brand.project_id,
         brand_name="竞品",
@@ -610,7 +580,7 @@ def test_generate_broker_unavailable_writes_no_article(
 ):
     from app.core.exceptions import BusinessException
 
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
 
     def _raise_unavailable() -> None:
         raise BusinessException(
@@ -701,7 +671,7 @@ def test_generate_rejects_when_no_need_platforms(client, target_brand, db, monke
 def test_generate_duplicate_configs_create_two_articles(
     client, target_brand, db, monkeypatch
 ):
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     sent: list[int] = []
     monkeypatch.setattr(
         "app.worker.actors.article_generation.generate_article.send",
@@ -737,7 +707,7 @@ def test_generate_image_snapshot_preserves_request_order(
     from app.geo_generate.repositories import image_groups as image_group_repo
     from app.geo_generate.repositories import images as image_repo
 
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     group = image_group_repo.create_group(
         db, project_id=target_brand.project_id, name="产品图"
     )
@@ -802,7 +772,7 @@ def test_generate_marks_only_failed_dispatch_item_failed(db, target_brand):
     from app.geo_generate.schemas.articles import ArticleCreateRequest
     from app.geo_generate.services import articles as article_service
 
-    analysis, issue = _seed_valid_generation_selection(db, target_brand)
+    analysis, issue = seed_valid_generation_selection(db, target_brand)
     db.commit()
     calls = 0
 

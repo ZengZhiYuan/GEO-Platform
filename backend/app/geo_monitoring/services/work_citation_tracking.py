@@ -15,11 +15,18 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
 from app.core.config import get_settings
-from app.core.timezone import from_store, now_store, store_to_utc, to_store
+from app.core.llm_failure_log import build_llm_failure_sink
+from app.core.timezone import from_store, now_store, to_store
+from app.geo_monitoring.agents.llm import (
+    AgentLLMClient,
+    create_agent_llm_client,
+)
 from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkBatchCreate,
     TrackedWorkCreateInput,
+    TrackedWorkImportRow,
+    parse_published_at_text,
 )
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -36,7 +43,15 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
-from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.citation_urls import (
+    CitationUrlMatchKey,
+    build_citation_url_match_key,
+)
+from app.geo_monitoring.services.analysis import build_agent_llm_config
+from app.geo_monitoring.services.domain_source_types import (
+    classify_domains_for_work_creation,
+    resolve_source_types_for_domains,
+)
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
@@ -66,6 +81,18 @@ class _CitationEvent:
     prompt_id: int
     platform_code: str
     collected_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WorkCitationListResult:
+    """作品列表页结果；``query_scope`` 为共享范围内部对象（``to_payload()`` 序列化）。
+
+    API 与导出共同消费该对象，避免元组扩展漏接共享范围。
+    """
+
+    items: list[dict]
+    total: int
+    query_scope: ResolvedCitationQueryScope
 
 
 def _get_project(db: Session, project_id: int) -> MonitorProject:
@@ -167,8 +194,15 @@ def create_works(
     db: Session,
     project_id: int,
     items: list[TrackedWorkCreateInput],
+    *,
+    llm_client: AgentLLMClient | None = None,
 ) -> dict:
-    """原子批量新增作品；任意一行非法或重复则整批不写入。"""
+    """原子批量新增作品；任意一行非法或重复则整批不写入。
+
+    创建事务提交后，若 WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED 开启且存在
+    未命中官方域名/缓存/规则的域名，请求内调用 LLM 域名分类并回写
+    TrackedWork.source_type（LLM 不进长事务）；LLM 失败降级 other，不回滚创建。
+    """
     _get_project(db, project_id)
     prepared: list[tuple[str, str, object, str]] = []
     seen: set[tuple[int, str, str]] = set()
@@ -192,7 +226,7 @@ def create_works(
                         "row_no": row_no,
                         "field": field,
                         "reason": reason,
-                        "message": message,
+                        "message": f"第 {row_no} 行：{message}",
                     }
                 ]
             },
@@ -265,6 +299,11 @@ def create_works(
             status_code=409,
         )
 
+    # 创建前按域名批量解析分类（单次缓存查询，无 N+1）；只读缓存表，不写回。
+    source_types_by_domain = resolve_source_types_for_domains(
+        db, project_id, {entry[3] for entry in prepared}
+    )
+
     created: list[TrackedWork] = []
     created_projection_states: list[WorkCitationWorkProjectionState] = []
     discovered_at = now_store()
@@ -274,7 +313,18 @@ def create_works(
         and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
     )
     try:
-        for title, url, key, domain in prepared:
+        for index, (title, url, key, domain) in enumerate(prepared, start=1):
+            item = items[index - 1]
+            published_at = (
+                item.published_at_utc
+                if item.published_at_utc is not None
+                else (
+                    parse_published_at_text(item.published_at)
+                    if item.published_at
+                    else None
+                )
+            )
+            resolved_type, classifier_version = source_types_by_domain[domain]
             work = TrackedWork(
                 project_id=project_id,
                 title=title,
@@ -284,8 +334,14 @@ def create_works(
                 url_match_hash=key.sha256,
                 normalized_domain=domain,
                 source_name=domain,
-                source_type="other",
-                link_status="checking",
+                source_type=resolved_type,
+                source_classifier_version=classifier_version,
+                author=item.author,
+                published_at=published_at,
+                # 导入/手工提供发稿时间时来源为文章记录，链接检查不降级覆盖
+                published_at_source="article_record" if published_at else None,
+                # 手动新增与批量导入统一默认 normal；链接检查器后续按检查结果改写
+                link_status="normal",
             )
             stamp_tenant_fields(work)
             db.add(work)
@@ -329,6 +385,34 @@ def create_works(
             code=40944,
             status_code=409,
         ) from exc
+
+    if runtime_settings.WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED:
+        unknown_domains = {
+            entry[3]
+            for entry in prepared
+            if source_types_by_domain[entry[3]][0] == "other"
+        }
+        if unknown_domains:
+            client = llm_client or create_agent_llm_client(
+                build_agent_llm_config(runtime_settings),
+                failure_sink=build_llm_failure_sink(runtime_settings),
+            )
+            titles_by_domain: dict[str, list[str]] = {}
+            for title, _url, _key, domain in prepared:
+                if domain in unknown_domains:
+                    titles_by_domain.setdefault(domain, []).append(title)
+            classify_result = classify_domains_for_work_creation(
+                db,
+                project_id,
+                titles_by_domain,
+                llm_client=client,
+            )
+            for work in created:
+                final = classify_result.by_domain.get(work.normalized_domain)
+                if final is not None and final[0] != work.source_type:
+                    work.source_type = final[0]
+                    work.source_classifier_version = final[1]
+            db.commit()
 
     link_check_queued = False
     if (
@@ -378,6 +462,199 @@ def create_works(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _ImportCreateCandidate:
+    row: TrackedWorkImportRow
+    item: TrackedWorkCreateInput
+    key: CitationUrlMatchKey
+
+
+def _import_validation_error(
+    row_no: int, *, field: str, reason: str, message: str
+) -> BusinessException:
+    return BusinessException(
+        "作品导入校验失败",
+        code=42215,
+        data={
+            "errors": [
+                {
+                    "row_no": row_no,
+                    "field": field,
+                    "reason": reason,
+                    "message": f"第 {row_no} 行：{message}",
+                }
+            ]
+        },
+    )
+
+
+def _remove_existing_import_candidates(
+    db: Session,
+    project_id: int,
+    candidates: list[_ImportCreateCandidate],
+) -> tuple[list[_ImportCreateCandidate], list[dict[str, object]]]:
+    """Return candidates not represented by an active project URL alias and skips.
+
+    一次查询当前项目未软删除的 TrackedWorkUrlAlias（含 submitted/redirect/
+    canonical 别名），与引用匹配语义一致；命中项转为 duplicate_in_project 跳过。
+    """
+    if not candidates:
+        return [], []
+    existing_rows = db.execute(
+        select(
+            TrackedWorkUrlAlias.url_match_version,
+            TrackedWorkUrlAlias.url_match_hash,
+            TrackedWorkUrlAlias.normalized_url,
+            TrackedWorkUrlAlias.work_id,
+        ).where(
+            TrackedWorkUrlAlias.project_id == project_id,
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+            TrackedWorkUrlAlias.url_match_hash.in_(
+                [candidate.key.sha256 for candidate in candidates]
+            ),
+        )
+    ).all()
+    existing_by_key = {
+        (int(version), str(digest), str(normalized_url)): work_id
+        for version, digest, normalized_url, work_id in existing_rows
+    }
+    kept: list[_ImportCreateCandidate] = []
+    skips: list[dict[str, object]] = []
+    for candidate in candidates:
+        match_key = (
+            candidate.key.version,
+            candidate.key.sha256,
+            candidate.key.normalized_url,
+        )
+        existing_work_id = existing_by_key.get(match_key)
+        if existing_work_id is None:
+            kept.append(candidate)
+            continue
+        skips.append(
+            {
+                "row_no": candidate.row.row_no,
+                "title": candidate.row.title,
+                "url": candidate.row.url,
+                "reason": "duplicate_in_project",
+                "message": "作品链接已在当前项目追踪，未重复创建",
+                "duplicate_of_row_no": None,
+                "existing_work_id": existing_work_id,
+            }
+        )
+    return kept, skips
+
+
+def create_import_works(
+    db: Session,
+    project_id: int,
+    rows: list[TrackedWorkImportRow],
+) -> dict:
+    """Create only non-duplicate import rows and report all duplicate skips.
+
+    文件内重复（按 build_citation_url_match_key 的 version/sha256/normalized_url
+    键）保留首次出现行；当前项目已有别名（submitted/redirect/canonical）的行
+    不写库。真正需要新建的行复用 create_works 原子创建；唯一索引并发冲突时
+    回滚后重新查询冲突项转为跳过，对剩余候选有界重试。
+    """
+    _get_project(db, project_id)
+    candidates: list[_ImportCreateCandidate] = []
+    first_row_by_key: dict[tuple[int, str, str], int] = {}
+    skipped_items: list[dict[str, object]] = []
+    for row in rows:
+        key = build_citation_url_match_key(row.url)
+        if key is None:
+            raise _import_validation_error(
+                row.row_no,
+                field="url",
+                reason="invalid_url",
+                message="作品链接无效",
+            )
+        dedupe_key = (key.version, key.sha256, key.normalized_url)
+        if dedupe_key in first_row_by_key:
+            # 文件内重复项不校验标题内容，不写库，作为成功侧跳过返回
+            skipped_items.append(
+                {
+                    "row_no": row.row_no,
+                    "title": row.title,
+                    "url": row.url,
+                    "reason": "duplicate_in_file",
+                    "message": f"作品链接与文件第 {first_row_by_key[dedupe_key]} 行重复，已跳过",
+                    "duplicate_of_row_no": first_row_by_key[dedupe_key],
+                    "existing_work_id": None,
+                }
+            )
+            continue
+        first_row_by_key[dedupe_key] = row.row_no
+        try:
+            item = TrackedWorkCreateInput(
+                title=row.title,
+                url=row.url,
+                author=row.author,
+                published_at_utc=row.published_at,
+            )
+        except Exception:
+            raise _import_validation_error(
+                row.row_no,
+                field="title",
+                reason="required_title",
+                message="文章标题不能为空",
+            )
+        candidates.append(_ImportCreateCandidate(row=row, item=item, key=key))
+
+    remaining = candidates
+    already_skipped_row_nos: set[int] = set()
+    created_result: dict | None = None
+    for _attempt in range(len(candidates) + 1):
+        remaining, newly_skipped = _remove_existing_import_candidates(
+            db, project_id, remaining
+        )
+        for skip in newly_skipped:
+            if skip["row_no"] not in already_skipped_row_nos:
+                already_skipped_row_nos.add(skip["row_no"])
+                skipped_items.append(skip)
+        if not remaining:
+            break
+        try:
+            created_result = create_works(
+                db, project_id, [candidate.item for candidate in remaining]
+            )
+            break
+        except BusinessException as exc:
+            if exc.code != 40944:
+                raise
+            # create_works 已回滚本次写入；下一轮重新查询冲突项并转为跳过
+    else:
+        raise BusinessException(
+            "导入保存失败，请稍后重试",
+            code=500,
+            status_code=500,
+            data={
+                "errors": [
+                    {
+                        "field": "file",
+                        "reason": "persist_failed",
+                        "message": "导入保存失败，请稍后重试",
+                    }
+                ]
+            },
+        )
+
+    if created_result is None:
+        created_result = {
+            "created_count": 0,
+            "items": [],
+            "link_check_queued": False,
+            "projection_pending_count": 0,
+        }
+    skipped_items.sort(key=lambda item: item["row_no"])
+    return {
+        **created_result,
+        "unique_row_count": len(candidates),
+        "skipped_count": len(skipped_items),
+        "skipped_items": skipped_items,
+    }
+
+
 def _serialize_pending_work_projection(state: WorkCitationWorkProjectionState) -> dict:
     """批量创建/导入响应中的作品投影状态：新请求尚未执行，恒为 processing。
 
@@ -402,11 +679,16 @@ def _serialize_pending_work_projection(state: WorkCitationWorkProjectionState) -
 def _eligible_event_select(
     project_id: int,
     *,
-    start_at: datetime,
-    end_at: datetime,
-    platform_codes: list[str] | None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    platform_codes: list[str] | None = None,
     work_ids: list[int] | None = None,
 ):
+    """合格引用事件查询；``start_at``/``end_at``/``platform_codes`` 缺省时不设边界。
+
+    引用天数等全历史统计复用同一事件关系但取消时间与平台边界；调用方仍需显式
+    传 ``work_ids`` 限定范围（为空时返回 None，与旧行为一致）。
+    """
     conditions = [
         *_alias_conditions(project_id),
         TrackedWork.project_id == project_id,
@@ -416,14 +698,16 @@ def _eligible_event_select(
         Observation.status == "success",
         Observation.is_valid.is_(True),
         Observation.collected_at.is_not(None),
-        Observation.collected_at >= start_at,
-        Observation.collected_at < end_at,
         ObservationCitation.is_citation.is_(True),
         MonitorRun.is_deleted.is_(False),
         MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
         MonitorRun.analysis_status.in_(("completed", "partial_success")),
         MonitorRun.fact_integrity_status == "passed",
     ]
+    if start_at is not None:
+        conditions.append(Observation.collected_at >= start_at)
+    if end_at is not None:
+        conditions.append(Observation.collected_at < end_at)
     tenant_id = list_tenant_filter()
     if tenant_id is not None:
         conditions.append(TrackedWork.tenant_id == tenant_id)
@@ -582,6 +866,7 @@ def _serialize_work_base(work: TrackedWork) -> dict:
         "normalized_url": work.normalized_url,
         "normalized_domain": work.normalized_domain,
         "source_name": work.source_name or work.normalized_domain,
+        "author": work.author,
         "source_type": source_type,
         "source_type_label": source_type_label,
         "source": source,
@@ -721,6 +1006,46 @@ def _load_work_analytics(
     return summaries
 
 
+def _load_work_citation_days(
+    db: Session,
+    project_id: int,
+    work_id: int,
+    *,
+    project_tz: ZoneInfo,
+) -> int:
+    """作品全历史被引用天数：引用事件数不为 0 的去重自然日，不受时间/平台筛选影响。
+
+    实时读路径按事件 collected_at 折算项目时区自然日；投影读路径直接统计
+    ``WorkCitationEvent.stat_date`` 去重数（投影写入时已按项目时区折算）。
+    """
+    if _projection_read_enabled():
+        return int(
+            db.scalar(
+                select(func.count(func.distinct(WorkCitationEvent.stat_date))).where(
+                    WorkCitationEvent.project_id == project_id,
+                    WorkCitationEvent.work_id == work_id,
+                )
+            )
+            or 0
+        )
+    statement = _eligible_event_select(
+        project_id,
+        start_at=None,
+        end_at=None,
+        platform_codes=None,
+        work_ids=[work_id],
+    )
+    if statement is None:  # pragma: no cover - work_ids 恒非空
+        return 0
+    subquery = statement.subquery()
+    collected_times = db.execute(
+        select(subquery.c.collected_at).select_from(subquery).distinct()
+    ).scalars().all()
+    return len(
+        {from_store(value).astimezone(project_tz).date() for value in collected_times}
+    )
+
+
 def get_summary(
     db: Session,
     project_id: int,
@@ -742,14 +1067,18 @@ def get_summary(
         from app.geo_monitoring.services.work_citation_projection_read import (
             get_projected_summary,
             get_projection_scope,
+            resolve_citation_query_scope,
             serialize_projection_scope,
         )
 
+        # 解析一次共享范围：概览与列表、详情、趋势、证据使用同一 calculated_period
+        query_scope = resolve_citation_query_scope(
+            db, project_id, requested_start=period_start, requested_end=period_end
+        )
         projected = get_projected_summary(
             db,
             project_id,
-            start_at=period_start,
-            end_at=period_end,
+            scope=query_scope,
             platform_codes=platform_codes,
         )
         overview = projected["overview"]
@@ -758,6 +1087,11 @@ def get_summary(
             db, project_id, start_at=period_start, end_at=period_end
         )
     else:
+        from app.geo_monitoring.services.work_citation_projection_read import (
+            realtime_complete_scope,
+        )
+
+        query_scope = realtime_complete_scope(period_start, period_end)
         projection_scope = None
         event_statement = _eligible_event_select(
             project_id,
@@ -931,6 +1265,7 @@ def get_summary(
             **overview,
         },
         "source_performance": sources,
+        "query_scope": query_scope.to_payload(),
     }
 
 
@@ -949,7 +1284,11 @@ def list_works(
     page: int,
     page_size: int,
     allow_partial: bool = False,
-) -> tuple[list[dict], int]:
+) -> WorkCitationListResult:
+    """作品库存分页；全部统计、排序与引用类回退基于唯一共享范围。
+
+    ``allow_partial`` 为兼容期废弃参数，保留接收但不影响任何结果（下一主版本移除）。
+    """
     project = _get_project(db, project_id)
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
@@ -972,41 +1311,42 @@ def list_works(
         db.scalar(select(func.count()).select_from(TrackedWork).where(*conditions)) or 0
     )
     reverse = sort_order == "desc"
-    if sort_by == "first_cited_at":
-        if _projection_read_enabled():
-            from app.geo_monitoring.models import WorkCitationEvent
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        _event_range_conditions,
+        realtime_complete_scope,
+        resolve_citation_query_scope,
+    )
 
-            first_cited = (
-                select(
-                    WorkCitationEvent.work_id,
-                    func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+    if _projection_read_enabled():
+        # 解析一次共享范围：排序值与返回的 citation_summary 使用同一事件关系
+        query_scope = resolve_citation_query_scope(
+            db, project_id, requested_start=period_start, requested_end=period_end
+        )
+    else:
+        query_scope = realtime_complete_scope(period_start, period_end)
+
+    event_agg = None
+    if sort_by in ("first_cited_at", "last_cited_at", "citation_count"):
+        if _projection_read_enabled():
+            if query_scope.has_calculated_period:
+                event_agg = (
+                    select(
+                        WorkCitationEvent.work_id,
+                        func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+                        func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+                        func.count(WorkCitationEvent.id).label("citation_count"),
+                    )
+                    .where(
+                        *_event_range_conditions(
+                            project_id,
+                            scope=query_scope,
+                            platform_codes=platform_codes,
+                        )
+                    )
+                    .group_by(WorkCitationEvent.work_id)
+                    .subquery()
                 )
-                .where(
-                    WorkCitationEvent.project_id == project_id,
-                    WorkCitationEvent.business_at >= store_to_utc(period_start),
-                    WorkCitationEvent.business_at < store_to_utc(period_end),
-                    *(
-                        [WorkCitationEvent.platform_code.in_(platform_codes)]
-                        if platform_codes
-                        else []
-                    ),
-                )
-                .group_by(WorkCitationEvent.work_id)
-                .subquery()
-            )
-            cited_order = (
-                first_cited.c.first_cited_at.desc().nullslast()
-                if reverse
-                else first_cited.c.first_cited_at.asc().nullslast()
-            )
-            work_statement = (
-                select(TrackedWork)
-                .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
-                .where(*conditions)
-                .order_by(
-                    cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id
-                )
-            )
+            # else：unavailable 无统计范围，引用类排序统一退化为 created_at
         else:
             event_statement = _eligible_event_select(
                 project_id,
@@ -1017,28 +1357,43 @@ def list_works(
             if event_statement is None:  # pragma: no cover - 未限定 work_ids
                 raise AssertionError("eligible event statement unexpectedly empty")
             event_cte = event_statement.cte("work_list_eligible_events")
-            first_cited = (
+            event_agg = (
                 select(
                     event_cte.c.work_id,
                     func.min(event_cte.c.collected_at).label("first_cited_at"),
+                    func.max(event_cte.c.collected_at).label("last_cited_at"),
+                    func.count(event_cte.c.work_id).label("citation_count"),
                 )
                 .group_by(event_cte.c.work_id)
                 .subquery()
             )
-            cited_order = (
-                first_cited.c.first_cited_at.desc().nullslast()
+    if event_agg is not None:
+        if sort_by == "first_cited_at":
+            sort_column = event_agg.c.first_cited_at
+        elif sort_by == "last_cited_at":
+            sort_column = event_agg.c.last_cited_at
+        else:
+            # 未引用作品 outerjoin 后计数为 NULL，统一 coalesce 为 0
+            sort_column = func.coalesce(event_agg.c.citation_count, 0)
+        if sort_by == "citation_count":
+            # 计数无 NULL，asc 0 在前、desc 0 在后
+            aggregate_order = sort_column.desc() if reverse else sort_column.asc()
+        else:
+            aggregate_order = (
+                sort_column.desc().nullslast()
                 if reverse
-                else first_cited.c.first_cited_at.asc().nullslast()
+                else sort_column.asc().nullslast()
             )
-            work_statement = (
-                select(TrackedWork)
-                .outerjoin(first_cited, first_cited.c.work_id == TrackedWork.id)
-                .where(*conditions)
-                .order_by(
-                    cited_order, TrackedWork.id.desc() if reverse else TrackedWork.id
-                )
+        work_statement = (
+            select(TrackedWork)
+            .outerjoin(event_agg, event_agg.c.work_id == TrackedWork.id)
+            .where(*conditions)
+            .order_by(
+                aggregate_order, TrackedWork.id.desc() if reverse else TrackedWork.id
             )
+        )
     else:
+        # 引用类排序无可统计范围（unavailable）或默认排序：created_at + ID tie-breaker
         work_statement = (
             select(TrackedWork)
             .where(*conditions)
@@ -1052,27 +1407,15 @@ def list_works(
             work_statement.offset((page - 1) * page_size).limit(page_size)
         ).scalars()
     )
-    projection_scope = None
-    if _projection_read_enabled():
+    projection_read = _projection_read_enabled()
+    if projection_read:
         from app.geo_monitoring.services.work_citation_projection_read import (
-            get_projection_scope,
             load_projected_work_analytics,
             resolve_projection_coverage,
             serialize_work_projection_read,
         )
 
-        summaries = load_projected_work_analytics(
-            db,
-            works,
-            project_id=project_id,
-            start_at=period_start,
-            end_at=period_end,
-            platform_codes=platform_codes,
-        )
-        # 一次查询当前页 WorkState + 一次项目连续 Run 水位；禁止按作品逐行查询
-        projection_scope = get_projection_scope(
-            db, project_id, start_at=period_start, end_at=period_end
-        )
+        # 一次查询当前页 WorkState；Run 水位由共享范围解析器一次性完成，禁止按作品逐行
         state_rows = db.execute(
             select(WorkCitationWorkProjectionState).where(
                 WorkCitationWorkProjectionState.work_id.in_(
@@ -1082,32 +1425,24 @@ def list_works(
         ).scalars().all()
         state_by_work = {state.work_id: state for state in state_rows}
         coverages: dict[int, dict] = {}
-        partial_groups: dict[tuple, list] = {}
         for work in works:
-            coverage = resolve_projection_coverage(
+            coverages[work.id] = resolve_projection_coverage(
                 state_by_work.get(work.id),
                 period_start=period_start,
                 period_end=period_end,
-                run_scope=projection_scope,
-                allow_partial=allow_partial,
+                query_scope=query_scope,
             )
-            coverages[work.id] = coverage
-            period = coverage["calculated_period"]
-            if coverage["summary_mode"] == "partial" and period is not None:
-                partial_groups.setdefault((period["start_dt"], period["end_dt"]), []).append(
-                    work
-                )
-        # 部分统计按实际 calculated_period 分组批量计算，查询次数不随作品数量增长
-        for (group_start, group_end), group in partial_groups.items():
-            partial_summaries = load_projected_work_analytics(
+        if query_scope.has_calculated_period:
+            # 所有作品在共享区间内统一聚合：无事件作品也返回真实 0 对象
+            summaries = load_projected_work_analytics(
                 db,
-                group,
+                works,
                 project_id=project_id,
-                start_at=group_start,
-                end_at=group_end,
+                scope=query_scope,
                 platform_codes=platform_codes,
             )
-            summaries.update(partial_summaries)
+        else:
+            summaries = {}
     else:
         summaries = _load_work_analytics(
             db,
@@ -1117,26 +1452,23 @@ def list_works(
             end_at=period_end,
             platform_codes=platform_codes,
         )
+        coverages = {}
+    scope_payload = query_scope.to_payload()
+    calculated_period = scope_payload["calculated_period"]
     items: list[dict] = []
     for work in works:
         item = _serialize_work_base(work)
-        if projection_scope is not None:
-            coverage = coverages[work.id]
-            item["projection"] = serialize_work_projection_read(coverage)
-            if coverage["calculated_period"] is not None:
-                item["calculated_period"] = {
-                    "start_at": coverage["calculated_period"]["start_at"],
-                    "end_at": coverage["calculated_period"]["end_at"],
-                }
-            if coverage["summary_mode"] == "null":
-                # 无快照或查询越界：旧统计不得伪装为零
-                item["citation_summary"] = None
-            else:
-                item["citation_summary"] = summaries[work.id]
-        else:
+        if projection_read:
+            item["projection"] = serialize_work_projection_read(coverages[work.id])
+        # calculated_period 在一个发布周期内始终镜像顶层共享范围
+        if calculated_period is not None:
+            item["calculated_period"] = calculated_period
+        if query_scope.has_calculated_period:
             item["citation_summary"] = summaries[work.id]
+        else:
+            item["citation_summary"] = None
         items.append(item)
-    return items, total
+    return WorkCitationListResult(items=items, total=total, query_scope=query_scope)
 
 
 def get_work_detail(
@@ -1154,51 +1486,46 @@ def get_work_detail(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        realtime_complete_scope,
+        resolve_citation_query_scope,
+    )
+
     coverage = None
     if _projection_read_enabled():
         from app.geo_monitoring.services.work_citation_projection_read import (
-            get_projection_scope,
             load_projected_work_analytics,
             resolve_projection_coverage,
             serialize_work_projection_read,
         )
 
-        summaries = load_projected_work_analytics(
-            db,
-            [work],
-            project_id=project_id,
-            start_at=period_start,
-            end_at=period_end,
-            platform_codes=platform_codes,
+        # 解析一次共享范围：与 summary/works/趋势/证据使用同一 calculated_period
+        query_scope = resolve_citation_query_scope(
+            db, project_id, requested_start=period_start, requested_end=period_end
         )
+        if query_scope.has_calculated_period:
+            summaries = load_projected_work_analytics(
+                db,
+                [work],
+                project_id=project_id,
+                scope=query_scope,
+                platform_codes=platform_codes,
+            )
+        else:
+            summaries = {}
         state = db.execute(
             select(WorkCitationWorkProjectionState).where(
                 WorkCitationWorkProjectionState.work_id == work.id
             )
         ).scalar_one_or_none()
-        run_scope = get_projection_scope(
-            db, project_id, start_at=period_start, end_at=period_end
-        )
         coverage = resolve_projection_coverage(
             state,
             period_start=period_start,
             period_end=period_end,
-            run_scope=run_scope,
-            allow_partial=allow_partial,
+            query_scope=query_scope,
         )
-        if coverage["summary_mode"] == "partial":
-            period = coverage["calculated_period"]
-            if period is not None:
-                partial_summaries = load_projected_work_analytics(
-                    db,
-                    [work],
-                    project_id=project_id,
-                    start_at=period["start_dt"],
-                    end_at=period["end_dt"],
-                    platform_codes=platform_codes,
-                )
-                summaries.update(partial_summaries)
     else:
+        query_scope = realtime_complete_scope(period_start, period_end)
         summaries = _load_work_analytics(
             db,
             [work],
@@ -1219,19 +1546,26 @@ def get_work_detail(
         .all()
     )
     data = _serialize_work_base(work)
+    scope_payload = query_scope.to_payload()
+    data["query_scope"] = scope_payload
     if coverage is not None:
         data["projection"] = serialize_work_projection_read(coverage)
-        if coverage["calculated_period"] is not None:
-            data["calculated_period"] = {
-                "start_at": coverage["calculated_period"]["start_at"],
-                "end_at": coverage["calculated_period"]["end_at"],
-            }
-        if coverage["summary_mode"] == "null":
-            data["citation_summary"] = None
-        else:
-            data["citation_summary"] = summaries[work.id]
+    if scope_payload["calculated_period"] is not None:
+        # 兼容期镜像顶层共享范围；后续大版本移除该冗余字段
+        data["calculated_period"] = scope_payload["calculated_period"]
+    if query_scope.has_calculated_period:
+        # 详情摘要与列表口径分离：范围统计去掉 citation_count，改为全历史引用天数
+        summary = dict(summaries[work.id])
+        summary.pop("citation_count", None)
+        summary["citation_days"] = _load_work_citation_days(
+            db,
+            project_id,
+            work.id,
+            project_tz=ZoneInfo(project.timezone),
+        )
+        data["citation_summary"] = summary
     else:
-        data["citation_summary"] = summaries[work.id]
+        data["citation_summary"] = None
     data.update(
         {
             "resolved_url": work.resolved_url,
@@ -1262,49 +1596,58 @@ def list_work_citations(
     platform_codes: list[str] | None,
     page: int,
     page_size: int,
-) -> tuple[list[dict], int, dict | None]:
+) -> tuple[list[dict], int | None, dict | None, dict]:
     project = _get_project(db, project_id)
     _get_work(db, project_id, work_id)
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        realtime_complete_scope,
+        resolve_citation_query_scope,
+    )
+
     projection = None
     if _projection_read_enabled():
-        from app.geo_monitoring.models import WorkCitationEvent
         from app.geo_monitoring.services.work_citation_projection_read import (
-            get_projection_scope,
+            _event_range_conditions,
             resolve_projection_coverage,
             serialize_work_projection_read,
         )
 
-        event_conditions = [
-            WorkCitationEvent.project_id == project_id,
-            WorkCitationEvent.work_id == work_id,
-            WorkCitationEvent.business_at >= store_to_utc(period_start),
-            WorkCitationEvent.business_at < store_to_utc(period_end),
-        ]
-        if platform_codes:
-            event_conditions.append(
-                WorkCitationEvent.platform_code.in_(platform_codes)
-            )
-        total = int(
-            db.scalar(
-                select(func.count()).select_from(WorkCitationEvent).where(
-                    *event_conditions
-                )
-            )
-            or 0
+        # 解析一次共享范围：证据行与概览/列表使用同一 calculated_period
+        query_scope = resolve_citation_query_scope(
+            db, project_id, requested_start=period_start, requested_end=period_end
         )
-        event_rows = db.execute(
-            select(WorkCitationEvent)
-            .where(*event_conditions)
-            .order_by(
-                WorkCitationEvent.business_at.desc(),
-                WorkCitationEvent.observation_id.desc(),
+        if query_scope.has_calculated_period:
+            event_conditions = _event_range_conditions(
+                project_id,
+                scope=query_scope,
+                platform_codes=platform_codes,
+                work_ids=[work_id],
             )
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).scalars().all()
+            total = int(
+                db.scalar(
+                    select(func.count())
+                    .select_from(WorkCitationEvent)
+                    .where(*event_conditions)
+                )
+                or 0
+            )
+            event_rows = db.execute(
+                select(WorkCitationEvent)
+                .where(*event_conditions)
+                .order_by(
+                    WorkCitationEvent.business_at.desc(),
+                    WorkCitationEvent.observation_id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).scalars().all()
+        else:
+            # unavailable：无实际区间，不把未知证据总数表现为 0
+            total = None
+            event_rows = []
         events = [
             {
                 "observation_id": event.observation_id,
@@ -1324,17 +1667,15 @@ def list_work_citations(
                 WorkCitationWorkProjectionState.work_id == work_id
             )
         ).scalar_one_or_none()
-        run_scope = get_projection_scope(
-            db, project_id, start_at=period_start, end_at=period_end
-        )
         coverage = resolve_projection_coverage(
             state,
             period_start=period_start,
             period_end=period_end,
-            run_scope=run_scope,
+            query_scope=query_scope,
         )
         projection = serialize_work_projection_read(coverage)
     else:
+        query_scope = realtime_complete_scope(period_start, period_end)
         event_statement = _eligible_event_select(
             project_id,
             start_at=period_start,
@@ -1343,7 +1684,7 @@ def list_work_citations(
             work_ids=[work_id],
         )
         if event_statement is None:  # pragma: no cover - work_id 始终非空
-            return [], 0, None
+            return [], 0, None, query_scope.to_payload()
         event_subquery = event_statement.subquery()
         total = int(db.scalar(select(func.count()).select_from(event_subquery)) or 0)
         rows = db.execute(
@@ -1512,7 +1853,7 @@ def list_work_citations(
                 event["business_at"], event["source_collected_at"]
             )
         items.append(item)
-    return items, total, projection
+    return items, total, projection, query_scope.to_payload()
 
 
 def get_export_citation_rows(
@@ -1520,30 +1861,27 @@ def get_export_citation_rows(
     project_id: int,
     *,
     work_ids: list[int],
-    start_at: datetime | None,
-    end_at: datetime | None,
+    scope: ResolvedCitationQueryScope,
     platform_codes: list[str] | None,
     max_events: int,
 ) -> list[dict]:
-    """批量加载导出事件，查询次数不随作品数量增长。"""
-    project = _get_project(db, project_id)
-    period_start, period_end = _resolve_period(
-        project, start_at=start_at, end_at=end_at
-    )
+    """批量加载导出事件，查询次数不随作品数量增长；明细只取共享 scope 实际区间。"""
+    _get_project(db, project_id)
     if _projection_read_enabled():
         return _get_export_citation_rows_projected(
             db,
             project_id,
             work_ids=work_ids,
-            start_at=period_start,
-            end_at=period_end,
+            scope=scope,
             platform_codes=platform_codes,
             max_events=max_events,
         )
+    if not scope.has_calculated_period:
+        return []
     event_statement = _eligible_event_select(
         project_id,
-        start_at=period_start,
-        end_at=period_end,
+        start_at=scope.calculated_start,
+        end_at=scope.calculated_end,
         platform_codes=platform_codes,
         work_ids=work_ids,
     )
@@ -1560,8 +1898,8 @@ def get_export_citation_rows(
     events = _eligible_events(
         db,
         project_id,
-        start_at=period_start,
-        end_at=period_end,
+        start_at=scope.calculated_start,
+        end_at=scope.calculated_end,
         platform_codes=platform_codes,
         work_ids=work_ids,
         limit=max_events + 1,
@@ -1668,19 +2006,23 @@ def _get_export_citation_rows_projected(
     project_id: int,
     *,
     work_ids: list[int],
-    start_at: datetime,
-    end_at: datetime,
+    scope: ResolvedCitationQueryScope,
     platform_codes: list[str] | None,
     max_events: int,
 ) -> list[dict]:
-    """投影读路径导出明细：从事件表批量读取后回查 Citation/Brand。"""
+    """投影读路径导出明细：从事件表批量读取后回查 Citation/Brand。
+
+    明细只取共享 scope 的实际区间；``unavailable`` 时返回空明细。
+    """
     from app.geo_monitoring.models import WorkCitationEvent
 
+    if not scope.has_calculated_period:
+        return []
     conditions = [
         WorkCitationEvent.project_id == project_id,
         WorkCitationEvent.work_id.in_(work_ids),
-        WorkCitationEvent.business_at >= store_to_utc(start_at),
-        WorkCitationEvent.business_at < store_to_utc(end_at),
+        WorkCitationEvent.business_at >= scope.calculated_start,
+        WorkCitationEvent.business_at < scope.calculated_end,
     ]
     if platform_codes:
         conditions.append(WorkCitationEvent.platform_code.in_(platform_codes))
@@ -1947,69 +2289,73 @@ def get_work_citation_trend(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
-    project_tz = ZoneInfo(project.timezone)
-    start_aware = store_to_utc(period_start).astimezone(project_tz)
-    end_aware = store_to_utc(period_end).astimezone(project_tz)
-
-    # 事件表按 business_at 精确筛选（任意小时边界不截断成自然日），按 stat_date 分桶
-    event_conditions = [
-        WorkCitationEvent.project_id == project_id,
-        WorkCitationEvent.work_id == work_id,
-        WorkCitationEvent.business_at >= store_to_utc(period_start),
-        WorkCitationEvent.business_at < store_to_utc(period_end),
-    ]
-    if platform_codes:
-        event_conditions.append(WorkCitationEvent.platform_code.in_(platform_codes))
-    aggregate_rows = db.execute(
-        select(
-            WorkCitationEvent.stat_date,
-            func.count(WorkCitationEvent.id).label("citation_count"),
-            func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
-                "citing_prompt_count"
-            ),
-            func.sum(WorkCitationEvent.matched_citation_count).label(
-                "matched_citation_count"
-            ),
-        )
-        .where(*event_conditions)
-        .group_by(WorkCitationEvent.stat_date)
-    ).all()
-    by_date = {
-        row.stat_date: {
-            "citation_count": int(row.citation_count or 0),
-            "citing_prompt_count": int(row.citing_prompt_count or 0),
-            "matched_citation_count": int(row.matched_citation_count or 0),
-        }
-        for row in aggregate_rows
-    }
-
-    # 按项目时区补齐「可能与查询区间相交」的零值日期；首尾非完整日也纳入对应自然日桶
-    items: list[dict] = []
-    cursor = start_aware.date()
-    while True:
-        day_start = datetime.combine(cursor, time.min, tzinfo=project_tz)
-        if day_start >= end_aware:
-            break
-        daily = by_date.get(cursor, {})
-        items.append(
-            {
-                "date": cursor.isoformat(),
-                "citation_count": daily.get("citation_count", 0),
-                "citing_prompt_count": daily.get("citing_prompt_count", 0),
-                "matched_citation_count": daily.get("matched_citation_count", 0),
-            }
-        )
-        cursor = cursor + timedelta(days=1)
-
     from app.geo_monitoring.services.work_citation_projection_read import (
-        get_projection_scope,
+        _event_range_conditions,
+        resolve_citation_query_scope,
         resolve_projection_coverage,
         serialize_work_projection_read,
     )
 
-    scope = get_projection_scope(
-        db, project_id, start_at=period_start, end_at=period_end
+    # 解析一次共享范围：趋势只对实际区间补零，不生成请求尾部未投影日期桶
+    query_scope = resolve_citation_query_scope(
+        db, project_id, requested_start=period_start, requested_end=period_end
     )
+    project_tz = ZoneInfo(project.timezone)
+    if query_scope.has_calculated_period:
+        start_aware = query_scope.calculated_start.astimezone(project_tz)
+        end_aware = query_scope.calculated_end.astimezone(project_tz)
+
+        # 事件表按 business_at 精确筛选（任意小时边界不截断成自然日），按 stat_date 分桶
+        event_conditions = _event_range_conditions(
+            project_id,
+            scope=query_scope,
+            platform_codes=platform_codes,
+            work_ids=[work_id],
+        )
+        aggregate_rows = db.execute(
+            select(
+                WorkCitationEvent.stat_date,
+                func.count(WorkCitationEvent.id).label("citation_count"),
+                func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
+                    "citing_prompt_count"
+                ),
+                func.sum(WorkCitationEvent.matched_citation_count).label(
+                    "matched_citation_count"
+                ),
+            )
+            .where(*event_conditions)
+            .group_by(WorkCitationEvent.stat_date)
+        ).all()
+        by_date = {
+            row.stat_date: {
+                "citation_count": int(row.citation_count or 0),
+                "citing_prompt_count": int(row.citing_prompt_count or 0),
+                "matched_citation_count": int(row.matched_citation_count or 0),
+            }
+            for row in aggregate_rows
+        }
+
+        # 按项目时区补齐「与实际区间相交」的零值日期；首尾非完整日也纳入对应自然日桶
+        items: list[dict] = []
+        cursor = start_aware.date()
+        while True:
+            day_start = datetime.combine(cursor, time.min, tzinfo=project_tz)
+            if day_start >= end_aware:
+                break
+            daily = by_date.get(cursor, {})
+            items.append(
+                {
+                    "date": cursor.isoformat(),
+                    "citation_count": daily.get("citation_count", 0),
+                    "citing_prompt_count": daily.get("citing_prompt_count", 0),
+                    "matched_citation_count": daily.get("matched_citation_count", 0),
+                }
+            )
+            cursor = cursor + timedelta(days=1)
+    else:
+        # unavailable：不生成全 0 日期桶
+        items = []
+
     state = db.execute(
         select(WorkCitationWorkProjectionState).where(
             WorkCitationWorkProjectionState.work_id == work_id
@@ -2019,7 +2365,7 @@ def get_work_citation_trend(
         state,
         period_start=period_start,
         period_end=period_end,
-        run_scope=scope,
+        query_scope=query_scope,
     )
     return {
         "work_id": work_id,
@@ -2027,4 +2373,5 @@ def get_work_citation_trend(
         "timezone": project.timezone,
         "projection": serialize_work_projection_read(coverage),
         "items": items,
+        "query_scope": query_scope.to_payload(),
     }

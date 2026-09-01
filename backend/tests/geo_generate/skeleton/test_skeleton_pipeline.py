@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from types import SimpleNamespace
 
 from app.geo_generate.models import SkeletonAnalysisRun
@@ -12,8 +11,8 @@ from app.geo_generate.services.skeleton.pipeline import (
     enqueue_skeleton_batch,
 )
 from app.geo_monitoring.models import MonitorProject
+from tests.geo_generate.skeleton.conftest import NOW
 
-NOW = datetime(2026, 8, 9, 12, 0, 0)
 TENANT_ID = 9
 
 
@@ -21,7 +20,7 @@ def _settings() -> SimpleNamespace:
     return SimpleNamespace(
         GEO_GENERATE_SKELETON_SELECT_K=30,
         GEO_GENERATE_SKELETON_TOP_SOURCES=30,
-        GEO_GENERATE_SKELETON_WINDOW_DAYS=30,
+        GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=30,
         GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE=20,
         GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS=20,
         GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS=30,
@@ -29,8 +28,6 @@ def _settings() -> SimpleNamespace:
         GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH="",
         GEO_GENERATE_SKELETON_FETCH_MAX_BYTES=2_000_000,
         GEO_GENERATE_SKELETON_FETCH_MAX_CHARS=8000,
-        GEO_GENERATE_SKELETON_AGENT_MAX_STEPS=60,
-        GEO_GENERATE_SKELETON_LLM_MODEL="skeleton-agent-model",
         GEO_GENERATE_LLM_MODEL="classify-model",
     )
 
@@ -84,10 +81,10 @@ def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db):
     )
 
     assert run.top_n == 20
-    assert run.params["agent_max_steps"] == 100
-    assert run.params["playwright_concurrency"] == 3
     assert run.params["select_k"] == 30
     assert "agent_concurrency" not in run.params
+    assert "agent_max_steps" not in run.params
+    assert "agent_model" not in run.params
 
 
 def test_create_skeleton_run_snapshots_select_k_immune_to_later_env_change(db):
@@ -100,7 +97,6 @@ def test_create_skeleton_run_snapshots_select_k_immune_to_later_env_change(db):
         settings=SimpleNamespace(
             GEO_GENERATE_SKELETON_SELECT_K=17,
             GEO_GENERATE_LLM_MODEL="",
-            GEO_GENERATE_SKELETON_LLM_MODEL="",
         ),
     )
     db.commit()
@@ -115,7 +111,6 @@ def test_create_skeleton_run_snapshots_select_k_immune_to_later_env_change(db):
         settings=SimpleNamespace(
             GEO_GENERATE_SKELETON_SELECT_K=88,
             GEO_GENERATE_LLM_MODEL="",
-            GEO_GENERATE_SKELETON_LLM_MODEL="",
         ),
     )
     db.commit()
@@ -137,9 +132,7 @@ def test_create_skeleton_run_snapshots_explicit_settings(db):
 
     assert run.top_n == 30
     assert run.params["classify_model"] == "classify-model"
-    assert run.params["agent_model"] == "skeleton-agent-model"
     assert run.params["classify_batch_size"] == 20
-    assert run.params["agent_max_steps"] == 60
 
 
 def test_pipeline_still_exports_batch_enqueue():

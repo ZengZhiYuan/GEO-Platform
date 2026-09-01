@@ -2,70 +2,26 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
-from app.geo_generate.repositories import skeleton as skeleton_repo
+from app.geo_generate.models import SkeletonTask
 from app.geo_generate.repositories import skeleton_tasks as repo
 from app.geo_generate.services.error_summary import build_error_summary
+from tests.geo_generate.skeleton.conftest import (
+    NOW,
+    WINDOW_END,
+    WINDOW_START,
+    _classification_task_row,
+    _combo_row,
+    _seed_run,
+)
 
-NOW = datetime(2026, 8, 13, 12, 0, 0)
-WINDOW_START = datetime(2026, 7, 9)
-WINDOW_END = datetime(2026, 8, 9)
 LEASE = NOW + timedelta(seconds=1200)
 RETRY = NOW + timedelta(seconds=60)
 MAX_ATTEMPTS = 2
-
-
-def _seed_run(db, **overrides) -> SkeletonAnalysisRun:
-    run = skeleton_repo.create_run(
-        db,
-        project_id=overrides.pop("project_id", 1),
-        tenant_id=overrides.pop("tenant_id", 9),
-        window_start=WINDOW_START,
-        window_end=WINDOW_END,
-        top_n=30,
-        params=overrides.pop("params", None),
-    )
-    for key, value in overrides.items():
-        setattr(run, key, value)
-    db.flush()
-    db.commit()
-    db.refresh(run)
-    return run
-
-
-def _classification_row(run: SkeletonAnalysisRun, domain: str, **overrides) -> dict:
-    row = {
-        "run_id": run.id,
-        "tenant_id": run.tenant_id,
-        "kind": "classification",
-        "normalized_domain": domain,
-        "input_snapshot": {"urls": []},
-        "status": "pending",
-    }
-    row.update(overrides)
-    return row
-
-
-def _combo_row(
-    run: SkeletonAnalysisRun, domain: str, article_type_code: str, **overrides
-) -> dict:
-    row = {
-        "run_id": run.id,
-        "tenant_id": run.tenant_id,
-        "kind": "combo",
-        "normalized_domain": domain,
-        "article_type_code": article_type_code,
-        "article_type_name": article_type_code,
-        "input_snapshot": {"urls": []},
-        "status": "pending",
-    }
-    row.update(overrides)
-    return row
 
 
 def test_create_classification_tasks_preserves_input_order(db):
@@ -73,8 +29,8 @@ def test_create_classification_tasks_preserves_input_order(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(run, "b.example"),
-            _classification_row(run, "a.example"),
+            _classification_task_row(run, "b.example"),
+            _classification_task_row(run, "a.example"),
         ],
     )
     db.commit()
@@ -87,11 +43,11 @@ def test_create_classification_tasks_preserves_input_order(db):
 
 def test_create_classification_tasks_unique_per_run_domain(db):
     run = _seed_run(db, status="running")
-    repo.create_classification_tasks(db, [_classification_row(run, "example.com")])
+    repo.create_classification_tasks(db, [_classification_task_row(run, "example.com")])
     db.commit()
     with pytest.raises(IntegrityError):
         repo.create_classification_tasks(
-            db, [_classification_row(run, "example.com")]
+            db, [_classification_task_row(run, "example.com")]
         )
         db.commit()
 
@@ -99,14 +55,14 @@ def test_create_classification_tasks_unique_per_run_domain(db):
 def test_create_classification_tasks_allows_same_domain_after_soft_delete(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
-        db, [_classification_row(run, "example.com")]
+        db, [_classification_task_row(run, "example.com")]
     )
     db.commit()
     created[0].is_deleted = True
     db.commit()
 
     again = repo.create_classification_tasks(
-        db, [_classification_row(run, "example.com")]
+        db, [_classification_task_row(run, "example.com")]
     )
     db.commit()
     assert len(again) == 1
@@ -118,10 +74,10 @@ def test_create_classification_tasks_same_domain_other_run_ok(db):
     run_a = _seed_run(db, status="running")
     run_b = _seed_run(db, project_id=2, tenant_id=8, status="running")
     first = repo.create_classification_tasks(
-        db, [_classification_row(run_a, "example.com")]
+        db, [_classification_task_row(run_a, "example.com")]
     )
     second = repo.create_classification_tasks(
-        db, [_classification_row(run_b, "example.com")]
+        db, [_classification_task_row(run_b, "example.com")]
     )
     db.commit()
     assert first[0].tenant_id == 9
@@ -132,7 +88,7 @@ def test_create_classification_tasks_same_domain_other_run_ok(db):
 def test_get_by_id_returns_row_or_none(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
-        db, [_classification_row(run, "example.com")]
+        db, [_classification_task_row(run, "example.com")]
     )
     db.commit()
     found = repo.get_by_id(db, created[0].id)
@@ -147,7 +103,7 @@ def test_claim_pending_task_increments_attempt_and_clears_dispatch_fields(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 next_dispatch_at=NOW,
@@ -187,7 +143,7 @@ def test_claim_pending_task_increments_attempt_and_clears_dispatch_fields(db):
 def test_claim_pending_task_second_claim_returns_none(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
-        db, [_classification_row(run, "example.com")]
+        db, [_classification_task_row(run, "example.com")]
     )
     db.commit()
     first = repo.claim_pending_task(
@@ -216,7 +172,7 @@ def test_claim_pending_task_rejects_kind_mismatch_and_max_attempts(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
         db,
-        [_classification_row(run, "example.com", attempt_count=2)],
+        [_classification_task_row(run, "example.com", attempt_count=2)],
     )
     db.commit()
     assert (
@@ -246,7 +202,7 @@ def test_claim_pending_task_rejects_kind_mismatch_and_max_attempts(db):
 def test_claim_pending_task_returns_fencing_attempt_count(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
-        db, [_classification_row(run, "example.com")]
+        db, [_classification_task_row(run, "example.com")]
     )
     db.commit()
     claimed = repo.claim_pending_task(
@@ -287,7 +243,7 @@ def test_record_dispatch_result_success_sets_dispatched_at_and_clears_error(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 error_summary=old_error,
@@ -320,7 +276,7 @@ def test_record_dispatch_result_failure_keeps_dispatched_at(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 dispatched_at=previous,
@@ -356,10 +312,10 @@ def test_list_due_dispatch_orders_pending_due_and_skips_deleted(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(run, "later.example", next_dispatch_at=later),
-            _classification_row(run, "earlier.example", next_dispatch_at=earlier),
-            _classification_row(run, "future.example", next_dispatch_at=future),
-            _classification_row(run, "deleted.example", next_dispatch_at=earlier),
+            _classification_task_row(run, "later.example", next_dispatch_at=later),
+            _classification_task_row(run, "earlier.example", next_dispatch_at=earlier),
+            _classification_task_row(run, "future.example", next_dispatch_at=future),
+            _classification_task_row(run, "deleted.example", next_dispatch_at=earlier),
         ],
     )
     created[3].is_deleted = True
@@ -377,16 +333,16 @@ def test_list_expired_running_orders_by_lease(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run, "fresh.example", status="running", lease_expires_at=LEASE
             ),
-            _classification_row(
+            _classification_task_row(
                 run,
                 "old.example",
                 status="running",
                 lease_expires_at=NOW - timedelta(minutes=2),
             ),
-            _classification_row(
+            _classification_task_row(
                 run,
                 "older.example",
                 status="running",
@@ -408,7 +364,7 @@ def test_reset_expired_to_pending_clears_lease_and_sets_next_dispatch(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 status="running",
@@ -433,7 +389,7 @@ def test_reset_expired_to_pending_clears_lease_and_sets_next_dispatch(db):
 def test_reset_expired_to_pending_rejects_non_running(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
-        db, [_classification_row(run, "example.com")]
+        db, [_classification_task_row(run, "example.com")]
     )
     db.commit()
     assert repo.reset_expired_to_pending(db, created[0].id, now=NOW) is False
@@ -444,7 +400,7 @@ def test_reset_expired_to_pending_rejects_renewed_lease(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 status="running",
@@ -472,7 +428,7 @@ def test_fail_expired_task_marks_failed(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 status="running",
@@ -500,7 +456,7 @@ def test_fail_expired_task_rejects_renewed_lease(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(
+            _classification_task_row(
                 run,
                 "example.com",
                 status="running",
@@ -532,8 +488,8 @@ def test_has_non_terminal_classification(db):
     created = repo.create_classification_tasks(
         db,
         [
-            _classification_row(run, "open.example", status="pending"),
-            _classification_row(run, "done.example", status="succeeded"),
+            _classification_task_row(run, "open.example", status="pending"),
+            _classification_task_row(run, "done.example", status="succeeded"),
         ],
     )
     db.commit()
@@ -547,7 +503,7 @@ def test_has_non_terminal_classification(db):
 def test_has_non_terminal_classification_ignores_deleted_and_combo(db):
     run = _seed_run(db, status="running")
     created = repo.create_classification_tasks(
-        db, [_classification_row(run, "gone.example", status="pending")]
+        db, [_classification_task_row(run, "gone.example", status="pending")]
     )
     repo.insert_combo_tasks(
         db, [_combo_row(run, "gone.example", "how_to", status="pending")]
@@ -562,9 +518,9 @@ def test_aggregate_terminal_counts(db):
     repo.create_classification_tasks(
         db,
         [
-            _classification_row(run, "ok.example", status="succeeded"),
-            _classification_row(run, "bad.example", status="failed"),
-            _classification_row(run, "open.example", status="pending"),
+            _classification_task_row(run, "ok.example", status="succeeded"),
+            _classification_task_row(run, "bad.example", status="failed"),
+            _classification_task_row(run, "open.example", status="pending"),
         ],
     )
     repo.insert_combo_tasks(

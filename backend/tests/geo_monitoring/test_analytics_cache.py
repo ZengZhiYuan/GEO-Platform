@@ -465,9 +465,9 @@ def test_build_analytics_cache_key_format(db, tmp_path):
     )
 
     assert key.startswith(
-        f"geo:analytics:v2:{project.tenant_id}:{project.id}:7:{revision}:dashboard_overview:"
+        f"geo:analytics:v3:{project.tenant_id}:{project.id}:7:{revision}:dashboard_overview:"
     )
-    # geo:analytics:v2:tenant:project:window:revision:endpoint:params_hash
+    # geo:analytics:v3:tenant:project:window:revision:endpoint:params_hash
     assert key.count(":") == 8
 
 
@@ -758,7 +758,7 @@ def test_dual_fingerprint_cache_key_changes_only_on_run_stage_transition(db, ses
     db.flush()
     eligible = MonitorRun(
         run_no="FP-1", project_id=project.id, prompt_set_id=prompt_set.id,
-        prompt_set_version="v1", brand_scope_version="bs-v1", collection_source="official",
+        prompt_set_version="v1", collection_source="official",
         normalization_version=CURRENT_NORMALIZATION_VERSION, metric_version=CURRENT_METRIC_VERSION,
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION, fact_integrity_status="passed",
         platform_codes=["qwen"], status="completed", collection_status="completed",
@@ -768,7 +768,7 @@ def test_dual_fingerprint_cache_key_changes_only_on_run_stage_transition(db, ses
     )
     running = MonitorRun(
         run_no="FP-R", project_id=project.id, prompt_set_id=prompt_set.id,
-        prompt_set_version="v1", brand_scope_version="bs-v1", collection_source="official",
+        prompt_set_version="v1", collection_source="official",
         normalization_version=CURRENT_NORMALIZATION_VERSION, metric_version=CURRENT_METRIC_VERSION,
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION, fact_integrity_status="pending",
         platform_codes=["qwen"], status="analyzing", collection_status="completed",

@@ -25,10 +25,11 @@ from threading import BoundedSemaphore
 from time import monotonic, sleep
 from typing import Callable, Iterator
 from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
@@ -49,6 +50,14 @@ from app.geo_monitoring.services.work_link_proxy_deadline import (
 
 
 logger = logging.getLogger(__name__)
+
+#: 首次检查扫描的交付租约：预留 next_check_at 覆盖 Broker 发送窗口（Task 10
+#: 由 app.scheduler.jobs 迁入，语义不变）。
+WORK_LINK_DISPATCH_LEASE_SECONDS = 5 * 60
+
+#: 消息未携带显式时区时的回退常量（旧 WORK_CITATION_MAINTENANCE_TIMEZONE
+#: 默认值）；不允许读取 Settings 键（设计 §13.1，时区必须显式透传）。
+DEFAULT_MAINTENANCE_TIMEZONE = "Asia/Shanghai"
 
 # WorkState 状态机稳定状态（work_citation_projection_state.py 词汇表子集）
 _PROJECTION_RUNNING = "running"
@@ -522,11 +531,14 @@ def execute_work_link_check(
     work_id: int,
     dispatch_token: str | None = None,
     maintenance_date: str | None = None,
+    maintenance_timezone: str | None = None,
 ) -> None:
     """Actor 服务入口；外部请求结束后以短事务幂等写回。
 
     ``maintenance_date`` 只用于日志与抖动槽位归属（周期复查消息携带），
-    不影响写回边界计算。
+    不影响写回边界计算。``maintenance_timezone`` 由调度行经 Handler → Actor
+    消息显式透传（设计 §13.1），用于计算下次每日边界；缺失时回退模块常量，
+    不读取 Settings。
     """
     settings = get_settings()
     if not (
@@ -622,13 +634,12 @@ def execute_work_link_check(
         work.last_checked_at = checked_at
         work.check_error_code = error_code
         # 成功或失败统一对齐到下一维护日 04:00 边界（05:00 完成 → 次日 04:00，
-        # 不再使用 checked_at + 24 小时，避免周期复查错过边界延迟到约 47 小时）
-        maintenance_timezone = getattr(
-            settings, "WORK_CITATION_MAINTENANCE_TIMEZONE", "Asia/Shanghai"
-        )
+        # 不再使用 checked_at + 24 小时，避免周期复查错过边界延迟到约 47 小时）。
+        # 时区来自消息（Handler → Actor 显式透传，设计 §13.1），不回退 Settings。
+        effective_timezone = maintenance_timezone or DEFAULT_MAINTENANCE_TIMEZONE
         work.next_check_at = next_link_check_boundary(
             checked_at,
-            maintenance_timezone,
+            effective_timezone,
             settings.WORK_TRACKING_LINK_CHECK_RECHECK_DAYS,
         )
         if result is None:
@@ -826,3 +837,229 @@ def _merge_alias_into_work_projection(db, work: TrackedWork) -> None:
         operation="rebuild",
         priority=2,
     )
+
+
+# ---------------------------------------------------------------------------
+# 调度域派发入口（Task 10 自 app.scheduler.jobs 迁入，语义不变，仅增加
+# 显式 maintenance_timezone 透传；jobs.py 保留兼容委托壳）
+# ---------------------------------------------------------------------------
+
+
+def work_link_check_scan_callback(
+    *,
+    session_factory,
+    maintenance_timezone: str | None = None,
+) -> int:
+    """60 秒轻量恢复：只补偿首次检查（``last_checked_at IS NULL`` 且
+    「无有效 token」），避免 Broker 发送失败后等待一天。
+
+    候选谓词为「从未预订（token 为空且 ``next_check_at`` 为空）或租约已过期
+    （``next_check_at <= now``）」：残留过期 token 的消息（已预订成功但从未
+    被认领，如 broker 重启丢消息）视为无效并被重新派发新 token；旧 token
+    消息到达时由 Actor 认领 CAS（token 比对）判定失效并 no-op。带有效租约的
+    在飞首次检查（含已认领、token 已清空但写回前的窗口）由
+    ``next_check_at > now`` 排除，不重复派发。
+
+    周期复查（``last_checked_at IS NOT NULL``）由每日 04:00 维护投递
+    （``dispatch_periodic_link_rechecks``），本扫描不为其投递消息。扫描
+    事务内不访问外部 URL。
+
+    ``maintenance_timezone`` 非 None 时作为 kwargs 写进消息（Task 10 显式
+    时区链路）；None 时保持旧消息形态（2 位置参数），兼容旧静态 Job 调用。
+    """
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return 0
+    now = now_store()
+    dispatch_until = now + timedelta(seconds=WORK_LINK_DISPATCH_LEASE_SECONDS)
+    reservations: list[tuple[int, str]] = []
+    with session_factory() as db:
+        candidate_ids = list(
+            db.execute(
+                select(TrackedWork.id)
+                .where(
+                    TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_(None),
+                    or_(
+                        and_(
+                            TrackedWork.link_check_dispatch_token.is_(None),
+                            TrackedWork.next_check_at.is_(None),
+                        ),
+                        TrackedWork.next_check_at <= now,
+                    ),
+                )
+                .order_by(
+                    TrackedWork.next_check_at.asc().nullsfirst(),
+                    TrackedWork.id,
+                )
+                .limit(runtime_settings.WORK_TRACKING_LINK_CHECK_BATCH_SIZE)
+            ).scalars()
+        )
+        for work_id in candidate_ids:
+            dispatch_token = uuid4().hex
+            reserved_id = db.execute(
+                update(TrackedWork)
+                .where(
+                    TrackedWork.id == work_id,
+                    TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_(None),
+                    or_(
+                        and_(
+                            TrackedWork.link_check_dispatch_token.is_(None),
+                            TrackedWork.next_check_at.is_(None),
+                        ),
+                        TrackedWork.next_check_at <= now,
+                    ),
+                )
+                .values(
+                    next_check_at=dispatch_until,
+                    link_check_dispatch_token=dispatch_token,
+                )
+                .returning(TrackedWork.id)
+            ).scalar_one_or_none()
+            if reserved_id is not None:
+                reservations.append((int(reserved_id), dispatch_token))
+        db.commit()
+
+    for index, (work_id, dispatch_token) in enumerate(reservations):
+        try:
+            if maintenance_timezone is not None:
+                check_tracked_work_link.send(
+                    work_id, dispatch_token, maintenance_timezone=maintenance_timezone
+                )
+            else:
+                check_tracked_work_link.send(work_id, dispatch_token)
+        except Exception:
+            with session_factory() as db:
+                for pending_id, pending_token in reservations[index:]:
+                    db.execute(
+                        update(TrackedWork)
+                        .where(
+                            TrackedWork.id == pending_id,
+                            TrackedWork.link_check_dispatch_token == pending_token,
+                        )
+                        .values(
+                            next_check_at=now,
+                            link_check_dispatch_token=None,
+                        )
+                    )
+                db.commit()
+            raise
+    return len(reservations)
+
+
+def dispatch_periodic_link_rechecks(
+    *,
+    session_factory,
+    maintenance_date: date,
+    maintenance_boundary: datetime,
+    maintenance_timezone: str | None = None,
+) -> int:
+    """每日 04:00 维护调用的周期复查投递（Task 8 维护入口复用）。
+
+    只选择 ``last_checked_at IS NOT NULL AND next_check_at <= maintenance_
+    boundary`` 的到期作品；消息使用 Dramatiq ``delay`` 选项按 work/date
+    确定性抖动分散到 04:00～06:00。交付租约覆盖最大抖动与启动余量：认领后
+    ``next_check_at`` 位于未来，同一维护日重复 Job 无法再选中，即使重复消息
+    到达，Actor 的 token CAS 也只会执行一个有效 token。
+
+    ``maintenance_timezone`` 非 None 时作为第 4 个消息参数透传（Task 10
+    显式时区链路）；None 时保持旧 3 参数消息形态，兼容旧静态 Job 调用。
+    """
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    runtime_settings = get_settings()
+    if not (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        return 0
+    jitter_seconds = getattr(
+        runtime_settings, "WORK_TRACKING_LINK_CHECK_JITTER_SECONDS", 7200
+    )
+    max_candidates = getattr(
+        runtime_settings, "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES", 5000
+    )
+    now = now_store()
+    dispatch_until = now + timedelta(
+        seconds=jitter_seconds + WORK_LINK_DISPATCH_LEASE_SECONDS
+    )
+    maintenance_date_str = maintenance_date.isoformat()
+    reservations: list[tuple[int, str, int]] = []
+    with session_factory() as db:
+        candidate_ids = list(
+            db.execute(
+                select(TrackedWork.id)
+                .where(
+                    TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_not(None),
+                    TrackedWork.next_check_at.is_not(None),
+                    TrackedWork.next_check_at <= maintenance_boundary,
+                )
+                .order_by(TrackedWork.next_check_at.asc(), TrackedWork.id)
+                .limit(max_candidates)
+            ).scalars()
+        )
+        for work_id in candidate_ids:
+            dispatch_token = uuid4().hex
+            delay_seconds = deterministic_link_check_delay_seconds(
+                work_id, maintenance_date, jitter_seconds
+            )
+            reserved_id = db.execute(
+                update(TrackedWork)
+                .where(
+                    TrackedWork.id == work_id,
+                    TrackedWork.is_deleted.is_(False),
+                    TrackedWork.last_checked_at.is_not(None),
+                    TrackedWork.next_check_at.is_not(None),
+                    TrackedWork.next_check_at <= maintenance_boundary,
+                )
+                .values(
+                    next_check_at=dispatch_until,
+                    link_check_dispatch_token=dispatch_token,
+                )
+                .returning(TrackedWork.id)
+            ).scalar_one_or_none()
+            if reserved_id is not None:
+                reservations.append((int(reserved_id), dispatch_token, delay_seconds))
+        db.commit()
+
+    for index, (work_id, dispatch_token, delay_seconds) in enumerate(reservations):
+        try:
+            if maintenance_timezone is not None:
+                check_tracked_work_link.send_with_options(
+                    args=(
+                        work_id,
+                        dispatch_token,
+                        maintenance_date_str,
+                        maintenance_timezone,
+                    ),
+                    delay=delay_seconds * 1000,
+                )
+            else:
+                check_tracked_work_link.send_with_options(
+                    args=(work_id, dispatch_token, maintenance_date_str),
+                    delay=delay_seconds * 1000,
+                )
+        except Exception:
+            with session_factory() as db:
+                for pending_id, pending_token, _pending_delay in reservations[index:]:
+                    db.execute(
+                        update(TrackedWork)
+                        .where(
+                            TrackedWork.id == pending_id,
+                            TrackedWork.link_check_dispatch_token == pending_token,
+                        )
+                        .values(
+                            next_check_at=now,
+                            link_check_dispatch_token=None,
+                        )
+                    )
+                db.commit()
+            raise
+    return len(reservations)

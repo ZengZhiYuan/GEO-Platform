@@ -1,8 +1,11 @@
-"""品牌知识库仓储层测试：素材 / 知识项 / 知识版本 / 统一处理任务 /
-竞品 / 图片分组 / 图片 / 链接。"""
+"""生成域仓储层测试：素材 / 知识项 / 知识版本 / 统一处理任务 /
+竞品 / 图片分组 / 图片 / 链接 / 优化分析。"""
+
+from datetime import datetime, timedelta
 
 import pytest
 
+from app.geo_generate.models import OptimizationAnalysis
 from app.geo_generate.repositories import competitor_kb as competitor_repo
 from app.geo_generate.repositories import image_groups as image_group_repo
 from app.geo_generate.repositories import images as image_repo
@@ -11,6 +14,7 @@ from app.geo_generate.repositories import kb_revisions as kb_revision_repo
 from app.geo_generate.repositories import kb_tasks as kb_task_repo
 from app.geo_generate.repositories import links as link_repo
 from app.geo_generate.repositories import materials as material_repo
+from app.geo_generate.repositories import optimization_analyses as optimization_repo
 
 
 def _seed_project_and_target(db):
@@ -569,3 +573,92 @@ def test_link_create_list_and_soft_delete(db):
         db, project_id=project.id, brand_id=brand.id, page=1, page_size=10
     )
     assert remaining_total == 0
+
+
+# ---------------------------------------------------------------------------
+# 优化分析仓储：进行中批次（pending/running）最新一条
+# （并入自 test_optimization_analyses_repo_in_progress）
+# ---------------------------------------------------------------------------
+
+PERIOD_END = datetime(2026, 8, 8, 6, 0, 0)
+PERIOD_START = PERIOD_END - timedelta(days=7)
+BASE_CREATED = datetime(2026, 8, 10, 10, 0, 0)
+
+
+def _create(
+    db,
+    *,
+    project_id: int = 1,
+    tenant_id: int | None = 9,
+    status: str = "pending",
+    created_at: datetime | None = None,
+) -> OptimizationAnalysis:
+    row = optimization_repo.create_analysis(
+        db,
+        project_id=project_id,
+        target_brand_id=100,
+        period_start=PERIOD_START,
+        period_end=PERIOD_END,
+        monitor_run_ids=[],
+        status=status,
+        tenant_id=tenant_id,
+    )
+    if created_at is not None:
+        row.created_at = created_at
+    db.flush()
+    return row
+
+
+def test_get_in_progress_analysis_none_when_empty(db):
+    assert (
+        optimization_repo.get_in_progress_analysis(db, project_id=1, tenant_id=9)
+        is None
+    )
+
+
+def test_get_in_progress_analysis_prefers_pending_over_succeeded(db):
+    _create(db, status="succeeded", created_at=BASE_CREATED + timedelta(hours=2))
+    pending = _create(
+        db, status="pending", created_at=BASE_CREATED + timedelta(hours=1)
+    )
+    db.commit()
+
+    found = optimization_repo.get_in_progress_analysis(db, project_id=1, tenant_id=9)
+    assert found is not None
+    assert found.id == pending.id
+    assert found.status == "pending"
+
+
+def test_get_in_progress_analysis_returns_latest_of_two_pending(db):
+    older = _create(db, status="pending", created_at=BASE_CREATED)
+    newer = _create(
+        db, status="pending", created_at=BASE_CREATED + timedelta(minutes=5)
+    )
+    db.commit()
+
+    found = optimization_repo.get_in_progress_analysis(db, project_id=1)
+    assert found is not None
+    assert found.id == newer.id
+    assert found.id != older.id
+
+
+def test_get_in_progress_analysis_skips_deleted_and_other_tenant(db):
+    deleted = _create(
+        db, status="running", created_at=BASE_CREATED + timedelta(hours=3)
+    )
+    deleted.is_deleted = True
+    other_tenant = _create(
+        db,
+        status="pending",
+        tenant_id=99,
+        created_at=BASE_CREATED + timedelta(hours=2),
+    )
+    mine = _create(
+        db, status="running", created_at=BASE_CREATED + timedelta(hours=1)
+    )
+    db.commit()
+
+    found = optimization_repo.get_in_progress_analysis(db, project_id=1, tenant_id=9)
+    assert found is not None
+    assert found.id == mine.id
+    assert found.id not in {deleted.id, other_tenant.id}

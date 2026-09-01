@@ -10,8 +10,19 @@ from app.core.timezone import now_store
 from app.geo_monitoring.models import CoreKeyword
 from app.geo_monitoring.repositories import core_keywords as core_keyword_repo
 from app.geo_monitoring.schemas import CoreKeywordCreate, CoreKeywordUpdate
+from app.geo_monitoring.services.analytics_cache import invalidate_project_scope_cache
+from app.geo_monitoring.services.project_configuration import (
+    lock_project_configuration,
+    roll_prompt_definition_from_current_state,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
+
+
+def _sync_prompt_definition(db: Session, project_id: int) -> None:
+    """核心词属于 Prompt 定义输入：写入口统一按定义指纹维护 active 版本。"""
+    project = lock_project_configuration(db, project_id)
+    roll_prompt_definition_from_current_state(db, project)
 
 
 def _commit_unique(db: Session, *, code: int, message: str) -> None:
@@ -65,8 +76,10 @@ def create_core_keyword(
         },
     )
     core_keyword_repo.add(db, keyword)
+    _sync_prompt_definition(db, project_id)
     _commit_unique(db, code=40024, message="项目内核心词不能重复")
     db.refresh(keyword)
+    invalidate_project_scope_cache(project_id)
     return keyword
 
 
@@ -74,6 +87,7 @@ def update_core_keyword(
     db: Session, keyword_id: int, payload: CoreKeywordUpdate
 ) -> CoreKeyword:
     keyword = get_core_keyword(db, keyword_id)
+    lock_project_configuration(db, keyword.project_id)
     data = payload.model_dump(exclude_unset=True)
     if "keyword" in data and data["keyword"] != keyword.keyword:
         if (
@@ -88,13 +102,18 @@ def update_core_keyword(
             raise BusinessException(message="项目内核心词不能重复", code=40024)
     for field, value in data.items():
         setattr(keyword, field, value)
+    _sync_prompt_definition(db, keyword.project_id)
     _commit_unique(db, code=40024, message="项目内核心词不能重复")
     db.refresh(keyword)
+    invalidate_project_scope_cache(keyword.project_id)
     return keyword
 
 
 def delete_core_keyword(db: Session, keyword_id: int) -> None:
     keyword = get_core_keyword(db, keyword_id)
+    lock_project_configuration(db, keyword.project_id)
     keyword.is_deleted = True
     keyword.deleted_at = now_store()
+    _sync_prompt_definition(db, keyword.project_id)
     db.commit()
+    invalidate_project_scope_cache(keyword.project_id)

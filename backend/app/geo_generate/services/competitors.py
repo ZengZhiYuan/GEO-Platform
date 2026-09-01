@@ -27,7 +27,7 @@ from app.geo_generate.schemas.competitors import (
     CompetitorSyncResult,
     CompetitorUpdate,
 )
-from app.geo_generate.services.knowledge_base import KnowledgeBaseClient
+from app.geo_generate.services.knowledge.client import KnowledgeBaseClient
 from app.geo_generate.services.llm import (
     GenerateLlm,
     GenerateLlmError,

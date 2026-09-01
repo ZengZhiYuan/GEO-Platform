@@ -1,12 +1,12 @@
-"""Task 10：combo execution 接线（选 N → 抓取 → 预算淘汰 → 两阶段合成 → 持久化）。
+"""Task 10：combo execution 接线（选 N → 抓取 → 预算淘汰 → 单阶段合成 → 持久化）。
 
 覆盖 RED 要求：
 - 未入选 URL 不 attempted（只抓入选 URL，未入选 fetch_status 保持 not_attempted）。
 - 抓取成功但预算淘汰不进入最终 URL 集与 llm_input_url_ids。
-- 部分抓取失败不阻断（至少 1 条进入最终 LLM 输入且两阶段成功 → succeeded）。
+- 部分抓取失败不阻断（至少 1 条进入最终 LLM 输入且合成成功 → succeeded）。
 - 0 最终 URL（全部抓取失败）→ skipped / all_urls_fetch_failed。
-- JSON 阶段预算耗尽 → skipped / invalid_output。
-- 成功时 guide_json 与 llm_input_url_ids 两字段落库。
+- 空文本预算耗尽 → skipped / invalid_output。
+- 成功时骨架 markdown 与 llm_input_url_ids 两字段落库（guide_json 不再产出）。
 
 测试直接覆盖可测中间层 ``combo_execution._execute_combo_logic`` 与短事务
 ``combo_execution._persist_success``（SQLite + stub fetcher + Fake LLM）。
@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
@@ -23,8 +22,8 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from app.geo_generate.agents.fetch_tool import FetchOutcome
-from app.geo_generate.agents.skeleton_agent import (
+from app.geo_generate.clients.fetch_tool import FetchOutcome
+from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboUrlInput,
 )
@@ -37,7 +36,7 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.prompts import SKELETON_SYNTHESIZE_PROMPT_VERSION
+from app.geo_generate.services.skeleton.prompts import SKELETON_SYNTHESIZE_PROMPT_VERSION
 from app.geo_generate.services.skeleton import combo_execution as combo_mod
 from app.geo_generate.services.skeleton.combo_execution import (
     _RecordingFetcher,
@@ -46,7 +45,7 @@ from app.geo_generate.services.skeleton.combo_execution import (
 )
 from app.geo_generate.services.skeleton.pipeline import create_skeleton_run
 from app.geo_generate.services.skeleton.citations import CitedUrl
-from app.geo_generate.services.skeleton_guide_schema import GuideJson
+from app.geo_generate.services.skeleton.guide_schema import GuideJson
 from app.geo_monitoring.models import MonitorProject
 
 URL_A = "https://example.com/a"
@@ -64,30 +63,23 @@ TENANT_ID = 9
 def _valid_guide() -> GuideJson:
     return GuideJson.model_validate(
         {
-            "schema_version": 2,
+            "schema_version": 3,
             "title_pattern": "{主题}+{价值}",
             "sections": [
                 {
                     "heading_pattern": "为什么选择{主题}",
                     "purpose": "概括核心价值",
+                    "guidance": "开门见山给出结论，用样本证据支撑",
                     "subsections": [
                         {
                             "heading_pattern": "技术呈现：{技术}+{效果}",
                             "purpose": "说明具体技术与效果",
+                            "guidance": "用数据与样本效果描述，避免空泛",
                         }
                     ],
                 }
             ],
         }
-    )
-
-
-def _schema_error(detail: str) -> GenerateLlmError:
-    return GenerateLlmError(
-        "LLM json_object failed schema validation",
-        retryable=False,
-        code="parse_error",
-        detail=detail,
     )
 
 
@@ -422,7 +414,7 @@ def test_unselected_url_not_attempted(db, session_factory, project, run):
 
     assert result.status == "succeeded"
     assert sorted(fetcher._inner.calls) == [URL_A, URL_B]
-    prompt = llm.parsed_calls[0]["user_prompt"]
+    prompt = llm.text_calls[0]["user_prompt"]
     assert URL_A in prompt and URL_B in prompt
     assert URL_C not in prompt
     # 最终 URL hash 集合仅含入选 URL
@@ -467,7 +459,7 @@ def test_budget_evicted_url_not_in_final_set_or_ids(
 
     assert result.status == "succeeded"
     assert llm_url_hashes == [_url_hash(URL_A), _url_hash(URL_B)]
-    prompt = llm.parsed_calls[0]["user_prompt"]
+    prompt = llm.text_calls[0]["user_prompt"]
     assert URL_C not in prompt
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
@@ -517,9 +509,8 @@ def test_partial_fetch_failure_does_not_block(db, session_factory, project, run)
     )
 
     assert result.status == "succeeded"
-    assert len(llm.parsed_calls) == 1
     assert len(llm.text_calls) == 1
-    prompt = llm.parsed_calls[0]["user_prompt"]
+    prompt = llm.text_calls[0]["user_prompt"]
     assert URL_B not in prompt
     assert URL_A in prompt and URL_C in prompt
     assert sorted(llm_url_hashes) == [_url_hash(URL_A), _url_hash(URL_C)]
@@ -581,17 +572,17 @@ def test_zero_final_url_skipped(db, session_factory, project, run):
     assert guide.guide_markdown is None
 
 
-def test_json_invalid_output_skipped(db, session_factory, project, run):
-    """JSON 阶段超过预算仍无法通过结构校验 → skipped / invalid_output。"""
+def test_invalid_output_skipped(db, session_factory, project, run):
+    """Markdown 空文本连续超过预算 → skipped / invalid_output。"""
     urls = [_cited(URL_A, citation_count=5)]
     _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
     combo, snapshot = _combo_and_snapshot(urls)
     fetcher = _RecordingFetcher(FakeFetcher({URL_A: _fetch_success(URL_A)}))
     llm = FakeLlm(
-        parsed_outcomes=[
-            _schema_error("sections: Field required"),
-            _schema_error("sections: Field required"),
-            _schema_error("sections: Field required"),
+        text_outcomes=[
+            GenerateLlmError("LLM response content is empty", retryable=False, code="empty_content"),
+            GenerateLlmError("LLM response content is empty", retryable=False, code="empty_content"),
+            GenerateLlmError("LLM response content is empty", retryable=False, code="empty_content"),
         ]
     )
 
@@ -602,8 +593,7 @@ def test_json_invalid_output_skipped(db, session_factory, project, run):
 
     assert result.status == "skipped"
     assert result.skip_reason == "invalid_output"
-    assert len(llm.parsed_calls) == 3
-    assert llm.text_calls == []
+    assert len(llm.text_calls) == 3
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -618,8 +608,8 @@ def test_json_invalid_output_skipped(db, session_factory, project, run):
     assert guide.llm_input_url_ids is None
 
 
-def test_success_persists_guide_json_and_url_ids(db, session_factory, project, run):
-    """成功时 guide_json 与 llm_input_url_ids 两字段落库，prompt_version 为合成版本。"""
+def test_success_persists_markdown_and_url_ids(db, session_factory, project, run):
+    """成功时骨架 markdown 与 llm_input_url_ids 落库，guide_json 不再产出。"""
     urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
@@ -634,9 +624,8 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
     )
 
     assert result.status == "succeeded"
-    assert result.guide_json is not None
-    assert result.guide_json["schema_version"] == 2
-    assert result.guide_json["sections"][0]["subsections"]
+    assert result.guide_json is None
+    assert result.markdown == "# 默认写作指导 Markdown"
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -646,9 +635,7 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
     db.expire_all()
     guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
-    assert guide.guide_json is not None
-    assert guide.guide_json["schema_version"] == 2
-    assert guide.guide_json["sections"]
+    assert guide.guide_json is None
     assert guide.guide_markdown == "# 默认写作指导 Markdown"
     # 最终 URL id 集合按最终 LLM 输入顺序（selection 排序）
     assert guide.llm_input_url_ids == [
@@ -656,35 +643,6 @@ def test_success_persists_guide_json_and_url_ids(db, session_factory, project, r
         rows[_url_hash(URL_B)].id,
     ]
     assert guide.prompt_version == SKELETON_SYNTHESIZE_PROMPT_VERSION
-
-
-def test_fit_guide_placeholder_is_valid_v2_with_h3():
-    """预算拟合占位骨架是合法 v2 且含一个 H3（避免系统性低估正常 payload）。"""
-    guide = GuideJson.model_validate(combo_mod._FIT_GUIDE_JSON)
-    assert guide.schema_version == 2
-    assert guide.sections[0].subsections
-    assert guide.title_pattern
-
-
-def test_fit_guide_placeholder_length_covers_typical_section():
-    """占位骨架的序列化长度不低于典型 H2 级单节（H3 为额外增益）。
-
-    防止占位被精简为短占位词（如「占位XX」约 30 字符）导致预算拟合
-    系统性低估正常 payload 的长度量级（SPEC §12）。
-    """
-    fit_len = len(json.dumps(combo_mod._FIT_GUIDE_JSON, ensure_ascii=False))
-    typical_h2_section = {
-        "schema_version": 2,
-        "title_pattern": "2026 北京三日游全攻略：路线、美食与避坑清单",
-        "sections": [
-            {
-                "heading_pattern": "为什么北京适合安排三日行程",
-                "purpose": "说明北京核心景点分布与市区交通方式，回答读者为何选择三日游以及如何规划更高效",
-            }
-        ],
-    }
-    reference_len = len(json.dumps(typical_h2_section, ensure_ascii=False))
-    assert fit_len >= reference_len
 
 
 def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
@@ -696,7 +654,7 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
     combo, snapshot = _combo_and_snapshot(urls)
     fetcher = _RecordingFetcher(FakeFetcher({URL_A: _fetch_success(URL_A)}))
     llm = FakeLlm(
-        parsed_outcomes=[
+        text_outcomes=[
             GenerateLlmError(
                 "LLM request error status=400",
                 retryable=False,
@@ -712,8 +670,7 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
     assert result.status == "skipped"
     assert result.skip_reason == "llm_error"
     assert result.guide_json is None
-    assert len(llm.parsed_calls) == 1
-    assert llm.text_calls == []
+    assert len(llm.text_calls) == 1
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -761,9 +718,9 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
     assert result.status == "succeeded"
     assert len(llm_url_hashes) == 1
     assert llm_url_hashes[0] == _url_hash(URL_A)
-    # 真实淘汰仍执行了两阶段合成，仅 1 条 URL 进入 prompt
-    assert len(llm.parsed_calls) == 1
-    prompt = llm.parsed_calls[0]["user_prompt"]
+    # 真实淘汰后仍执行单阶段合成，仅 1 条 URL 进入 prompt
+    assert len(llm.text_calls) == 1
+    prompt = llm.text_calls[0]["user_prompt"]
     assert URL_A in prompt
     assert URL_B not in prompt and URL_C not in prompt
 

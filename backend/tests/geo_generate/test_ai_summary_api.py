@@ -7,27 +7,12 @@ import pytest
 from sqlalchemy import func, select
 
 from app.core.timezone import now_store
-from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
+from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
+from tests.geo_generate.conftest import _AI_CONTENT_BY_KEY, _ai_md
 from app.geo_generate.models import BrandKbItem, BrandKbRevision, BrandKbTask, BrandMaterial
-from app.geo_generate.services.knowledge_md import render_knowledge_markdown
+from app.geo_generate.services.knowledge.markdown import render_knowledge_markdown
 from app.geo_generate.services.llm import GenerateLlmError
 from app.geo_generate.services.task_inputs import material_input_hash
-
-
-_AI_CONTENT_BY_KEY = {
-    "brand.perspective": "AI 品牌视角",
-    "brand.sales": "AI 销售视角",
-    "brand.reviews": "AI 好评素材",
-    "brand.official_materials": "AI 官方宣传物料",
-    "brand.redlines": "AI 红线事件",
-}
-
-
-def _ai_md(*, clear_keys: set[str] | None = None) -> str:
-    content = dict(_AI_CONTENT_BY_KEY)
-    for key in clear_keys or ():
-        content[key] = ""
-    return render_knowledge_markdown(KNOWLEDGE_TEMPLATE, content)
 
 
 @pytest.fixture
@@ -295,7 +280,7 @@ def test_ai_summary_llm_runs_outside_db_transaction(db, ready_material):
     """组装 template_md/material_texts 后 commit 结束读事务，再调 LLM。"""
     from unittest.mock import Mock
 
-    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.knowledge.service import execute_ai_summary
 
     llm = Mock()
     saw_open_txn = {"value": False}
@@ -324,7 +309,7 @@ def test_ai_summary_failure_records_brand_kb_task_context(db, ready_material):
     from unittest.mock import Mock
 
     from app.core.llm_failure_log import LLMFailureSource
-    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.knowledge.service import execute_ai_summary
     from app.geo_generate.services.llm import GenerateLlmError
 
     captured_contexts = []
@@ -358,8 +343,8 @@ def test_ai_summary_missing_template_title_records_validation_failure(
     """Codex P1：LLM 成功但缺模板标题（校验失败）必须同 call_id 补记 validation 记录。"""
     from types import SimpleNamespace
 
-    from app.geo_generate.knowledge_template import KNOWLEDGE_TEMPLATE
-    from app.geo_generate.services.knowledge import execute_ai_summary
+    from app.geo_generate.services.knowledge.template import KNOWLEDGE_TEMPLATE
+    from app.geo_generate.services.knowledge.service import execute_ai_summary
     from app.geo_generate.services.llm import GenerateLlm
 
     captured = []

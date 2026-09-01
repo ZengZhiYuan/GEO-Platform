@@ -38,6 +38,10 @@ from app.worker.actors.analysis import analyze_run
 
 router = APIRouter()
 
+_RETIRED_INSIGHT_AGENT_CODES = frozenset(
+    {"classify_recommendation", "assess_risk", "generate_insights"}
+)
+
 
 
 
@@ -220,6 +224,8 @@ def list_agent_executions(
         AgentExecution.run_id == run_id,
 
         AgentExecution.is_deleted.is_(False),
+
+        AgentExecution.agent_code.not_in(_RETIRED_INSIGHT_AGENT_CODES),
 
     ]
 

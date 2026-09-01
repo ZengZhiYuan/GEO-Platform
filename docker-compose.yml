@@ -18,8 +18,13 @@ x-backend-common: &backend-common
     - TZ=${APP_TIMEZONE:-Asia/Shanghai}
     - DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}
     - REPORT_STORAGE_DIR=/app/backend/data/reports
+    - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
+    - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
+    - GEO_GENERATE_AGENT_TRACE_ENABLED=${GEO_GENERATE_AGENT_TRACE_ENABLED:-true}
+    - GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace
   volumes:
     - reports_data:/app/backend/data/reports
+    - article_agent_trace_data:/app/logs/geo-generate/article_agent_trace
   restart: unless-stopped
 
 x-backend-build: &backend-build
@@ -60,7 +65,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.collection -Q collection --processes ${COLLECTION_WORKER_PROCESSES:-4} --threads ${COLLECTION_WORKER_THREADS:-2}
+      dramatiq app.worker.actors.collection app.worker.actors.schedule_tasks -Q collection --processes ${COLLECTION_WORKER_PROCESSES:-4} --threads ${COLLECTION_WORKER_THREADS:-2}
 
   worker-work-tracking:
     <<: *backend-common
@@ -68,7 +73,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.work_tracking
+      dramatiq app.worker.actors.work_tracking app.worker.actors.schedule_tasks
       -Q work_tracking
       --processes ${WORK_TRACKING_WORKER_PROCESSES:-2}
       --threads ${WORK_TRACKING_WORKER_THREADS:-4}
@@ -90,7 +95,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.analysis -Q analysis --processes ${ANALYSIS_WORKER_PROCESSES:-1} --threads ${ANALYSIS_WORKER_THREADS:-1}
+      dramatiq app.worker.actors.analysis app.worker.actors.schedule_tasks -Q analysis --processes ${ANALYSIS_WORKER_PROCESSES:-1} --threads ${ANALYSIS_WORKER_THREADS:-1}
 
   worker-report:
     <<: *backend-common
@@ -127,6 +132,18 @@ services:
       --processes ${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}
       --threads ${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}
 
+  # maintenance 队列消费者：只消费 LLM 失败日志 / 调度执行日志清理等维护 Actor。
+  worker-maintenance:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.schedule_tasks
+      -Q maintenance
+      --processes ${MAINTENANCE_WORKER_PROCESSES:-1}
+      --threads ${MAINTENANCE_WORKER_THREADS:-1}
+
   scheduler:
     <<: *backend-common
     init: true
@@ -139,6 +156,10 @@ services:
       - TZ=${APP_TIMEZONE:-Asia/Shanghai}
       - DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}
       - REPORT_STORAGE_DIR=/app/backend/data/reports
+      - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
+      - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
+      - GEO_GENERATE_AGENT_TRACE_ENABLED=${GEO_GENERATE_AGENT_TRACE_ENABLED:-true}
+      - GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace
       - SCHEDULER_ENABLED=true
     command: >
       python -m app.scheduler.main
@@ -146,3 +167,5 @@ services:
 volumes:
   reports_data:
     name: geo_platform_reports_data
+  article_agent_trace_data:
+    name: geo_platform_article_agent_trace_data

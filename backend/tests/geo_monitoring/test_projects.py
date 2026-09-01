@@ -8,12 +8,12 @@ from sqlalchemy import select
 from app.geo_monitoring.models import (
     MonitorProject,
     MonitorRun,
-    MonitorSchedule,
     Prompt,
     PromptSet,
     ProviderBatch,
 )
 from app.geo_monitoring.services import projects as project_service
+from app.models.schedule import GeoSchedule
 
 
 def _seed_project(session_factory, name: str = "景区监测") -> int:
@@ -63,11 +63,17 @@ def _seed_run(
     return run
 
 
-def _seed_schedule(db, *, project_id: int, name: str = "每日监测") -> MonitorSchedule:
-    schedule = MonitorSchedule(
-        project_id=project_id,
+def _seed_schedule(db, *, project_id: int, name: str = "每日监测") -> GeoSchedule:
+    # timezone 显式传入（与真实 API ScheduleCreate 行为一致）：0051 起
+    # timezone 不再有 server default（§16.2 放宽 schema），ORM 直插不传会为 NULL
+    schedule = GeoSchedule(
+        scope_type="project",
+        scope_id=project_id,
+        managed_by="project",
+        task_type="monitor_run",
         name=name,
         cron_expr="0 9 * * *",
+        timezone="Asia/Shanghai",
         enabled=True,
     )
     db.add(schedule)
@@ -212,15 +218,16 @@ def test_delete_project_with_runs_and_schedules_cascades_soft_delete(
         assert deleted_run.is_deleted is True
         assert deleted_run.deleted_at is not None
 
-        deleted_schedule = db.get(MonitorSchedule, target_schedule_id)
+        deleted_schedule = db.get(GeoSchedule, target_schedule_id)
         assert deleted_schedule.is_deleted is True
         assert deleted_schedule.deleted_at is not None
         assert deleted_schedule.enabled is False
 
         target_default_schedules = list(
             db.execute(
-                select(MonitorSchedule).where(
-                    MonitorSchedule.project_id == target_id
+                select(GeoSchedule).where(
+                    GeoSchedule.scope_id == target_id,
+                    GeoSchedule.scope_type == "project",
                 )
             )
             .scalars()
@@ -234,7 +241,7 @@ def test_delete_project_with_runs_and_schedules_cascades_soft_delete(
         assert kept_project.is_deleted is False
         kept_run = db.get(MonitorRun, other_run_id)
         assert kept_run.is_deleted is False
-        kept_schedule = db.get(MonitorSchedule, other_schedule_id)
+        kept_schedule = db.get(GeoSchedule, other_schedule_id)
         assert kept_schedule.is_deleted is False
         assert kept_schedule.enabled is True
 
@@ -269,7 +276,7 @@ def test_delete_project_rolls_back_when_commit_fails(db, monkeypatch):
 
     project_row = db.get(MonitorProject, project_id)
     run_row = db.get(MonitorRun, run_id)
-    schedule_row = db.get(MonitorSchedule, schedule_id)
+    schedule_row = db.get(GeoSchedule, schedule_id)
     assert project_row.is_deleted is False
     assert project_row.deleted_at is None
     assert run_row.is_deleted is False

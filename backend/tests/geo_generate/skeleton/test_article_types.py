@@ -1,11 +1,9 @@
-import pytest
+import app.geo_generate.article_types as article_types_module
 
 from app.geo_generate.article_types import (
     SKELETON_ARTICLE_TYPE_CODES,
     SKELETON_ARTICLE_TYPES,
-    TYPE_PRIOR_ROLES,
     get_skeleton_article_type,
-    prior_roles_for,
 )
 
 EXPECTED = [
@@ -32,41 +30,11 @@ def test_article_type_catalog_matches_spec():
     assert get_skeleton_article_type("unknown") is None
 
 
-def test_type_prior_roles_keys_match_codes():
-    assert set(TYPE_PRIOR_ROLES) == set(SKELETON_ARTICLE_TYPE_CODES)
-    assert len(TYPE_PRIOR_ROLES) == len(SKELETON_ARTICLE_TYPE_CODES) == len(EXPECTED)
+def test_prior_roles_removed():
+    """类型先验已整体移除：不再导出任何先验符号。
 
-
-def test_type_prior_roles_values_are_valid():
-    """先验 role 值合法：非空字符串且单类型内不重复（SPEC §9 内部结构参考）。"""
-    for code, roles in TYPE_PRIOR_ROLES.items():
-        assert isinstance(roles, tuple), f"{code} 先验必须是 tuple"
-        assert roles, f"{code} 先验至少 1 个 role"
-        assert all(isinstance(role, str) and role.strip() for role in roles), (
-            f"{code} 含空 role"
-        )
-        assert len(set(roles)) == len(roles), f"{code} 先验 role 重复"
-
-
-def test_prior_roles_for_known_type():
-    assert prior_roles_for("form_howto") == (
-        "hook", "steps", "cautions", "faq",
-    )
-    assert prior_roles_for("form_explainer") == (
-        "definition", "opinion", "cautions", "faq",
-    )
-    assert prior_roles_for("form_faq") == ("faq",)
-    assert prior_roles_for("form_opinion") == (
-        "opinion", "cautions", "closing",
-    )
-
-
-def test_prior_roles_for_unknown_returns_empty_tuple():
-    assert prior_roles_for("unknown") == ()
-    assert prior_roles_for("") == ()
-
-
-def test_prior_role_tuples_are_immutable():
-    for roles in TYPE_PRIOR_ROLES.values():
-        with pytest.raises(TypeError):
-            roles[0] = "hook"  # type: ignore[index]
+    先验 role 曾作为合成 Prompt 的内部结构参考，现由模型直接从被引样本归纳，
+    避免人写先验诱导结构趋同。
+    """
+    assert not hasattr(article_types_module, "TYPE_PRIOR_ROLES")
+    assert not hasattr(article_types_module, "prior_roles_for")
