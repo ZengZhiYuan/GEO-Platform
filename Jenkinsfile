@@ -226,6 +226,47 @@ docker build \
             }
         }
         // ──────────────────────────────────────────────────────────────
+        // 代理镜像：构建最小 geo-smokescreen 镜像并执行供应链门禁
+        // -----------------------------------------------------------------
+        // ops/link-check-proxy/scripts/build.ps1 固定顺序（设计 Task 9）：
+        //   lock 校验 → pull + digest 验证 → Go race/vet → govulncheck
+        //   （JSON 流门禁，0 affecting）→ 多阶段构建（digest-only FROM，
+        //   -mod=vendor / CGO_ENABLED=0）→ 镜像契约检查（USER 65532，
+        //   仅二进制 + CA 证书，无 shell/Go/git/源码/testdata）→ syft SBOM
+        //   → trivy 漏洞门禁（0 HIGH/CRITICAL）→ 运行时验证（--version、
+        //   healthcheck 非零、导出 fs 检查）→ 输出不可变
+        //   LINK_CHECK_PROXY_IMAGE digest。
+        // 任何门禁失败都会中止流水线，阻止 Deploy；构建产物（测试报告、
+        // SBOM、漏洞扫描 JSON、digest）归档供审计。
+        // 前置依赖：Jenkins Agent 已安装 docker 与 PowerShell
+        // （pwsh 或 Windows PowerShell 5.1）。现有 restartServices 已包含
+        // worker-work-link-check，此处不重复。
+        // ──────────────────────────────────────────────────────────────
+        stage('Link Check Proxy Image') {
+            when {
+                expression { return !params.REFRESH_ONLY }
+            }
+            steps {
+                sh '''set -eu
+cd ops/link-check-proxy
+if command -v pwsh >/dev/null 2>&1; then
+    pwsh -NoProfile -File scripts/build.ps1
+elif command -v powershell >/dev/null 2>&1; then
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
+else
+    echo "ERROR: PowerShell (pwsh or powershell) is required to build the link-check proxy image"
+    exit 1
+fi
+'''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'ops/link-check-proxy/artifacts/**', allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ──────────────────────────────────────────────────────────────
         // 部署：本机 docker compose 滚动更新
         // -----------------------------------------------------------------
         // 严格遵循 README「构建 → 停后台 → 迁移 → 起后台 → 切 API」固定顺序。
@@ -239,6 +280,8 @@ docker build \
             }
             steps {
                 script {
+                    // 代理容器不随 stop 列表停止（避免中断链接检查）；up 单独执行，
+                    // 镜像 digest 未变化时 compose 视为 no-op，不重建不中断。
                     def restartServices = [
                         'worker-collection',
                         'worker-work-tracking',
@@ -261,6 +304,39 @@ git rev-parse --is-inside-work-tree >/dev/null
 git fetch --prune origin test
 git checkout -B test origin/test
 git reset --hard origin/test
+
+# 把本次构建产出的代理镜像不可变 digest 写入部署目录 .env（.env 不进 git，
+# 由本流水线维护 LINK_CHECK_PROXY_IMAGE 行；docker-compose.yml 的
+# image: ${LINK_CHECK_PROXY_IMAGE:?...} 缺失即 fail-fast）。
+DIGEST_FILE="$WORKSPACE/ops/link-check-proxy/artifacts/link-check-proxy-image.digest"
+if [[ ! -f "$DIGEST_FILE" ]]; then
+    echo "ERROR: 代理镜像 digest 产物缺失：$DIGEST_FILE（Link Check Proxy Image 阶段未通过或产物未生成）"
+    exit 1
+fi
+DIGEST_LINE="$(grep '^LINK_CHECK_PROXY_IMAGE=' "$DIGEST_FILE" | tail -n 1)"
+if [[ "$DIGEST_LINE" != LINK_CHECK_PROXY_IMAGE=sha256:[a-f0-9][a-f0-9]* ]]; then
+    echo "ERROR: digest 产物格式非法：$DIGEST_LINE"
+    exit 1
+fi
+if grep -q '^LINK_CHECK_PROXY_IMAGE=' .env; then
+    sed -i "s|^LINK_CHECK_PROXY_IMAGE=.*|$DIGEST_LINE|" .env
+else
+    echo "$DIGEST_LINE" >> .env
+fi
+echo "代理镜像 digest 已写入 .env：${DIGEST_LINE#*=}"
+
+# 代理与专用 Worker 的 deadline 密钥文件必须已配置且存在（compose secret 挂载
+# 要求；缺失时容器启动失败，提前给出清晰错误）。
+if ! grep -q '^LINK_CHECK_DEADLINE_KEYS_FILE=' .env; then
+    echo "ERROR: .env 缺少 LINK_CHECK_DEADLINE_KEYS_FILE（deadline 签名密钥文件路径），代理与专用 Worker 无法启动"
+    exit 1
+fi
+KEYS_FILE="$(sed -n 's/^LINK_CHECK_DEADLINE_KEYS_FILE=//p' .env | tail -n 1 | tr -d '"')"
+if [[ -z "$KEYS_FILE" || ! -f "$KEYS_FILE" ]]; then
+    echo "ERROR: deadline 密钥文件不存在或不可读：${KEYS_FILE:-<empty>}（LINK_CHECK_DEADLINE_KEYS_FILE）"
+    exit 1
+fi
+
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
 check_no_running_geo_tasks() {
@@ -295,6 +371,10 @@ CHECK_RUNNING_GEO_TASKS
 check_no_running_geo_tasks
 docker compose stop $RESTART_BACKGROUND_SERVICES
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
+# 先拉取代理（digest 变化才重建，未变化 no-op 不中断），再启动后台服务；
+# worker-work-link-check 的 depends_on: link-check-proxy: service_healthy
+# 保证代理健康后才启动专用 Worker。
+docker compose up -d --no-build link-check-proxy
 docker compose up -d --no-build $RESTART_BACKGROUND_SERVICES
 docker compose up -d --no-build api
 docker compose ps

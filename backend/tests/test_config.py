@@ -61,6 +61,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_LINK_CHECK_PROXY_URL",
         "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF",
         "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT",
+        "WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE",
         "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS",
         "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS",
         "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES",
@@ -258,6 +259,10 @@ _DEPLOYMENT_ONLY_ENV_EXAMPLE_KEYS = frozenset(
         "WORK_TRACKING_WORKER_THREADS",
         "WORK_LINK_CHECK_WORKER_PROCESSES",
         "WORK_LINK_CHECK_WORKER_THREADS",
+        "LINK_CHECK_PROXY_IMAGE",
+        "LINK_CHECK_DEADLINE_KEYS_FILE",
+        "LINK_CHECK_FIREWALL_BACKEND",
+        "LINK_CHECK_CONTROL_ALLOW_FILE",
         "ANALYSIS_WORKER_PROCESSES",
         "ANALYSIS_WORKER_THREADS",
         "REPORT_WORKER_PROCESSES",
@@ -642,6 +647,9 @@ def test_prod_link_checker_accepts_controlled_proxy(tmp_path, monkeypatch):
         WORK_TRACKING_LINK_CHECK_PROXY_URL="https://egress-proxy.example.test",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=str(
+            tmp_path / "deadline_keys.json"
+        ),
     )
     assert settings.WORK_TRACKING_LINK_CHECK_ENABLED is True
 
@@ -678,6 +686,41 @@ def test_prod_link_checker_rejects_proxy_without_hard_timeout_guarantee(
             WORK_TRACKING_LINK_CHECK_PROXY_URL="https://generic-proxy.example.test",
             WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
         )
+
+
+def test_prod_link_checker_requires_deadline_keys_file(tmp_path, monkeypatch):
+    _apply_prod_baseline_env(monkeypatch)
+    with pytest.raises(
+        ValidationError, match="WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE"
+    ):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            **_prod_required_overrides(),
+            WORK_CITATION_TRACKING_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_ENABLED=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_URL="https://egress-proxy.example.test",
+            WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+            WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        )
+
+
+def test_prod_link_checker_accepts_deadline_keys_file_path_without_reading_it(
+    tmp_path, monkeypatch
+):
+    """仅给出非空路径即可构造 Settings；全局配置阶段不读取密钥文件内容。"""
+    _apply_prod_baseline_env(monkeypatch)
+    keys_file = str(tmp_path / "missing_deadline_keys.json")
+    settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        **_prod_required_overrides(),
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_URL="https://egress-proxy.example.test",
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=keys_file,
+    )
+    assert settings.WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE == keys_file
 
 
 def test_work_tracking_import_rows_cannot_exceed_parser_safety_limit():

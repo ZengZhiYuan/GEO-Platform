@@ -1,0 +1,16 @@
+# GEO 作品引用链接验活受控代理 —— control 静态 allow 文件示例
+#
+# 注意：本文件只使用 RFC 5737 文档地址（192.0.2.0/24、198.51.100.0/24、
+# 203.0.113.0/24），不可部署，仅供展示格式。
+#
+# 生产契约：
+#   * 文件必须 root 所有且组/其他不可写（root-only），建议 600/640；
+#   * 每行格式：tcp CIDR PORT LABEL
+#   * 只允许 PostgreSQL、Redis、Nacos 与显式 DNS 依赖端口；
+#   * 禁止全网 CIDR（0.0.0.0/0）与端口范围（如 5432:5433 或 1:65535）；
+#   * 变更后重新执行 systemctl restart link-check-egress。
+# 路径由 LINK_CHECK_CONTROL_ALLOW_FILE 指定（默认 /etc/link-check-proxy/link-check-control.allow）。
+
+tcp 192.0.2.10/32 5432 postgres-rfc5737-example
+tcp 198.51.100.0/24 6379 redis-rfc5737-example
+tcp 203.0.113.20/32 8848 nacos-rfc5737-example

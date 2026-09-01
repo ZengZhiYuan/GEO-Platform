@@ -616,3 +616,22 @@ def test_runtime_does_not_download_playwright_browser():
     dockerfile = read_root_file("Dockerfile")
     assert requirements.count("playwright==1.61.0") == 1
     assert "playwright install" not in dockerfile
+
+
+def test_base_compose_embeds_link_check_proxy_topology():
+    """链接检查网络拓扑、secret 与 preflight 启动链内置于基础编排。
+
+    docker-compose.yml 直接定义代理、三张 /29 网络、deadline secret 与
+    专用 Worker（原 docker-compose.link-check-proxy.yml 覆盖文件已于
+    2026-09-01 并入并删除）；部署目录 .env 必配 LINK_CHECK_PROXY_IMAGE
+    与 LINK_CHECK_DEADLINE_KEYS_FILE，缺失时 compose 解析 fail-fast。
+    """
+    compose = read_root_file("docker-compose.yml")
+
+    assert "link-check-proxy:" in compose
+    assert "${LINK_CHECK_PROXY_IMAGE:?immutable proxy image digest is required}" in compose
+    assert "python -m app.worker.preflight.work_link_check" in compose
+    assert "172.30.249.0/29" in compose
+    assert "${LINK_CHECK_DEADLINE_KEYS_FILE:?deadline key file is required}" in compose
+    assert "link_check_deadline_keys" in compose
+    assert not (ROOT / "docker-compose.link-check-proxy.yml").exists()
