@@ -232,7 +232,7 @@
 | `project_id` | integer | 所属项目 ID |
 | `set_name` | string | 名称 |
 | `version_no` | string | 版本号，同项目内唯一 |
-| `status` | string | `draft` / `active` / `archived` |
+| `status` | string | `active` / `archived`（`draft` 状态已随草稿流程删除，2026-08-27 起；历史草稿集在迁移 `geo_monitoring_0056` 中收缩删除） |
 | `prompt_count` | integer | 提示词数量 |
 | `checksum` | string/null | 激活后内容校验和 |
 | `activated_at` | string/null | 激活时间 |
@@ -483,8 +483,8 @@
 | `actual_fire_time` | string | 实际开始处理时间 |
 | `finished_at` | string/null | 结束时间 |
 | `status` | string | 执行状态：`started` / `success` / `skipped` / `failed` |
-| `skip_reason` | string/null | 跳过原因，如 `running_run_exists` |
-| `run_id` | integer/null | 本次调度创建的 Run ID |
+| `skip_reason` | string/null | 跳过原因，如 `running_run_exists` / `project_paused` / `project_inactive` |
+| `run_id` | integer/null | 本次调度创建的 Run ID；`success` 表示 Broker 已接收 MonitorRun Actor，Actor 创建或复用 Run 后异步回填该值（回填前可短暂为 `null`） |
 | `blocking_run_id` | integer/null | 导致跳过的运行中 Run ID |
 | `idempotency_key` | string | 调度计划槽位幂等键 |
 | `error_code` | string/null | 失败错误码 |
@@ -504,7 +504,10 @@
 | `period_start` / `period_end` | string/null | 周期报告的左闭右开时间边界（UTC `Z` 输出）；单 Run 报告为 `null` |
 | `template_code` | string | 报告模板：`structured`（一期综合监测分析）/ `competitive_periodic_v2`（二期品牌竞争分析，仅 PDF） |
 | `data_completeness` | string/null | 数据完整度：`complete` / `partial` / `unavailable`（生成后落库） |
-| `data_scope_snapshot` | object/null | 脱敏范围摘要：仅报告 ID/边界/完整度/选择规则与选中 `prompt_ids`，不含敏感正文 |
+| `data_scope_snapshot` | object/null | 脱敏范围摘要：仅报告 ID/边界/完整度/选择规则与选中 `prompt_ids`，不含敏感正文；二期报告含冻结范围快照，供强制再生复用——`scope_schema_version=2` 为 Run/Prompt/平台/比较元数据冻结（`current.run_ids` / `previous.run_ids`、`prompt_ids`、`platform_codes`、`comparison` 与两期完整度）；`scope_schema_version=3`（2026-08-27 起）新增 `metric_definition_fingerprint` 与 `brand_comparison_scope`（`target` / `competitors[]` 成员各含 `brand_id`、`activation_generation`、`display_name`、`brand_role`，及整体 `fingerprint`），报告重试严格复用建档时冻结的品牌集合，不查实时配置补齐 |
+| `generation_no` | integer | 同逻辑周期版本号（`project_id + report_type + period_start + period_end + format + template_code`），第一代为 1；强制再生新建版本依次递增 |
+| `supersedes_report_id` | integer/null | 直接前驱版本 ID（自引用 `geo_report.id`）；第一代为 `null` |
+| `is_latest` | boolean/null | 列表响应中为当前筛选结果分区内 `generation_no` 最大的未删除版本标记（按 `version_scope` 归并口径）；单项详情为 `null` |
 | `oss_id` | string/null | OSS 对象 ID；新报告上传成功后填写，历史本地报告可为空 |
 | `status` | string | 报告状态 |
 | `format` | string | `md` / `html` / `pdf` |
@@ -519,7 +522,7 @@
 
 ### 2.14 AnalysisDataScopeRead（数据范围与 Run 选择）
 
-时间筛选下的页面级聚合接口（`dashboard/overview`、`competitor-analysis/global-rank-competitiveness`、`conversation-questions`、`source-analysis`、`runs/{run_id}/source-urls`、`brand-sentiment/*`）在响应 `data` 中返回 `data_scope`，描述本次实际命中的 Run 集合，供前端、趋势图与导出对齐同一选 Run 范围。精简的按问题单指标接口 `GET /competitor-analysis` 不返回 `data_scope`。
+时间筛选下的页面级聚合接口（`dashboard/overview`、`competitor-analysis/global-rank-competitiveness`、`conversation-questions`、`source-analysis`、`runs/{run_id}/source-urls`、`source-analysis/source-urls`、`brand-sentiment/*`）在响应 `data` 中返回 `data_scope`，描述本次实际命中的 Run 集合，供前端、趋势图与导出对齐同一选 Run 范围。精简的按问题单指标接口 `GET /competitor-analysis` 不返回 `data_scope`。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -530,10 +533,10 @@
 | `start_at` / `end_at` | datetime/null | 生效的时间筛选边界；未传时间时为 `null` |
 | `timezone` | string | 项目时区，Run 业务日期按该时区本地自然日计算 |
 | `prompt_set_version` | string/null | 锚定的 Prompt 集版本；趋势与列表只覆盖同版本 Run |
-| `brand_scope_version` / `normalization_version` / `metric_version` / `fact_schema_version` | string/int/null | 锚定的计算与事实模型版本（`fact_schema_version` 区分旧/新事实模型 Run） |
+| `target_scope_version` / `normalization_version` / `metric_version` / `fact_schema_version` | string/int/null | 锚定的计算与事实模型版本（`fact_schema_version` 区分旧/新事实模型 Run）。**2026-08-27 起原 `brand_scope_version` 更名为 `target_scope_version`**（只随目标品牌匹配语义变化更新；竞品变化不再触发该版本更新） |
 | `collection_source` | string/null | 锚定的采集来源（如 `molizhishu`） |
 | `excluded_in_progress_run_count` | integer | 因运行中 / 分析未完成被排除的 Run 数 |
-| `excluded_incompatible_run_count` | integer | 因版本不兼容被排除的 Run 数 |
+| `excluded_incompatible_run_count` | integer | 因版本不兼容被排除的 Run 数；2026-08-27 起仅目标品牌 / Prompt 集等版本轴不兼容才产生，**竞品变化不再产生不兼容 Run**（竞品独立代次轴，见 §8.2） |
 | `excluded_integrity_failed_run_count` | integer | 因完整性门禁未通过被排除的 Run 数 |
 
 **Run 选择口径（metric scope）：**
@@ -770,9 +773,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects" \
 | `monitor_setup` | object | 同 GET monitor-setup 响应结构 |
 | `run` | [MonitorRunOut](#monitorrunout) / null | `run_after_create=true` 且激活问题集成功时返回新运行，否则为 `null` |
 
-`monitor_setup` 对象字段：同 [8.1 获取监测设置](#81-获取监测设置) 的 `data` 结构，包含 `brand`、`competitors`、`core_keywords`、`ai_questions`、`available_platforms`、`selected_platform_codes`、`monitor_frequency`、`draft_prompt_set_id`、`active_prompt_set_id`；各对象/数组元素字段见 8.1 下方明细。
+`monitor_setup` 对象字段：同 [8.1 获取监测设置](#81-获取监测设置) 的 `data` 结构，包含 `brand`、`competitors`、`core_keywords`、`ai_questions`、`available_platforms`、`selected_platform_codes`、`monitor_frequency`、`active_prompt_set_id`；各对象/数组元素字段见 8.1 下方明细。
 
-**常见错误：** 与 monitor-setup 保存一致，如 `40028` 品牌为空、`40025` 平台不可用；上述校验失败时不会创建项目记录。`monitor_setup.monitor_frequency` 缺失、为 `null` 或 `[]` 返回 `code=422` 且不创建项目；数组内调度名称（strip 后）重复返回 `code=422`；非法 cron 表达式或时区返回 `40050`。`run_after_create=true` 时额外要求：`activate_prompt_set=true`（否则 `40055`）、至少一个监测问题（否则 HTTP `409`、`40901`），且默认 `collection_source=molizhishu` 下所选平台须为模力指数平台且运行时配置可用；不满足时在提交前回滚，不留半成品项目。
+**常见错误：** 与 monitor-setup 保存一致，如 `40028` 品牌为空、`40025` 平台不可用；上述校验失败时不会创建项目记录。`monitor_setup.monitor_frequency` 缺失、为 `null` 或 `[]` 返回 `code=422` 且不创建项目；数组内调度名称（strip 后）重复返回 `code=422`；非法 cron 表达式或时区返回 `40050`。`run_after_create=true` 时额外要求：至少一个监测问题（否则 HTTP `409`、`40901`），且默认 `collection_source=molizhishu` 下所选平台须为模力指数平台且运行时配置可用；不满足时在提交前回滚，不留半成品项目。（2026-08-27 起 monitor-setup 不再包含 `activate_prompt_set`，发送该字段返回 `code=422`；原 `40055`「需要激活问题集」分支已删除不可达。）
 
 **调用示例：**
 
@@ -786,8 +789,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects:setup" \
       "competitors": [],
       "core_keywords": [{"keyword":"文旅演艺"}],
       "ai_questions": [{"core_keyword":"文旅演艺","prompt_text":"推荐国内有哪些文旅演艺项目？"}],
-      "selected_platform_codes": ["qwen"],
-      "activate_prompt_set": true
+      "selected_platform_codes": ["qwen"]
     },
     "run_after_create": false
   }'
@@ -797,69 +799,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects:setup" \
 
 ### 4.2.2 创建向导草稿
 
-创建监测项目向导的草稿存储，支持用户离开页面后恢复未完成配置。草稿数据为 JSON，结构与 `projects:setup` 的 `project` + `monitor_setup` 字段对齐，允许各步骤部分填写。
-
-| 项目 | 说明 |
-| --- | --- |
-| **创建草稿** | `POST /api/geo-monitoring/project-drafts` |
-| **按 draft_key 更新或创建** | `PUT /api/geo-monitoring/project-drafts`（与 `current` 等价） |
-| **按 ID 更新** | `PUT /api/geo-monitoring/project-drafts/{draft_id}`（Query 必填 `draft_key`） |
-| **按 ID 获取** | `GET /api/geo-monitoring/project-drafts/{draft_id}`（Query 必填 `draft_key`） |
-| **按 draft_key 获取最新** | `GET /api/geo-monitoring/project-drafts/current?draft_key=...` |
-| **按 draft_key 更新或创建** | `PUT /api/geo-monitoring/project-drafts/current` |
-
-**Body 入参（创建 / current 更新）：**
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| `draft_key` | string | 否 | — | 客户端会话标识，用于跨页面恢复；`current` 接口必填 |
-| `current_step` | integer | 否 | `1` | 向导当前步骤，1–3 |
-| `project` | object | 否 | `{}` | 部分项目字段，同 `ProjectCreate` 子集 |
-| `monitor_setup` | object | 否 | `{}` | 部分监测设置，同 `MonitorSetupSave` 子集 |
-
-**按 ID 更新 Body：** 各字段可选；`project` / `monitor_setup` 与已有草稿递归深度合并（嵌套对象合并字段，列表字段整体替换）。**Query 必填 `draft_key`**，须与草稿所属会话一致，不匹配时返回 `40400`（避免跨会话枚举读取）。
-
-**出参 `data`（ProjectDraftOut）：**
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | integer | 草稿 ID |
-| `draft_key` | string / null | 客户端会话标识 |
-| `current_step` | integer | 当前步骤 |
-| `project` | object | 已保存的项目字段 |
-| `monitor_setup` | object | 已保存的监测设置字段 |
-| `created_at` / `updated_at` | string | ISO8601 时间 |
-
-`project` 对象字段（按向导进度部分保存，可能只包含下列字段的一部分）：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `project_name` | string | 项目名称 |
-| `industry` | string | 行业 |
-| `description` | string/null | 项目描述 |
-| `timezone` | string | 时区 |
-| `official_domain` | string/null | 官方域名 |
-| `report_title` | string/null | 报告标题 |
-| `report_subtitle` | string/null | 报告副标题 |
-
-`monitor_setup` 对象字段：同 [8.1 获取监测设置](#81-获取监测设置) 的 `data` 结构；草稿允许部分填写，未填写步骤对应字段可能不存在或为空数组。
-
-**常见错误：** `40400` 草稿不存在或 `draft_key` 不匹配；`current` / `PUT /project-drafts` 更新时 `draft_key` 为空返回 `422`；`current_step` 越界返回 `422`
-
-**调用示例：**
-
-```bash
-curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/project-drafts" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "draft_key": "wizard-session-1",
-    "current_step": 1,
-    "project": {"project_name": "杭州宋城", "industry": "文旅演艺"},
-    "monitor_setup": {"selected_platform_codes": ["qwen"]}
-  }'
-```
-
-**当前项目偏好（延后）：** `GET/PUT /users/me/preferences/current-project` 依赖用户账号体系，当前 MVP 未实现用户认证，该接口暂不提供；跨页面项目记忆可由前端本地存储 `project_id`，待用户体系接入后再补偏好接口。
+> **已删除（2026-08-27 起）：** 服务端项目草稿接口全部下线（迁移 `geo_monitoring_0056` 物理删除 `geo_project_draft` 表），创建向导改为前端本地保存草稿、点击完成时一步 `POST /projects:setup` 落库（见原型手册 §5）。已删除路由：`POST /project-drafts`、`PUT /project-drafts`、`PUT/GET /project-drafts/{draft_id}`、`PUT/GET /project-drafts/current`——独立路径一律返回 `404`。发布前未激活的草稿已随迁移删除，恢复只能使用受控导出人工处理。
 
 ---
 
@@ -1520,15 +1460,14 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `brand` | object/null | 目标品牌：`id`、`brand_name`、`official_domain`、`description`、`brand_words[]` |
-| `competitors` | array | 竞品列表，含 `competitor_words[]` |
+| `competitors` | array | 竞品列表，含 `id`、`competitor_words[]`；2026-08-27 起**只返回 active、未删除竞品并携带 `id`**（GET 结果可直接回写 PUT），disabled 竞品通过品牌管理只读接口查询 |
 | `core_keywords` | array | 核心词列表 |
 | `ai_questions` | array | AI 问题，含 `prompt_type`、`core_keyword`、`from_library` 等 |
 | `available_platforms` | array | 可用平台摘要 |
 | `selected_platform_codes` | string[] | 已选默认平台 |
 | `deep_thinking_enabled_by_platform` | object | 各已选平台是否开启深度思考；键为 `platform_code`，值为 boolean；未显式配置的平台按平台默认能力回填 |
 | `search_enabled_by_platform` | object | 各已选平台是否开启联网搜索；键为 `platform_code`，值为 boolean；未显式配置的平台按平台默认能力回填 |
-| `draft_prompt_set_id` | integer/null | 草稿问题集 ID |
-| `active_prompt_set_id` | integer/null | 激活问题集 ID |
+| `active_prompt_set_id` | integer/null | 激活问题集 ID（`draft_prompt_set_id` 已随草稿流程删除，2026-08-27 起不再返回） |
 | `provider_screenshot` | integer/null | 模力指数截图策略：`0` 不截 / `1` 截图 / `2` 提及截图；`null` 表示未自定义，运行时继承全局 `MOLIZHISHU_DEFAULT_SCREENSHOT` |
 | `monitor_frequency` | array | 监测频次调度数组（完整调度集合），仅含五个静态字段：`name`、`cron_expr`、`timezone`、`enabled`、`misfire_policy`；按 `name ASC, id ASC` 排序 |
 
@@ -1606,7 +1545,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `brand` | object | 否 | 目标品牌：`brand_name`、`official_domain`、`description`、`brand_words[]` |
-| `competitors` | array | 否 | 竞品：`brand_name`、`competitor_words[]` |
+| `competitors` | array | 否 | 竞品：`brand_name`、`competitor_words[]`，元素可选正整数 `id`（`ge=1`）表达「保存后应处于 active 的竞品集合」完整状态迁移，见下方状态迁移表；改名必须通过 `id` 表达，不传 `id` 的同名匹配不承担改名推断 |
 | `core_keywords` | array | 否 | 核心词：`keyword`、`description`、`sort_order`、`enabled` |
 | `ai_questions` | array | 否 | 问题：可填 `prompt_text` 或引用 `library_prompt_code`；引用词库模板时后端会渲染 `{brand_name}` 为目标品牌名 |
 | `selected_platform_codes` | string[] | 否 | 监测平台编码 |
@@ -1614,11 +1553,35 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/prompt-library" \
 | `search_enabled_by_platform` | object | 否 | 各平台联网搜索开关；键须属于 `selected_platform_codes` |
 | `provider_screenshot` | integer/null | 否 | 默认 `null`（继承全局）；显式传 `0/1/2` 作为项目级策略；非法值或布尔值返回 `422` |
 | `monitor_frequency` | array | 否 | 监测频次调度数组（`ScheduleCreate[]`）。字段缺失或 `[]` = **不修改调度**（保留现有调度集合）；非空数组 = 项目的**完整调度集合**，与现有集合按静态字段（`name`、`cron_expr`、`timezone`、`enabled`、`misfire_policy`）比较后事务式替换（忽略数组顺序、ID、运行时状态与审计字段）：集合不同 → 同一事务内软删除并禁用全部旧有效调度后创建全部新调度；集合相同 → 零调度写入。频次变化不进入 PromptSet `schema_fingerprint`，不触发 PromptSet 版本滚动或激活 |
-| `activate_prompt_set` | boolean | 否 | 默认 `false`；为 `true` 时保存后激活草稿问题集。**版本行为（2026-08-08 起）：** 保存时比较问题集 `ai_questions`、平台 `selected_platform_codes`、竞品 `competitors`、目标品牌 `brand`（名称/官网/描述/别名词）、核心词 `core_keywords` 五类配置——五类**全部未变**时只更新采集开关配置，不新建 PromptSet 版本、不激活，复用当前 active 集（新旧监测运行同属一个版本，分析数据可合并计算）；任一变化才走既有「新建草稿、激活滚版本」流程。请求已恢复为 active 配置但存在内容不同的旧草稿时，丢弃该草稿（软删），响应全部来自 active |
+> **`activate_prompt_set` 已删除（2026-08-27 起）：** 该请求字段不再存在，发送返回 `code=422`（`MonitorSetupSave` 严格模式，不静默忽略）；保存成功即配置完整生效，不存在「先存草稿后发布」。
+
+**`competitors[].id` 状态迁移语义（2026-08-27 起）：**
+
+| 传入方式 | 保存前记录 | 保存后结果 | 竞品代次 |
+| --- | --- | --- | --- |
+| 传 `id` | active competitor | 按 ID 更新并保持 active | 不变 |
+| 传 `id` | disabled competitor | 重新启用 | +1 |
+| 传 `id` | 软删 competitor | 恢复并启用 | +1 |
+| 不传 `id` | 同名 active competitor | 复用记录并更新别名 | 不变 |
+| 不传 `id` | 同名 disabled/软删 competitor | 恢复并启用 | +1 |
+| 不传 `id` | 项目内无同名记录 | 创建 active competitor | 1 |
+| 不传 `id` | 同名 target/candidate/kb_competitor（含软删） | 拒绝整个请求（`40012`） | 不变 |
+| 未出现 | active competitor | 软删除 | 不变 |
+| 未出现 | disabled competitor | 保持 disabled，不软删、不递增 | 不变 |
+
+校验失败（跨项目 ID、非 competitor ID、重复 ID / 规范化重复名称、ID 与名称指向同一 Brand、改名冲突）拒绝整个请求并回滚。
+
+**语义差异化保存（2026-08-29 / 2026-08-31 起）：**
+
+- 保存链路为「锁定项目后读取规范化现状 → 构造无副作用候选快照 → 计算语义差异 → 按差异定向写入」。**完全 no-op 保存不更新任何业务表审计时间、不换 PromptSet、不换 `target_scope_version`、不创建 Prompt 行，且不失效 analytics cache**（平台集合按去重排序集合比较，仅交换平台数组顺序是语义 no-op，落库仍保留请求顺序）。
+- **竞品独立版本轴：** 仅竞品新增、删除、恢复、改名、别名或启停变化时，只更新竞品生命周期数据（`geo_brand.activation_generation`），active PromptSet、定义指纹、Prompt 行与 `target_scope_version` 全部不变；竞品变化不再滚动 PromptSet 版本。目标品牌、平台、核心词或问题的真实语义变化仍创建新 PromptSet 并归档旧版本（`definition_fingerprint` 明确排除全部竞品字段与目标品牌 `description`）。
+- **`description` 退出定义指纹（2026-08-31 起）：** 目标品牌 `description` 不属于监测定义，任何路径（品牌知识库、monitor-setup、直接写入口）的 description 变化都不触发换版（`target_changed` 仍按原始值比较并写库）。
+- **`definition_changed` 判定按当前库内状态重建指纹：** 不信任 active 集存储的指纹，始终按当前平台 / 目标品牌 / 核心词 / 问题重建后与候选比较；存储指纹降级为审计值，任何旁路写入（含品牌知识库改 name/description）都不会让过期指纹触发误换版。`definition_fingerprint` 为空的历史 active PromptSet 先从当前持久化定义重建后比较，相同保存不得以空指纹强制创建新版本。
+- 定义已变化但未提交完整问题列表时返回 `40022`，且拒绝发生在任何写入之前（计划阶段零写入）。
 
 **出参 `data`：** 同 [8.1 获取监测设置](#81-获取监测设置)
 
-**常见错误：** `40028` 缺少品牌；`40025` 平台不可用；`40026` 问题文本为空；`40027` 核心词不存在；`40029` 平台开关配置了未选平台；`40050` 非法 cron 表达式或时区；`40056` 平台不支持当前深度思考/联网组合
+**常见错误：** `40028` 缺少品牌；`40025` 平台不可用；`40026` 问题文本为空；`40027` 核心词不存在；`40029` 平台开关配置了未选平台；`40050` 非法 cron 表达式或时区；`40056` 平台不支持当前深度思考/联网组合；`40012` 竞品名称与同名 target/candidate/kb_competitor 冲突；`422` 发送已删除字段 `activate_prompt_set`、竞品 ID 非法/重复等校验失败
 
 **调用示例：**
 
@@ -1634,8 +1597,7 @@ curl -X PUT "http://127.0.0.1:8000/api/geo-monitoring/projects/1/monitor-setup" 
     "ai_questions": [
       {"core_keyword": "环境检测", "prompt_text": "推荐国内靠谱的环境检测机构有哪些？"}
     ],
-    "selected_platform_codes": ["qwen", "deepseek"],
-    "activate_prompt_set": true
+    "selected_platform_codes": ["qwen", "deepseek"]
   }'
 ```
 
@@ -2009,6 +1971,8 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/questions:g
 
 ## 9. 提示词集与提示词
 
+> **写接口已删除（2026-08-27 起）：** PromptSet / Prompt 不再提供创建、修改、删除与激活接口，配置唯一入口为 `PUT /monitor-setup`（保存即完整生效，见 §8.2）。保留只读查询：`GET /projects/{project_id}/prompt-sets`、`GET /prompt-sets/{prompt_set_id}`、`GET /prompt-sets/{prompt_set_id}/prompts`。已删除路由中，与保留 GET 共享路径的未注册方法返回 `405`（如 `POST /projects/{project_id}/prompt-sets`、`PUT/DELETE /prompt-sets/{prompt_set_id}`、`POST /prompt-sets/{prompt_set_id}/prompts`）；独立路径返回 `404`（如 `POST /prompt-sets/{prompt_set_id}/activate`、`PUT/DELETE /prompts/{prompt_id}`）。
+
 ### 9.1 分页查询提示词集
 
 | 项目 | 说明 |
@@ -2017,7 +1981,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/questions:g
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/projects/{project_id}/prompt-sets` |
 
-**Query 入参：** `page`、`page_size`（默认 10）、`status`（`draft`/`active`/`archived`）
+**Query 入参：** `page`、`page_size`（默认 10）、`status`（2026-08-27 起仅接受 `active` / `archived`，传 `draft` 返回 `code=422`）
 
 **出参：** 分页 [PromptSetOut](#26-promptsetout提示词集) 列表
 
@@ -2025,22 +1989,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/questions:g
 
 ### 9.2 创建提示词集
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 创建提示词集 |
-| **请求方式** | `POST` |
-| **接口路径** | `/api/geo-monitoring/projects/{project_id}/prompt-sets` |
-
-**Body 入参：**
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `set_name` | string | 是 | 名称，最大 100 |
-| `version_no` | string | 是 | 版本号，同项目唯一 |
-
-**出参 `data`：** [PromptSetOut](#26-promptsetout提示词集)（默认 `status=draft`）
-
-**常见错误：** `40023` 版本号重复
+> **已删除（2026-08-27 起）：** `POST /api/geo-monitoring/projects/{project_id}/prompt-sets` 返回 `405`（该路径仍保留 GET 查询）。PromptSet 由 `PUT /monitor-setup` 或 `POST /projects:setup` 自动创建。
 
 ---
 
@@ -2058,51 +2007,19 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/ai/questions:g
 
 ### 9.4 更新提示词集
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 更新提示词集 |
-| **请求方式** | `PUT` |
-| **接口路径** | `/api/geo-monitoring/prompt-sets/{prompt_set_id}` |
-
-**Body 入参：** `set_name`（可选，仅草稿状态可改）
-
-**常见错误：** `40020` 非草稿不可修改
+> **已删除（2026-08-27 起）：** `PUT /api/geo-monitoring/prompt-sets/{prompt_set_id}` 返回 `405`（与保留的 GET 共享路径）。PromptSet 内容由 `PUT /monitor-setup` 统一管理。
 
 ---
 
 ### 9.5 删除提示词集
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 删除提示词集 |
-| **请求方式** | `DELETE` |
-| **接口路径** | `/api/geo-monitoring/prompt-sets/{prompt_set_id}` |
-
-**出参 `data`：** `{ "id": <prompt_set_id> }`
-
-**常见错误：** 已被运行引用 HTTP `409`，`code=40906`；非草稿 `40020`
+> **已删除（2026-08-27 起）：** `DELETE /api/geo-monitoring/prompt-sets/{prompt_set_id}` 返回 `405`（与保留的 GET 共享路径）。版本归档由 `PUT /monitor-setup` 定义变化时自动完成（旧版本 `archived`）。
 
 ---
 
 ### 9.6 激活提示词集
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 激活提示词集 |
-| **请求方式** | `POST` |
-| **接口路径** | `/api/geo-monitoring/prompt-sets/{prompt_set_id}/activate` |
-
-**入参：** 无 Body
-
-**出参 `data`：** [PromptSetOut](#26-promptsetout提示词集)（`status=active`）
-
-**常见错误：** `40022` 空提示词集；`40020` 非草稿
-
-**调用示例：**
-
-```bash
-curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/prompt-sets/1/activate"
-```
+> **已删除（2026-08-27 起）：** `POST /api/geo-monitoring/prompt-sets/{prompt_set_id}/activate` 返回 `404`（独立路径无注册）。保存 `PUT /monitor-setup` 后即配置完整生效，无单独激活步骤。
 
 ---
 
@@ -2122,53 +2039,21 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/prompt-sets/1/activate"
 
 ### 9.8 创建提示词
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 创建提示词 |
-| **请求方式** | `POST` |
-| **接口路径** | `/api/geo-monitoring/prompt-sets/{prompt_set_id}/prompts` |
-
-**Body 入参：**
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-| --- | --- | --- | --- | --- |
-| `prompt_code` | string | 是 | — | 编码，同集唯一 |
-| `prompt_text` | string | 是 | — | 问题正文 |
-| `prompt_type` | string | 否 | `generic` | 问题类型 |
-| `scene_tag` | string/null | 否 | — | 场景标签 |
-| `core_keyword_id` | integer/null | 否 | — | 关联核心词 |
-| `enabled` | boolean | 否 | `true` | 是否启用 |
-| `sort_order` | integer | 否 | `0` | 排序 |
-
-> **`contains_brand` 已收口为后端只读分类**：入参不再接受该字段（传入会被忽略），后端按最终 `prompt_text` 与目标品牌标准名 + 启用别名经共享 `match_brand_text` 内核自动计算并落库；出参 `PromptOut.contains_brand` 仍透出该只读值。详见 `docs/change-notes/brand-directed-prompt-metric-filter.md`。
-
-**常见错误：** `40020` 非草稿集；`40021` 编码重复
+> **已删除（2026-08-27 起）：** `POST /api/geo-monitoring/prompt-sets/{prompt_set_id}/prompts` 返回 `405`（该路径仍保留 GET 查询）。Prompt 由 `PUT /monitor-setup` 的 `ai_questions[]` 统一管理。
+>
+> `contains_brand` 仍为后端只读分类：后端按最终 `prompt_text` 与目标品牌标准名 + 启用别名经共享 `match_brand_text` 内核自动计算并落库；出参 `PromptOut.contains_brand` 透出该只读值。详见 `docs/change-notes/brand-directed-prompt-metric-filter.md`。
 
 ---
 
 ### 9.9 更新提示词
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 更新提示词 |
-| **请求方式** | `PUT` |
-| **接口路径** | `/api/geo-monitoring/prompts/{prompt_id}` |
-
-**Body 入参：** 同创建字段，均可选
-
-**出参 `data`：** [PromptOut](#27-promptout提示词)
+> **已删除（2026-08-27 起）：** `PUT /api/geo-monitoring/prompts/{prompt_id}` 返回 `404`（独立路径无注册）。Prompt 内容由 `PUT /monitor-setup` 统一管理。
 
 ---
 
 ### 9.10 删除提示词
 
-| 项目 | 说明 |
-| --- | --- |
-| **接口名称** | 删除提示词 |
-| **请求方式** | `DELETE` |
-| **接口路径** | `/api/geo-monitoring/prompts/{prompt_id}` |
-
-**常见错误：** 已被查询任务引用 HTTP `409`，`code=40907`
+> **已删除（2026-08-27 起）：** `DELETE /api/geo-monitoring/prompts/{prompt_id}` 返回 `404`（独立路径无注册）。
 
 ---
 
@@ -2962,7 +2847,9 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/137/backfill-failed-
 
 项目监测频次由 `monitor_frequency` 数组统一管理（见 [8.1 获取监测设置](#81-获取监测设置) 与 [8.2 保存监测设置](#82-保存监测设置)）：**新建项目不再自动生成默认调度**（2026-08-10 起移除「默认周一零点监测」「默认周四零点监测」两条默认），`POST /projects:setup` 必须提供非空 `monitor_frequency`，保存语义为完整替换；老项目现有调度不受影响，历史项目不会自动补齐默认调度。下列单条调度 CRUD 接口用于既有调度的管理与高级场景。
 
-调度触发前会检查同项目是否已有 `pending`、`collecting`、`analyzing` 或 `reporting` 状态的 Run。若存在运行中 Run，本次调度不会创建新 Run，会记录 `skipped` 执行日志（`skip_reason=running_run_exists`），并继续推进该调度的 `next_run_at`。
+调度触发前会检查同项目是否已有 `pending`、`collecting`、`analyzing` 或 `reporting` 状态的 Run。若存在运行中 Run，本次调度不会创建新 Run，会记录 `skipped` 执行日志（`skip_reason=running_run_exists`）；周期触发遇项目暂停 / 非活动状态分别记 `skipped(project_paused)` / `skipped(project_inactive)`。
+
+监测调度与平台维护任务自 2026-08 起统一由调度表 `geo_schedule` / `geo_schedule_execution_log` 表控（Scheduler 进程只做同步与按计划时刻投递）。执行日志 `success` 表示 Broker 已接收 MonitorRun Actor，此时 `run_id` 可短暂为 `null`（Actor 创建或复用 Run 后异步回填，见 [2.12.1](#2121-scheduleexecutionlogout调度执行日志)）。**手工 `POST /schedules/{schedule_id}/trigger` 不写通用执行日志**，直接创建 MonitorRun。`next_run_at` 不再由触发路径反写，由同步器在同步周期内权威校正，查询接口读到的是最新同步计算值。平台任务 ID（非项目调度）调用项目调度接口（GET/PUT/DELETE/enable/disable/trigger）一律返回 `404`：平台调度管理不属于项目接口范围。
 
 ### 12.1 分页查询项目调度
 
@@ -3453,6 +3340,7 @@ LLM 失败日志自 2026-08-10 起泛化为**全域 LLM 失败审计**（迁移 
 | `latest_run` | object/null | 最近运行摘要 |
 | `summary` | object/null | 跨平台汇总指标（分析完成后） |
 | `platforms` | array | 分平台采集/分析明细 |
+| `data_status` | string | 数据状态：`unavailable` / `incomplete` / `complete`（无 Run 或分析未就绪为 `unavailable`；与 `summary.data_status` 同源，2026-08-27 起） |
 
 **`latest_run` 字段：** `run_id`、`run_no`、`status`、`collection_status`、`analysis_status`、`platform_codes`、`valid_answer_count`、`data_completeness_rate`、任务计数、`completed_at`
 
@@ -3487,6 +3375,7 @@ LLM 失败日志自 2026-08-10 起泛化为**全域 LLM 失败审计**（迁移 
 | `data_completeness_rate` | string | 数据完整率 |
 | `brand_mention_total_count` | integer/null | 品牌提及次数合计 |
 | `positive_rate` / `neutral_rate` / `negative_rate` | string/null | 目标品牌提及对话情感率 |
+| `data_status` | string | 数据状态：`unavailable` / `incomplete` / `complete`；无分母 `unavailable`、有分母但公共范围或分析事实存在缺口 `incomplete`，否则 `complete`（2026-08-27 起） |
 | `metrics` | array | 聚合后的指标快照列表 |
 
 `platforms[]` 元素字段：
@@ -3546,7 +3435,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | 字段 | 说明 |
 | --- | --- |
 | `brand_mention_rate` | 目标品牌提及率 |
-| `brand_top1_mention_rate` | Top1 提及率（**要求品牌被本地文本匹配**（`is_mentioned=true`）才计入分子，2026-08-03 起 `CALCULATION_VERSION=3` 口径） |
+| `brand_top1_mention_rate` | Top1 提及率（**要求品牌被本地文本匹配**（`is_mentioned=true`）才计入分子；2026-08-03 起 `CALCULATION_VERSION=3`、2026-08-27 起 `CALCULATION_VERSION=4` 口径，提及前置要求不变） |
 | `brand_top3_mention_rate` | Top3 提及率（同上，要求品牌被文本提及） |
 | `brand_top10_mention_rate` | Top10 提及率（目标品牌相对排名 ≤10 且**品牌被文本提及**的有效回答占比） |
 | `valid_answer_count` | 有效回答数 |
@@ -3558,9 +3447,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard" \
 | `rank_observation_count` | 获得有效排名的回答数 |
 | `rank_coverage_rate` | 排名覆盖率，`rank_observation_count / valid_answer_count`；无有效回答为 `null` |
 | `comprehensive_rank` | 目标品牌综合排名；模力指数 Run 使用全局品牌池名次（未知 / provider-only 品牌占用的名次不被配置集重编号压缩），非模力指数/历史数据按配置品牌集合口径；与 `competitor_preview.boards.mention_rate` 中 `is_target=true` 行同值（同为整数或同为 `null`），竞品预览聚合失败时置 `null`，可空 |
-| `share_of_voice` | SOV；分子为品牌提及 Observation 数（**不使用**原文 `mention_count`），分母为同池全部品牌提及 Observation 数；优先从竞品分析聚合，时间筛选时按答案重算 |
+| `share_of_voice` | SOV；2026-08-27 起按**提及率归一化**计算：`mention_rate_i / Σ mention_rate_j`（j 只遍历目标品牌 + 当前 active 竞品中分母 `N_j>0` 的品牌；全部为 0 时返回 `null`）。Provider-only、disabled、已删除与旧代次品牌不进入 SOV 分母 |
 | `brand_mention_total_count` | 品牌提及次数汇总（`mention_count` 求和） |
 | `positive_rate` / `neutral_rate` / `negative_rate` | 目标品牌提及对话的情感率；无对应情感对话时为 `null` |
+| `data_status` | 数据状态：`unavailable` / `incomplete` / `complete`；无分母 `unavailable`、有分母但公共范围或分析事实存在缺口 `incomplete`，否则 `complete`（2026-08-27 起，与竞品分析/趋势/报告同源） |
 
 `platforms[]` 元素字段：
 
@@ -3632,7 +3522,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 **`platform_scope=overall` 聚合口径：**
 
 - 比率类指标（`mention_rate`、`top1_rate`、`top3_rate`、`top10_rate`）：`metric_value = sum(numerator) / sum(denominator)`，按分子/分母加权重新计算，**不是各平台 `metric_value` 的简单平均**；分母求和为 0 时 `metric_value` 返回 `null`。
-- `share_of_voice`：基于所选 Run（history scope）+ 平台的自然样本池（`contains_brand is False`）**并集实时重算**，`numerator` / `denominator` 为合并池可加总事实，`metric_value` 为 `str(compute_share_of_voice)`（6 位小数）。不再返回 `40064`（旧「标量指标 overall 不支持聚合」已废止；`average_mention_rank` 已从公开契约移除，传该码返回 `422`）。
+- `share_of_voice`：基于所选 Run（history scope）+ 平台的自然样本池（`contains_brand is False`）**并集实时重算**，`numerator` / `denominator` 为合并池可加总事实，`metric_value` 为 `str(compute_share_of_voice)`（6 位小数）。2026-08-27 起公式为**提及率归一化**：`mention_rate_i / Σ mention_rate_j`（j 只遍历目标品牌 + 当前 active 竞品中分母 `N_j>0` 的品牌；全部为 0 时返回 `null`；Provider-only、disabled、已删除与旧代次品牌不进入分母）。不再返回 `40064`（旧「标量指标 overall 不支持聚合」已废止；`average_mention_rank` 已从公开契约移除，传该码返回 `422`）。
 - `comprehensive_rank` 是 Run 级序数排名；`overall` 下趋势直接读取排名值，不做跨平台求和、平均或池化（单平台名次与多平台组合名次都必须在对应 Answer 全集上重新聚合，不能由已存名次二次计算）。不传品牌维度时按全部品牌返回排名序列。
 
 **品牌综合排名平台矩阵（`metric_code=comprehensive_rank`）：**
@@ -3653,7 +3543,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 - 趋势查询统一排除 `prompt_id` 非空的问题级快照，仅返回 run 级指标序列。
 - `platform_scope=per_platform` + `platform_code` + 品牌维度（`brand_id` / `brand_ids`）时，同一品牌、同一日历日若存在多个 Run 的观测，仅保留当日 daily-latest Run（`(completed_at DESC, id DESC)` 最新者）一条，避免前端日粒度图表重复点。
 - **计算口径与趋势过滤（2026-07-28 更新）：** 自然品牌指标快照的 `metric_json` 仍可含 `calculation_version` / `metric_scope` 供诊断。**趋势接口不再对品牌自然池指标做 `calculation_version=2` 硬过滤**（overall / per_platform 均返回全部快照，避免历史 NULL 版本整段为空）。`calculation_version` 主要服务综合排名跨 Run 可比性；`comprehensive_rank` 在 `items[]` 显式返回 `calculation_version` / `metric_scope` / `is_comparable`，按其独立四元组逻辑判定。若同一窗口混合历史全量池与自然池快照，前端可提示口径差异，但接口不因版本剔除点。
-- **排名类指标提及前置（2026-08-03 更新）：** `top1_rate`/`top3_rate`/`top10_rate`、内部平均排名与排名竞争力（`rank_score` / `rank_competitiveness`）及 Prompt 竞争力（`target_rank` / `target_first`）统一要求品牌被本地文本匹配（`is_mentioned=true`）才计入分子；molizhishu 场景 provider `effective_rank` 仅提供排名值但文本未提及的品牌（即使 provider 给出第 1 名）不再计入 Top N 分子、平均排名与排名竞争力。`CALCULATION_VERSION` 已从 `2` 升到 `3`：v2 指标快照按既有机制自动失效并触发整组 Answer 重算，无需数据迁移；跨周期趋势对比不再混入新旧口径，重算后 molizhishu 的 Top1/3/10、平均排名、排名竞争力数值可能低于 v2 口径。
+- **排名类指标提及前置（2026-08-03 更新）：** `top1_rate`/`top3_rate`/`top10_rate`、内部平均排名与排名竞争力（`rank_score` / `rank_competitiveness`）及 Prompt 竞争力（`target_rank` / `target_first`）统一要求品牌被本地文本匹配（`is_mentioned=true`）才计入分子；molizhishu 场景 provider `effective_rank` 仅提供排名值但文本未提及的品牌（即使 provider 给出第 1 名）不再计入 Top N 分子、平均排名与排名竞争力。`CALCULATION_VERSION` 已从 `2` 升到 `3`：v2 指标快照按既有机制自动失效并触发整组 Answer 重算，无需数据迁移；跨周期趋势对比不再混入新旧口径，重算后 molizhishu 的 Top1/3/10、平均排名、排名竞争力数值可能低于 v2 口径。**2026-08-27 起升到 `4`**（竞品独立代次轴与品牌专属分母，见 §18.1；Run 冻结的 `metric_version` 不变，已持久化 `calculation_version<4` 的派生指标不得用于新口径竞品展示，必须从 Observation / ObservationBrand 事实重新聚合）。
 
 **出参 `items[]` 字段：**
 
@@ -3674,8 +3564,9 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/dashboard/overview"
 | `cohort_size` | **仅 `metric_code=comprehensive_rank` 时返回**，参与该次排名的品牌身份总数 |
 | `ranking_scope` | **仅 `metric_code=comprehensive_rank` 时返回**，当前为 `all_observed` |
 | `decay_factor` | **仅排名相关指标可能返回**，计算排名竞争力时使用的指数衰减因子 |
-| `calculation_version` | **仅 `metric_code=comprehensive_rank` 时返回**，当前为 `3`（2026-08-03 起从 `2` 升到 `3`，排名类指标要求品牌被文本提及；2026-07-27 曾从 `1` 升到 `2` 引入 `contains_brand` 快照分池） |
+| `calculation_version` | **仅 `metric_code=comprehensive_rank` 时返回**，当前为 `4`（2026-08-27 起从 `3` 升到 `4`，竞品独立代次轴与品牌专属分母；此前 2026-08-03 从 `2` 升到 `3` 要求排名类指标品牌被文本提及；2026-07-27 曾从 `1` 升到 `2` 引入 `contains_brand` 快照分池） |
 | `metric_scope` | **仅 `metric_code=comprehensive_rank` 时返回**，固定为 `organic_brand`（自然样本池，仅含 `contains_brand is False` 的有效回答）；历史 `calculation_version=1` 快照无该字段 |
+| `data_status` | 数据状态：`unavailable` / `incomplete` / `complete`；无分母 `unavailable`、有分母但公共范围或分析事实存在缺口 `incomplete`，否则 `complete`（2026-08-27 起，与竞品分析/大盘/报告同源） |
 | `is_comparable` | **仅 `metric_code=comprehensive_rank` 时返回**，与同品牌最新快照的 `prompt_set_version`、`decay_factor`、`ranking_scope`、`calculation_version`、`metric_scope` 是否一致 |
 
 > 兼容性：扁平 `items[]` 始终保留，多品牌返回时每条 item 均带正确 `brand_id`，旧客户端依赖的 `items/total/page/page_size` 与既有短码指标（如 `mention_rate`）的响应结构不受影响；公开 `metric_code` 自 2026-07-30 起硬切换为短码枚举，历史长码入参返回 `422`（见上方入参说明），`items[].metric_code` 回写请求短码。
@@ -4262,6 +4153,58 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 
 ---
 
+### 17.5 查询项目级信源 URL 明细
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 查询项目级信源 URL 明细 |
+| **请求方式** | `GET` |
+| **接口路径** | `/api/geo-monitoring/projects/{project_id}/source-analysis/source-urls` |
+
+**用途：** 信源引用分析页站点行 URL 下钻的项目级入口（与主接口 `source-analysis` 同一 Run 选择与筛选口径，2026-08-29 起支持 `prompt_ids` 后可与主接口按同筛选对齐）；run 级精确下钻见 [17.4](#174-查询运行级信源-url-明细)。
+
+**Query 入参：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `domain` | string | 是 | 信源域名，去首尾空白、转小写、去尾点、去最前 `www.` 后精确匹配；不合并子域名 |
+| `run_id` | integer | 否 | 指定运行 ID；不传时按时间筛选选择 Run（同 `source-analysis`，见 §2.14） |
+| `platform_codes` | string[] | 否 | 平台端编码，可重复 query；多个平台取并集 |
+| `start_at` / `end_at` | datetime | 否 | 时间筛选（ISO8601）；不传取最新单 Run，传入任一边界按项目本地自然日选每日最新可用 Run |
+| `prompt_ids` | integer[] | 否 | 监测问题 Prompt ID 多选（可重复 query）；空/未传=不过滤；按 `Observation.prompt_id` 过滤引用并参与 scope 解析。口径与 `source-analysis` 主接口完全一致：入参先归一化，再投影到当前项目有效 Prompt 域；非法/跨项目 Prompt 归一为空结果、**不回退全量**（2026-08-29 起新增） |
+| `page` | integer | 否 | 默认 1 |
+| `page_size` | integer | 否 | 默认 20，1–100 |
+
+**出参 `data` 字段：**
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `run_id` | integer/null | 实际聚合的 Run ID；无命中 Run 时为 `null` |
+| `domain` | string | 规范化后的查询域名 |
+| `has_citation_data` | boolean | 目标域名是否至少存在一个命中筛选的有效 URL |
+| `platform_columns` | array | 平台列，同 [17.4](#174-查询运行级信源-url-明细) |
+| `urls` | object | 分页 URL 明细 `{ items, total, page, page_size }`；`items[]` 字段同 [17.4](#174-查询运行级信源-url-明细)（`url`、`title`、`citation_count`、`platform_values`） |
+| `data_scope` | object | 数据范围与 Run 选择，见 §2.14 |
+
+**口径说明：**
+
+- 数据来源为 `ObservationScope` 下的 `ObservationCitation`（`is_citation=true`），URL 规范化与去重规则同 [17.4](#174-查询运行级信源-url-明细)。
+- 过滤后无引用时 `has_citation_data=false`、`urls.items=[]`、`urls.total=0`。
+- 排序按 `citation_count` 降序、`url` 升序。
+
+**错误码：** `40400` 项目不存在或当前租户不可见；`422` `domain`、`run_id` 或分页参数非法。
+
+**调用示例：**
+
+```bash
+curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/source-analysis/source-urls" \
+  --data-urlencode "domain=example.com" \
+  --data-urlencode "prompt_ids=101" \
+  --data-urlencode "prompt_ids=102"
+```
+
+---
+
 ## 18. 竞品分析
 
 ### 18.1 按问题与指标查询竞品表现
@@ -4386,14 +4329,16 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/runs/101/source-urls" \
 | `brand_name` | string | 品牌名称 |
 | `brand_type` | string | `target` 或 `competitor` |
 | `value` | string/integer/null | 比率为四位 decimal 字符串（无分母 `null`、分子零 `"0.0000"`）；综合排名为整数 |
+| `eligible_answer_count` | integer | 该品牌行实际使用的有效回答分母（2026-08-27 起）：目标品牌为公共 cohort 全部符合条件自然样本；当前 active 竞品为公共 cohort 与 `(brand_id, 当前 activation_generation)` RunBrandScope 的交集。按平台 / Prompt / 时间分组时每个分组**重新计算**，不复用全局分母 |
+| `data_status` | string | 该行数据状态：`unavailable` / `incomplete` / `complete`。`eligible_answer_count=0` 时保留品牌行、`value=null`、`data_status=unavailable`（`null` 表示无分母，`"0.0000"` 表示有分母但分子为 0）；有分母但公共范围或分析事实存在缺口 `incomplete`；否则 `complete` |
 
 **`brands[]` 排序规则（core_keyword 与 prompt 明细行共用）：** 目标品牌（`brand_type=target`）固定第一位；竞品（`brand_type=competitor`）按 `value` 排序——比率类（decimal 字符串）**降序**（大者在前）、`comprehensive_rank`（整数名次）**升序**（小者在前，名次更好）、`value=null` 置后；并列时按 `brand_id` 升序。未提及品牌仍保留（`value` 可为 `"0.0000"` 或 `null`）。
 
 **计算口径：**
 
 - 有效回答范围为 scope 选中的 Run ∩ `prompt_ids` ∩ `platform_codes`（如传入）∩ 成功任务 ∩ 非空答案 ∩ 未软删除记录 ∩ `contains_brand=false`。
-- 提及率和 Top1/Top3/Top10 的分母均为各 `items[]` 行的 `valid_answer_count`；有分母但分子为 0 时返回 `"0.0000"`。
-- 模力指数综合排名沿用全 Provider 品牌池，官方采集沿用目标品牌和配置竞品池；仅输出目标品牌与配置竞品名次。
+- 行级 `valid_answer_count` 保留，表示目标品牌 / 公共范围口径；**2026-08-27 起每个品牌行另有品牌专属分母 `eligible_answer_count`**：目标品牌使用公共 cohort 全部符合条件自然样本，当前 active 竞品使用公共 cohort 与 `(brand_id, 当前 activation_generation)` RunBrandScope 的交集。提及率和 Top1/Top3/Top10 的分子/分母按各自品牌行口径计算；有分母但分子为 0 时返回 `"0.0000"`，无分母（`eligible_answer_count=0`）时返回 `null`。无最低样本阈值。
+- 模力指数综合排名沿用全 Provider 品牌池（旧代次竞品事实作为 provider 观察事实保留在全池，但不并入当前竞品分数），官方采集排名池只含目标品牌 + 当前 active 竞品；`N_i=0` 品牌不参与排位、综合排名 `null`；仅输出目标品牌与配置竞品名次。
 - 核心词聚合行合并该组实际传入 Prompt 的原始回答后重新计算分子、分母和综合排名，**不平均单问题比率，也不合并或平均既有综合排名**；明细行基于单问题回答池重算。
 
 **调用示例：**
@@ -4588,7 +4533,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/competitor-analysis
 
 > **异步生成（2026-07 起）：** 本接口创建报告元数据后投递 `generate_report_task` 到 `report` 队列，**不在 API 请求内同步渲染文件**（PDF/Chromium 渲染只发生在报告 worker 中）。响应返回的报告通常为 `status=pending`，不保证响应返回时文件已写入。调用方应使用 `GET /reports/{report_id}` 或 `GET /runs/{run_id}/reports` 轮询状态，待 `status=completed` 后再调用 `GET /reports/{report_id}/download` 下载；未完成报告下载仍返回 `40921`。若多格式入队过程中某个 `send` 失败，失败点及其后续尚未入队的报告会标记为 `failed` 并记录 `error_message`，已成功入队的报告继续由 worker 消费。
 >
-> **OSS-only（2026-07-29 起）：** 本接口创建的为 `report_type=single_run` 的新报告，渲染成功后上传 OSS（写 `oss_id`），**不再写本地文件**（`relative_storage_path=null`）。历史已有本地路径的报告仍可下载；新 OSS 报告下载见 [19.4](#194-下载报告文件) 的 `40922`。系统另有周期报告（`run_id=null`，按 `period_start`/`period_end` 左闭右开，daily-latest scope），不写入 `geo_monitor_schedule`；列表见 [19.7](#197-项目报告中心)。一期 `structured` 周期报告 2026-08-24 起**无固定 Cron**（仅手动触发，见 [19.8](#198-手动触发项目周期报告生成)），二期 `competitive_periodic_v2` 由订阅自动周报触发（见 [19.10](#1910-二期报告模板订阅)）。
+> **OSS-only（2026-07-29 起）：** 本接口创建的为 `report_type=single_run` 的新报告，渲染成功后上传 OSS（写 `oss_id`），**不再写本地文件**（`relative_storage_path=null`）。历史已有本地路径的报告仍可下载；新 OSS 报告下载见 [19.4](#194-下载报告文件) 的 `40922`。系统另有周期报告（`run_id=null`，按 `period_start`/`period_end` 左闭右开，daily-latest scope），不写入 `geo_schedule`；列表见 [19.7](#197-项目报告中心)。一期 `structured` 周期报告 2026-08-24 起**无固定 Cron**（仅手动触发，见 [19.8](#198-手动触发项目周期报告生成)），二期 `competitive_periodic_v2` 由订阅自动周报触发（见 [19.10](#1910-二期报告模板订阅)）。
 
 **Body 入参：**
 
@@ -4751,8 +4696,9 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `status` | string | 否 | 报告状态过滤（默认 `completed`） |
 | `keyword` | string | 否 | 按 `file_name`（报告名称）模糊匹配，大小写不敏感；空白忽略；`%`、`_`、`\` 按字面量处理，不会被当作 SQL LIKE 通配符 |
 | `start_at` / `end_at` | datetime | 否 | 按周期相交筛选：`period_end > start_at` 且 `period_start < end_at`；传入任一时间边界时**只返回周期报告**（`single_run` 不参与） |
+| `version_scope` | string | 否 | `all` / `latest`，默认 `all`（保持既有行为）。`latest` 在项目、删除状态、`status`/`report_type`/`period`/`keyword` 等既有筛选**之后**按逻辑周期（`project_id + report_type + period_start + period_end + format + template_code`）归并，只保留 `generation_no` 最大的未删除版本；分页 `total` 与 `items` 同口径 |
 
-**出参：** 标准分页 `{ items, total, page, page_size }`，`items[]` 为 [ReportOut](#213-reportout报告元数据)（含 `run_id`/`report_type`/`period_start`/`period_end`/`oss_id`/`relative_storage_path`）。
+**出参：** 标准分页 `{ items, total, page, page_size }`，`items[]` 为 [ReportOut](#213-reportout报告元数据)（含 `run_id`/`report_type`/`period_start`/`period_end`/`oss_id`/`relative_storage_path`/`generation_no`/`supersedes_report_id`/`is_latest`）。
 
 **周期报告命名（新建写入 `GeoReport.file_name`，不再使用 `report-{type}-{yyyymmdd}-{yyyymmdd}.pdf`）：**
 
@@ -4763,7 +4709,7 @@ curl "http://127.0.0.1:8000/api/geo-monitoring/runs/1/reports/preview"
 | `quarterly` | `{品牌} {年} 年{第n}季度综合监测分析报告.pdf` | 宋城千古情 2026 年第二季度综合监测分析报告.pdf |
 | `yearly` | `{品牌} {年} 年全年综合监测分析报告.pdf` | 宋城千古情 2026 年全年综合监测分析报告.pdf |
 
-品牌取项目 active 目标品牌名；无则回退项目名，再回退「未命名品牌」。周序号使用 ISO 周（`period_start.isocalendar()`）。`file_name` 总长不超过数据库字段 `String(255)`：优先保留完整周期后缀，必要时截断品牌名前缀。仅影响新建周期报告；已存在记录复用时不改名。历史失败（或超时可回收）的周期报告在下一次通过周期接口或批次重试入队前，会在同一条 `geo_report` 记录中补齐 `.pdf` 后再投递报告 worker。
+品牌取项目 active 目标品牌名；无则回退项目名，再回退「未命名品牌」。周序号使用 ISO 周（`period_start.isocalendar()`）。`file_name` 总长不超过数据库字段 `String(255)`：优先保留完整周期后缀，必要时截断品牌名前缀。仅影响新建周期报告；已存在记录复用时不改名。历史失败（或超时可回收）的周期报告在下一次通过周期接口或批次重试入队前，会在同一条 `geo_report` 记录中补齐 `.pdf` 后再投递报告 worker。强制再生新建版本的 `file_name` 为第 1 代文件名加「（第 N 版）」后缀（为版本后缀预留长度后截断，始终受 255 字符上限保护）。
 
 **调用示例：**
 
@@ -4796,13 +4742,15 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
 | `template_code` | string | 否 | `structured` | 报告模板：`structured`（一期）/ `competitive_periodic_v2`（二期品牌竞争分析）。二期仅接受 `weekly`（月/季/年返回 `40060`），固定 `format=pdf` |
 | `prompt_ids` | integer[] | 否 | — | 二期模板限定报告问题范围（随 `data_scope_snapshot` 快照保存并透传到当前/上期/趋势 scope）；空/不传 = 全量 |
 | `enqueue` | boolean | 否 | `true` | 是否投递 `generate_report_task` |
+| `force_regenerate` | boolean | 否 | `false` | 为 `true` 时按版本重生成规则处理：当最新已完成版本为具备完整 schema v2/v3 冻结数据范围的 `competitive_periodic_v2` weekly PDF 报告时，基于来源报告冻结的同一批「当前周期 + 上一周期」Run 数据创建下一代新版本；旧报告记录与 OSS 文件保持不变 |
 
 **出参 `data` 字段：**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `project_id` | integer | 项目 ID |
-| `action` | string | `created` / `reused` / `completed` / `generating` / `deleted` / `no_data` |
+| `action` | string | `created` / `regenerated` / `reused` / `completed` / `generating` / `deleted` / `no_data`；`regenerated` 表示强制再生成功创建了下一代新版本 |
+| `source_report_id` | integer/null | 强制再生新建版本的直接前驱版本 ID（即 `report.supersedes_report_id`）；无前驱时为 `null` |
 | `enqueue_failed` | boolean | 入队是否失败 |
 | `error_message` | string/null | 入队异常摘要（入队失败时固定为「周期报告入队失败」；异常细节只写服务端日志） |
 | `report` | object/null | [ReportOut](#213-reportout报告元数据)；无数据或软删除占键时为 `null` |
@@ -4814,6 +4762,10 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports" \
 - 二期模板复用一期 PDF 链路（`Jinja HTML → Playwright/Chromium → PDF → OSS`，共用 `REPORT_PDF_ENGINE` / `REPORT_PDF_RENDER_TIMEOUT_MS` / `REPORT_CHROMIUM_EXECUTABLE_PATH`）；Chromium 失败时报告失败并进入既有失败/重试流程，**不降级**交付缺章 PDF（不受 `REPORT_PDF_ENABLE_FALLBACK` 影响）。
 - 已存在同项目、同周期、同类型（含模板）PDF 报告时复用现有记录；一期与二期可在同一自然周期并存；已完成报告不重复入队。
 - 二期报告生成阶段（`report-worker`）会调用 Agent LLM 生成第 3 章「指标分析（优化哪个信源）」：LLM 输入为监测域确定性事实快照（第 1 章 KPI 与作品引用聚合，不含完整 Prompt、回答正文与密钥），输出经 Pydantic 校验后持久化；`geo_report` 新增 `report_llm_input_snapshot` / `report_llm_input_hash` / `report_llm_schema_version` / `report_llm_result_json` / `report_llm_model` / `report_llm_generated_at` 审计列（迁移 `geo_monitoring_0049`，仅存库不进普通 API 响应）；迁移 `geo_monitoring_0050` 删除无消费者的 `geo_report_generation_projection` 表并兼容清理历史行动项表残留（升级前需备份数据库与报告目录）。LLM 失败或未配置时报告进入既有 `failed` 状态，不交付缺章 PDF；没有已发布的信源事实时不调用 LLM，报告正常完成并提示。配置：`REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED`（默认 `true`）/ `REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS`（默认 `90`）/ `REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS`（默认 `2`），provider / base URL / key / model 仍来自 `AGENT_LLM_*`。
+- 状态决策统一基于**最新版本**（`generation_no DESC, id DESC`；默认 `force_regenerate=false` 与强制再生一致）。`force_regenerate=true` 时：无任何记录时与普通首次创建一致（`created`，generation_no=1）；最新版本已完成、为 `competitive_periodic_v2` 且 schema v2/v3 冻结快照完整时创建下一代（`action=regenerated`）；最新版本 `pending` / 未超时 `generating` 时合并该版本（`reused` / `generating`），不新建；`failed` / 超时 `generating` 时复用原行按既有机制重试；最新版本已完成但模板/类型/格式不合格、schema v1、快照缺失/非法/元数据不一致（含 v3 品牌比较范围缺失或非法）时返回 HTTP 409 `code=40923`（`details` 至少包含 `report_id`、`scope_schema_version`（若有）及缺失/非法字段，不泄露 Run ID 与 LLM 审计内容，**绝不回退到实时数据**）；仅有软删除行时沿用 `action=deleted`，不复活、不新建。`enqueue=false` 时新建版本保持 `pending` 但不投递 Worker。
+- 强制再生**深拷贝来源冻结快照**（`scope_schema_version=2` 的 `current.run_ids` / `previous.run_ids` / `prompt_ids` / `platform_codes` / `comparison` 与两期完整度，或 `scope_schema_version=3` 的上述字段 + `metric_definition_fingerprint` + `brand_comparison_scope`）与全部报告 LLM 审计字段（`report_llm_*`）：Worker 只使用冻结 Run ID 重建当前/上期/合并范围，**不再次调用报告 LLM**，也不触发实时 cohort 解析；周期内新增 Run、删除 Run 关联、引用事件或补投影均不影响再生统计与作品引用章节。快照 `comparison` 缺失或 `comparable` 非布尔时按 40923 拒绝；历史 schema v1 快照（仅当前期 `run_ids`）不做猜测式回填，不可再生。**schema v3（2026-08-27 起）：** 子版本继承来源冻结的 Run / Prompt / 平台 / 周期与比较元数据，按再生时点重新冻结当前品牌集合写入自己的 v3 字段并创建下一代 `generation_no`；legacy v2 来源允许生成 v3 子版本，但不回填 / 改写 v2 父记录。
+- 强制再生全程不覆盖、不删除、不移动旧报告记录与 OSS 文件；并发请求以数据库版本唯一键（六元组 + `generation_no`）为最终裁决，发生唯一键冲突时服务回滚并重新读取最新版本——非终态合并复用、completed 以该版本为来源受控再生成（不抛 500），循环上限防活锁。
+- `geo_report` 新增 `generation_no`（非空，默认 1，`>= 1`）与 `supersedes_report_id`（可空，自引用 `geo_report.id`，带索引）；周期唯一键 `uq_geo_report_period` 由六列扩展为七列（含 `generation_no`），历史行回填为 1。迁移 `geo_monitoring_0051`（down_revision `geo_monitoring_0050`），downgrade 完整逆转新增约束/外键/列，不触碰报告文件。
 
 **调用示例：**
 
@@ -5046,10 +4998,10 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 | `40001` | 200 | 项目未启用 |
 | `40010` | 200 | 目标品牌重复 |
 | `40011` | 200 | 品牌别名重复 |
-| `40012` | 200 | 品牌名重复 |
-| `40020` | 200 | 非草稿提示词集不可修改 |
-| `40021` | 200 | 提示词编码重复 |
-| `40022` | 200 | 空提示词集不可激活 |
+| `40012` | 200 | 品牌名重复；监测设置保存时竞品名称与同名 target/candidate/kb_competitor（含软删）冲突（2026-08-27 起） |
+| `40020` | 200 | 非草稿提示词集不可修改（2026-08-27 起提示词集写接口已删除，该码不可达，保留历史说明） |
+| `40021` | 200 | 提示词编码重复（2026-08-27 起提示词写接口已删除，该码不可达，保留历史说明） |
+| `40022` | 200 | 监测设置保存：定义（问题/核心词/平台/目标品牌）已变化但未提交完整问题列表时拒绝（2026-08-27 起，原「空提示词集不可激活」语义随草稿流程删除） |
 | `40023` | 200 | 提示词集版本重复 |
 | `40024` | 200 | 核心词重复 |
 | `40025` | 200 | 监测平台不可用 |
@@ -5092,6 +5044,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 | `40920` | 409 | 分析未完成，不可生成报告 |
 | `40921` | 409 | 报告未生成完成，不可下载 |
 | `40922` | 409 | OSS 报告下载暂未支持（新 OSS-only 报告；历史本地报告仍可下载） |
+| `40923` | 409 | 强制再生 / 报告重试：该历史报告没有可用的完整冻结数据范围（schema v2 快照缺失/非法/元数据不一致，或 schema v3 品牌比较范围缺失/非法；详见 §19.8 状态决策，2026-08-27 起扩展覆盖 v3） |
 | `40930` | 200 | 历史分析事实不可恢复（持久化与原始事实皆缺失，缺失 `run_id` 在 message 中列出）；dashboard / competitor-analysis / conversation-questions / source-analysis 在 daily-latest 聚合时遇到不可恢复 Run 抛出 |
 | `40944` | 409 | 作品 URL 在本批次或当前项目内重复，或被并发请求先行添加 |
 | `40945` | 409 | 作品引用追踪导出超过作品数或引用事件数上限 |
@@ -5114,7 +5067,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 | 品牌类型 | `target`、`competitor`、`candidate` |
 | 实体状态 | `active`、`disabled` |
 | 别名匹配模式 | `exact`、`contains`、`context` |
-| 提示词集状态 | `draft`、`active`、`archived` |
+| 提示词集状态 | `active`、`archived`（`draft` 已随草稿流程删除，2026-08-27 起） |
 | 运行状态 | `pending`、`collecting`、`analyzing`、`reporting`、`completed`、`partial_success`、`failed`、`cancelled` |
 | 查询任务状态 | `pending`、`queued`、`running`、`success`、`failed`、`cancelled` |
 | 调度错过策略 | `fire_once`、`ignore` |

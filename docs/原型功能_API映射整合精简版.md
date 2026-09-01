@@ -9,7 +9,7 @@
 原型图中展示的核心功能已经基本具备后端接口支撑：
 
 - 项目管理：首页直接展示所有项目；`GET /projects/overview` 已聚合品牌词/竞品/平台端图标/状态标签/更新时间，并支撑进入监测详情、编辑配置、暂停/恢复、删除前检查等动作。
-- 创建监测项目：向导草稿、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖；AI 生成监测问题返回按意图分类、核心词和问题三层组织的 `groups`，前端按该结构渲染，保存时遍历树写入 `ai_questions[]`。
+- 创建监测项目：向导（前端本地草稿，服务端草稿接口已删除）、平台端字典、Prompt 类型字典、AI 生成品牌词/竞品/问题、一步创建与完整配置保存均已覆盖；AI 生成监测问题返回按意图分类、核心词和问题三层组织的 `groups`，前端按该结构渲染，保存时遍历树写入 `ai_questions[]`。
 - 数据大盘：页面级总览（预览区已精简）、平台/时间/`prompt_ids` 筛选、趋势、综合排名 KPI、报告生成与项目报告中心均已覆盖；分析范围下拉用 `GET /analysis-filter-options` 整树。
 - 竞品分析：按问题单指标批量表格、行业基准、品牌维度趋势、全部提及品牌排名（`allRankings` + `prompt_ids` 必填，支持 `scope=all|followed` 切换关注品牌视图）均已覆盖。
 - AI 对话记录：主表为回答粒度、答案详情/批量详情、同问题多平台回答、高频评价标签、CSV/XLSX 导出均已覆盖（`answer_id` 为 12 位 Observation ID）。
@@ -32,6 +32,7 @@
 - 删除项目不再因已有运行阻断；前端展示 `delete-check` 返回的运行/报告/调度计数供确认，确认后调用 `DELETE /projects/{project_id}`，后端会软删除项目、运行和调度并取消未终态运行。
 - 旧查询任务模型已由 Observation 事实矩阵取代（2026-08）：`GET /runs/{run_id}/query-tasks`（及别名 `/tasks`）恒返回空分页，仅保留 run 存在性校验；`POST /runs/{run_id}/retry-failed` 恒返回 `retried_count=0`。任务明细请改用 `GET /runs/{run_id}/answers` 的 Observation 粒度数据。
 - 答案 ID 自 2026-08 起为 12 位 Observation ID（100000000000 起）；对话记录行内 `answer_id` 与 `answers/{id}` / `answers?answer_ids=` 入参均按该口径，传非法位数返回 `422`。
+- **监测设置契约（2026-08-27 起）：** `PUT /monitor-setup` 不再接受 `activate_prompt_set`（发送返回 `422`），保存即配置完整生效；服务端项目草稿与 PromptSet/Prompt 写接口已删除（404/405），创建向导使用前端本地草稿、点击完成时一步 `POST /projects:setup`。保存已有竞品时必须回传 `GET /monitor-setup` 返回的 `competitors[].id`（同名匹配不做改名推断），竞品增删改/启停不再触发问题集换版；目标品牌 `description` 变化也不换版（仅字段持久化）。竞品指标行展示 `eligible_answer_count`（品牌专属分母）与 `data_status`（`unavailable`/`incomplete`/`complete`），无分母时指标为 `null`（显示 `--`），**不要显示为 `0`**；`data_scope.brand_scope_version` 已更名为 `target_scope_version`。
 
 ## 2. 全局页面初始化
 
@@ -51,7 +52,7 @@
    - `GET /api/geo-monitoring/prompt-types`
    - `GET /api/geo-monitoring/source-types`
    - `GET /api/geo-monitoring/benchmarks?industry={industry}`
-4. 进入数据大盘 / 对话记录 / 信源 / 竞品等分析页时，调用一次 `GET /projects/{project_id}/analysis-filter-options` 获取意图→核心词→问题整树，前端本地级联后把选中问题展开为 `prompt_ids`。
+4. 进入数据大盘 / 对话记录 / 信源 / 竞品等分析页时，调用一次 `GET /projects/{project_id}/analysis-filter-options` 获取意图→核心词→问题整树，前端本地级联后把选中问题展开为 `prompt_ids`。**用户未显式选择问题时必须省略 `prompt_ids`**（禁止传递「当前 active PromptSet 的全部 Prompt ID」）；仅在用户主动选择具体问题时传 `prompt_ids`；PromptSet 换版后清空旧问题筛选并要求重新选择，不得将新 Prompt ID 自动映射到历史 Prompt ID（2026-08-29 起）。
 5. 进入具体页面后调用该页面的主聚合接口。
 
 ### 2.2 公共筛选动作
@@ -60,7 +61,7 @@
 | --- | --- |
 | 进入系统首页 | `GET /projects/overview`，直接展示所有项目 |
 | 平台端多选 | 当前页主接口追加 `platform_codes`；趋势接口如需整体多平台序列用 `platform_scope=overall`（全选不传 `platform_codes`，部分多选传 `platform_codes`），需分平台线条时再按 `platform_code` 分别请求 |
-| 意图/核心词/问题级联 | 先用 `GET /analysis-filter-options` 本地联动；主查询只追加 `prompt_ids`（大盘/对话/信源/全部提及品牌等） |
+| 意图/核心词/问题级联 | 先用 `GET /analysis-filter-options` 本地联动；主查询只追加 `prompt_ids`（大盘/对话/信源/全部提及品牌等）。未显式选择问题时**省略** `prompt_ids`；显式传空数组/非法 ID 表示空范围；PromptSet 换版后清空旧问题筛选 |
 | 时间范围筛选 | 当前页主接口追加 `start_at`、`end_at` |
 | 刷新按钮 | 保留当前筛选条件，重新请求当前页主接口及其趋势/预览接口 |
 | 搜索框 | 项目页使用 `project_name`；对话记录使用 `keyword`；信源页使用 `keyword` |
@@ -70,11 +71,11 @@
 | 原型页 | 首屏主接口 | 主要辅助接口 |
 | --- | --- | --- |
 | 项目管理 | `GET /projects/overview` | `/platform-endpoints`、`/monitor-setup`、`/pause`、`/resume`、`/delete-check`、`DELETE /projects/{project_id}` |
-| 创建监测项目向导 | `PUT /project-drafts/current`；完成时 `POST /projects:setup`（普通 `POST /projects` 已封闭返回 `40058`，不可再用于分步创建） | `/platform-endpoints`、`/prompt-types`、`/prompt-library`、`/ai/*:generate`、`/projects:setup` |
+| 创建监测项目向导 | 前端本地草稿；完成时 `POST /projects:setup`（普通 `POST /projects` 已封闭返回 `40058`，服务端草稿接口已删除） | `/platform-endpoints`、`/prompt-types`、`/prompt-library`、`/ai/*:generate`、`/projects:setup` |
 | 数据大盘 | `GET /projects/{project_id}/dashboard/overview` | `/analysis-filter-options`、`/trends`、`/projects/{id}/reports`、`/runs/{id}/reports`、`/runs` |
 | 竞品分析 | `GET /competitor-analysis?projectId=...&prompt_ids=...&metric_code=...&result_level=...` | `/analysis-filter-options`、`/benchmarks`、`/trends`、`/competitor-analysis/global-rank-competitiveness`、`/provider-brand-rankings` |
 | AI 对话记录 | `GET /projects/{project_id}/conversation-questions` | `/analysis-filter-options`、`/answers`、`/answers/{id}`、`/conversation-questions/{prompt_id}/answers`、`/evaluation-tags`、`/export` |
-| 信源引用分析 | `GET /projects/{project_id}/source-analysis` | `/analysis-filter-options`、`/source-types`、`/source-analysis/export`、`/source-analysis/type-trends`、`/runs/{run_id}/source-urls` |
+| 信源引用分析 | `GET /projects/{project_id}/source-analysis` | `/analysis-filter-options`、`/source-types`、`/source-analysis/export`、`/source-analysis/type-trends`、`/source-analysis/source-urls`、`/runs/{run_id}/source-urls` |
 | 品牌情绪分析 | `GET /brand-sentiment/trend` | `/brand-sentiment/phrases`、`/brand-sentiment/phrases/{phrase}/answers`、`/brand-sentiment/filters`、`/answers` |
 | 作品引用追踪 | `GET /projects/{project_id}/citation-tracking/summary` + `GET .../works` | `/works/batch`、`/works/import`、`/works/import-template`、`/works/export`、`/works/{work_id}`、`/works/{work_id}/citations`、删除作品 |
 
@@ -126,11 +127,9 @@
 
 推荐调用：
 
-1. 前端生成 `draft_key`。
-2. 可选：`POST /project-drafts` 创建空草稿。
-3. 跳转到创建向导页。
+1. 跳转到创建向导页（向导全程使用前端本地草稿，服务端草稿接口已删除，见 §5.1）。
 
-如果前端不需要服务端草稿，也可以只跳转；最终保存仍走向导页调用链。
+最终保存仍走向导页调用链。
 
 ### 4.4 进入按钮
 
@@ -193,9 +192,9 @@
 | 从模板添加问题 | `GET /prompt-library` 获取模板，前端加入草稿；模板中的 `{brand_name}` 在保存 `library_prompt_code` 时由后端渲染为目标品牌名 |
 | AI 重新生成问题 | `POST /projects/{project_id}/ai/questions:generate`，返回按意图分类、核心词和问题三层组织的 `groups`；前端按该结构渲染，保存时遍历树写入 `ai_questions[]` |
 | 手动新增/编辑/删除问题 | 前端先改本地草稿 |
-| 保存并启用新问题集 | `PUT /projects/{project_id}/monitor-setup`，传 `activate_prompt_set=true` |
+| 保存并启用新问题集 | `PUT /projects/{project_id}/monitor-setup`，保存即配置完整生效（`activate_prompt_set` 已删除，发送返回 `422`） |
 
-如需独立维护 Prompt 集版本，可使用 `/projects/{project_id}/prompt-sets`、`/prompt-sets/{prompt_set_id}/prompts` 和 `/prompt-sets/{prompt_set_id}/activate`；原型的一站式配置体验优先使用 `monitor-setup`。
+PromptSet 与 Prompt 的写接口已删除（2026-08-27 起，见 API 文档 §9），原型的一站式配置体验统一使用 `monitor-setup`。
 
 ### 4.9 暂停 / 恢复监测按钮
 
@@ -219,16 +218,15 @@
 
 ### 5.1 推荐总流程
 
-创建向导推荐**全程不落库**，直到用户点击完成：
+创建向导推荐**全程不落库**（前端本地草稿，服务端草稿接口已删除），直到用户点击完成：
 
 1. 进入向导：
    - `GET /platform-endpoints?enabled=true`
    - `GET /prompt-types`
    - `GET /prompt-library?page_size=100`
-   - 可选：`GET /project-drafts/current?draft_key={draft_key}` 恢复草稿。
 2. 各步骤填写与 AI 生成：
    - 中途 AI 生成按钮调用全局路径 `/ai/brand-words:generate`、`/ai/competitors:generate`、`/ai/questions:generate`（**无需 project_id**）。
-   - 用户确认的候选写入草稿：`PUT /project-drafts/current`。
+   - 用户确认的候选写入前端本地草稿。
 3. 第 3 步配置监测问题：
    - AI 生成问题调用 `/ai/questions:generate`。
    - 模板问题来自 `GET /prompt-library`；引用词库编码保存时，后端将 `{brand_name}` 渲染为目标品牌名。
@@ -239,7 +237,7 @@
    - 模力指数采集：先确认 `.env` 已配置 `MOLIZHISHU_*`；`POST /runs` 传 `collection_source=molizhishu`、`platform_codes` 为所选 `molizhishu_*`；可选 `provider_mode_by_platform`、`provider_screenshot`、`region_code`（区域列表 `GET /providers/molizhishu/regions`）。
    - 高频进度轮询优先 `GET /runs/{run_id}/progress`；需要完整运行详情时再调用 `GET /runs/{run_id}`。
 
-**取消向导**：仅丢弃草稿，不会产生正式项目脏数据。
+**取消向导**：仅丢弃前端本地草稿，不会产生正式项目脏数据。
 
 兼容流程（已创建项目的分步保存）：普通 `POST /projects` 已封闭（返回 `40058`），新建向导不再走分步创建；已创建项目（如历史数据或管理端）的编辑配置仍使用项目域路径 `/projects/{project_id}/ai/*:generate` 与 `PUT /projects/{project_id}/monitor-setup`。
 
@@ -247,9 +245,9 @@
 
 | 原型动作 | 接口顺序 |
 | --- | --- |
-| 下一步 | 前端校验当前步骤；调用 `PUT /project-drafts/current` 保存草稿；**无需**为 AI 生成提前 `POST /projects` |
-| 上一步 | 前端切换步骤；可选 `PUT /project-drafts/current` 保存当前草稿 |
-| 离开后恢复 | `GET /project-drafts/current?draft_key={draft_key}` |
+| 下一步 | 前端校验当前步骤并保存本地草稿；**无需**为 AI 生成提前 `POST /projects` |
+| 上一步 | 前端切换步骤并保存本地草稿 |
+| 离开后恢复 | 恢复前端本地草稿（如 localStorage 等，按 `draft_key` 区分） |
 
 ### 5.3 AI 生成按钮
 
@@ -312,7 +310,7 @@
 | 原型动作 | 接口顺序 |
 | --- | --- |
 | 平台端多选 | `GET /dashboard/overview?platform_codes=...`；整体趋势用 `/trends?platform_scope=overall&platform_codes=...`，分平台线条按每个 `platform_code` 分别请求 `/trends` |
-| 意图/核心词/问题 | 本地用 `analysis-filter-options` 联动后追加 `prompt_ids=...`（竞品预览按 `prompt_ids` **并集过滤**并返回全部配置品牌，不截断；综合排名 KPI 不随 `prompt_ids` 过滤） |
+| 意图/核心词/问题 | 本地用 `analysis-filter-options` 联动后追加 `prompt_ids=...`（竞品预览按 `prompt_ids` **并集过滤**并返回全部配置品牌，不截断；综合排名 KPI 不随 `prompt_ids` 过滤）；未显式选择问题时**省略** `prompt_ids`（禁止传 active PromptSet 全部 Prompt ID，见 §2.1） |
 | 时间范围筛选 | `GET /dashboard/overview?start_at=...&end_at=...`；趋势图也追加同一时间范围 |
 | 刷新 | 重新请求 `dashboard/overview` 和当前图表使用的 `/trends` |
 
@@ -329,11 +327,12 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 - 平均提及排名。
 - 排名竞争力 / 排名覆盖率 / 排名观测数。
 - 综合排名（模力指数 Run 为全品牌观察池名次，未知 / provider-only 品牌占用的名次不被配置集重编号压缩；非模力指数/历史数据为配置品牌集合口径）。KPI 综合排名必须与竞品预览目标行同值（同为整数或同为 `--`）；竞品预览聚合失败时 KPI 综合排名显示 `--`，不得保留半残的配置集名次。
-- SOV。
+- SOV（2026-08-27 起为提及率归一化口径：`mention_rate_i / Σ mention_rate_j`，j 只遍历目标品牌 + 当前 active 竞品中分母 > 0 的品牌；全部为 0 时为 `null`）。
 - 品牌提及总次数。
 - 正/中/负情感率。
+- `data_status`（`unavailable` / `incomplete` / `complete`；竞品分析 / 趋势 / 报告同源）。
 
-无运行、无分析或无分母时，相关比率可能为 `null`，前端显示为 `--`。
+无运行、无分析或无分母时，相关比率可能为 `null`，前端显示为 `--`；`data_status=unavailable` 表示无分母（指标 `null` 不是 `0`，`0.0000` 才表示有分母但分子为 0）。
 
 ### 6.4 平台表现卡
 
@@ -381,8 +380,8 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 3. `POST /runs/{run_id}/reports` 创建报告生成任务，推荐 body 使用 `formats=["pdf"]`（或 `["html","pdf"]`）。该接口只创建报告元数据并投递到 `report` 队列，**返回的报告通常为 `status=pending`，文件尚未生成**；多格式入队中途失败时，失败点及之后未入队的报告标记为 `failed` 并带 `error_message`。
 4. 轮询 `GET /reports/{report_id}`（或 `GET /runs/{run_id}/reports`）直到 `status=completed`；前端可展示「生成中」状态。
 5. `GET /reports/{report_id}/download` 下载文件（未完成仍返回 `40921`；新 OSS-only 报告返回 `40922`「暂未支持」，需走后续 OSS 下载方案；历史本地报告仍可下载）。
-6. 项目报告中心（含周/月/季/年周期报告）用 `GET /projects/{project_id}/reports` 分页与筛选，支持 `report_type`/状态/周期相交/`keyword`（按 `file_name` 模糊搜索）筛选；周期报告 `file_name` 为中文展示名（如「宋城千古情 2026 年第 29 周综合监测分析报告.pdf」）。
-7. 如需验证周/月/季/年报告生成链路（2026-08-24 起一期 `structured` 无固定 Cron，仅手动触发；二期 `competitive_periodic_v2` 仅周报），报告中心或调试入口可调 `POST /projects/{project_id}/reports/periodic` 手动触发（`report_type` + `period_start`/`period_end` + `template_code`（可选，默认 `structured`）+ `enqueue`，默认异步入队后按「创建 → 轮询 → 下载」闭环）。
+6. 项目报告中心（含周/月/季/年周期报告）用 `GET /projects/{project_id}/reports` 分页与筛选，支持 `report_type`/状态/周期相交/`keyword`（按 `file_name` 模糊搜索）筛选，并支持 `version_scope=latest` 只展示每个逻辑周期的最新版本（默认 `all` 含全部历史版本，按 `generation_no` 区分）；周期报告 `file_name` 为中文展示名（如「宋城千古情 2026 年第 29 周综合监测分析报告.pdf」，强制再生新版本加「（第 N 版）」后缀）。
+7. 如需验证周/月/季/年报告生成链路（2026-08-24 起一期 `structured` 无固定 Cron，仅手动触发；二期 `competitive_periodic_v2` 仅周报），报告中心或调试入口可调 `POST /projects/{project_id}/reports/periodic` 手动触发（`report_type` + `period_start`/`period_end` + `template_code`（可选，默认 `structured`）+ `enqueue` + 可选 `force_regenerate`，默认异步入队后按「创建 → 轮询 → 下载」闭环；强制再生基于来源报告冻结的同一批 Run 数据生成下一代版本，成功返回 `action=regenerated`）。
 
 报告下载是文件流，不是统一 JSON；预览接口返回 `text/html; charset=utf-8`，可直接用浏览器或 iframe 嵌入展示，复用同一份结构化报告样式。
 
@@ -431,7 +430,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 全部提及品牌排名 | `GET /competitor-analysis/global-rank-competitiveness` 的 `items[]`：`mention_rank`（稠密）、`mention_answer_count`/`mention_rate`、`is_target`/`is_followed_competitor`、`average_rank`/`rank_score`/`comprehensive_rank`、`brand_identity_id`（Provider-only 品牌返回，配置品牌为 `null`）；顶层含 `valid_answer_count`，`ranking_scope=all_rankings` |
 | 行业平均 | `GET /benchmarks?industry={industry}` |
 
-`brands[].brand_type=target` 用于高亮目标品牌；目标品牌固定在 `brands[]` 第一位，竞品按 `value` 排序（比率降序、`comprehensive_rank` 升序、`null` 置后、并列按 `brand_id` 升序），前端可按该顺序直接渲染横向对比。比率值为四位 decimal 字符串，综合排名为整数，无有效分母时为 `null`。跨响应匹配品牌列必须使用 `brand_id`，不得依赖数组下标。配置表只展示目标品牌与当前项目竞品；未配置品牌在全品牌综合排名榜或 §7.6 provider 排名榜查看。
+`brands[].brand_type=target` 用于高亮目标品牌；目标品牌固定在 `brands[]` 第一位，竞品按 `value` 排序（比率降序、`comprehensive_rank` 升序、`null` 置后、并列按 `brand_id` 升序），前端可按该顺序直接渲染横向对比。比率值为四位 decimal 字符串，综合排名为整数，无有效分母时为 `null`。跨响应匹配品牌列必须使用 `brand_id`，不得依赖数组下标。配置表只展示目标品牌与当前项目竞品；未配置品牌在全品牌综合排名榜或 §7.6 provider 排名榜查看。2026-08-27 起每行可展示 `eligible_answer_count`（该品牌行实际使用的有效回答分母，竞品为品牌专属 Run 集交集）与 `data_status`（`unavailable`/`incomplete`/`complete`）：无分母时 `value=null` 且 `data_status=unavailable`，前端显示 `--`，不要显示为 `0`。
 
 ### 7.4 趋势图
 
@@ -577,7 +576,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 点击站点行可选交互：
 
 1. 用该站点作为 `keyword` 重新查询矩阵。
-2. 若要查看该 Run 下该域名具体 URL 明细，调用 `GET /runs/{run_id}/source-urls?domain={domain}`。
+2. 查看该域名具体 URL 明细：**优先调用项目级 `GET /projects/{project_id}/source-analysis/source-urls?domain={domain}`**，并带上当前 `run_id`/`platform_codes`/`start_at`/`end_at`/`prompt_ids` 筛选（与主接口同口径，`prompt_ids` 过滤后下钻明细与站点矩阵一致，2026-08-29 起）；仅查单 Run 固定详情时可用 `GET /runs/{run_id}/source-urls?domain={domain}`。
 3. 或跳转 AI 对话记录页，按问题/回答详情查看具体引用。
 
 ### 9.5 导出按钮
@@ -593,11 +592,11 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 站点矩阵行点击“查看 URL”或展开明细时：
 
-1. 从 `source-analysis.run_id` 与行数据取得 `run_id`、`domain`。
-2. 调用 `GET /runs/{run_id}/source-urls?domain={domain}&page=1&page_size=20`。
+1. 从 `source-analysis` 响应与行数据取得 `domain`（及可选 `run_id`）。
+2. 调用项目级 `GET /projects/{project_id}/source-analysis/source-urls?domain={domain}&page=1&page_size=20`，透传当前页面筛选 `run_id`/`platform_codes`/`start_at`/`end_at`/`prompt_ids`（与主接口同口径，2026-08-29 起）；仅查单 Run 固定详情时可用 `GET /runs/{run_id}/source-urls`。
 3. 表格列使用返回的 `platform_columns[]` 与 `urls.items[].platform_values[]` 动态生成。
 
-该接口按规范化 URL 去重，返回每个 URL 的代表标题、总引用次数和各平台引用次数；`domain` 为精确匹配，不合并子域名。空数据时 `has_citation_data=false` 且 `urls.items=[]`。
+该接口按规范化 URL 去重，返回每个 URL 的代表标题、总引用次数和各平台引用次数；`domain` 为精确匹配，不合并子域名。过滤后无引用时 `has_citation_data=false`、`urls.items=[]`、`urls.total=0`；非法/跨项目 `prompt_ids` 归一为空结果，不回退全量。
 
 ### 9.6 引用率趋势
 
@@ -666,8 +665,8 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 生成报告 | `POST /runs/{run_id}/reports`（异步 OSS-only `single_run`：创建元数据并入队，返回 `status=pending`） |
 | 预览结构化 HTML 报告 | `GET /runs/{run_id}/reports/preview`（不落库、不调 OSS） |
 | 查询单 Run 报告列表 | `GET /runs/{run_id}/reports`（不含周期报告） |
-| 项目报告中心 | `GET /projects/{project_id}/reports`（含周/月/季/年；可按 `report_type`/`template_code`/状态/周期相交/`keyword` 名称模糊筛选；列表项展示模板代码、数据完整度与范围摘要） |
-| 手动触发周期报告 | `POST /projects/{project_id}/reports/periodic`（`report_type` + `period_start`/`period_end` + `template_code` + 可选 `prompt_ids` + `enqueue`；非法周期/类型/模板组合 `40060`） |
+| 项目报告中心 | `GET /projects/{project_id}/reports`（含周/月/季/年；可按 `report_type`/`template_code`/状态/周期相交/`keyword` 名称模糊筛选与 `version_scope`（`all`/`latest`）版本归并；列表项展示模板代码、数据完整度、范围摘要与版本号（`generation_no`）。新客户端默认 `version_scope=latest` 展示最新版本；需要历史版本时 `version_scope=all` 并按逻辑周期分组、版本号降序展示） |
+| 手动触发周期报告 | `POST /projects/{project_id}/reports/periodic`（`report_type` + `period_start`/`period_end` + `template_code` + 可选 `prompt_ids` + `enqueue` + 可选 `force_regenerate`；非法周期/类型/模板组合 `40060`；强制再生成功 `action=regenerated` 并返回 `source_report_id`，来源冻结快照不合格 `40923`） |
 | 预览二期周期报告 | `POST /projects/{project_id}/reports/periodic/preview`（无副作用 HTML；仅二期模板；预览关闭 `40320`） |
 | 二期模板订阅 | `GET/PUT /projects/{project_id}/report-template-subscriptions/competitive_periodic_v2?report_type=weekly`（启用/停用自动**周报**；`report_type` 仅接受 `weekly`，月报/季报已下线；配置封面地点/展示标题与问题范围；停用不删历史 PDF） |
 | 运营行动项台账 | `GET/POST /projects/{project_id}/report-actions`；`PATCH/DELETE .../{action_id}`（二期报告配套行动项管理；关联资源不可见 `40430`） |
@@ -677,7 +676,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 > 单 Run 报告按「创建 → 轮询 → 下载」闭环，详见 §6.8；一期 `structured` 周期报告**无固定 Cron**（2026-08-24 起四个全项目定时任务下线），仅手动触发（见 §6.8 第 7 步）；二期订阅自动周报每周一 07:00（`Asia/Shanghai`），前端从报告中心查询。
 >
-> **二期品牌竞争分析报告（`competitive_periodic_v2`，2026-08-22 起）：** 独立二期模板，仅周报 PDF（2026-08-24 起月/季/年下线，`40060`），同一自然周期可与发展期报告并存。二期 PDF 依赖 Chromium 渲染成功（失败重试不降级）。章节固定为：**1 数据概览**（KPI/环比/趋势/平台/竞品/样本，确定性指标）→ **2 文章引用追踪（GEO 作品）**（作品引用概览/发布来源统计/引用明细/有效引用样例/总结与行动建议）→ **3 指标分析（优化哪个信源）**（总体分析 → 3.1 本期优化优先级表 → 3.2 逐信源优化方案卡；由 `report-worker` 在报告生成阶段调用 Agent LLM，基于监测域确定性事实生成，不读取生成域投影）；页脚含监测/对比窗口、生成时间、页码与来源「监测数据大盘、作品引用追踪、报告 LLM 信源优化分析」；环比不可比时显示原因代码而非伪造数值；数据不完整章节标记 `partial`、不可用不显示为零。返稿事实由既有作品管理（`geo_tracked_work` 单条/批量导入）提供；内容发布排期本期未上线。
+> **二期品牌竞争分析报告（`competitive_periodic_v2`，2026-08-22 起）：** 独立二期模板，仅周报 PDF（2026-08-24 起月/季/年下线，`40060`），同一自然周期可与发展期报告并存。二期 PDF 依赖 Chromium 渲染成功（失败重试不降级）。章节固定为：**1 数据概览**（KPI/环比/趋势/平台/竞品/样本，确定性指标）→ **2 文章引用追踪（GEO 作品）**（2.1 上周作品效果概览 → 2.2 发布信源引用表现（上周新发） → 2.3 上周作品明细（节选，仅展示引用次数前 5） → 2.4 有效引用样本（含上周之前仍在生效的作品） → 总结与行动建议）→ **3 指标分析（优化哪个信源）**（总体分析 → 3.1 本期优化优先级表 → 3.2 逐信源优化方案卡；由 `report-worker` 在报告生成阶段调用 Agent LLM，基于监测域确定性事实生成，不读取生成域投影）。2026-08-26 模板调整：目录编号修正（章节标题统一「N. 」格式，自动编号不再与手写数字叠加）、数据窗口说明与页脚不再展示 query_scope 状态（partial 等）、趋势图无数据日不断线（跳过无数据日直接连线、Catmull-Rom 平滑曲线；趋势章节不再因数据缺口标记 `partial`，gaps 字段保留供审计）、1.5 样本规模删除「有数据日 / 无数据日」统计、打印不再每章强制分页、2.1 删除「引用范围」行与 2.2 删除「数据范围」列；2.4 有效引用样本口径：本周期（计算窗口）内有引用发生的作品（不要求本周发布），按引用次数降序最多 5 条，每条展示发布平台名称、发布时间（非本周新发标注「非上周新发」）、文章 URL、引用平台、涉及问题数量与完整问题文本。页脚含监测/对比窗口、生成时间、页码与来源「监测数据大盘、作品引用追踪、报告 LLM 信源优化分析」；环比不可比时显示原因代码而非伪造数值；数据不完整章节标记 `partial`、不可用不显示为零。返稿事实由既有作品管理（`geo_tracked_work` 单条/批量导入）提供；内容发布排期本期未上线。**2026-08-31 起第 3 章生成方式与文案调整：** 第 3 章改为「一次规划调用（输出总体分析与问题优先级）+ 每个优化问题一次独立 detail 调用（1 + N 次，N ≤ 20）」，3.1 与 3.2 复用同一份问题/建议数据；报告重试只补缺失问题，不重复调用已完成 LLM。展示文案：3.1 表头「核心问题」→「问题」、「预期拉动平台」→「预期上升平台」、「建议目标」→「建议」；3.2 行名「信源问题」→「问题」、「预期上升的平台」→「预期上升平台」、「建议目标」→「建议」并删除建议单元格中重复的「建议目标」Tag；第 3 章说明为「信源、类型与当前引用来自监测事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；建议仅供后续优化执行参考」；页脚来源列表删除「· 模板：competitive_periodic_v2」。技术范围状态（`partial` / `completed` / `query_scope` 等）不再进入报告正文与 LLM 输入；1.3 分平台快照「覆盖样本」列与 1.5 样本规模「有效回答」行读取当前 Observation Scope 中真实有效回答统计（`status=success` 且 `is_valid=true`），不再显示为 0（2026-09-01 覆盖样本修复）。
 
 ## 11. 调度能力
 
@@ -697,7 +696,9 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | 立即触发调度 | `POST /schedules/{schedule_id}/trigger` |
 | 查询调度执行日志 | `GET /projects/{project_id}/schedule-execution-logs`，支持 `schedule_id`、`status` 过滤 |
 
-调度触发前后端会检查同项目是否已有 `pending`、`collecting`、`analyzing` 或 `reporting` 状态的 Run。若存在运行中 Run，本次调度不创建新 Run，而是写入 `skipped` 执行日志（`skip_reason=running_run_exists`）并推进 `next_run_at`。
+调度触发前后端会检查同项目是否已有 `pending`、`collecting`、`analyzing` 或 `reporting` 状态的 Run。若存在运行中 Run，本次调度不创建新 Run，而是写入 `skipped` 执行日志（`skip_reason=running_run_exists`），后续 `next_run_at` 由同步器权威校正。
+
+2026-08 起调度任务由统一调度表 `geo_schedule` / `geo_schedule_execution_log` 表控，执行日志展示语义对齐：`success` 仅表示 Broker 已接收 MonitorRun Actor，`run_id` 可短暂为 `null`（前端若依赖「success 后立即跳转 Run」，需容忍等待 Actor 回填）；周期触发遇项目暂停 / 非活动分别记 `skipped(project_paused)` / `skipped(project_inactive)`；手工「立即触发」不写执行日志；用平台任务 ID 调用项目调度接口一律返回 404（平台任务不属于项目调度页面范围）。
 
 ## 12. 推荐前端调用原则
 
@@ -707,7 +708,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 - 数据页统一使用 `run_id`、`platform_codes`、`start_at`、`end_at` 作为筛选状态；时间筛选下后端按项目本地自然日选每日最新可用 Run（daily-latest），各页面响应的 `data_scope` 描述实际命中 Run 集合，趋势图与导出应复用同一筛选。事实不可恢复时返回 `40930`，不要静默补 `0`。
 - 趋势图统一使用 `/trends`，`metric_code` 只使用公开短码（`mention_rate`/`top1_rate`/`top3_rate`/`top10_rate`/`comprehensive_rank`/`share_of_voice`），历史长码与已移除指标传参返回 `422`。整体趋势用 `platform_scope=overall`（比率指标按分子/分母加权、`share_of_voice` 实时聚合），多品牌对比用 `brand_ids`；不传品牌维度返回全部品牌。`/trends` 返回稀疏序列，日历轴缺日应显示为空值/断线，不要补 `0`。
 - 文件下载接口不是统一 JSON；前端按 Blob / 文件流处理。
-- 比率和平均排名都是 decimal 字符串或 `null`；无分母时显示 `--`。
+- 比率和平均排名都是 decimal 字符串或 `null`；无分母时显示 `--`。竞品分析 / 大盘 / 趋势 / 报告同源的行级 `data_status`（`unavailable`/`incomplete`/`complete`）可用于解释 `null`：`unavailable` 表示无分母（不是 `0`），`incomplete` 表示分母存在但公共范围或分析事实有缺口，不建议与完整数据直接对比。
 
 ## 13. 一句话版本
 
