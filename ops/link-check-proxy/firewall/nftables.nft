@@ -1,0 +1,81 @@
+# GEO 作品引用链接验活受控代理 —— nftables 宿主机 egress 策略（设计 §10.3）
+#
+# 由 ops/link-check-proxy/firewall/iptables.sh 以单事务 `nft -f` 加载（后端
+# LINK_CHECK_FIREWALL_BACKEND=nftables）。control allow 集合元素由 install/
+# refresh 生成到 include 文件（默认 /etc/link-check-proxy/link-check-control.nft），
+# 集合整体重定义在同一事务内原子替换；修改 include 路径时必须同步
+# LINK_CHECK_NFT_CONTROL_FILE。
+#
+# 要点：
+#   * 唯一 inet geo_link_check 表 + 独立 forward base chain；
+#   * priority -1（filter=0 之前），先于 Docker nftables 后端转发链执行；
+#   * 不引用 DOCKER-USER（Docker nftables 后端无 DOCKER-USER）；
+#   * 策略为 accept（不得改为 drop，否则会中断其他容器转发）；拒绝按固定源 IP
+#     显式 drop/reject，不影响平台其他服务；
+#   * 固定源 IP 拓扑事实与 docker-compose.link-check-proxy.yml 保持一致：
+#     control 172.30.249.2 / client worker 172.30.250.2 / proxy 172.30.250.3 /
+#     egress proxy 172.30.251.3；代理端口 4750。
+#
+# DNS 转发路径（真实主机验收项，审查 Important 3）：容器内嵌解析器
+# 127.0.0.11 的查询/应答路径未显式放行 UDP 53 —— 隐含假设查询经 DNAT 后
+# 本地交付走 INPUT、应答源为网桥地址且不匹配任一 per-IP 拒绝。验收 §15
+# Worker/代理 DNS 场景：若发现查询经本 forward 链处理或应答被拒，需显式
+# 放行内嵌 DNS 路径；当前不预先添加可能错误的 UDP 53 放行。
+# 另外，"集合整体重定义=同一事务内原子替换、重复 install 不重建规则、
+# refresh 后 elements 替换生效"属真实主机验收项。
+#
+# 真实安装/验收只能在授权 Linux 测试主机执行；本文件在开发机仅做静态与 mock 验证。
+
+include "/etc/link-check-proxy/link-check-control.nft"
+
+table inet geo_link_check {
+    # egress 代理禁止访问的目的：loopback、RFC1918、CGNAT、link-local、
+    # TEST-NET-1/2/3、benchmark、multicast、future/reserved、云元数据
+    # 169.254.169.254/32，以及 0.0.0.0/8 与有限广播（与 iptables 后端
+    # geo-link-check-reserved ipset 完全一致）
+    set geo_reserved {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8,
+            10.0.0.0/8,
+            100.64.0.0/10,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            169.254.169.254/32,
+            172.16.0.0/12,
+            192.0.2.0/24,
+            192.168.0.0/16,
+            198.18.0.0/15,
+            198.51.100.0/24,
+            203.0.113.0/24,
+            224.0.0.0/4,
+            240.0.0.0/4,
+            255.255.255.255/32
+        }
+    }
+
+    # 独立 forward base chain：priority -1 明确早于 Docker 转发链（filter=0）。
+    # policy accept 保持平台其他容器转发不受影响；对三个固定源 IP 显式拒绝。
+    chain geo_link_check_forward {
+        type filter hook forward priority -1; policy accept;
+
+        # client 网段 worker -> 代理 4750（显式允许，与 Compose 固定 IP 一致）
+        ip saddr 172.30.250.2 ip daddr 172.30.250.3 tcp dport 4750 accept comment "geo-link-check:client-proxy"
+        # client 网段 worker：established/related 返回流量，其余拒绝
+        ip saddr 172.30.250.2 ct state established,related accept comment "geo-link-check:client-established"
+        ip saddr 172.30.250.2 reject comment "geo-link-check:client-deny"
+        # client 网段 proxy：仅 established/related 响应，其余拒绝
+        ip saddr 172.30.250.3 ct state established,related accept comment "geo-link-check:proxy-client-established"
+        ip saddr 172.30.250.3 reject comment "geo-link-check:proxy-client-deny"
+        # control 网段 worker：仅 allow 集合 + established/related，其余拒绝
+        ip saddr 172.30.249.2 ct state established,related accept comment "geo-link-check:control-established"
+        ip saddr 172.30.249.2 ip daddr . tcp dport @geo_control_allow accept comment "geo-link-check:control-allow"
+        ip saddr 172.30.249.2 reject comment "geo-link-check:control-deny"
+        # egress 网段 proxy：仅 TCP 80/443 且目的不在 reserved，其余拒绝
+        ip saddr 172.30.251.3 ct state established,related accept comment "geo-link-check:egress-established"
+        ip saddr 172.30.251.3 tcp dport 80 ip daddr != @geo_reserved accept comment "geo-link-check:egress-http"
+        ip saddr 172.30.251.3 tcp dport 443 ip daddr != @geo_reserved accept comment "geo-link-check:egress-https"
+        ip saddr 172.30.251.3 reject comment "geo-link-check:egress-deny"
+    }
+}

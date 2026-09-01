@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+#
+# nft mock：模拟 list tables / list table / -f / -c -f / delete 子集。
+#   MOCK_NFT_TABLES       `nft list tables` 的输出（默认空；含 geo_link_check 时
+#                         模拟 iptables 后端安装时发现 nft 表已存在）
+#   MOCK_NFT_INSTALLED    1 = inet geo_link_check 表已存在（list table 成功）
+#   MOCK_NFT_DUMP         `nft list table inet geo_link_check` 的 dump 内容
+#                         （默认含链、显式 4750 规则与 geo_control_allow 集合）
+#   MOCK_NFT_FAIL         -f 加载失败（模拟事务失败）
+#   MOCK_NFT_FAIL_CF      -c -f 编译检查失败
+# 有状态：`-f` 成功后写 $MOCK_STATE/nft.table_installed 标记，`delete table` 移除；
+# `list table` 在标记存在或 MOCK_NFT_INSTALLED=1 时成功。所有调用记录到
+# $MOCK_STATE/nft.calls；成功 `-f` 的文件内容复制到 $MOCK_STATE/nft.last.load。
+
+set -u
+
+state=${MOCK_STATE:?}
+calls_file="$state/nft.calls"
+marker="$state/nft.table_installed"
+
+record() {
+  printf '%s\n' "$*" >>"$calls_file"
+}
+
+default_dump() {
+  cat <<'EOF'
+table inet geo_link_check {
+  chain geo_link_check_forward {
+    type filter hook forward priority -1; policy accept;
+    ip saddr 172.30.250.2 ip daddr 172.30.250.3 tcp dport 4750 accept comment "geo-link-check:client-proxy"
+  }
+  set geo_control_allow {
+    type ipv4_addr . inet_service
+    flags interval
+  }
+}
+EOF
+}
+
+op=$1
+shift
+
+case "$op" in
+  list)
+    if [[ "$1" == "tables" ]]; then
+      record "list tables"
+      printf '%s\n' "${MOCK_NFT_TABLES:-}"
+      exit 0
+    fi
+    # list table inet geo_link_check
+    record "list table $*"
+    if [[ "${MOCK_NFT_INSTALLED:-0}" == "1" || -f "$marker" ]]; then
+      printf '%s\n' "${MOCK_NFT_DUMP:-$(default_dump)}"
+      exit 0
+    fi
+    echo "Error: No such file or directory" >&2
+    exit 1
+    ;;
+  -f)
+    file=$1
+    record "-f $file"
+    if [[ "${MOCK_NFT_FAIL:-0}" == "1" ]]; then
+      echo "Error: Could not process rule: File exists" >&2
+      exit 1
+    fi
+    cp "$file" "$state/nft.last.load"
+    touch "$marker"
+    ;;
+  -c)
+    # 仅支持 -c -f <file>
+    [[ "$1" == "-f" ]] || {
+      record "unsupported -c $*"
+      echo "unsupported nft invocation: -c $*" >&2
+      exit 1
+    }
+    file=$2
+    record "-c -f $file"
+    if [[ "${MOCK_NFT_FAIL_CF:-0}" == "1" ]]; then
+      echo "Error: syntax error" >&2
+      exit 1
+    fi
+    ;;
+  delete)
+    record "delete $*"
+    if [[ "${MOCK_NFT_INSTALLED:-0}" != "1" && ! -f "$marker" ]]; then
+      echo "Error: No such file or directory" >&2
+      exit 1
+    fi
+    rm -f "$marker"
+    ;;
+  *)
+    record "unsupported $op $*"
+    echo "unsupported nft invocation: $op $*" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+#
+# ipset mock：有状态模拟 create/add/swap/destroy/list 子集。
+# 状态目录 $MOCK_STATE/ipset/<name> —— 首行为类型，其后每行一个元素；
+# 所有调用记录到 $MOCK_STATE/ipset.calls。
+
+set -u
+
+state=${MOCK_STATE:?}
+set_dir="$state/ipset"
+calls_file="$state/ipset.calls"
+
+record() {
+  printf '%s\n' "$*" >>"$calls_file"
+}
+
+op=$1
+shift
+
+case "$op" in
+  create)
+    name=$1
+    shift
+    record "create $name $*"
+    mkdir -p "$set_dir"
+    if [[ -f "$set_dir/$name" ]]; then
+      echo "ipset v7: Set $name created but cannot be added to, as it exists" >&2
+      exit 1
+    fi
+    printf '%s\n' "$*" >"$set_dir/$name"
+    ;;
+  add)
+    if [[ "$1" == "-exist" ]]; then
+      shift
+    fi
+    name=$1
+    entry=$2
+    record "add $name $entry"
+    if [[ -f "$set_dir/$name" ]]; then
+      if grep -Fqx "$entry" "$set_dir/$name"; then
+        :
+      else
+        printf '%s\n' "$entry" >>"$set_dir/$name"
+      fi
+    else
+      echo "ipset: The set with the given name does not exist" >&2
+      exit 1
+    fi
+    ;;
+  swap)
+    a=$1
+    b=$2
+    record "swap $a $b"
+    if [[ ! -f "$set_dir/$a" || ! -f "$set_dir/$b" ]]; then
+      echo "ipset: The set with the given name does not exist" >&2
+      exit 1
+    fi
+    tmpf="$set_dir/.swap.$$"
+    mv "$set_dir/$a" "$tmpf"
+    mv "$set_dir/$b" "$set_dir/$a"
+    mv "$tmpf" "$set_dir/$b"
+    ;;
+  destroy)
+    name=$1
+    record "destroy $name"
+    rm -f "$set_dir/$name"
+    ;;
+  list)
+    [[ "$1" == "-t" ]] || {
+      echo "unsupported ipset list: $*" >&2
+      exit 1
+    }
+    name=$2
+    record "list -t $name"
+    if [[ -f "$set_dir/$name" ]]; then
+      echo "Name: $name"
+      echo "Type: $(head -n 1 "$set_dir/$name")"
+    else
+      exit 1
+    fi
+    ;;
+  *)
+    record "unsupported $op $*"
+    echo "unsupported ipset invocation: $op $*" >&2
+    exit 1
+    ;;
+esac
