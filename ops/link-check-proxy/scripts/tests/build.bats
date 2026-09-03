@@ -310,6 +310,27 @@ MOCK
   [ -s "$SANDBOX/artifacts/build-summary.txt" ]
 }
 
+@test "race gate excludes the live upstream probe but keeps local cmd security tests" {
+  # 防止回归为 `go test -race ./...`：该命令会运行唯一依赖 Stripe/AWS
+  # 公网连通性的 TestSmokescreenIntegration，令正常 CI 受外网波动影响。
+  # 常规门禁必须先用 nointegration 跑全部确定性包测试，再只补回
+  # integration_test.go 中四项完全本地的 cmd 安全测试。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+
+  [ "$status" -eq 0 ]
+  run grep -F -- 'go test -race -tags nointegration ./... -count=1' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  run grep -F -- 'go test -race ./cmd -count=1 -run "^(TestInvalidUpstreamProxyConfiguration|TestClientHalfCloseConnection|TestCRLEnforcement|TestGeoDeadlineGateThroughConfigFile)$"' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  run grep -F -- 'go vet ./...' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+}
+
 @test "networked tool containers inherit a loopback daemon proxy over host networking" {
   setup_sandbox
   write_locks valid

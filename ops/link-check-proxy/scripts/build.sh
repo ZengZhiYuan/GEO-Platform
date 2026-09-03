@@ -319,8 +319,11 @@ if [[ "$SKIP_PULL" != true ]]; then
   pull_and_verify trivy "$TRIVY_REF" "$TRIVY_DIGEST"
 fi
 
-write_step "Go unit/race/vet (builder container)"
+write_step "Go deterministic unit/race/vet (builder container)"
 RACE_LOG="$ARTIFACTS/go-test-race.log"
+# cmd/integration_test.go 同时包含唯一会直连第三方公网的上游探测与四项
+# 本地安全测试。nointegration 先覆盖其余确定性单测；随后仅精确补回本地
+# 用例，避免普通 CI 被 Stripe/AWS 的网络可用性决定成败。
 docker run --rm \
   -v "$FORK_DIR:/src/fork" \
   -v "$TESTDATA_DIR:/src/testdata" \
@@ -329,9 +332,9 @@ docker run --rm \
   -e GOMODCACHE=/tmp/gomodcache \
   -e GOFLAGS=-mod=vendor \
   "$BUILDER_REF" \
-  bash -c 'go test -race ./... -count=1 -skip "TestInvalidUpstreamProxyConfiguratedFromEnv" && go vet ./...' \
+  bash -c 'go test -race -tags nointegration ./... -count=1 && go test -race ./cmd -count=1 -run "^(TestInvalidUpstreamProxyConfiguration|TestClientHalfCloseConnection|TestCRLEnforcement|TestGeoDeadlineGateThroughConfigFile)$" && go vet ./...' \
   2>&1 | tee "$RACE_LOG"
-echo "[tests] race suite + vet PASS"
+echo "[tests] deterministic race suite + local cmd security tests + vet PASS"
 
 write_step "govulncheck (0 affecting gate)"
 GVN_RUN_LOG="$ARTIFACTS/govulncheck-run.log"

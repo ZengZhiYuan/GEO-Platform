@@ -560,7 +560,7 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 - Docker Compose 必须为 2.33.1 或更高版本（固定默认路由依赖 `gw_priority`）；
 - 宿主机防火墙规则只适用于 Linux Docker Engine；Docker Desktop 网络路径不同，不受支持；
 - 部署前预检三个网段 `172.30.249.0/29`（control）、`172.30.250.0/29`（client，`internal: true`）、`172.30.251.0/29`（egress）未与宿主机、VPN、现有 Docker 网络和企业路由冲突；示例网段是设计基线，不得未经预检直接用于生产；
-- 代理镜像必须使用不可变 digest（`LINK_CHECK_PROXY_IMAGE`），不使用 `master`、浮动 tag 或 `latest`；测试 Jenkins 的 Ubuntu Agent 以 `ops/link-check-proxy/scripts/build.sh` 构建、扫描并产出 digest，前置依赖为 Bash、Docker CLI/daemon、Git、tar 与 jq；如 Docker daemon 配置了 HTTP(S) 代理，构建脚本会只将其传给需联网的 govulncheck / Trivy 容器，loopback 代理自动使用 host network，代理值不写入仓库、日志或构建产物；生产只消费测试流水线批准的 digest，不重新构建代理。
+- 代理镜像必须使用不可变 digest（`LINK_CHECK_PROXY_IMAGE`），不使用 `master`、浮动 tag 或 `latest`；测试 Jenkins 的 Ubuntu Agent 以 `ops/link-check-proxy/scripts/build.sh` 构建、扫描并产出 digest，前置依赖为 Bash、Docker CLI/daemon、Git、tar 与 jq。常规 CI 的 Go race/vet 只运行确定性测试：排除会直接访问第三方公网的 Smokescreen live probe，但显式保留其同文件的四项本地 cmd 安全测试；代理真实公网连通性以步骤 7 的自有、可审计端点 smoke 验收。若 Docker daemon 配置了 HTTP(S) 代理，构建脚本会只将其传给需联网的 govulncheck / Trivy 容器，loopback 代理自动使用 host network，代理值不写入仓库、日志或构建产物；生产只消费测试流水线批准的 digest，不重新构建代理。
 
 **密钥文件：** deadline 签名密钥文件（严格 JSON：`active_key_id` + `keys`，secret 为无填充 Base64URL 的 32 字节）由 Docker secret 挂载：宿主机文件路径由 `LINK_CHECK_DEADLINE_KEYS_FILE` 指定，容器内挂载到 `/run/secrets/link_check_deadline_keys`（容器内权限 0444）；宿主机源文件与 control allow 文件必须 root-only（组/其他不可写）。生产启用链接检查时 `WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE` 必填（`APP_ENV=prod` fail-fast）；env_file 会把该键带入所有服务的 Settings，但文件只在专用 Worker preflight 与代理启动时读取。密钥轮换：写入新密钥（新旧并存、`active_key_id` 指向新键）→ 代理与 Worker preflight 加载新旧密钥并通过健康检查 → 确认新签名生效后移除旧密钥；代理和 Worker 在密钥文件更新后重启生效。
 
