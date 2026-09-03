@@ -242,7 +242,7 @@ docker build \
         // ──────────────────────────────────────────────────────────────
         // 代理镜像：构建最小 geo-smokescreen 镜像并执行供应链门禁
         // -----------------------------------------------------------------
-        // ops/link-check-proxy/scripts/build.ps1 固定顺序（设计 Task 9）：
+        // ops/link-check-proxy/scripts/build.sh 固定顺序（设计 Task 9）：
         //   lock 校验 → pull + digest 验证 → Go race/vet → govulncheck
         //   （JSON 流门禁，0 affecting）→ 多阶段构建（digest-only FROM，
         //   -mod=vendor / CGO_ENABLED=0）→ 镜像契约检查（USER 65532，
@@ -252,8 +252,8 @@ docker build \
         //   LINK_CHECK_PROXY_IMAGE digest。
         // 任何门禁失败都会中止流水线，阻止 Deploy；构建产物（测试报告、
         // SBOM、漏洞扫描 JSON、digest）归档供审计。
-        // 前置依赖：Jenkins Agent 已安装 docker 与 PowerShell
-        // （pwsh 或 Windows PowerShell 5.1）。现有 restartServices 已包含
+        // 前置依赖：Ubuntu Jenkins Agent 已安装 bash、docker、git、tar 与 jq。
+        // Go / govulncheck / Syft / Trivy 均在 lock 文件指定的容器中执行；现有 restartServices 已包含
         // worker-work-link-check，此处不重复。
         // ──────────────────────────────────────────────────────────────
         stage('Link Check Proxy Image') {
@@ -263,14 +263,7 @@ docker build \
             steps {
                 sh '''set -eu
 cd ops/link-check-proxy
-if command -v pwsh >/dev/null 2>&1; then
-    pwsh -NoProfile -File scripts/build.ps1
-elif command -v powershell >/dev/null 2>&1; then
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
-else
-    echo "ERROR: PowerShell (pwsh or powershell) is required to build the link-check proxy image"
-    exit 1
-fi
+bash scripts/build.sh
 '''
             }
             post {
