@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+#
+# systemctl mock：只实现部署门禁（tests/firewall.bats @test 50/51）用到的语义：
+#   is-active --quiet <unit>         状态目录存在 <unit>.active 即 active，否则
+#                                    （含 egress 单元未 seed）按 systemd 语义非零退出
+#   start link-check-firewall-reverify.service
+#     按真实 systemd Type=oneshot 语义执行：读取随仓库分发的单元文件 ExecStart
+#     并执行，透传退出码（单元失败=复核失败，marker 已撤销）。不设 RemainAfterExit
+#     的单元每次 start 都会重新执行——契约测试在测试 51 断言单元文件本身。
+# 真实主机上部署账号经 polkit 白名单触发本单元（root 执行），本 mock 不模拟
+# polkit，只模拟 systemd 对单发单元的执行语义。
+
+set -u
+
+state=${MOCK_STATE:?}
+state_dir="$state/systemctl"
+unit_dir=${SYSTEMCTL_UNIT_DIR:-}
+
+mkdir -p "$state_dir"
+
+cmd=${1:-}
+shift || true
+# is-active --quiet <unit>：--quiet 为可选参数，跳过
+if [[ "$cmd" == "is-active" && "${1:-}" == "--quiet" ]]; then
+  shift || true
+fi
+unit=${1:-}
+
+case "$cmd" in
+  is-active)
+    if [[ -n "$unit" && -f "$state_dir/$unit.active" ]]; then
+      exit 0
+    fi
+    # systemd 语义：inactive/unknown 均非零（--quiet 无输出）
+    exit 3
+    ;;
+  start)
+    if [[ -z "$unit_dir" ]]; then
+      echo "mock systemctl: 未设置 SYSTEMCTL_UNIT_DIR（单元文件目录）" >&2
+      exit 1
+    fi
+    unit_file="$unit_dir/$unit"
+    if [[ ! -r "$unit_file" ]]; then
+      echo "mock systemctl: Unit $unit could not be found（$unit_file 缺失）" >&2
+      exit 1
+    fi
+    # 与 systemd 一致：ExecStart 支持多条、空格分隔的命令（本单元单条无参数，
+    # 读取最后一条 ExecStart= 即可；check-and-mark-ready 所需环境变量由 bats
+    # setup 导出，等价于单元的 EnvironmentFile 配置）
+    exec_line=$(sed -n 's/^ExecStart=//p' "$unit_file" | tail -n 1)
+    if [[ -z "$exec_line" ]]; then
+      echo "mock systemctl: 单元文件缺少 ExecStart: $unit_file" >&2
+      exit 1
+    fi
+    # 单元 ExecStart 引用安装路径 /usr/local/sbin/iptables.sh（真实主机存在）；
+    # 测试容器只挂载仓库，若安装路径不存在则回退到仓库同目录脚本执行，语义不变
+    cmd_path=${exec_line%% *}
+    if [[ ! -x "$cmd_path" && -x "$unit_dir/$(basename "$cmd_path")" ]]; then
+      exec_line="$unit_dir/$(basename "$cmd_path") ${exec_line#* }"
+    fi
+    # shellcheck disable=SC2086  # 命令拆分执行（同真实 systemd 的 argv 解析）
+    $exec_line
+    exit $?
+    ;;
+  *)
+    echo "mock systemctl: 不支持的调用: $cmd $unit（部署门禁只用 is-active/start）" >&2
+    exit 1
+    ;;
+esac

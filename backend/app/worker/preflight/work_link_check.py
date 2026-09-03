@@ -1,10 +1,15 @@
 """链接检查 Worker 专用 preflight。
 
-设计 §12：``worker-work-link-check`` 容器启动命令必须先执行本 preflight，
-实际读取并校验 deadline 密钥文件，失败（退出码 2）则不启动 Dramatiq 消费
-进程。只有该 Worker 与代理挂载密钥 secret；API、scheduler 与其他 Worker
-可安全导入 Actor 或本模块投递消息，import 不读取任何文件——只有显式调用
-``validate_work_link_check_worker_runtime`` 或 ``main`` 才读取密钥文件。
+设计 §6 / §12：``worker-work-link-check`` 容器启动命令必须先执行本 preflight，
+无论 ``WORK_TRACKING_LINK_CHECK_ENABLED`` 是否开启，都先严格校验宿主机
+防火墙就绪契约（``/run/link-check-firewall/firewall.ready``，由 Compose 只读
+bind 宿主 ``/etc/link-check-proxy/firewall.ready``）；链接检查开启时再实际
+读取并校验 deadline 密钥文件。任一失败（退出码 2）则不启动 Dramatiq 消费
+进程，主机重启后旧 boot ID 契约自动失效，Worker 保持 fail-closed 直到
+systemd 恢复规则并刷新就绪文件。只有该 Worker 与代理挂载密钥 secret；
+API、scheduler 与其他 Worker 可安全导入 Actor 或本模块投递消息，import 不
+读取任何文件——只有显式调用 ``validate_work_link_check_worker_runtime`` 或
+``main`` 才读取就绪契约与密钥文件。
 
 ``app.core.config`` 在 import 时会立即构造全局 ``Settings``（模块底部
 ``SettingsProxy(get_settings())``），配置非法时 import 即抛错。因此本模块
@@ -20,6 +25,9 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
+from app.geo_monitoring.services.work_link_firewall_ready import (
+    load_firewall_ready_contract,
+)
 from app.geo_monitoring.services.work_link_proxy_deadline import (
     DeadlineKeyRing,
     load_deadline_key_ring,
@@ -40,16 +48,23 @@ def _sanitized_settings_errors(exc: ValidationError) -> str:
 def validate_work_link_check_worker_runtime(
     settings: Settings,
 ) -> DeadlineKeyRing | None:
-    """校验链接检查 Worker 的运行前置条件。
+    """校验链接检查 Worker 的运行前置条件（设计 §6，顺序即安全不变量 1）。
 
-    - 链接检查关闭：不读取任何文件，直接返回 ``None``；
-    - 开启时：``WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE`` 必须非空，
-      且文件可读、格式合法（复用 deadline key ring loader，严格按设计 §6.4）；
-    - 所有失败均抛 ``ValueError``（含 ``DeadlineKeyRingError``），异常文本不
-      回显路径值与密钥内容。
+    1. 宿主机防火墙就绪契约：无论业务开关是否开启，先严格校验
+       ``WORK_TRACKING_LINK_CHECK_FIREWALL_READY_FILE``（契约缺失、过期、
+       格式错误、backend/版本/拓扑不符均 fail-closed）；
+    2. 链接检查关闭：不读取任何文件，直接返回 ``None``；
+    3. 开启时：``WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE`` 必须非空，
+       且文件可读、格式合法（复用 deadline key ring loader，严格按设计 §6.4）；
+    4. 所有失败均抛 ``ValueError``（含 ``FirewallReadyError`` /
+       ``DeadlineKeyRingError``），异常文本不回显路径值与密钥内容。
 
     成功时返回 ``DeadlineKeyRing``，供启动方复用 active key 构造签名头。
     """
+    load_firewall_ready_contract(
+        settings.WORK_TRACKING_LINK_CHECK_FIREWALL_READY_FILE
+    )
+
     if not settings.WORK_TRACKING_LINK_CHECK_ENABLED:
         return None
 

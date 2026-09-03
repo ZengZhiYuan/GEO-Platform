@@ -207,3 +207,26 @@ def test_only_link_check_worker_runs_preflight_and_reads_deadline_keys():
     for name, block in other_service_blocks(compose):
         assert "app.worker.preflight" not in block, name
         assert "WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE" not in block, name
+
+
+def test_only_link_check_worker_mounts_firewall_ready_contract():
+    """防火墙就绪契约只读 bind 只属于 worker-work-link-check（设计 §6 / Task 4）。
+
+    - Worker 显式设置容器内路径 /run/link-check-firewall/firewall.ready；
+    - 长语法 bind：宿主 /etc/link-check-proxy/firewall.ready → 容器内固定路径，
+      read_only，且 create_host_path: false（源文件缺失时禁止 Compose 自建目录）；
+    - 不得挂载给 Proxy、API、scheduler 或其他 Worker。
+    """
+    compose, proxy_block, worker_block = compose_and_blocks()
+
+    assert (
+        "WORK_TRACKING_LINK_CHECK_FIREWALL_READY_FILE=/run/link-check-firewall/firewall.ready"
+        in worker_block
+    )
+    assert "source: /etc/link-check-proxy/firewall.ready" in worker_block
+    assert "target: /run/link-check-firewall/firewall.ready" in worker_block
+    assert "read_only: true" in worker_block
+    assert "create_host_path: false" in worker_block
+    assert "firewall.ready" not in proxy_block
+    for name, block in other_service_blocks(compose):
+        assert "firewall.ready" not in block, name
