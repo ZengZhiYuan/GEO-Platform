@@ -363,8 +363,13 @@ echo "[govulncheck] $GVN_DOCS docs, $GVN_AFFECTING affecting / $GVN_MODULE_LEVEL
 (( GVN_AFFECTING == 0 )) || die "govulncheck gate: $GVN_AFFECTING affecting finding(s) (must be 0)"
 printf 'docs=%s; affecting=%s; module_level=%s; osv=%s\n' "$GVN_DOCS" "$GVN_AFFECTING" "$GVN_MODULE_LEVEL" "$GVN_IDS" > "$ARTIFACTS/govulncheck-summary.txt"
 
-SHORT_REV=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || true)
-[[ "$SHORT_REV" =~ ^[0-9a-f]{4,}$ ]] || die "cannot determine a valid short git revision (got '${SHORT_REV:-empty}')"
+# 版本号长度契约：二进制内嵌版本经 versioninfo.Short() 固定截断为 7 位
+# （fork/vendor/.../versioninfo/short.go），而 git rev-parse --short 的最小唯一
+# 前缀长度随仓库对象数变化（大仓库可为 8+ 位，实测 rev-ded469d5 对不上
+# rev-ded469d）。取完整哈希前 7 位，与显示契约对齐，保证运行时验证恒成立。
+SHORT_REV=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)
+SHORT_REV=${SHORT_REV:0:7}
+[[ "$SHORT_REV" =~ ^[0-9a-f]{7}$ ]] || die "cannot determine a valid 7-hex git revision (got '${SHORT_REV:-empty}')"
 IMAGE_TAG="geo-smokescreen:local-$SHORT_REV"
 
 write_step "docker build (static binary + final image)"

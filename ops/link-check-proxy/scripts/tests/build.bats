@@ -80,6 +80,12 @@ case "$cmd" in
       prev=$arg
     done
     case "$*" in
+      *'--version'*)
+        # 模拟 versioninfo.Short()：注入的 revision 固定截断为 7 位输出
+        printf 'smokescreen version rev-%s\n' "$(printf '%s' "${MOCK_GIT_REV:-abc1234}" | cut -c1-7)"
+        exit 0 ;;
+      *'healthcheck'*)
+        exit 1 ;;
       *govulncheck.json*)
         if [ -n "${MOCK_GVN_FIXTURE:-}" ]; then
           cat "$MOCK_GVN_FIXTURE" > "$out_host/govulncheck.json"
@@ -99,10 +105,24 @@ MOCK
 
   cat > "$mock/git" <<'MOCK'
 #!/bin/sh
-echo abc1234
+# build.sh 只调用 git rev-parse HEAD（版本号取完整哈希前 7 位）；mock 输出由
+# MOCK_GIT_REV 控制，默认 7 位，测试可注入更长哈希模拟大仓库的最小唯一缩写。
+echo "${MOCK_GIT_REV:-abc1234}"
 exit 0
 MOCK
   chmod +x "$mock/git"
+
+  cat > "$mock/date" <<'MOCK'
+#!/bin/sh
+# 运行时验证用 GNU date 的 %s%3N（毫秒）；alpine/busybox date 不支持该格式，
+# 以秒值补零模拟。只影响健康检查 8 秒预算的计时精度，不影响其断言。
+if [ "$1" = "+%s%3N" ]; then
+  printf '%s000\n' "$(/bin/date +%s)"
+  exit 0
+fi
+exec /bin/date "$@"
+MOCK
+  chmod +x "$mock/date"
 
   cat > "$mock/tar" <<'MOCK'
 #!/bin/sh
@@ -308,6 +328,22 @@ MOCK
   grep -Eq '^LINK_CHECK_PROXY_IMAGE=sha256:[a-f0-9]{64}$' \
     "$SANDBOX/artifacts/link-check-proxy-image.digest"
   [ -s "$SANDBOX/artifacts/build-summary.txt" ]
+}
+
+@test "runtime verification tolerates a git rev longer than versioninfo's 7-char display" {
+  # git rev-parse --short 的最小唯一前缀长度随仓库对象数变化（大仓库可为 8+ 位，
+  # 实测 jenkins 构建失败于 rev-ded469d5 vs rev-ded469d），而二进制内嵌版本号经
+  # versioninfo.Short() 固定截断为 7 位——运行时验证必须对齐 7 位显示契约。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+  export MOCK_GIT_REV='ded469d5'
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull
+
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[version] smokescreen version rev-ded469d"* ]]
 }
 
 @test "race gate excludes the live upstream probe but keeps local cmd security tests" {
