@@ -60,6 +60,11 @@ pipeline {
             defaultValue: false,
             description: '是否在构建生产镜像前运行完整后端回归测试。'
         )
+        booleanParam(
+            name: 'LINK_CHECK_BOOTSTRAP_ONLY',
+            defaultValue: false,
+            description: '生产首次部署阶段 1：仅同步配置、离线加载并启动链接检查 Proxy；不重启其他服务、不启动专用 Worker。'
+        )
         string(
             name: 'PROD_HOST',
             defaultValue: '',
@@ -357,6 +362,7 @@ ssh -i "$SSH_KEY" \
     -o UserKnownHostsFile="$KNOWN_HOSTS" \
     "$SSH_USER@$PROD_HOST" \
     env LINK_CHECK_PROXY_IMAGE="$LINK_CHECK_PROXY_IMAGE" \
+        LINK_CHECK_BOOTSTRAP_ONLY="$LINK_CHECK_BOOTSTRAP_ONLY" \
         REMOTE_PROXY_PACKAGE="$REMOTE_PROXY_PACKAGE" \
         REMOTE_PROXY_CHECKSUM="$REMOTE_PROXY_CHECKSUM" \
     bash -s -- \
@@ -390,34 +396,6 @@ gzip -dc "$REMOTE_PROXY_PACKAGE" | docker load
 docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null
 echo "代理镜像已加载并按已批准 digest 确认：$LINK_CHECK_PROXY_IMAGE"
 
-check_no_running_geo_tasks() {
-    docker compose run --rm -T api python - <<'CHECK_RUNNING_GEO_TASKS'
-import os
-import sys
-
-from sqlalchemy import create_engine, text
-
-engine = create_engine(os.environ["DATABASE_URL"])
-checks = [
-    ("采集 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE collection_status = 'running' and is_deleted = false"),
-    ("分析 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE analysis_status = 'running' and is_deleted = false"),
-    ("报告 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE report_status = 'running' and is_deleted = false"),
-]
-
-with engine.connect() as connection:
-    running = [(name, connection.execute(text(sql)).scalar_one()) for name, sql in checks]
-
-blocked = [(name, count) for name, count in running if count]
-if blocked:
-    print("ERROR: 检测到正在跑的采集/分析/报告任务，拒绝重启 worker/scheduler。")
-    for name, count in blocked:
-        print(f"- {name}: {count}")
-    print("请等待任务结束后重新触发 Jenkins 构建，或取消后台服务重启选项。")
-    sys.exit(1)
-
-print("未检测到正在跑的采集/分析/报告任务，可以重启后台服务。")
-CHECK_RUNNING_GEO_TASKS
-}
 
 cd "$PROD_DEPLOY_PATH"
 if ! [[ "$SELECTED_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
@@ -463,6 +441,70 @@ if [[ -z "$KEYS_FILE" || ! -f "$KEYS_FILE" ]]; then
 fi
 
 docker compose config --quiet
+
+# 生产 bootstrap-only（设计 §7.3 / 首次部署阶段 1）：批准 digest、checksum、
+# 离线 load 与 Tag 对齐门禁均已通过，但只启动 link-check-proxy 完成网络与
+# 端点创建；不重启其他服务、不启动专用 Worker、不执行防火墙门禁（此时
+# 防火墙尚未安装）。root 安装防火墙并确认就绪契约后，用
+# LINK_CHECK_BOOTSTRAP_ONLY=false 重跑同一 Tag。
+if [[ "$LINK_CHECK_BOOTSTRAP_ONLY" == "true" ]]; then
+    docker compose up -d --no-build --pull never link-check-proxy
+    docker compose ps link-check-proxy
+    echo "生产 Proxy-only bootstrap 完成；防火墙门禁尚未放行 Worker"
+    exit 0
+fi
+
+# 防火墙实时复核门禁（设计 §14 / 安全不变量 3，无 sudo；必须在停止任何后台
+# 服务之前）：1) egress 单元 active；2) systemctl start
+# link-check-firewall-reverify.service —— 经 polkit 白名单（仓库分发的
+# 50-link-check-firewall-gate.rules）触发 root 原子执行「清 marker → 实时检查
+# 实际内核规则 → 通过才重签」；规则在 marker 签发后漂移时单元失败、旧 marker
+# 被撤销，杜绝「marker 仍有效但实际未隔离」；3) .env 的 backend 与就绪契约
+# 一致；4) check-ready 返回 0。任一失败即拒绝启动 worker-work-link-check，
+# 且不触碰其他服务。
+FIREWALL_BACKEND="$(sed -n 's/^LINK_CHECK_FIREWALL_BACKEND=//p' .env | tail -n 1 | tr -d '"')"
+case "$FIREWALL_BACKEND" in
+  iptables|nftables) ;;
+  *) echo "ERROR: LINK_CHECK_FIREWALL_BACKEND 非法或缺失（.env 必须与就绪契约 backend 一致）"; exit 1 ;;
+esac
+systemctl is-active --quiet link-check-egress.service || {
+  echo "ERROR: link-check-egress.service 未 active，拒绝启动专用 Worker（请先由 root 安装并启用防火墙）"
+  exit 1
+}
+systemctl start link-check-firewall-reverify.service || {
+  echo "ERROR: 防火墙实时复核失败（专用规则漂移/缺失、复核单元未安装，或部署账号未获 polkit 白名单授权——Interactive authentication required），拒绝启动专用 Worker（请由 root 检查 iptables.sh check / polkit 配置后重试）"
+  exit 1
+}
+LINK_CHECK_FIREWALL_BACKEND="$FIREWALL_BACKEND" /usr/local/sbin/iptables.sh check-ready
+
+check_no_running_geo_tasks() {
+    docker compose run --rm -T api python - <<'CHECK_RUNNING_GEO_TASKS'
+import os
+import sys
+
+from sqlalchemy import create_engine, text
+
+engine = create_engine(os.environ["DATABASE_URL"])
+checks = [
+    ("采集 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE collection_status = 'running' and is_deleted = false"),
+    ("分析 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE analysis_status = 'running' and is_deleted = false"),
+    ("报告 Run", "SELECT COUNT(*) FROM geo_monitor_run WHERE report_status = 'running' and is_deleted = false"),
+]
+
+with engine.connect() as connection:
+    running = [(name, connection.execute(text(sql)).scalar_one()) for name, sql in checks]
+
+blocked = [(name, count) for name, count in running if count]
+if blocked:
+    print("ERROR: 检测到正在跑的采集/分析/报告任务，拒绝重启 worker/scheduler。")
+    for name, count in blocked:
+        print(f"- {name}: {count}")
+    print("请等待任务结束后重新触发 Jenkins 构建，或取消后台服务重启选项。")
+    sys.exit(1)
+
+print("未检测到正在跑的采集/分析/报告任务，可以重启后台服务。")
+CHECK_RUNNING_GEO_TASKS
+}
 check_no_running_geo_tasks
 # 代理容器不随 stop 列表停止（避免中断链接检查）；up 单独执行，镜像 digest
 # 未变化时 compose 视为 no-op，不重建不中断。worker-work-link-check 的

@@ -108,6 +108,11 @@ pipeline {
             defaultValue: false,
             description: '是否运行完整后端回归测试；临时默认关闭。'
         )
+        booleanParam(
+            name: 'LINK_CHECK_BOOTSTRAP_ONLY',
+            defaultValue: false,
+            description: '首次部署仅同步配置并启动链接检查 Proxy；不重启其他服务、不启动专用 Worker。'
+        )
     }
 
     stages {
@@ -145,6 +150,15 @@ pipeline {
                         userRemoteConfigs: scm.userRemoteConfigs,
                         extensions: [[$class: 'CleanCheckout']]
                     ])
+
+                    // 审核 P1：保存构建时的实际提交（不可变），Deploy 阶段据此
+                    // 校验远端 Tag、origin/test 与本次构建三者同源，防止部署目录
+                    // Tag 缺失/陈旧或 Tag 被移动造成镜像与部署代码漂移。
+                    env.BUILD_COMMIT = sh(
+                        script: 'git rev-parse HEAD',
+                        returnStdout: true
+                    ).trim()
+                    echo "构建提交：${env.BUILD_COMMIT}"
                 }
             }
         }
@@ -302,8 +316,23 @@ cd "$DEPLOY_PATH"
 echo "同步部署目录代码：origin/test -> $DEPLOY_PATH"
 git rev-parse --is-inside-work-tree >/dev/null
 git fetch --prune origin test
+# 审核 P1：显式拉取所选 Tag（覆盖部署目录 Tag 缺失/陈旧/被移动），以远端
+# Tag 提交为准做三路同源比较
+git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"
 git checkout -B test origin/test
 git reset --hard origin/test
+
+# 版本一致性门禁（审核 P1）：镜像在 Checkout 阶段按所选 Tag 检出并记录
+# BUILD_COMMIT，此处要求远端 Tag 提交、origin/test 与构建提交三者一致——
+# 任一不一致（误选旧 Tag、origin/test 前进、Tag 被移动）都会造成镜像代码与
+# Compose/代码漂移，直接失败并提示选择与 origin/test 最新提交对应的 Tag。
+TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"
+HEAD_COMMIT="$(git rev-parse HEAD)"
+if [[ -z "${BUILD_COMMIT:-}" || "$HEAD_COMMIT" != "$TAG_COMMIT" || "$HEAD_COMMIT" != "$BUILD_COMMIT" ]]; then
+    echo "ERROR: 远端 Tag ${SELECTED_TAG}（${TAG_COMMIT}）、origin/test（${HEAD_COMMIT}）与构建提交（${BUILD_COMMIT:-<未记录>}）不一致；镜像与部署代码须同源，请选择与 origin/test 最新提交对应的 Tag"
+    exit 1
+fi
+echo "部署代码已与构建提交对齐：${SELECTED_TAG} = ${BUILD_COMMIT}"
 
 # 把本次构建产出的代理镜像不可变 digest 写入部署目录 .env（.env 不进 git，
 # 由本流水线维护 LINK_CHECK_PROXY_IMAGE 行；docker-compose.yml 的
@@ -339,6 +368,41 @@ fi
 
 export APP_IMAGE_TAG="$SELECTED_TAG"
 docker compose config --quiet
+
+# bootstrap-only（设计 §7.1 / 首次部署阶段 1）：只启动 link-check-proxy 完成
+# 网络与端点创建；不重启其他服务、不启动专用 Worker、不执行应用启用，也
+# 不执行防火墙门禁（此时防火墙尚未安装）。root 安装防火墙并确认就绪契约
+# 后，用 LINK_CHECK_BOOTSTRAP_ONLY=false 重跑正常部署。
+if [[ "$LINK_CHECK_BOOTSTRAP_ONLY" == "true" ]]; then
+    docker compose up -d --no-build link-check-proxy
+    docker compose ps link-check-proxy
+    echo "Proxy-only bootstrap 完成；请由 root 安装防火墙后重跑正常部署"
+    exit 0
+fi
+
+# 防火墙实时复核门禁（设计 §14 / 安全不变量 3，无 sudo；必须在停止任何后台
+# 服务之前）：1) egress 单元 active；2) systemctl start
+# link-check-firewall-reverify.service —— 经 polkit 白名单（仓库分发的
+# 50-link-check-firewall-gate.rules）触发 root 原子执行「清 marker → 实时检查
+# 实际内核规则 → 通过才重签」；规则在 marker 签发后漂移时单元失败、旧 marker
+# 被撤销，杜绝「marker 仍有效但实际未隔离」；3) .env 的 backend 与就绪契约
+# 一致；4) check-ready 返回 0。任一失败即拒绝启动 worker-work-link-check，
+# 且不触碰其他服务。
+FIREWALL_BACKEND="$(sed -n 's/^LINK_CHECK_FIREWALL_BACKEND=//p' .env | tail -n 1 | tr -d '"')"
+case "$FIREWALL_BACKEND" in
+  iptables|nftables) ;;
+  *) echo "ERROR: LINK_CHECK_FIREWALL_BACKEND 非法或缺失（.env 必须与就绪契约 backend 一致）"; exit 1 ;;
+esac
+systemctl is-active --quiet link-check-egress.service || {
+  echo "ERROR: link-check-egress.service 未 active，拒绝启动专用 Worker（请先由 root 安装并启用防火墙）"
+  exit 1
+}
+systemctl start link-check-firewall-reverify.service || {
+  echo "ERROR: 防火墙实时复核失败（专用规则漂移/缺失、复核单元未安装，或部署账号未获 polkit 白名单授权——Interactive authentication required），拒绝启动专用 Worker（请由 root 检查 iptables.sh check / polkit 配置后重试）"
+  exit 1
+}
+LINK_CHECK_FIREWALL_BACKEND="$FIREWALL_BACKEND" /usr/local/sbin/iptables.sh check-ready
+
 check_no_running_geo_tasks() {
     docker compose run --rm -T api python - <<'CHECK_RUNNING_GEO_TASKS'
 import os

@@ -1,5 +1,15 @@
 # 链接验活受控代理 Linux 主机验收清单（HOST_ACCEPTANCE）
 
+> **2026-09-01 追加说明：** 本清单第 1–11 节为 2026-08-18 验收记录（旧
+> install/check/uninstall 生命周期）。2026-09-01 起防火墙门禁发布改造
+> （bootstrap-only → root 防火墙就绪契约 → Jenkins 实时复核门禁 normal
+> deploy，2026-09-02 第六轮起 normal deploy 每次先经 polkit 白名单触发
+> root 复核单元再 check-ready）后，旧生命周期（`systemctl stop` 即卸载规则）
+> 不再成立，请以第 12 节「防火墙门禁两阶段发布验收」与统一部署手册
+> `docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md` 为准。
+> 本节命令在 Windows 开发机无法执行（无 bats、Docker daemon 未运行、
+> 无 systemd/iptables），必须在授权 Linux 测试主机补跑并登记结果。
+
 **用途：** 在授权 Linux 测试主机上对宿主机 egress 防火墙、系统启动链、重启持久化与代理健康做可执行验收，是设计 §10/§14/§15、实施计划 Task 11/13 登记的真实主机验收项的执行清单。未通过全部「必过」项前，不得启用 `WORK_TRACKING_LINK_CHECK_ENABLED`（发布门禁，见设计 §12/§18）。
 
 **执行前置：**
@@ -180,3 +190,51 @@ iptables 后端对应语义为 `ipset swap`（见 `refresh-control-allow.sh`）�
 8. **代理门（proxy gate）真实主机实测：** HTTP——valid 200 / 无签名 403 / 伪造签名 403 / 过期 504 / 私网 407 / 非 80/443 端口（:5432）403；CONNECT（httpx.Proxy，与 fetch_work_page 同一 API）——合法 HTTPS 200、无签名/伪造签名 ProxyError（隧道被拒）。
 9. **Worker 旧镜像启动链 fail-closed 实测：** legacy worker 镜像启动即 Exited(1)（ModuleNotFoundError）——启动链 fail-closed 真实行为，对应设计 §17 回滚语义。
 10. **其余待验证项（发布门禁前补齐）：** nftables 后端全套语义（第 5 节）；2.3 删除规则负向检出；6.3 timer 周期触发；7.4 Worker 默认路由；8.3 无 A 记录子场景；9.3 不可达端点非零退出（容器环境已验证）；9.4 unless-stopped 自动拉起；完整 smoke S01–S15 与轮换/回滚演练（无自有公网端点，延后）；新镜像 digest（sha256:72b9945f…）人工审批后更新 Jenkinsfile.prod 参数（延后）。
+
+---
+
+## 12. 防火墙门禁两阶段发布验收（2026-09-01 改造后必过项）
+
+前置：统一部署手册 `docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md`；
+防火墙脚本安装为 `sudo install -o root -g root -m 0755 iptables.sh /usr/local/sbin/iptables.sh`；
+systemd 单元生命周期为 `ExecStart=install`、`ExecStartPost=check-and-mark-ready`、
+`ExecReload=install + check-and-mark-ready`、`ExecStop=clear-ready`；
+部署前实时复核单元 `link-check-firewall-reverify.service`（ExecStart=
+`check-and-mark-ready`，Type=oneshot 无 RemainAfterExit）与 polkit 白名单
+`/etc/polkit-1/rules.d/50-link-check-firewall-gate.rules` 也按部署手册步骤 5.2
+安装，部署账号加入 `link-check-firewall-gate` 组（无 sudo 触发复核单元）。
+就绪契约 `/etc/link-check-proxy/firewall.ready`（root:root 0644）由 systemd
+自动生成，禁止手工伪造。
+
+| # | 执行命令 | 预期结果 | 通过/失败 |
+| --- | --- | --- | --- |
+| 12.1 | 首次 bootstrap-only 后：`docker compose ps link-check-proxy worker-work-link-check`；`docker network ls \| grep link-check` | Proxy healthy；专用 Worker 不存在；client/egress 网络与 Proxy 固定 IP（.250.3/.251.3）就位，control 网络可尚未创建 |  |
+| 12.2 | root：`sudo systemctl enable --now link-check-egress.service`；`systemctl is-active link-check-egress.service`；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh check-ready`；`ls -l /etc/link-check-proxy/firewall.ready` | 单元 active；check-ready 退出 0；ready 文件 root:root 0644 且 boot_id 与 `/proc/sys/kernel/random/boot_id` 一致 |  |
+| 12.3 | normal Jenkins（`LINK_CHECK_BOOTSTRAP_ONLY=false`）后：`docker compose exec -T worker-work-link-check python -m app.worker.preflight.work_link_check`；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh verify-endpoints`；Worker 内 `ip route` 与依赖连通 | preflight 退出 0；verify-endpoints 退出 0（四个固定端点）；Worker 默认路由走 control 网；依赖全 OK |  |
+| 12.4 | `sudo systemctl stop link-check-egress.service`；`iptables -L DOCKER-USER -n \| grep -c 'geo-link-check:'`；`ls /etc/link-check-proxy/firewall.ready`；`sudo systemctl start link-check-egress.service` | stop 只清就绪文件（文件消失）；12 条专用规则仍在（未隐式卸载）；start 后规则与就绪文件恢复 |  |
+| 12.5 | Worker 运行中：`LINK_CHECK_FIREWALL_BACKEND=iptables sudo /usr/local/sbin/iptables.sh uninstall` | 非零退出；规则与就绪文件保持不变（错误提示 Worker 端点仍存在） |  |
+| 12.6 | `docker compose stop worker-work-link-check`（未 rm）后再次 `uninstall`；随后 `docker compose rm -f worker-work-link-check` 后再 `uninstall` | 仅 stop 未 rm：非零退出（端点仍分配）；rm 后：退出 0，规则与就绪文件删除 |  |
+| 12.7 | `reboot` 后：先观察 `docker compose logs --tail=20 worker-work-link-check`（重启竞态），再等 systemd 恢复后 `check-ready` 与 `docker compose ps` | 重启早期 Worker preflight 因旧 boot ID 失败（退出码 2，fail-closed）；systemd 恢复规则并刷新契约后 check-ready 退出 0、Worker 恢复 |  |
+| 12.8 | 受控 smoke（统一部署手册步骤 7）通过后才允许 `WORK_TRACKING_LINK_CHECK_ENABLED=true` 并重建专用 Worker | smoke 全部通过（含跳过场景）；启用后 Worker 正常消费 |  |
+| 12.9 | （审核 P0）`iptables -L DOCKER-USER -n --line-numbers \| head -13` 确认链首 12 行为本项目规则块（按 SPECS 顺序）；人为 `iptables -I DOCKER-USER 1 -j ACCEPT -m comment --comment drift-test` 后 `... iptables.sh check`（应非零并提示链首）与 `check-and-mark-ready`（应不写 ready），随后重新 `install` 后 check 应恢复 0，并删除 drift-test 规则 | 本项目 12 条规则以有序块位于链首；外来规则抢占链首时 check 拒绝、不写就绪契约；重装把本块恢复到链首 |  |
+| 12.11 | （审核 P0，第五轮）在 ready 已就绪后人为 `iptables -I DOCKER-USER 1 -j ACCEPT -m comment --comment drift-test`；`... iptables.sh check-and-mark-ready`（应非零）与 `check-ready`（应非零、marker 已消失）；随后 `... install` + `check-and-mark-ready` 恢复，并删除 drift-test 规则 | marker 就绪后规则漂移：旧 marker 被撤销，Jenkins/Worker 只读门禁拒绝；root 重装后重新签发 marker |  |
+| 12.10 | （审核 P1）从 allow 文件删除一个条目（如临时去掉某 CIDR/端口行）后 `sudo systemctl reload link-check-egress.service`；`ipset list geo-link-check-control-allow`（iptables 后端）或 `nft list set inet geo_link_check geo_control_allow`（nftables 后端）；随后恢复 allow 文件并再次 reload | 被删除条目的旧放行已撤销（集合不再包含该 CIDR/端口）；恢复后条目重新出现；`check-ready` 全程退出 0 |  |
+| 12.12 | （审核 P0，第六/七轮——部署前实时复核门禁安装与授权）root 按部署手册步骤 5.2 安装 `link-check-firewall-reverify.service`、`50-link-check-firewall-gate.rules` 并把部署账号（测试 jenkins / 生产远端部署账号）加入 `link-check-firewall-gate` 组 + `systemctl daemon-reload`；随后**以部署账号（无 sudo）**逐条执行并记录退出码与输出：① `systemctl start link-check-firewall-reverify.service`（授权成功：单元 Job 执行，规则正常时退出 0；规则异常时 Job 失败——都不能出现 Interactive authentication required）；② `systemctl start systemd-tmpfiles-setup.service`（应被拒：Interactive authentication required）；③ `systemctl restart link-check-firewall-reverify.service`（应被拒：Interactive authentication required——白名单只授 `start` verb）；④ root `iptables -L DOCKER-USER -n \| grep -c geo-link-check:`（计数不变，单元不装/删规则） | 复核单元可被无 sudo 部署账号经 polkit 白名单 start（root 执行 `check-and-mark-ready`）；其他单元与白名单外 verb（restart）仍被拒绝；规则计数不变。**2026-09-02 容器实证（Ubuntu 24.04 + systemd 255.4 + 真实 systemd/polkit/dbus）：①②③ 全部符合预期**，见 `50-link-check-firewall-gate.rules` 头部注释与第七轮审核回应 |  |
+| 12.13 | （审核 P0，第六轮——真实门禁回归）12.2 就绪后：人为 `sudo iptables -I DOCKER-USER 1 -j ACCEPT -m comment --comment drift-test`；**不执行任何手动复核命令**，直接按 Jenkins 真实门禁序列以部署账号执行：`systemctl is-active link-check-egress.service`；`systemctl start link-check-firewall-reverify.service`；`LINK_CHECK_FIREWALL_BACKEND=iptables /usr/local/sbin/iptables.sh check-ready`——记录各步退出码；随后 root `... iptables.sh install` + `iptables -D DOCKER-USER 1`（删 drift-test）+ 再次以部署账号执行完整门禁 | marker 就绪后漂移：复核单元 start 非零、marker 已撤销、check-ready 非零 → 部署拒绝，专用 Worker 不启动；root 修复后完整门禁恢复退出 0 |  |
+
+**Bats 执行结果（2026-09-02 本机 Docker Desktop Linux 容器补跑）：** bats/bats:latest
+挂载仓库只读执行全套 **51/51 通过**（第六轮新增 50 真实门禁回归、51 复核单元与
+polkit 契约）；ShellCheck（koalaman/shellcheck:stable）零告警。正式发布仍建议
+在授权 Linux 测试主机以锁定 digest 复跑并登记。命令：
+
+```bash
+# 防火墙 mock 全套（Task 1/2 新增 32–43 与 systemd 契约变更）
+bats ops/link-check-proxy/firewall/tests/firewall.bats
+# 定向 systemd 契约（Task 2）
+bats --filter "systemd 单元与 timer 契约" ops/link-check-proxy/firewall/tests/firewall.bats
+# 锁定镜像方式（与第 1 节注释一致）
+docker run --rm -v <repo-root>:/repo:ro -w /repo bats/bats@<digest> /repo/ops/link-check-proxy/firewall/tests/firewall.bats
+```
+
+**Shell 静态检查（本机已执行）：** `bash -n ops/link-check-proxy/firewall/iptables.sh` 通过；
+`git diff --check` 无 whitespace 错误。
