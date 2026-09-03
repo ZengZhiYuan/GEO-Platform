@@ -243,7 +243,8 @@ docker build \
         // 代理镜像：构建最小 geo-smokescreen 镜像并执行供应链门禁
         // -----------------------------------------------------------------
         // ops/link-check-proxy/scripts/build.sh 固定顺序（设计 Task 9）：
-        //   lock 校验 → pull + digest 验证 → Go race/vet → govulncheck
+        //   lock 校验 → pull + digest 验证 → 确定性 Go race/vet（含 cmd 本地安全用例，
+        //   排除会直连第三方公网的 live probe）→ govulncheck
         //   （JSON 流门禁，0 affecting）→ 多阶段构建（digest-only FROM，
         //   -mod=vendor / CGO_ENABLED=0）→ 镜像契约检查（USER 65532，
         //   仅二进制 + CA 证书，无 shell/Go/git/源码/testdata）→ syft SBOM
