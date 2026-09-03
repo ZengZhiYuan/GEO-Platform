@@ -88,6 +88,68 @@ write_step() {
   printf '\n=== [build] %s ===\n' "$1"
 }
 
+# Docker daemon 的代理只负责 pull / buildkit 对 registry 的访问；docker run
+# 启动的工具容器不会自动继承它。联网门禁（govulncheck、Trivy）须显式取得
+# 同一套代理变量。代理值可能含凭据，因此绝不输出到日志、产物或镜像层。
+#
+# 若 daemon 使用 loopback 代理（WSL mirrored networking + Windows Clash 的常见
+# 配置），工具容器的 127.0.0.1 默认指向容器自身。仅在此情形使用 --network host，
+# 使该临时、受信任的扫描容器与宿主机共享 loopback；其他代理仍使用默认 bridge。
+NETWORKED_TOOL_DOCKER_ARGS=()
+NETWORKED_TOOL_PROXY_ARGS=()
+
+read_daemon_proxy_setting() {
+  local template=$1 value
+  value=$(docker info --format "$template") \
+    || die "cannot inspect Docker daemon proxy settings"
+  [[ "$value" != *$'\n'* ]] \
+    || die "Docker daemon proxy setting contains an unexpected newline"
+  printf '%s\n' "$value"
+}
+
+is_loopback_proxy_url() {
+  local url=$1
+  case "$url" in
+    http://127.0.0.1:*|https://127.0.0.1:*|http://localhost:*|https://localhost:*|http://[[]::1[]]:*|https://[[]::1[]]:*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+configure_networked_tool_proxy() {
+  local http_proxy https_proxy no_proxy proxy_url
+  http_proxy=$(read_daemon_proxy_setting '{{.HTTPProxy}}')
+  https_proxy=$(read_daemon_proxy_setting '{{.HTTPSProxy}}')
+  no_proxy=$(read_daemon_proxy_setting '{{.NoProxy}}')
+
+  if [[ -z "$http_proxy" && -z "$https_proxy" && -z "$no_proxy" ]]; then
+    echo "[network] Docker daemon has no proxy; networked tool containers use the default Docker network"
+    return
+  fi
+
+  if [[ -n "$http_proxy" ]]; then
+    NETWORKED_TOOL_PROXY_ARGS+=(-e "HTTP_PROXY=$http_proxy" -e "http_proxy=$http_proxy")
+  fi
+  if [[ -n "$https_proxy" ]]; then
+    NETWORKED_TOOL_PROXY_ARGS+=(-e "HTTPS_PROXY=$https_proxy" -e "https_proxy=$https_proxy")
+  fi
+  if [[ -n "$no_proxy" ]]; then
+    NETWORKED_TOOL_PROXY_ARGS+=(-e "NO_PROXY=$no_proxy" -e "no_proxy=$no_proxy")
+  fi
+
+  for proxy_url in "$http_proxy" "$https_proxy"; do
+    if [[ -n "$proxy_url" ]] && is_loopback_proxy_url "$proxy_url"; then
+      NETWORKED_TOOL_DOCKER_ARGS+=(--network host)
+      echo "[network] networked tool containers use Docker daemon proxy over host networking (loopback endpoint)"
+      return
+    fi
+  done
+  echo "[network] networked tool containers inherit Docker daemon proxy over the default Docker network"
+}
+
 # 两种模式（完整构建 / --contract-check-image 独立契约检查）共用的前置：
 # bash、docker CLI 与 daemon、tar、Dockerfile（规格 §3.1 声明的宿主依赖）。
 # 独立契约检查不得要求 git/jq、lock 文件、fork/testdata，也不得清空
@@ -273,7 +335,10 @@ echo "[tests] race suite + vet PASS"
 
 write_step "govulncheck (0 affecting gate)"
 GVN_RUN_LOG="$ARTIFACTS/govulncheck-run.log"
+configure_networked_tool_proxy
 docker run --rm \
+  "${NETWORKED_TOOL_DOCKER_ARGS[@]}" \
+  "${NETWORKED_TOOL_PROXY_ARGS[@]}" \
   -v "$FORK_DIR:/src/fork" \
   -v "$ARTIFACTS:/out" \
   -w /src/fork \
@@ -325,7 +390,10 @@ echo "[sbom] $(wc -c < "$SBOM_PATH") bytes"
 
 write_step "trivy vulnerability gate (0 HIGH/CRITICAL)"
 TRIVY_LOG="$ARTIFACTS/trivy.log"
-docker run --rm -v "$ARTIFACTS:/out" "$TRIVY_REF" \
+docker run --rm \
+  "${NETWORKED_TOOL_DOCKER_ARGS[@]}" \
+  "${NETWORKED_TOOL_PROXY_ARGS[@]}" \
+  -v "$ARTIFACTS:/out" "$TRIVY_REF" \
   image --input /out/geo-smokescreen.tar --scanners vuln --severity HIGH,CRITICAL \
   --exit-code 1 --timeout 15m -f json -o /out/trivy-scan.json 2>&1 | tee "$TRIVY_LOG"
 SCAN_PATH="$ARTIFACTS/trivy-scan.json"
