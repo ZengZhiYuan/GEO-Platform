@@ -457,6 +457,65 @@ def test_jenkins_link_check_bootstrap_only_starts_proxy_without_restarting_app()
     assert "worker-work-link-check" not in branch
 
 
+def test_jenkins_uses_bash_proxy_build_without_powershell():
+    """Ubuntu 构建入口必须是 Bash，且交付契约不再依赖 PowerShell。"""
+    jenkinsfile = read_root_file("Jenkinsfile")
+    proxy_stage = jenkinsfile.split("stage('Link Check Proxy Image')", 1)[1].split(
+        "stage('Deploy')", 1
+    )[0]
+    build_script = ROOT / "ops" / "link-check-proxy" / "scripts" / "build.sh"
+
+    assert build_script.is_file(), "Ubuntu proxy build entrypoint must exist"
+    assert "bash scripts/build.sh" in proxy_stage
+    assert "pwsh" not in proxy_stage
+    assert "powershell" not in proxy_stage
+    assert "build.ps1" not in proxy_stage
+
+
+def test_link_check_proxy_bash_build_declares_required_gates():
+    """Bash 构建入口必须静态声明全部供应链门禁、交付产物与参数契约
+    （计划 Task 1 Step 1 / 审核修复补充；行为级覆盖见 scripts/tests/build.bats）。"""
+    build_script = (ROOT / "ops" / "link-check-proxy" / "scripts" / "build.sh").read_text(
+        encoding="utf-8"
+    )
+
+    for snippet in (
+        "set -euo pipefail",
+        "require_command bash",
+        "require_command docker",
+        "require_command git",
+        "require_command tar",
+        "require_command jq",
+        "images.lock.json",
+        "tools.lock.json",
+        "go test -race ./...",
+        "go vet ./...",
+        "govulncheck",
+        "geo-smokescreen.sbom.json",
+        "trivy-scan.json",
+        "link-check-proxy-image.digest",
+        "--contract-check-image",
+    ):
+        assert snippet in build_script, f"build.sh must declare: {snippet}"
+
+
+def test_link_check_proxy_bats_runner_pins_the_acceptance_command():
+    """Bats 验收命令必须可复现：固定运行镜像与 jq 安装步骤（bats/bats 镜像
+    本身不含 jq，而 build.bats 真实执行 build.sh 需要 jq 解析 lock/govulncheck/
+    trivy JSON）。计划 Task 2 Step 2/7 统一引用该包装脚本。"""
+    runner = (
+        ROOT / "ops" / "link-check-proxy" / "scripts" / "tests" / "run-bats.sh"
+    ).read_text(encoding="utf-8")
+
+    for snippet in (
+        "bats/bats:1.11.1",  # 人类可读标识保留在说明中
+        "bats/bats@sha256:",  # 实际运行镜像必须 digest-pinned（tag 可变）
+        "jq=",  # jq 必须固定版本安装，禁止裸 apk add jq
+        "build.bats",
+    ):
+        assert snippet in runner, f"run-bats.sh must pin: {snippet}"
+
+
 def test_jenkins_firewall_gate_runs_before_any_background_stop():
     """正常部署的防火墙实时复核门禁必须发生在运行任务保护与任何 stop 之前
     （设计 §14 门禁顺序 / 安全不变量 3，Task 5 + 审核 P0 第六轮）。
