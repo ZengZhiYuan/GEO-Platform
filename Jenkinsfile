@@ -253,7 +253,9 @@ docker build \
         // 任何门禁失败都会中止流水线，阻止 Deploy；构建产物（测试报告、
         // SBOM、漏洞扫描 JSON、digest）归档供审计。
         // 前置依赖：Ubuntu Jenkins Agent 已安装 bash、docker、git、tar 与 jq。
-        // Go / govulncheck / Syft / Trivy 均在 lock 文件指定的容器中执行；现有 restartServices 已包含
+        // Go / govulncheck / Syft / Trivy 均在 lock 文件指定的容器中执行；若 Docker
+        // daemon 配置了 HTTP(S) 代理，build.sh 仅将其传入需要联网的 govulncheck / Trivy
+        // 容器（loopback 代理自动使用 host network），现有 restartServices 已包含
         // worker-work-link-check，此处不重复。
         // ──────────────────────────────────────────────────────────────
         stage('Link Check Proxy Image') {

@@ -37,6 +37,14 @@ cmd=$1
 shift
 case "$cmd" in
   version) exit 0 ;;
+  info)
+    case "$*" in
+      *'{{.HTTPProxy}}'*)  printf '%s\n' "${MOCK_DOCKER_HTTP_PROXY:-}" ;;
+      *'{{.HTTPSProxy}}'*) printf '%s\n' "${MOCK_DOCKER_HTTPS_PROXY:-}" ;;
+      *'{{.NoProxy}}'*)    printf '%s\n' "${MOCK_DOCKER_NO_PROXY:-}" ;;
+      *) exit 1 ;;
+    esac
+    exit 0 ;;
   pull)    exit 0 ;;
   rm)      exit 0 ;;
   create)  echo cid-mock; exit 0 ;;
@@ -300,6 +308,30 @@ MOCK
   grep -Eq '^LINK_CHECK_PROXY_IMAGE=sha256:[a-f0-9]{64}$' \
     "$SANDBOX/artifacts/link-check-proxy-image.digest"
   [ -s "$SANDBOX/artifacts/build-summary.txt" ]
+}
+
+@test "networked tool containers inherit a loopback daemon proxy over host networking" {
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+  export MOCK_DOCKER_HTTP_PROXY='http://127.0.0.1:7897'
+  export MOCK_DOCKER_HTTPS_PROXY='http://127.0.0.1:7897'
+  export MOCK_DOCKER_NO_PROXY='localhost,127.0.0.1,::1'
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+
+  [ "$status" -eq 0 ]
+  # 仅两个需要联网的工具容器走 host 网络并继承 daemon 代理；Go race/vet、
+  # syft、镜像契约和运行时检查保持默认 Docker 网络。
+  local proxy_args='--network host -e HTTP_PROXY=http://127.0.0.1:7897 -e http_proxy=http://127.0.0.1:7897 -e HTTPS_PROXY=http://127.0.0.1:7897 -e https_proxy=http://127.0.0.1:7897 -e NO_PROXY=localhost,127.0.0.1,::1 -e no_proxy=localhost,127.0.0.1,::1'
+  run grep -Fc -- "$proxy_args" "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 2 ]
+  run grep -F -- 'govulncheck.json' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  run grep -F -- 'trivy-scan.json' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
 }
 
 @test "--contract-check-image runs standalone without git/jq/locks/source and keeps artifacts" {
