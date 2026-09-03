@@ -1,0 +1,44 @@
+# GEO 作品引用链接验活受控代理 —— 部署前实时复核单元（审核 P0 第六轮 / 设计 §14）
+#
+# 目的：让 Jenkins normal deploy 在启动/重建专用 Worker 之前，触发一次以 root
+# 执行的实时规则复核：ExecStart = iptables.sh check-and-mark-ready =
+# 「清 marker → 实际规则检查 → 通过才重签」。marker 签发后规则再次漂移（外来
+# 规则抢占 DOCKER-USER 链首、专用规则缺失）时，本单元非零退出且 marker 已被
+# 撤销——Jenkins 随后执行的只读 check-ready 自动拒绝，专用 Worker 不会在
+# 「marker 仍有效但实际未隔离」的状态下启动。
+#
+# 权限模型（保持 Jenkins 无 sudo，见部署手册步骤 5.2/6）：
+#   * 单元由 root 执行，动作固定为 check-and-mark-ready（只读校验 + 重签），
+#     不执行 install/uninstall/clear-ready，不修改任何内核规则；
+#   * 部署账号（测试主机 jenkins、生产远端部署账号）经 polkit 白名单
+#     （随仓库分发的 50-link-check-firewall-gate.rules，仅允许 start 本单元）
+#     触发本单元；其余 systemd 单元操作与防火墙命令仍被拒绝；
+#   * 安装后无需 enable：主机启动的规则安装与首次标记由
+#     link-check-egress.service 完成，本单元只服务于部署门禁。
+#
+# 生命周期语义（与 egress 单元不同，本单元故意如此）：
+#   * Type=oneshot 且不设 RemainAfterExit：每次 systemctl start 都重新执行
+#     ExecStart，active 状态不会吞掉后续部署触发；
+#   * 单元失败（规则漂移）后 systemctl start 可重试；由 root 修复规则后
+#     （iptables.sh install / systemctl reload link-check-egress.service）
+#     部署自然恢复。
+#
+# 安装（root）：
+#   install -m 0644 link-check-firewall-reverify.service /etc/systemd/system/
+#   systemctl daemon-reload
+# 验证：systemctl start link-check-firewall-reverify.service && echo $?  # 0
+# 负向验证：规则漂移后 start 非零；部署账号 start docker.service 必须被拒绝。
+
+[Unit]
+Description=GEO link-check firewall deploy-time reverify (clear ready -> real rule check -> re-sign)
+Documentation=docs/geo-monitor/作品引用链接验活受控代理开发设计.md
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/link-check-proxy/firewall.env
+# 原子门禁动作：先撤销旧 marker（漂移时旧 marker 不得存续），再实时检查实际
+# 规则，全部齐全有序才重签 marker。任一规则缺失/顺序漂移即 ExecStart 非零退出、
+# marker 保持撤销状态 → 只读 check-ready 拒绝部署。
+ExecStart=/usr/local/sbin/iptables.sh check-and-mark-ready
+StandardOutput=journal
+StandardError=journal

@@ -154,9 +154,18 @@ services:
       - GEO_GENERATE_AGENT_TRACE_ENABLED=${GEO_GENERATE_AGENT_TRACE_ENABLED:-true}
       - GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace
       - WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=/run/secrets/link_check_deadline_keys
+      - WORK_TRACKING_LINK_CHECK_FIREWALL_READY_FILE=/run/link-check-firewall/firewall.ready
     volumes:
       - reports_data:/app/backend/data/reports
       - article_agent_trace_data:/app/logs/geo-generate/article_agent_trace
+      # 宿主机防火墙就绪契约（设计 §6）：只读 bind，create_host_path: false
+      # 禁止源文件缺失时自动建目录——契约不存在 Worker preflight 即 fail-closed
+      - type: bind
+        source: /etc/link-check-proxy/firewall.ready
+        target: /run/link-check-firewall/firewall.ready
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
     depends_on:
       link-check-proxy:

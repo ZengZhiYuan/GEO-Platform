@@ -7,12 +7,17 @@
 #     bats/bats@<digest> /repo/ops/link-check-proxy/firewall/tests/firewall.bats
 #
 # 覆盖（计划 Task 11 Step 2）：
-#   * IP/网段与 docker-compose.link-check-proxy.yml 一致
+#   * IP/网段与仓库根 docker-compose.yml 一致
 #   * 重复 install 不叠加；check 能发现缺失；uninstall 只删专用链/表
 #   * 两个 backend 不能同时启用
 #   * 动态解析越出批准 CIDR / 无 A 记录 / 部分失败时不发布半套集合
 #   * 动态刷新成功后 ipset swap / nftables 单事务原子发布
 #   * 输入契约（全网 CIDR、端口范围、非法 proto、文件权限）与 systemd 单元契约
+#   * 安装拓扑拆分（Worker 端点可尚未出现、Proxy 端点必须就位）
+#   * 就绪契约（check-and-mark-ready 原子写入 / check-ready 严格校验 /
+#     clear-ready 只清 marker / Worker 端点存在时拒绝 uninstall）
+#   * 部署前实时复核门禁（审核 P0 第六轮：Jenkins 门禁 start 复核单元 →
+#     check-ready；marker 就绪后漂移且不执行手动命令时真实门禁必须拒绝）
 #
 # 全部真实外部命令（docker/iptables/ipset/nft/getent）由 tests/mocks/ 有状态
 # mock 模拟；本测试不触碰真实防火墙（Windows 开发机禁止试装规则）。
@@ -29,6 +34,11 @@ setup() {
   export LINK_CHECK_NFT_CONTROL_FILE="$MOCK_STATE/control.nft"
   export LINK_CHECK_WAIT_IP_SECONDS="0"
   export LINK_CHECK_STATUS_DIR="$MOCK_STATE/status"
+  # 就绪契约（Task 1）：marker 与 boot ID 文件都落在 mock 状态目录，boot ID 固定
+  # 为 boot-a（脚本写入/校验就绪文件时按 LINK_CHECK_BOOT_ID_FILE 读取）
+  export LINK_CHECK_FIREWALL_READY_FILE="$MOCK_STATE/firewall.ready"
+  export LINK_CHECK_BOOT_ID_FILE="$MOCK_STATE/boot_id"
+  printf '%s\n' 'boot-a' >"$LINK_CHECK_BOOT_ID_FILE"
 
   export MOCK_DOCKER_SUBNETS="link-check-control=172.30.249.0/29;link-check-client=172.30.250.0/29;link-check-egress=172.30.251.0/29"
   export MOCK_DOCKER_IPS="link-check-control=172.30.249.2/29;link-check-client=172.30.250.2/29 172.30.250.3/29;link-check-egress=172.30.251.3/29"
@@ -58,6 +68,33 @@ write_allow() {
   done
 }
 
+# 设计 §4.2 的合法就绪契约行（boot-a 与 setup 的 LINK_CHECK_BOOT_ID_FILE 一致）
+valid_ready_contract_lines() {
+  cat <<'EOF'
+contract_version=1
+boot_id=boot-a
+backend=iptables
+control_subnet=172.30.249.0/29
+control_worker_ip=172.30.249.2
+client_subnet=172.30.250.0/29
+client_worker_ip=172.30.250.2
+client_proxy_ip=172.30.250.3
+egress_subnet=172.30.251.0/29
+egress_proxy_ip=172.30.251.3
+proxy_port=4750
+EOF
+}
+
+# 手工写入就绪契约（模拟 root 写入后的常规权限 0644；bats 容器内为 root）
+write_ready_manual() {
+  : >"$LINK_CHECK_FIREWALL_READY_FILE"
+  local line
+  for line in "$@"; do
+    printf '%s\n' "$line" >>"$LINK_CHECK_FIREWALL_READY_FILE"
+  done
+  chmod 0644 "$LINK_CHECK_FIREWALL_READY_FILE"
+}
+
 @test "01 常量与 Compose 一致（网段与固定 IP）" {
   run "$IPTABLES_SCRIPT" show-constants
   [ "$status" -eq 0 ]
@@ -65,7 +102,7 @@ write_allow() {
   [[ "$output" == *"client_subnet=172.30.250.0/29 client_worker_ip=172.30.250.2 client_proxy_ip=172.30.250.3"* ]]
   [[ "$output" == *"egress_subnet=172.30.251.0/29 egress_proxy_ip=172.30.251.3 proxy_port=4750"* ]]
 
-  compose="$BATS_TEST_DIRNAME/../../../../docker-compose.link-check-proxy.yml"
+  compose="$BATS_TEST_DIRNAME/../../../../docker-compose.yml"
   [ -f "$compose" ]
   local expected
   for expected in "172.30.249.0/29" "172.30.250.0/29" "172.30.251.0/29" \
@@ -88,12 +125,14 @@ write_allow() {
   write_allow "tcp 10.1.0.0/24 5432 pg" "tcp 10.2.0.0/24 6379 redis"
   run "$IPTABLES_SCRIPT" install
   [ "$status" -eq 0 ]
-  [ "$(grep -c '^-A DOCKER-USER ' "$MOCK_STATE/iptables.calls")" -eq 12 ]
+  # Task 1 + 审核 P0：本项目规则以有序块逆序 -I DOCKER-USER 1 插入链首
+  [ "$(grep -c '^-I DOCKER-USER 1 ' "$MOCK_STATE/iptables.calls")" -eq 12 ]
   [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
 
   run "$IPTABLES_SCRIPT" install
   [ "$status" -eq 0 ]
-  [ "$(grep -c '^-A DOCKER-USER ' "$MOCK_STATE/iptables.calls")" -eq 12 ]
+  # 块首完整有序时 install 为 no-op，不重复插入
+  [ "$(grep -c '^-I DOCKER-USER 1 ' "$MOCK_STATE/iptables.calls")" -eq 12 ]
   [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
   grep -qx '10.1.0.0/24,5432' "$MOCK_STATE/ipset/geo-link-check-control-allow"
   grep -qx '10.2.0.0/24,6379' "$MOCK_STATE/ipset/geo-link-check-control-allow"
@@ -152,6 +191,8 @@ write_allow() {
   run "$IPTABLES_SCRIPT" install
   [ "$status" -eq 0 ]
   printf '%s\n' '-s 10.99.0.0/24 -j ACCEPT -m comment --comment other-app:keep' >>"$MOCK_STATE/iptables.rules"
+  # Task 1 卸载保护：先模拟专用 Worker 已停止并移除（端点消失），uninstall 才允许执行
+  export MOCK_DOCKER_IPS="link-check-client=172.30.250.3/29;link-check-egress=172.30.251.3/29"
   run "$IPTABLES_SCRIPT" uninstall
   [ "$status" -eq 0 ]
   [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 1 ]
@@ -165,6 +206,8 @@ write_allow() {
   write_allow "tcp 10.1.0.0/24 5432 pg"
   run "$IPTABLES_SCRIPT" install
   [ "$status" -eq 0 ]
+  # Task 1 卸载保护：先模拟专用 Worker 端点消失，uninstall 才允许执行
+  export MOCK_DOCKER_IPS="link-check-client=172.30.250.3/29;link-check-egress=172.30.251.3/29"
   run "$IPTABLES_SCRIPT" uninstall
   [ "$status" -eq 0 ]
   grep -q '^delete table inet geo_link_check' "$MOCK_STATE/nft.calls"
@@ -305,8 +348,12 @@ write_allow() {
   grep -q '^Requires=docker.service' "$d/link-check-egress.service"
   grep -q '^TimeoutStartSec=180' "$d/link-check-egress.service"
   grep -q 'ExecStart=/usr/local/sbin/iptables.sh install' "$d/link-check-egress.service"
-  grep -q 'ExecStartPost=/usr/local/sbin/iptables.sh check' "$d/link-check-egress.service"
-  grep -q 'ExecStop=/usr/local/sbin/iptables.sh uninstall' "$d/link-check-egress.service"
+  grep -q 'ExecStartPost=/usr/local/sbin/iptables.sh check-and-mark-ready' "$d/link-check-egress.service"
+  grep -q 'ExecReload=/usr/local/sbin/iptables.sh install' "$d/link-check-egress.service"
+  grep -q 'ExecReload=/usr/local/sbin/iptables.sh check-and-mark-ready' "$d/link-check-egress.service"
+  grep -q 'ExecStop=/usr/local/sbin/iptables.sh clear-ready' "$d/link-check-egress.service"
+  # stop/restart 不得隐式卸载内核规则（Task 2：卸载必须先移除 Worker 再显式 uninstall）
+  ! grep -q 'ExecStop=.*/iptables.sh uninstall' "$d/link-check-egress.service"
   grep -q 'EnvironmentFile=-/etc/link-check-proxy/firewall.env' "$d/link-check-egress.service"
   grep -q '^After=link-check-egress.service network-online.target' "$d/link-check-control-refresh.service"
   grep -q 'refresh-control-allow.sh refresh' "$d/link-check-control-refresh.service"
@@ -591,4 +638,416 @@ path_without_ipset() {
   tmp=$(grep '^swap ' "$MOCK_STATE/ipset.calls" | awk '{print $2}' | head -1)
   [ -n "$tmp" ]
   [ "${#tmp}" -le 31 ]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# Task 1：安装拓扑拆分（Proxy 就位即可 install，Worker 可尚未创建）
+# ────────────────────────────────────────────────────────────────────────────
+
+@test "32 install 允许 Worker 端点尚未出现（首次 bootstrap）" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # 只有 client/egress 两张网络与两个 Proxy 固定 IP（.250.3/.251.3）；
+  # control 网络尚未创建、Worker IP 尚未分配，首次 bootstrap 应允许安装
+  export MOCK_DOCKER_IPS="link-check-client=172.30.250.3/29;link-check-egress=172.30.251.3/29"
+  export MOCK_DOCKER_NETWORK_NAMES="link-check-client;link-check-egress"
+  export MOCK_DOCKER_SUBNETS="link-check-client=172.30.250.0/29;link-check-egress=172.30.251.0/29"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
+}
+
+@test "33 install 仍拒绝 Proxy 端点缺失" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # client 网络只有 Worker IP 172.30.250.2，缺 Proxy 固定 IP 172.30.250.3
+  export MOCK_DOCKER_IPS="link-check-control=172.30.249.2/29;link-check-client=172.30.250.2/29;link-check-egress=172.30.251.3/29"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"172.30.250.3"* ]]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# Task 1：就绪契约生命周期
+# ────────────────────────────────────────────────────────────────────────────
+
+@test "34 ready 契约绑定当前 boot ID 和拓扑" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+  grep -qx 'contract_version=1' "$LINK_CHECK_FIREWALL_READY_FILE"
+  grep -qx 'boot_id=boot-a' "$LINK_CHECK_FIREWALL_READY_FILE"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -eq 0 ]
+  # 旧 boot ID：新内核启动后旧就绪契约必须失效
+  printf '%s\n' 'boot-b' >"$LINK_CHECK_BOOT_ID_FILE"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"boot_id"* ]]
+}
+
+@test "35 Worker 固定 IP 端点存在时拒绝 uninstall（规则与就绪文件保持）" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+  # 默认 mock 中 Worker 固定 IP（172.30.249.2 / 172.30.250.2）仍分配 → 拒绝卸载
+  run "$IPTABLES_SCRIPT" uninstall
+  [ "$status" -ne 0 ]
+  [ -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  [ -s "$MOCK_STATE/iptables.rules" ]
+  [[ "$output" == *"Worker"* ]]
+}
+
+@test "36 规则缺失时 check-and-mark-ready 拒绝且不写 marker" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 模拟漂移：删除一条专用规则后不得写入就绪契约
+  sed -i '/geo-link-check:client-proxy/d' "$MOCK_STATE/iptables.rules"
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -ne 0 ]
+  [ ! -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+}
+
+@test "37 clear-ready 只删除就绪文件不修改规则" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+  [ -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  run "$IPTABLES_SCRIPT" clear-ready
+  [ "$status" -eq 0 ]
+  [ ! -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
+  run "$IPTABLES_SCRIPT" check
+  [ "$status" -eq 0 ]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# Task 1：check-ready 严格拒绝（未知/重复/缺失字段、backend/version/拓扑、
+# 权限、非普通文件、非 root owner）
+# ────────────────────────────────────────────────────────────────────────────
+
+@test "38 check-ready 拒绝未知字段" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  write_ready_manual $(valid_ready_contract_lines) "unexpected_field=1"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"unexpected_field"* ]]
+}
+
+@test "39 check-ready 拒绝重复字段" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  write_ready_manual $(valid_ready_contract_lines) "proxy_port=4750"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"重复"* && "$output" == *"proxy_port"* ]]
+}
+
+@test "40 check-ready 拒绝缺失字段" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  write_ready_manual $(valid_ready_contract_lines | grep -v '^egress_proxy_ip=')
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"缺少"* && "$output" == *"egress_proxy_ip"* ]]
+}
+
+@test "41 check-ready 拒绝错误 backend、version 与拓扑" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 错误 backend（当前契约必须与 .env 的 LINK_CHECK_FIREWALL_BACKEND 一致）
+  write_ready_manual $(valid_ready_contract_lines | sed 's/^backend=iptables$/backend=nftables/')
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"backend"* ]]
+  # 错误 contract version
+  write_ready_manual $(valid_ready_contract_lines | sed 's/^contract_version=1$/contract_version=2/')
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"contract_version"* ]]
+  # 错误固定拓扑（client 子网漂移）
+  write_ready_manual $(valid_ready_contract_lines | sed 's|^client_subnet=172.30.250.0/29$|client_subnet=10.0.0.0/29|')
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"client_subnet"* ]]
+}
+
+@test "42 check-ready 拒绝组/其他可写与非普通文件" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 组/其他可写（0666）
+  write_ready_manual $(valid_ready_contract_lines)
+  chmod 0666 "$LINK_CHECK_FIREWALL_READY_FILE"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"组/其他可写"* ]]
+  # 非普通文件（目录）
+  rm -f "$LINK_CHECK_FIREWALL_READY_FILE"
+  mkdir -p "$LINK_CHECK_FIREWALL_READY_FILE"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"普通文件"* ]]
+}
+
+@test "43 check-ready 拒绝非 root 所有者" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  write_ready_manual $(valid_ready_contract_lines)
+  chown 12345:12345 "$LINK_CHECK_FIREWALL_READY_FILE"
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"root"* ]]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# 审核 P0：本项目规则必须以有序块位于 DOCKER-USER 链首——链内更靠前的泛化
+# ACCEPT 会先放行受控 IP 流量，绕过 per-IP 拒绝（"已就绪但未隔离"）。
+# ────────────────────────────────────────────────────────────────────────────
+
+@test "44 链首存在泛化 ACCEPT 时 install 把本项目块插到其上方" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # 模拟服务器已有更靠前的泛化 ACCEPT（其他应用插入 DOCKER-USER 链首）
+  printf '%s\n' '-j ACCEPT -m comment --comment other-app:allow-all' >"$MOCK_STATE/iptables.rules"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 本项目 12 条规则位于链首，外来 ACCEPT 被推到其后
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 13 ]
+  head -1 "$MOCK_STATE/iptables.rules" | grep -q 'geo-link-check:client-established'
+  tail -1 "$MOCK_STATE/iptables.rules" | grep -q 'other-app:allow-all'
+  # 再次 install 仍 no-op（块首完整），外来规则不被触碰
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 13 ]
+  [ "$(grep -c '^-I DOCKER-USER 1 ' "$MOCK_STATE/iptables.calls")" -eq 12 ]
+}
+
+@test "45 规则部分漂移（缺条 + 外来规则抢占链首）后重装恢复块首顺序" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 12 ]
+  # 模拟漂移：删除两条本项目规则，并在链首插入外来 ACCEPT
+  sed -i '/geo-link-check:client-proxy/d;/geo-link-check:control-deny/d' "$MOCK_STATE/iptables.rules"
+  { printf '%s\n' '-j ACCEPT -m comment --comment other-app:new-head'; cat "$MOCK_STATE/iptables.rules"; } >"$MOCK_STATE/iptables.rules.tmp"
+  mv "$MOCK_STATE/iptables.rules.tmp" "$MOCK_STATE/iptables.rules"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 重装把本项目 12 条规则整体恢复到链首（顺序与 SPECS 一致），外来规则保留在后
+  [ "$(wc -l <"$MOCK_STATE/iptables.rules")" -eq 13 ]
+  head -1 "$MOCK_STATE/iptables.rules" | grep -q 'geo-link-check:client-established'
+  tail -1 "$MOCK_STATE/iptables.rules" | grep -q 'other-app:new-head'
+  grep -q 'geo-link-check:client-proxy' "$MOCK_STATE/iptables.rules"
+  grep -q 'geo-link-check:control-deny' "$MOCK_STATE/iptables.rules"
+  run "$IPTABLES_SCRIPT" check
+  [ "$status" -eq 0 ]
+}
+
+@test "46 外来规则抢占链首时 check/check-and-mark-ready 拒绝（不写 ready）" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check
+  [ "$status" -eq 0 ]
+  # 模拟外部工具在链首插入泛化 ACCEPT（不重装）
+  { printf '%s\n' '-j ACCEPT -m comment --comment other-app:allow-all'; cat "$MOCK_STATE/iptables.rules"; } >"$MOCK_STATE/iptables.rules.tmp"
+  mv "$MOCK_STATE/iptables.rules.tmp" "$MOCK_STATE/iptables.rules"
+  # check 必须发现链首顺序被破坏：显示已就绪但实际未隔离是不可接受的
+  run "$IPTABLES_SCRIPT" check
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"链首"* ]]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -ne 0 ]
+  [ ! -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  # 修复路径：重装把本项目块恢复到链首后再写 ready
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# 审核 P1：allow 文件删除条目后 install（systemd reload 路径）必须全量收敛
+# control allow 集合，撤销旧放行（iptables：临时集 + swap；nftables：重生成）。
+# ────────────────────────────────────────────────────────────────────────────
+
+@test "47 iptables 删除 allow 条目后 install 撤销旧放行（reload 语义）" {
+  write_allow "tcp 10.1.0.0/24 5432 pg" "tcp 10.2.0.0/24 6379 redis"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  # 审核 P0（第三轮）：install 必须成功退出且 EXIT trap 清理不残留临时集
+  # （trap 注册时固化临时集名，避免函数返回后 set -u 触发 unbound variable）
+  [ -z "$(ls "$MOCK_STATE/ipset/" | grep 'geo-allow-tmp\.' || true)" ]
+  grep -qx '10.1.0.0/24,5432' "$MOCK_STATE/ipset/geo-link-check-control-allow"
+  grep -qx '10.2.0.0/24,6379' "$MOCK_STATE/ipset/geo-link-check-control-allow"
+  # root 从 allow 文件删除 pg 条目后 reload（ExecReload=install）→ 旧放行必须撤销
+  write_allow "tcp 10.2.0.0/24 6379 redis"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  grep -qx '10.2.0.0/24,6379' "$MOCK_STATE/ipset/geo-link-check-control-allow"
+  if grep -qx '10.1.0.0/24,5432' "$MOCK_STATE/ipset/geo-link-check-control-allow"; then
+    echo "已删除 allow 条目仍保留在 control 集合中" >&2
+    return 1
+  fi
+  # 发布走临时集 + swap 原子替换；残留临时集已清理
+  grep -q '^swap geo-allow-tmp\.' "$MOCK_STATE/ipset.calls"
+  [ -z "$(ls "$MOCK_STATE/ipset/" | grep 'geo-allow-tmp\.' || true)" ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+}
+
+@test "48 nftables 删除 allow 条目后 install 撤销旧放行（reload 语义）" {
+  export LINK_CHECK_FIREWALL_BACKEND="nftables"
+  write_allow "tcp 10.1.0.0/24 5432 pg" "tcp 10.2.0.0/24 6379 redis"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  grep -q '10.1.0.0/24 . 5432' "$MOCK_STATE/control.nft"
+  grep -q '10.2.0.0/24 . 6379' "$MOCK_STATE/control.nft"
+  # 删除 pg 条目后重装：集合文件整体重定义，旧条目消失
+  write_allow "tcp 10.2.0.0/24 6379 redis"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  grep -q '10.2.0.0/24 . 6379' "$MOCK_STATE/control.nft"
+  if grep -q '10.1.0.0/24 . 5432' "$MOCK_STATE/control.nft"; then
+    echo "已删除 allow 条目仍保留在 control 集合中" >&2
+    return 1
+  fi
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# 审核 P0（第四轮）：marker 已就绪后链首再次被外来规则抢占——旧 marker 不得
+# 存续（Jenkins check-ready 与 Worker preflight 只读解析 marker，无法实时查
+# 规则），check-and-mark-ready 必须先撤销旧 marker 再校验，失败即无 marker。
+# ────────────────────────────────────────────────────────────────────────────
+
+@test "49 已 ready 后链首被抢占：check-and-mark-ready 撤销旧 marker，check-ready 拒绝" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -eq 0 ]
+  # 外部工具在 marker 就绪之后再次抢占链首（插入泛化 ACCEPT，不重装）
+  { printf '%s\n' '-j ACCEPT -m comment --comment other-app:allow-all'; cat "$MOCK_STATE/iptables.rules"; } >"$MOCK_STATE/iptables.rules.tmp"
+  mv "$MOCK_STATE/iptables.rules.tmp" "$MOCK_STATE/iptables.rules"
+  # root 实时校验失败：旧 marker 必须被撤销（不得让 Jenkins/Worker 继续放行）
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -ne 0 ]
+  [ ! -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  # Jenkins 只读门禁与 Worker preflight 只读解析 marker → 必须拒绝
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  # 修复路径：root 重装把本块恢复到链首后重新签发 marker
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -eq 0 ]
+}
+
+# ────────────────────────────────────────────────────────────────────────────
+# 审核 P0（第六轮）：测试 49 只证明 root 主动执行 check-and-mark-ready 会撤销
+# 漂移后的旧 marker；真实 Jenkins 门禁从不手动执行该命令，marker 在两次 root
+# 复核之间过期。本轮把门禁闭环为「egress 单元 active → systemctl start
+# link-check-firewall-reverify.service（root：清 marker → 实时检查实际规则 →
+# 通过才重签，见 link-check-firewall-reverify.service）→ check-ready」；部署
+# 账号（无 sudo）经 polkit 白名单只能 start 该单元。mock systemctl 按真实
+# 单发单元语义读取单元文件 ExecStart 执行——测试 50 用与 Jenkinsfile 相同的
+# 门禁序列证明：marker 就绪后漂移、不执行任何手动命令，按真实门禁启动必须拒绝。
+# ────────────────────────────────────────────────────────────────────────────
+
+# 与 Jenkinsfile / Jenkinsfile.prod 防火墙门禁相同的序列；任一失败即整体非零
+# （Jenkins 任一检查失败立即 exit 1，不停止任何后台服务、不启动专用 Worker）
+jenkins_deploy_gate() {
+  if ! systemctl is-active --quiet link-check-egress.service; then
+    return 1
+  fi
+  if ! systemctl start link-check-firewall-reverify.service; then
+    return 2
+  fi
+  LINK_CHECK_FIREWALL_BACKEND=iptables "$IPTABLES_SCRIPT" check-ready
+}
+
+@test "50 已 ready 后链首被抢占：真实 Jenkins 门禁（start 复核单元→check-ready）拒绝启动 Worker" {
+  write_allow "tcp 10.1.0.0/24 5432 pg"
+  # mock systemctl 从仓库单元文件读取 ExecStart（等价于真实 systemd 单发单元）
+  export SYSTEMCTL_UNIT_DIR="$BATS_TEST_DIRNAME/.."
+  # egress 单元 active（root 已 enable --now；mock 用状态文件 seed）
+  mkdir -p "$MOCK_STATE/systemctl"
+  : >"$MOCK_STATE/systemctl/link-check-egress.service.active"
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run "$IPTABLES_SCRIPT" check-and-mark-ready
+  [ "$status" -eq 0 ]
+  # 漂移前：真实门禁序列通过（复核单元执行实时校验并重签 → check-ready 0）
+  run jenkins_deploy_gate
+  [ "$status" -eq 0 ]
+  [ -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  # 外部工具在 marker 就绪之后再次抢占链首（插入泛化 ACCEPT，不重装、不手动
+  # 执行任何 root 复核命令）——下一次部署按真实 Jenkins 门禁启动必须拒绝
+  { printf '%s\n' '-j ACCEPT -m comment --comment other-app:allow-all'; cat "$MOCK_STATE/iptables.rules"; } >"$MOCK_STATE/iptables.rules.tmp"
+  mv "$MOCK_STATE/iptables.rules.tmp" "$MOCK_STATE/iptables.rules"
+  # egress 单元仍 active、旧 marker 仍存在——但门禁第一步 start 复核单元即
+  # 以 root 撤销 marker 并失败，部署整体拒绝（Worker 不会启动）
+  run jenkins_deploy_gate
+  [ "$status" -ne 0 ]
+  [ ! -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+  run "$IPTABLES_SCRIPT" check-ready
+  [ "$status" -ne 0 ]
+  # 修复路径（root）：重装把本块恢复到链首；随后真实门禁恢复通过
+  run "$IPTABLES_SCRIPT" install
+  [ "$status" -eq 0 ]
+  run jenkins_deploy_gate
+  [ "$status" -eq 0 ]
+  [ -e "$LINK_CHECK_FIREWALL_READY_FILE" ]
+}
+
+@test "51 部署前复核单元与 polkit 白名单契约（只复核重签、不装规则、每次 start 都重跑）" {
+  local d="$BATS_TEST_DIRNAME/.."
+  local unit="$d/link-check-firewall-reverify.service"
+  local pol="$d/50-link-check-firewall-gate.rules"
+  # 单元动作固定为原子复核+重签：Type=oneshot、读 root 环境文件、ExecStart
+  # 只允许 check-and-mark-ready（绝不 install/uninstall 等规则修改动作）
+  grep -q '^Type=oneshot' "$unit"
+  grep -q '^EnvironmentFile=-/etc/link-check-proxy/firewall.env' "$unit"
+  grep -q 'ExecStart=/usr/local/sbin/iptables.sh check-and-mark-ready' "$unit"
+  # 不设 RemainAfterExit：每次 systemctl start 都必须重新执行 ExecStart，
+  # 已成功的旧状态不得吞掉下一次部署触发（只匹配配置行，注释不参与）
+  if grep -q '^RemainAfterExit' "$unit"; then
+    echo "复核单元不得 RemainAfterExit：每次 start 都必须重新复核" >&2
+    return 1
+  fi
+  # 无 [Install]：不可 enable，不随开机自启（开机安装与首次标记归 egress 单元）
+  if grep -q '^\[Install\]' "$unit"; then
+    echo "复核单元不得 enable：主机启动的安装与首次标记由 egress 单元完成" >&2
+    return 1
+  fi
+  if grep -q 'ExecStart=.*iptables.sh \(install\|uninstall\|clear-ready\)' "$unit"; then
+    echo "复核单元 ExecStart 只能是 check-and-mark-ready，不得修改规则" >&2
+    return 1
+  fi
+  # polkit 白名单：manage-units 动作、verb=start、单元精确匹配、限定部署组；
+  # 白名单之外（含其他单元与规则命令）由 polkit 默认拒绝
+  grep -q 'org.freedesktop.systemd1.manage-units' "$pol"
+  grep -q '"verb") === "start"' "$pol"
+  grep -q '"unit") === "link-check-firewall-reverify.service"' "$pol"
+  grep -q 'link-check-firewall-gate' "$pol"
+  grep -q 'polkit.Result.YES' "$pol"
 }

@@ -1,0 +1,49 @@
+// GEO 作品引用链接验活受控代理 —— 部署前实时复核单元的 polkit 白名单
+// （审核 P0 第六轮 / 设计 §14）
+//
+// 允许组 link-check-firewall-gate 的成员（无 sudo 的部署流水线账号：测试主机
+// jenkins、生产远端部署账号）仅执行：
+//   systemctl start link-check-firewall-reverify.service
+// 该单元由 root 执行、动作固定为 iptables.sh check-and-mark-ready
+// （清 marker → 只读检查实际内核规则 → 通过才重签），因此白名单不授予任何
+// 其他单元控制能力，也不授予规则安装/卸载/修改能力（部署账号仍不能执行
+// iptables.sh 的 install/uninstall/clear-ready，也不能 start 其他单元）。
+// 以 root 运行的运维账号不受 polkit 约束（root 直接放行），本规则只服务无
+// sudo 的部署流水线账号。
+//
+// 授权机制（Ubuntu 24.04 / systemd 255.4 实证，2026-09-02）：
+//   * D-Bus 层：systemd 包自带的 /usr/share/dbus-1/system.d/
+//     org.freedesktop.systemd1.conf 在 default 上下文中显式允许
+//     Manager.StartUnit（注释 "Managed via polkit or other criteria"），
+//     因此非 root 调用 StartUnit 的消息会到达 PID 1；
+//   * systemd 层：PID 1 对 StartUnit 调用 bus_verify_manage_units_async_full
+//     （systemd v255 src/core/dbus-util.c），polkit action =
+//     org.freedesktop.systemd1.manage-units，details = unit（单元名）+
+//     verb（"start"），本规则按这三者精确匹配；
+//   * 容器实证：非 root 组内用户 start 本单元成功（ExecStart 以 root 执行）；
+//     同一用户 start 其他单元或 restart 本单元均被拒
+//     （Interactive authentication required）。结果登记见
+//     HOST_ACCEPTANCE 12.12。
+//
+// 安装（root，测试与生产主机各一次；部署账号加入组后无需重启）：
+//   sudo install -o root -g root -m 0644 \
+//     ops/link-check-proxy/firewall/50-link-check-firewall-gate.rules \
+//     /etc/polkit-1/rules.d/50-link-check-firewall-gate.rules
+//   sudo groupadd -f link-check-firewall-gate
+//   sudo usermod -aG link-check-firewall-gate <部署账号>
+// 生效后验证（以部署账号执行，不得 sudo）：
+//   systemctl start link-check-firewall-reverify.service   # 必须成功
+//   systemctl start docker.service                          # 必须被拒
+//     （Interactive authentication required）
+// 排障：若 start 本单元也报 Interactive authentication required，检查
+//   a) 账号是否在组内（id <部署账号>，需重新登录会话生效）；
+//   b) 发行版是否覆盖了 systemd 的 dbus system.d 策略或替换了
+//      org.freedesktop.systemd1.conf（本白名单依赖其默认允许 StartUnit）。
+polkit.addRule(function (action, subject) {
+  if (action.id === "org.freedesktop.systemd1.manage-units" &&
+      action.lookup("verb") === "start" &&
+      action.lookup("unit") === "link-check-firewall-reverify.service" &&
+      subject.isInGroup("link-check-firewall-gate")) {
+    return polkit.Result.YES;
+  }
+});
