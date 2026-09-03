@@ -245,3 +245,50 @@ deadline key ring。错误输出不含密钥与文件内容。主机重启后旧
 ## 接口与数据库
 
 无 API 契约变化、无数据库结构变化、无 Alembic 迁移。
+
+---
+
+## 2026-09-03 追加：代理镜像 Bash 构建入口版本号门禁修复（rev 长度对齐）
+
+**背景：** 代理镜像构建已切换为 Ubuntu Jenkins Agent 的 Bash 入口
+（`ops/link-check-proxy/scripts/build.sh`，门禁顺序见 `Jenkinsfile`
+「Link Check Proxy Image」阶段）。
+
+## 问题与根因
+
+`build.sh` 运行时验证门禁在部分机器上必然失败（实测 Jenkins 构建 #146）：
+
+```text
+ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded469d5
+```
+
+- `SHORT_REV=$(git rev-parse --short HEAD)` 的最小唯一前缀长度随仓库对象数
+  变化（大仓库可为 8+ 位，本例 8 位 `ded469d5`），并被注入二进制；
+- 二进制 `--version` 经 `versioninfo.Short()` 固定截断为 7 位
+  （`fork/vendor/github.com/carlmjohnson/versioninfo/short.go`），输出
+  `rev-ded469d`；
+- 验证按 `rev-$SHORT_REV`（8 位）比较 → 必然不匹配。与宿主代理 / 网络配置
+  无关：govulncheck / Trivy 联网门禁在该机器上均已正常通过。
+
+## 变更
+
+`ops/link-check-proxy/scripts/build.sh`：`SHORT_REV` 改为取完整哈希前 7 位
+（`git rev-parse HEAD` + `${SHORT_REV:0:7}`，校验正则收紧为 `^[0-9a-f]{7}$`），
+与 `versioninfo.Short()` 的 7 位显示契约对齐；镜像本地 tag、`GIT_REV` 构建
+参数、运行时验证与 build-summary 统一使用 7 位。镜像不可变 sha256 digest
+与 Jenkins `BUILD_COMMIT`（完整哈希）不变。
+
+## 测试与验收
+
+- `ops/link-check-proxy/scripts/tests/build.bats` 新增用例：注入 8 位
+  `MOCK_GIT_REV=ded469d5` 走完整构建（不跳过运行时验证），断言版本输出
+  `rev-ded469d` 通过；docker/git mock 扩展 `--version` / `healthcheck` 分支，
+  新增 alpine busybox `date` 缺 `%3N` 的兼容 shim。
+- 验收命令：`bash ops/link-check-proxy/scripts/tests/run-bats.sh`。
+
+## 部署影响
+
+- 无 API / 数据库 / Compose / `.env` / 部署手册变化；测试与生产流水线
+  的 digest 产物与部署逻辑不变。
+- 修复合并入构建 Tag 后重跑 Jenkins 即可通过；无需调整 WSL mirrored
+  网络或 Clash 代理配置。
