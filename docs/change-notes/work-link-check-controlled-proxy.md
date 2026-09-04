@@ -309,3 +309,28 @@ ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded46
 - **测试：** `backend/tests/test_deployment_contract.py` 新增
   `test_jenkins_deploy_sh_block_runs_under_bash`（锁死 Deploy 块首
   shebang，防回归）；两份部署契约测试 61 passed。
+
+### 次日追加（2026-09-04）：deadline 密钥文件权限契约修正（640 root:65532）
+
+- **现象：** 代理容器 `restarting`，日志 `fatal ... deadline key file is
+  not readable`（实测 bootstrap-only 后代理从未 healthy）。
+- **根因：** Compose 的 file 型 secret 是宿主文件的 bind 挂载，**保留宿主
+  文件权限**（compose 规格的 `mode`/`uid`/`gid` 对 file secret 无效、会被
+  忽略）；手册原要求密钥文件 `600 root:root`，而代理容器以非 root
+  `65532:65532` 运行（镜像契约固定 USER 65532），容器内读不了 0600 文件。
+  Worker 容器以 root 运行故不受影响。
+- **修复：** 部署手册步骤 2（生成脚本、2.2 预期、已有文件安全处理、校验点）、
+  密钥轮换段统一改为 `640 root:65532`——组可读仅限代理专用 gid 65532
+  （compose 中 `user: "65532:65532"` 的固定 gid），普通本机账号仍不可读，
+  「避免普通账号读取后伪造」的安全边界不放宽，且不依赖无效的 compose 权限
+  覆盖。排障表新增对应行（含 `chmod 644` 绕过禁令）。`geo_deadline.go`
+  权限检查注释与 `docker-compose.yml` secrets 块注释同步实际方案。
+- **影响：** 无代码行为变化、无 Compose 结构变化、无镜像变化——已构建的
+  代理镜像与 digest **无需重建**；仅宿主侧权限/属组修正后
+  `docker compose restart link-check-proxy` 即恢复 healthy。
+- **部署手册同步（同批）：** 排障表新增旧代码版本类失败模式（`[[: not found`
+  dash 执行、`version string ... does not match` rev 长度、三路同源不一致）；
+  5.1.1 补远程公网 IP 依赖（如云上 ECS nacos）的 allow 写法；1.3 补「构建期间
+  代理必须可达、运行期不依赖」说明；步骤 6.1 与「后续普通升级」补「每次新 Tag
+  代理镜像 digest 必然变化、代理重建一次（十几秒），同 Tag 重复构建 no-op」
+  的预期说明；动态 DNS 刷新段补云 RDS 公网端点典型场景。
