@@ -98,8 +98,11 @@ type GeoDeadlineKeyRing struct {
 // value, including secrets.
 func loadGeoDeadlineKeyRing(path string) (*GeoDeadlineKeyRing, error) {
 	// Design §7.2: the key file must be a regular file with no group or world
-	// write permission (0444-style, as mounted by Docker secrets); symbolic
-	// links and special files are rejected. Error text never contains the path.
+	// write permission; symbolic links and special files are rejected. The
+	// deployment scheme is 0640 root:65532 on the host: Compose file secrets
+	// are bind mounts that preserve host permissions (compose "mode" is
+	// ignored for file secrets), so the non-root proxy (65532:65532) reads
+	// via the group bit. Error text never contains the path.
 	lst, err := os.Lstat(path)
 	if err != nil {
 		return nil, errors.New("deadline key file is not readable")
