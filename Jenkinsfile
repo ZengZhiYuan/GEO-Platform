@@ -307,7 +307,11 @@ bash scripts/build.sh
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
                     echo "本次将重启后台服务：${env.RESTART_BACKGROUND_SERVICES}"
                 }
-                sh '''set -e
+                sh '''#!/bin/bash
+# 本块使用 bash-only 语法（[[ ... ]]）；Jenkins sh 默认 /bin/sh（Ubuntu 为
+# dash）会把 [[ 当外部命令，if 条件里的门禁被静默跳过、含 ! 的条件恒为真。
+# 块首 shebang 使 Jenkins 以 bash 执行（prod 远端块经 ssh bash -s 无此问题）。
+set -e
 cd "$DEPLOY_PATH"
 echo "同步部署目录代码：origin/test -> $DEPLOY_PATH"
 git rev-parse --is-inside-work-tree >/dev/null
