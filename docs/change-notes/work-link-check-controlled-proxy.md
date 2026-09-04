@@ -292,3 +292,20 @@ ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded46
   的 digest 产物与部署逻辑不变。
 - 修复合并入构建 Tag 后重跑 Jenkins 即可通过；无需调整 WSL mirrored
   网络或 Clash 代理配置。
+
+### 同日追加：Jenkins Deploy sh 块 dash 执行导致门禁失效（构建 #148）
+
+- **现象：** Deploy 报 `[[: not found` / `-f: not found`，随后误报
+  `deadline 密钥文件不存在或不可读` 并退出（实测构建 #148）。
+- **根因：** Deploy 的 `sh '''...'''` 块使用 bash-only 语法（`[[ ... ]]`，
+  覆盖三路同源门禁、digest 校验、密钥文件校验与 bootstrap 分支），而
+  Jenkins `sh` 默认以 `/bin/sh -xe` 执行、Ubuntu 的 `/bin/sh` 是 dash：
+  `[[` 被当作外部命令；`set -e` 不作用于 if 条件，三路同源门禁与 digest
+  校验被**静默跳过**；含 `!` 的 `[[ -z ... || ! -f ... ]]` 恒为真，密钥
+  校验**无条件失败**（与文件是否真实存在无关）。生产流水线不受影响
+  （远端部署块经 `ssh ... bash -s` 显式 bash 执行）。
+- **修复：** `Jenkinsfile` Deploy sh 块首行加 `#!/bin/bash`（Jenkins `sh`
+  尊重块首 shebang）并加注释说明；`Jenkinsfile.prod` 无需改动。
+- **测试：** `backend/tests/test_deployment_contract.py` 新增
+  `test_jenkins_deploy_sh_block_runs_under_bash`（锁死 Deploy 块首
+  shebang，防回归）；两份部署契约测试 61 passed。

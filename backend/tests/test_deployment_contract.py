@@ -441,6 +441,21 @@ def test_jenkins_requires_selected_tag_matches_origin_test():
     )
 
 
+def test_jenkins_deploy_sh_block_runs_under_bash():
+    """Deploy 的 sh 块使用 bash-only 语法（[[ ... ]]），必须经 bash 执行。
+
+    Jenkins sh 步骤默认用 /bin/sh -xe；Ubuntu 上 /bin/sh 是 dash，会把 [[
+    当作外部命令（[[: not found）。if 条件里失败又因 set -e 不作用于条件而
+    被静默吞掉（三路同源门禁、digest 校验形同虚设）；含 ! 的
+    [[ -z ... || ! -f ... ]] 反而恒为真，密钥文件校验无条件报错（实测构建
+    #148）。锁死块首 shebang，防止回归为默认 shell。
+    """
+    jenkinsfile = read_root_file("Jenkinsfile")
+    deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+
+    assert "sh '''#!/bin/bash\n" in deploy_stage
+
+
 def test_jenkins_link_check_bootstrap_only_starts_proxy_without_restarting_app():
     """bootstrap-only：只启动 link-check-proxy，不停止/重启其他后台服务，
     不启动专用 Worker（设计 §7.1 / Task 5）。"""
