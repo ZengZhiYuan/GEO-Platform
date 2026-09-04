@@ -279,6 +279,9 @@ networks:
         - subnet: 172.30.251.0/29
 
 secrets:
+  # file secret 是宿主文件的 bind 挂载，保留宿主权限（compose 的 mode/uid/gid
+  # 对 file 型 secret 无效）；代理容器以 65532:65532 非 root 运行，宿主密钥
+  # 文件必须为 640 root:65532（部署手册步骤 2），否则代理读不了密钥循环重启。
   link_check_deadline_keys:
     file: ${LINK_CHECK_DEADLINE_KEYS_FILE:?deadline key file is required}
 
