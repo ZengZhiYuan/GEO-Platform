@@ -12,8 +12,15 @@ NACOS_* 连接参数由现有生产 .env / 环境变量提供，DATABASE_URL 使
 默认扫描全表 provider_only；可用 --run-id 限定一个 Run。dry-run 也调用真实
 LLM，但不写数据库。报告以独占方式创建，不覆盖旧报告。每次运行重新判定，
 不把可编辑的审计文件作为删除授权。仅明确 delete 才删除，uncertain/失败保留。
-默认每批 20 行，--llm-batch-size 可设为 1–25；同批重复名称只发送一次。
-批量响应按名称映射，漏项/重复项/多项/错名/截断时整批保留，不回退逐项调用。
+LLM 调用关闭思考模式（enable_thinking=False）；keep 不输出判断依据（reason
+为空串），仅 delete/uncertain 输出简短依据，供人工复核删除/存疑判定。
+默认每批 20 个唯一名称，--llm-batch-size 可设为 1–25；同名 scope 在一次运行内
+只判定一次（名称级去重，把请求数从行数降为唯一名称数），每次运行仍全量重新判定。
+--concurrency 控制并发执行的 LLM 批量请求数（默认 3）；并发只影响批次间执行
+顺序，不影响事务边界。批量响应按名称映射，漏项/重复项/多项/错名/截断时整批
+保留，不回退逐项调用；整批瞬时失败（网关冷启动/响应解析抖动）自动重试一次，
+仍失败才整批保留。报告决策行随批次完成增量写出（同批内保持扫描顺序，批间
+顺序不定）。
 --batch-size 只控制数据库读取页大小，与 LLM 批量及单事务提交无关。
 
 执行 --apply 前备份数据库，并暂停相关采集、归一化和分析写入任务，直至脚本
@@ -39,7 +46,6 @@ import os
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from itertools import islice
 from pathlib import Path
 from typing import Literal
 
@@ -59,10 +65,13 @@ keep：能明确识别为在中国境内（含港澳台）运营的具名文旅�
 delete：能明确确认不是上述中国境内文旅实体，例如普通地铁口/车站出入口、
 道路/门牌/方位描述、泛称、广告句、乱码，或明确属于其他行业/仅在境外的实体。
 uncertain：仅凭名称无法确认实体、行业或中国境内业务，有歧义或不认识的名称。
-不得把“不认识/无法核实”当作 delete，不得凭空编造品牌或所在地。
+不得把"不认识/无法核实"当作 delete，不得凭空编造品牌或所在地。
+直接给出结论，无需输出推理过程。
 只输出一个 JSON 对象（无 Markdown）：
 {"results":[{"brand_key_snapshot":"原样回显输入值","verdict":"keep|delete|uncertain",
- "reason":"简短中文判断依据，尽量不超过50字"}]}。
+ "reason":"..."}]}。
+verdict=keep 时 reason 必须输出空字符串 ""；verdict=delete 或 uncertain 时
+reason 输出简短中文判断依据，尽量不超过50字。
 每个输入名称必须且只能对应一个结果，不得遗漏、重复、增加名称或改写名称。
 """
 
@@ -72,7 +81,8 @@ class BrandVerdict(BaseModel):
 
     brand_key_snapshot: str
     verdict: Literal["keep", "delete", "uncertain"]
-    reason: str = Field(min_length=1, max_length=500)
+    # keep 无依据（空串）；delete/uncertain 必须带依据
+    reason: str = Field(default="", max_length=500)
 
 
 class BrandBatchVerdict(BaseModel):
@@ -112,6 +122,7 @@ async def classify_brands(transport, model: str, brand_keys: list[str]) -> list[
     if not 1 <= len(brand_keys) <= 25 or len(set(brand_keys)) != len(brand_keys):
         raise ValueError("expected_1_to_25_unique_brand_keys")
     # 复用应用的 provider 传输层；一次调用失败即保留，不修复/推断畸形删除指令。
+    # enable_thinking=False：关闭思考模式，实测单批耗时约降为 1/3（qwen 默认开思考）。
     completion = await transport.create_chat_completion(
         model=model,
         temperature=0,
@@ -121,6 +132,7 @@ async def classify_brands(transport, model: str, brand_keys: list[str]) -> list[
                 {"brand_key_snapshots": brand_keys}, ensure_ascii=False,
             )},
         ],
+        extra_body={"enable_thinking": False},
     )
     choice = completion["choices"][0]
     if choice.get("finish_reason") not in (None, "stop"):
@@ -205,39 +217,76 @@ async def run(
     *, session_factory, classify: Callable[[list[str]], Awaitable[list[BrandVerdict]]],
     emit: Callable[[dict], None], apply: bool = False,
     run_id: int | None = None, batch_size: int = 200, llm_batch_size: int = 20,
+    concurrency: int = 3,
 ) -> dict:
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     if not 1 <= llm_batch_size <= 25:
         raise ValueError("llm_batch_size must be between 1 and 25")
-    pending = []
-    scanned = errors = llm_requests = 0
-    candidates = _load_candidates(session_factory, run_id, batch_size)
-    while batch := list(islice(candidates, llm_batch_size)):
-        scanned += len(batch)
-        brand_keys = list(dict.fromkeys(row.brand_key_snapshot for row in batch))
-        llm_requests += 1
-        try:
-            verdicts = _index_verdicts(brand_keys, await classify(brand_keys))
-        except Exception as exc:
-            errors += len(batch)
+    if concurrency < 1:
+        raise ValueError("concurrency must be positive")
+    # 先整表读取 scope 快照（会话各自关闭后才进入 LLM await），run 内同名只判定
+    # 一次：唯一名称按出现顺序全局切批，行归入其名称所在批次，随批次完成增量写
+    # 报告（同批内保持扫描顺序，批间顺序不定）。名称级去重把 LLM 请求数从行数
+    # 降为唯一名称数；每次运行仍全量重新判定。
+    snapshots = list(_load_candidates(session_factory, run_id, batch_size))
+    unique_names = list(dict.fromkeys(snapshot.brand_key_snapshot for snapshot in snapshots))
+    name_batches = [
+        unique_names[start:start + llm_batch_size]
+        for start in range(0, len(unique_names), llm_batch_size)
+    ]
+    batch_of_name = {
+        name: index for index, names in enumerate(name_batches) for name in names
+    }
+    rows_by_batch: list[list[ScopeSnapshot]] = [[] for _ in name_batches]
+    for snapshot in snapshots:
+        rows_by_batch[batch_of_name[snapshot.brand_key_snapshot]].append(snapshot)
+
+    pending: list[ScopeSnapshot] = []
+    state = {"errors": 0, "llm_requests": 0}
+
+    async def judge_batch(index: int) -> None:
+        names = name_batches[index]
+        rows = rows_by_batch[index]
+        attempts = 0
+        verdicts = None
+        while attempts < 2:
+            state["llm_requests"] += 1
+            attempts += 1
+            try:
+                verdicts = _index_verdicts(names, await classify(names))
+                break
+            except Exception as exc:  # noqa: BLE001
+                # 整批瞬时失败（网关冷启动/响应解析抖动）重试一次；仍失败才整批保留
+                last_error_type = type(exc).__name__
+        if verdicts is None:
+            state["errors"] += len(rows)
             # 原始 SDK 异常可能含 URL/token；报告只写类型。
-            verdicts = {key: BrandVerdict(
-                brand_key_snapshot=key, verdict="uncertain",
-                reason=f"llm_error:{type(exc).__name__}",
-            ) for key in brand_keys}
-        for snapshot in batch:
+            verdicts = {name: BrandVerdict(
+                brand_key_snapshot=name, verdict="uncertain",
+                reason=f"llm_error:{last_error_type}",
+            ) for name in names}
+        for snapshot in rows:
             verdict = verdicts[snapshot.brand_key_snapshot]
             emit({"event": "decision", **asdict(snapshot), **verdict.model_dump()})
             if verdict.verdict == "delete":
                 pending.append(snapshot)
+
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def guarded(index: int) -> None:
+        async with semaphore:
+            await judge_batch(index)
+
+    await asyncio.gather(*(guarded(index) for index in range(len(name_batches))))
     counts = dict(deleted_scopes=0, deleted_facts=0, deleted_states=0, deleted_phrases=0)
     if apply:
         counts = _apply_deletes(session_factory, pending)
     result = {
         "event": "summary", "status": "committed" if apply else "dry_run",
-        "scanned": scanned, "planned_scope_deletes": len(pending), "llm_errors": errors,
-        "llm_requests": llm_requests, "llm_batch_size": llm_batch_size,
+        "scanned": len(snapshots), "planned_scope_deletes": len(pending),
+        "llm_errors": state["errors"], "llm_requests": state["llm_requests"],
+        "llm_batch_size": llm_batch_size, "concurrency": concurrency,
         **counts,
     }
     emit(result)
@@ -259,14 +308,15 @@ async def _execute(args, emit):
         timeout_seconds=settings.AGENT_LLM_TIMEOUT_SECONDS,
     )
     emit({"event": "start", "apply": args.apply, "run_id": args.run_id,
-          "model": config.model, "prompt_version": 2, "llm_batch_size": args.llm_batch_size})
+          "model": config.model, "prompt_version": 3, "llm_batch_size": args.llm_batch_size,
+          "concurrency": args.concurrency})
     transport = build_agent_llm_transport(config)
     try:
         return await run(
             session_factory=SessionLocal,
             classify=lambda keys: classify_brands(transport, config.model, keys),
             emit=emit, apply=args.apply, run_id=args.run_id, batch_size=args.batch_size,
-            llm_batch_size=args.llm_batch_size,
+            llm_batch_size=args.llm_batch_size, concurrency=args.concurrency,
         )
     finally:
         close = getattr(transport, "aclose", None)
@@ -281,10 +331,12 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=200, help="读取批大小，不改变事务边界")
     parser.add_argument("--llm-batch-size", type=int, default=20, choices=range(1, 26),
                         metavar="1-25", help="每次 LLM 请求的最大品牌数，默认 20，可设为 25")
+    parser.add_argument("--concurrency", type=int, default=3,
+                        help="并发执行的 LLM 批量请求数，默认 3")
     parser.add_argument("--report", type=Path, required=True, help="新建 UTF-8 JSONL 审计报告路径")
     args = parser.parse_args()
-    if args.batch_size < 1 or (args.run_id is not None and args.run_id < 1):
-        parser.error("batch-size 和 run-id 必须为正整数")
+    if args.batch_size < 1 or (args.run_id is not None and args.run_id < 1) or args.concurrency < 1:
+        parser.error("batch-size、run-id 和 concurrency 必须为正整数")
     try:
         with args.report.open("x", encoding="utf-8") as report:
             def emit(record):
