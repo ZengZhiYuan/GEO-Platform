@@ -34,6 +34,8 @@ class AnalysisState(TypedDict, total=False):
     skip_reason: str | None
     brand_sentiment_summary: dict[str, Any]
     sentiment_job_count: int
+    # 真实 sentiment LLM 调用数（Provider 路径为 0，与 sentiment_job_count 分离）
+    sentiment_llm_call_count: int
     stage_durations_ms: dict[str, int]
 
 

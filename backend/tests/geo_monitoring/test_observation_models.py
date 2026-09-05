@@ -224,3 +224,13 @@ def test_geo_id_segment_model_has_no_foreign_keys():
     from app.models.id_segment import IdSegmentAllocation
 
     assert not IdSegmentAllocation.__table__.foreign_key_constraints
+
+
+def test_provider_keyword_evaluations_and_nullable_sentiment_confidence_contract():
+    models = _require_observation_models()
+    observation = models.Observation.__table__.c
+    phrases = models.BrandSentimentPhrase.__table__.c
+
+    assert "provider_keyword_evaluations_json" in observation
+    assert observation.provider_keyword_evaluations_json.nullable is True
+    assert phrases.confidence.nullable is True

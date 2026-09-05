@@ -168,6 +168,7 @@ def extract_brand_sentiment(
     return {
         "brand_sentiment_summary": summary,
         "sentiment_job_count": sentiment_job_count,
+        "sentiment_llm_call_count": summary["llm_call_count"],
         "stage_durations_ms": {
             **state.get("stage_durations_ms", {}),
             "extract_brand_sentiment": _stage_duration_ms(stage_started),
@@ -197,11 +198,14 @@ def _write_analysis_runtime_stats(
     source_summary = state.get("source_classifier_summary") or {}
     runtime["stage_durations_ms"] = stage_durations_ms
     runtime["llm_call_counts"] = int(source_summary.get("llm_call_count") or 0) + int(
-        state.get("sentiment_job_count") or 0
+        state.get("sentiment_llm_call_count") or 0
     )
     runtime["valid_answer_count"] = int(state.get("valid_answer_count") or 0)
     runtime["platform_count"] = len(state.get("platform_codes") or [])
     runtime["sentiment_job_count"] = int(state.get("sentiment_job_count") or 0)
+    runtime["sentiment_llm_call_count"] = int(
+        state.get("sentiment_llm_call_count") or 0
+    )
     write_analysis_runtime(run, runtime)
 
 

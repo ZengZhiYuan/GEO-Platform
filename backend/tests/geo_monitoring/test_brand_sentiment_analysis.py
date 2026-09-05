@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
 from app.geo_monitoring.agents.llm import (
@@ -39,6 +39,9 @@ from app.geo_monitoring.observation_models import (
     ObservationBrand,
     BrandSentimentPhrase,
 )
+from app.geo_monitoring.services.brand_sentiment import (
+    CURRENT_SENTIMENT_ANALYSIS_VERSION,
+)
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.services.analysis import run_analysis
 from tests.geo_monitoring.observation_factories import (
@@ -65,6 +68,123 @@ def test_derive_brand_sentiment_label(polarities, expected):
     from app.geo_monitoring.services.brand_sentiment import derive_sentiment_label
 
     assert derive_sentiment_label(make_phrases(polarities)) == expected
+
+
+def test_provider_keyword_does_not_need_to_be_exact_context_substring():
+    from app.geo_monitoring.services.brand_sentiment import (
+        build_provider_sentiment_outcome,
+    )
+
+    outcome = build_provider_sentiment_outcome(
+        keyword_evaluations=[{
+            "keyword": "影像体验出色",
+            "nature": "positive",
+            "context": "影像与鸿蒙生态体验出色",
+        }],
+        provider_sentiment="negative",
+        answer_text="该产品影像与鸿蒙生态体验出色，适合商务人士。",
+    )
+    assert outcome.status == "success"
+    # 标签只由合法 nature 汇总，不被 provider_sentiment 覆盖
+    assert outcome.sentiment_label == "positive"
+    assert outcome.phrase_payloads[0] == {
+        "sentiment": "positive",
+        "raw_phrase": "影像体验出色",
+        "normalized_phrase": "影像体验出色",
+        "evidence_text": "影像与鸿蒙生态体验出色",
+        "confidence": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("natures", "expected"),
+    [
+        (["positive"], "positive"),
+        (["negative"], "negative"),
+        (["neutral"], "neutral"),
+        (["positive", "negative"], "mixed"),
+        (["positive", "neutral"], "positive"),
+    ],
+)
+def test_provider_nature_sets_label(natures, expected):
+    from app.geo_monitoring.services.brand_sentiment import (
+        build_provider_sentiment_outcome,
+    )
+
+    items = []
+    contexts = []
+    for index, nature in enumerate(natures):
+        context = f"杭州宋城词{index}体验"
+        contexts.append(context)
+        items.append({"keyword": f"词{index}", "nature": nature, "context": context})
+    outcome = build_provider_sentiment_outcome(
+        keyword_evaluations=items,
+        provider_sentiment="negative",
+        answer_text="，".join(contexts),
+    )
+    assert outcome.status == "success"
+    assert outcome.sentiment_label == expected
+    assert outcome.valid_count == len(natures)
+
+
+def test_provider_partial_invalid_items_are_dropped():
+    from app.geo_monitoring.services.brand_sentiment import (
+        build_provider_sentiment_outcome,
+    )
+
+    outcome = build_provider_sentiment_outcome(
+        keyword_evaluations=[
+            {"keyword": "体验好", "nature": "positive", "context": "杭州宋城体验好"},
+            {"keyword": "坏词", "nature": "unknown", "context": "杭州宋城坏词"},
+            {"keyword": "", "nature": "positive", "context": "杭州宋城空词"},
+            "bad",
+        ],
+        provider_sentiment="negative",
+        answer_text="杭州宋城体验好，杭州宋城坏词。",
+    )
+    assert outcome.status == "success"
+    assert len(outcome.phrase_payloads) == 1
+    assert outcome.valid_count == 1
+    assert outcome.invalid_count == 3
+    assert outcome.sentiment_label == "positive"
+
+
+def test_provider_empty_and_unavailable_semantics():
+    from app.geo_monitoring.services.brand_sentiment import (
+        build_provider_sentiment_outcome,
+    )
+
+    assert build_provider_sentiment_outcome(
+        keyword_evaluations=[], provider_sentiment="neutral", answer_text="回答"
+    ).sentiment_label == "neutral"
+    assert build_provider_sentiment_outcome(
+        keyword_evaluations=[], provider_sentiment="", answer_text="回答"
+    ).error_code == "provider_keyword_evaluations_unavailable"
+    assert build_provider_sentiment_outcome(
+        keyword_evaluations=None, provider_sentiment="positive", answer_text="回答"
+    ).error_code == "provider_keyword_evaluations_unavailable"
+    assert build_provider_sentiment_outcome(
+        keyword_evaluations=[{}], provider_sentiment="positive", answer_text="回答"
+    ).error_code == "provider_keyword_evaluations_invalid"
+
+
+def test_provider_context_outside_answer_is_invalid():
+    from app.geo_monitoring.services.brand_sentiment import (
+        build_provider_sentiment_outcome,
+    )
+
+    outcome = build_provider_sentiment_outcome(
+        keyword_evaluations=[{
+            "keyword": "体验好",
+            "nature": "positive",
+            "context": "完全不相关的上下文",
+        }],
+        provider_sentiment="positive",
+        answer_text="杭州宋城体验好。",
+    )
+    assert outcome.status == "failed"
+    assert outcome.error_code == "provider_keyword_evaluations_invalid"
+    assert outcome.phrase_payloads == ()
 
 
 class SentimentFakeLLM:
@@ -159,7 +279,13 @@ class SentimentFakeLLM:
         )
 
 
-def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
+def _seed_fact_sentiment_observation(
+    db,
+    *,
+    collection_source: str = "official",
+    provider_keyword_evaluations: list[dict[str, Any]] | None = None,
+    provider_sentiment: str | None = None,
+) -> dict[str, Any]:
     """新 schema：同一 Observation 下目标/竞品均可提及，供品牌级情感事实测试。"""
     ensure_fact_tables(db)
     project = MonitorProject(project_name="品牌级情感事实", status="active")
@@ -227,7 +353,7 @@ def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
         expected_query_count=1,
         status="analyzing",
         collection_status="completed",
-        collection_source="official",
+        collection_source=collection_source,
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=1,
@@ -255,6 +381,8 @@ def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
         raw_text=text,
         normalized_text=text,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
+        provider_keyword_evaluations_json=provider_keyword_evaluations,
+        provider_sentiment=provider_sentiment,
     )
     db.add(observation)
     db.flush()
@@ -268,7 +396,7 @@ def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
         first_position=0,
         rank_no=1,
         rank_source="local",
-        analysis_version=CURRENT_NORMALIZATION_VERSION,
+        analysis_version=CURRENT_SENTIMENT_ANALYSIS_VERSION,
     )
     competitor_row = ObservationBrand(
         id=next_segment_id(),
@@ -279,7 +407,7 @@ def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
         first_position=8,
         rank_no=2,
         rank_source="local",
-        analysis_version=CURRENT_NORMALIZATION_VERSION,
+        analysis_version=CURRENT_SENTIMENT_ANALYSIS_VERSION,
     )
     db.add_all([target_row, competitor_row])
     db.flush()
@@ -294,6 +422,7 @@ def _seed_fact_sentiment_observation(db) -> dict[str, Any]:
         "scopes_by_brand": scopes_by_brand,
         "project_id": project.id,
         "prompt_id": prompt.id,
+        "prompt_set_id": prompt_set.id,
     }
 
 
@@ -371,6 +500,91 @@ def test_same_answer_target_positive_competitor_negative_are_separate(session_fa
             by_brand = {p.observation_brand_id: p.sentiment for p in phrases}
             assert by_brand[seeded["target_brand_row_id"]] == "positive"
             assert by_brand[seeded["competitor_brand_row_id"]] == "negative"
+    finally:
+        shutdown_id_generator()
+
+
+def test_validated_persist_writes_nullable_confidence(session_factory):
+    """来源中立持久化边界：Provider 行 confidence=NULL，标签采用显式传入值。"""
+    from app.geo_monitoring.services.brand_sentiment import (
+        _persist_validated_observation_brand_sentiment_success,
+        build_provider_sentiment_outcome,
+    )
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+        with session_factory() as db:
+            outcome = build_provider_sentiment_outcome(
+                keyword_evaluations=[{
+                    "keyword": "影像体验出色",
+                    "nature": "positive",
+                    "context": "影像与鸿蒙生态体验出色",
+                }],
+                provider_sentiment="negative",
+                answer_text="该产品影像与鸿蒙生态体验出色，适合商务人士。",
+            )
+            assert outcome.status == "success"
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            label = _persist_validated_observation_brand_sentiment_success(
+                db,
+                observation_id=seeded["observation_id"],
+                observation_brand=target,
+                phrase_payloads=outcome.phrase_payloads,
+                sentiment_label=outcome.sentiment_label,
+                model_provider="molizhishu",
+                model_name=None,
+            )
+            db.commit()
+            assert label == "positive"
+            phrase = db.scalar(
+                select(BrandSentimentPhrase).where(
+                    BrandSentimentPhrase.observation_brand_id == target.id
+                )
+            )
+            assert phrase is not None
+            assert phrase.confidence is None
+            assert phrase.extraction_model_provider == "molizhishu"
+            assert phrase.extraction_model_name is None
+            assert (
+                phrase.extraction_version
+                == CURRENT_SENTIMENT_ANALYSIS_VERSION
+            )
+    finally:
+        shutdown_id_generator()
+
+
+def test_validated_persist_empty_phrases_with_explicit_label(session_factory):
+    """空短语 + 显式 neutral 标签：成功写入且数据库无伪短语。"""
+    from app.geo_monitoring.services.brand_sentiment import (
+        _persist_validated_observation_brand_sentiment_success,
+    )
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(db)
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            label = _persist_validated_observation_brand_sentiment_success(
+                db,
+                observation_id=seeded["observation_id"],
+                observation_brand=target,
+                phrase_payloads=(),
+                sentiment_label="neutral",
+                model_provider="molizhishu",
+                model_name=None,
+            )
+            db.commit()
+            assert label == "neutral"
+            assert target.sentiment_label == "neutral"
+            phrase_count = db.scalar(
+                select(func.count()).select_from(BrandSentimentPhrase).where(
+                    BrandSentimentPhrase.observation_brand_id == target.id
+                )
+            )
+            assert phrase_count == 0
     finally:
         shutdown_id_generator()
 
@@ -507,6 +721,485 @@ def _run_observation_sentiment_extract(
             competitor_brand_ids=(seeded["competitor_brand_id"],),
         )
     )
+
+
+def _seed_molizhishu_sentiment(
+    session_factory,
+    *,
+    keyword_evaluations: list[dict[str, Any]] | None,
+    provider_sentiment: str | None = None,
+) -> dict[str, Any]:
+    with session_factory() as db:
+        return _seed_fact_sentiment_observation(
+            db,
+            collection_source="molizhishu",
+            provider_keyword_evaluations=keyword_evaluations,
+            provider_sentiment=provider_sentiment,
+        )
+
+
+def _sentiment_state_for(
+    db, *, brand_row_id: int
+) -> ObservationAnalysisState:
+    return db.execute(
+        select(ObservationAnalysisState).where(
+            ObservationAnalysisState.observation_brand_id == brand_row_id,
+            ObservationAnalysisState.analyzer_code == "sentiment",
+        )
+    ).scalar_one()
+
+
+def _sentiment_llm_calls(llm: SentimentFakeLLM) -> list[AgentLLMRequest]:
+    return [c for c in llm.calls if c.template_key == "extract_brand_sentiment_phrases"]
+
+
+def test_molizhishu_uses_provider_target_only_without_sentiment_llm(session_factory):
+    """molizhishu Run：目标品牌用 Provider 评价词、零评价词 LLM；竞品不落事实。"""
+    init_segment_ids(session_factory)
+    try:
+        seeded = _seed_molizhishu_sentiment(
+            session_factory,
+            keyword_evaluations=[
+                {"keyword": "体验很好", "nature": "positive", "context": "杭州宋城体验很好"},
+                {"keyword": "位置便利", "nature": "neutral", "context": "杭州宋城体验很好"},
+            ],
+            provider_sentiment="negative",
+        )
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            summary = _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+
+            assert _sentiment_llm_calls(llm) == []
+            assert summary["llm_call_count"] == 0
+            assert summary["extracted_count"] == 1
+
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            assert target.sentiment_label == "positive"
+            assert competitor.sentiment_label is None
+            target_phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id == target.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert {p.sentiment for p in target_phrases} == {"positive", "neutral"}
+            assert all(
+                p.extraction_model_provider == "molizhishu" for p in target_phrases
+            )
+            assert all(p.confidence is None for p in target_phrases)
+            assert all(p.extraction_model_name is None for p in target_phrases)
+            target_state = _sentiment_state_for(db, brand_row_id=target.id)
+            assert target_state.status == "success"
+            assert target_state.error_code is None
+            competitor_state = _sentiment_state_for(
+                db, brand_row_id=competitor.id
+            )
+            assert competitor_state.status == "skipped"
+            assert competitor_state.error_code == "provider_target_only"
+    finally:
+        shutdown_id_generator()
+
+
+@pytest.mark.parametrize(
+    ("items", "provider_sentiment", "status", "error_code", "label"),
+    [
+        ([], "positive", "success", None, "positive"),
+        ([], None, "failed", "provider_keyword_evaluations_unavailable", None),
+        (None, "positive", "failed", "provider_keyword_evaluations_unavailable", None),
+        ([{}], "positive", "failed", "provider_keyword_evaluations_invalid", None),
+    ],
+)
+def test_molizhishu_provider_outcome_state(
+    session_factory, items, provider_sentiment, status, error_code, label
+):
+    init_segment_ids(session_factory)
+    try:
+        seeded = _seed_molizhishu_sentiment(
+            session_factory,
+            keyword_evaluations=items,
+            provider_sentiment=provider_sentiment,
+        )
+        with session_factory() as db:
+            summary = _run_observation_sentiment_extract(
+                db,
+                seeded=seeded,
+                llm=SentimentFakeLLM(),
+            )
+            assert summary["llm_call_count"] == 0
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            state = _sentiment_state_for(db, brand_row_id=target.id)
+            assert state.status == status
+            assert state.error_code == error_code
+            assert target.sentiment_label == label
+            phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id == target.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            # 无合法评价词时不得制造伪短语
+            assert phrases == []
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_target_not_mentioned_is_skipped(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(
+                db,
+                collection_source="molizhishu",
+                provider_keyword_evaluations=[
+                    {"keyword": "体验很好", "nature": "positive", "context": "杭州宋城体验很好"}
+                ],
+            )
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            target.is_mentioned = False
+            db.commit()
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert _sentiment_llm_calls(llm) == []
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            state = _sentiment_state_for(db, brand_row_id=target.id)
+            assert state.status == "skipped"
+            assert state.error_code == "brand_not_mentioned"
+            assert target.sentiment_label is None
+            phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id == target.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert phrases == []
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_scope_missing_is_skipped(session_factory):
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(
+                db,
+                collection_source="molizhishu",
+                provider_keyword_evaluations=[
+                    {"keyword": "体验很好", "nature": "positive", "context": "杭州宋城体验很好"}
+                ],
+            )
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            # run_brand_scope_id 为 NOT NULL：赋一个不存在于该 Run 的合法 12 位 id
+            target.run_brand_scope_id = next_segment_id()
+            db.commit()
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert _sentiment_llm_calls(llm) == []
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            state = _sentiment_state_for(db, brand_row_id=target.id)
+            assert state.status == "skipped"
+            assert state.error_code == "scope_missing"
+            assert target.sentiment_label is None
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_rerun_clears_old_target_and_competitor_llm_phrases(session_factory):
+    """Provider 重跑清除旧 LLM 目标与竞品短语，不残留旧来源事实。"""
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(
+                db,
+                collection_source="molizhishu",
+                provider_keyword_evaluations=[
+                    {"keyword": "体验很好", "nature": "positive", "context": "杭州宋城体验很好"}
+                ],
+                provider_sentiment="positive",
+            )
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            db.add_all(
+                [
+                    BrandSentimentPhrase(
+                        id=next_segment_id(),
+                        observation_brand_id=target.id,
+                        sentiment="positive",
+                        raw_phrase="旧目标词",
+                        normalized_phrase="旧目标词",
+                        evidence_text="杭州宋城体验很好",
+                        confidence=Decimal("0.9"),
+                        extraction_model_provider="fake",
+                        extraction_model_name="old-model",
+                        extraction_version=1,
+                    ),
+                    BrandSentimentPhrase(
+                        id=next_segment_id(),
+                        observation_brand_id=competitor.id,
+                        sentiment="negative",
+                        raw_phrase="旧竞品词",
+                        normalized_phrase="旧竞品词",
+                        evidence_text="竞品乐园服务很差",
+                        confidence=Decimal("0.9"),
+                        extraction_model_provider="fake",
+                        extraction_model_name="old-model",
+                        extraction_version=1,
+                    ),
+                ]
+            )
+            target.sentiment_label = "positive"
+            competitor.sentiment_label = "negative"
+            db.commit()
+
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert _sentiment_llm_calls(llm) == []
+
+        with session_factory() as db:
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            competitor = db.get(ObservationBrand, seeded["competitor_brand_row_id"])
+            target_phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id == target.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            competitor_phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id == competitor.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert {p.raw_phrase for p in target_phrases} == {"体验很好"}
+            assert all(
+                p.extraction_model_provider == "molizhishu" for p in target_phrases
+            )
+            assert competitor_phrases == []
+            assert competitor.sentiment_label is None
+            competitor_state = _sentiment_state_for(
+                db, brand_row_id=competitor.id
+            )
+            assert competitor_state.status == "skipped"
+            assert competitor_state.error_code == "provider_target_only"
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_partial_invalid_still_succeeds_with_warning(
+    session_factory, caplog
+):
+    init_segment_ids(session_factory)
+    try:
+        with caplog.at_level("WARNING", logger="app.geo_monitoring.services.brand_sentiment"):
+            seeded = _seed_molizhishu_sentiment(
+                session_factory,
+                keyword_evaluations=[
+                    {"keyword": "体验很好", "nature": "positive", "context": "杭州宋城体验很好"},
+                    {"keyword": "坏词", "nature": "unknown", "context": "杭州宋城坏词"},
+                ],
+            )
+            with session_factory() as db:
+                llm = SentimentFakeLLM()
+                _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+                assert _sentiment_llm_calls(llm) == []
+                target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+                state = _sentiment_state_for(db, brand_row_id=target.id)
+                assert state.status == "success"
+                assert state.error_code is None
+                assert target.sentiment_label == "positive"
+        assert "partially invalid" in caplog.text
+        assert "valid=1" in caplog.text
+        assert "invalid=1" in caplog.text
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_does_not_fallback_to_raw_response_parsing(session_factory):
+    """升级前仅 raw_response_json 含评价列表的历史样本：不可用且零评价词 LLM。"""
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(
+                db,
+                collection_source="molizhishu",
+                provider_keyword_evaluations=None,
+                provider_sentiment=None,
+            )
+            observation = db.get(Observation, seeded["observation_id"])
+            observation.raw_response_json = {
+                "result": {
+                    "data": {
+                        "keywordEvaluations": [{
+                            "keyword": "历史好评",
+                            "nature": "positive",
+                            "context": "杭州宋城体验很好",
+                        }]
+                    }
+                }
+            }
+            db.commit()
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+            assert _sentiment_llm_calls(llm) == []
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            state = _sentiment_state_for(db, brand_row_id=target.id)
+            assert state.status == "failed"
+            assert state.error_code == "provider_keyword_evaluations_unavailable"
+            assert target.sentiment_label is None
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_rerun_is_idempotent(session_factory):
+    """连续两次有效 Provider 分析：短语数量不翻倍、标签和状态不变。"""
+    init_segment_ids(session_factory)
+    try:
+        seeded = _seed_molizhishu_sentiment(
+            session_factory,
+            keyword_evaluations=[
+                {"keyword": "体验很好", "nature": "positive", "context": "杭州宋城体验很好"},
+                {"keyword": "位置便利", "nature": "neutral", "context": "杭州宋城体验很好"},
+            ],
+        )
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            _run_observation_sentiment_extract(db, seeded=seeded, llm=llm)
+        with session_factory() as db:
+            llm = SentimentFakeLLM()
+            summary = _run_observation_sentiment_extract(
+                db, seeded=seeded, llm=llm
+            )
+            assert summary["llm_call_count"] == 0
+            target = db.get(ObservationBrand, seeded["target_brand_row_id"])
+            phrases = list(
+                db.execute(
+                    select(BrandSentimentPhrase).where(
+                        BrandSentimentPhrase.observation_brand_id == target.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(phrases) == 2
+            assert target.sentiment_label == "positive"
+            state = _sentiment_state_for(db, brand_row_id=target.id)
+            assert state.status == "success"
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_provider_extract_query_count_bounded(session_factory):
+    """Provider 情感路径批量预加载：SELECT 总数有上限，不随 Observation 数线性增长。"""
+    import asyncio
+
+    from sqlalchemy import event
+
+    from app.geo_monitoring.services.brand_sentiment import (
+        extract_observation_brand_sentiments_for_run,
+    )
+
+    init_segment_ids(session_factory)
+    try:
+        with session_factory() as db:
+            seeded = _seed_fact_sentiment_observation(
+                db,
+                collection_source="molizhishu",
+                provider_keyword_evaluations=[
+                    {
+                        "keyword": "体验很好",
+                        "nature": "positive",
+                        "context": "杭州宋城体验很好",
+                    }
+                ],
+                provider_sentiment="positive",
+            )
+            # 同一 Run 追加两条 Observation（独立 Prompt 满足运行级唯一键），
+            # 制造多 Observation 场景
+            from app.geo_monitoring.models import Prompt
+
+            for index in range(2):
+                extra_prompt = Prompt(
+                    prompt_set_id=seeded["prompt_set_id"],
+                    prompt_code=f"sf-extra-{index}",
+                    prompt_text="补充问题",
+                    contains_brand=False,
+                    enabled=True,
+                    sort_order=10 + index,
+                )
+                db.add(extra_prompt)
+                db.flush()
+                db.add(
+                    Observation(
+                        id=next_segment_id(),
+                        project_id=seeded["project_id"],
+                        run_id=seeded["run_id"],
+                        prompt_id=extra_prompt.id,
+                        platform_code="sent_fact",
+                        status="success",
+                        is_valid=True,
+                        contains_brand=True,
+                        raw_text="杭州宋城体验很好，竞品乐园服务很差。",
+                        normalized_text="杭州宋城体验很好，竞品乐园服务很差。",
+                        normalization_version=CURRENT_NORMALIZATION_VERSION,
+                        provider_keyword_evaluations_json=[
+                            {
+                                "keyword": "体验很好",
+                                "nature": "positive",
+                                "context": "杭州宋城体验很好",
+                            }
+                        ],
+                        provider_sentiment="positive",
+                    )
+                )
+            db.commit()
+
+        with session_factory() as db:
+            queries: list[str] = []
+            engine = db.get_bind()
+
+            @event.listens_for(engine, "before_cursor_execute")
+            def _count(
+                _conn, _cursor, statement, _parameters, _context, _executemany
+            ):
+                sql = str(statement).lstrip().lower()
+                if sql.startswith(("select", "with")):
+                    queries.append(sql)
+
+            asyncio.run(
+                extract_observation_brand_sentiments_for_run(
+                    db,
+                    run_id=seeded["run_id"],
+                    llm_client=SentimentFakeLLM(),
+                    brand_names={},
+                    target_brand_id=None,
+                    target_aliases=(),
+                    competitor_brand_ids=(),
+                )
+            )
+        # 3 条 Observation 下 SELECT 总数有固定上限（批量预加载，非逐回答查询）
+        assert len(queries) <= 12
+    finally:
+        shutdown_id_generator()
 
 
 def test_observation_sentiment_llm_awaits_outside_db_transaction(session_factory):
@@ -701,6 +1394,7 @@ def test_extract_observation_sentiments_accepts_configured_confidence_boundary(
                 "extracted_count": 2,
                 "failed_count": 0,
                 "skipped_count": 0,
+                "llm_call_count": 2,
             }
 
         with session_factory() as db:
@@ -867,6 +1561,9 @@ from app.geo_monitoring.observation_models import (
     ObservationBrand as _ObsBrand_bs,
     BrandSentimentPhrase as _Phrase_bs,
     RunBrandScope as _RBS_bs,
+)
+from app.geo_monitoring.services.brand_sentiment import (
+    CURRENT_SENTIMENT_ANALYSIS_VERSION as _CSAV_bs,
 )
 from app.geo_monitoring.repositories import brand_facts as _bf_bs
 from tests.geo_monitoring.observation_factories import (
@@ -1036,7 +1733,7 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
                         run_brand_scope_id=target_scope.id,
                         is_mentioned=False,
                         mention_count=0,
-                        analysis_version=_CNV_bs,
+                        analysis_version=_CSAV_bs,
                     )
                 )
                 continue
@@ -1049,7 +1746,7 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
                 first_position=0,
                 rank_no=1,
                 sentiment_label=outcome,
-                analysis_version=_CNV_bs,
+                analysis_version=_CSAV_bs,
             )
             db.add(brand_row)
             db.flush()
@@ -1060,11 +1757,11 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
                     observation_brand_id=brand_row.id,
                     analyzer_code="sentiment",
                     status="success",
-                    analysis_version=_CNV_bs,
+                    analysis_version=_CSAV_bs,
                 )
             )
-            # phrases for cloud API
-            if outcome in {"positive", "negative", "mixed"}:
+            # phrases for cloud API（neutral 也建短语；Provider 风格行 confidence=NULL）
+            if outcome in {"positive", "negative", "neutral", "mixed"}:
                 polarities = (
                     ("positive", "negative")
                     if outcome == "mixed"
@@ -1079,8 +1776,12 @@ def _seed_observation_sentiment_project(session_factory) -> dict:
                             raw_phrase=f"原始{polarity}{index}",
                             normalized_phrase=f"归一{polarity}",
                             evidence_text=f"sent-{outcome}",
-                            confidence=_Decimal_bs("0.9"),
-                            extraction_version=_CNV_bs,
+                            confidence=(
+                                None
+                                if polarity == "neutral"
+                                else _Decimal_bs("0.9")
+                            ),
+                            extraction_version=_CSAV_bs,
                         )
                     )
 
@@ -1417,6 +2118,84 @@ def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
     assert item["run_completed_at"] is not None
     assert item["run_completed_at"].endswith("Z"), item["run_completed_at"]
 
+
+def test_sentiment_filters_include_neutral(client, session_factory):
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/filters",
+        params={"project_id": seeded["project_id"]},
+    )
+    assert response.status_code == 200, response.text
+    filters = response.json()["data"]
+    assert {item["value"] for item in filters["sentiments"]} == {
+        "positive",
+        "negative",
+        "neutral",
+    }
+
+
+def test_sentiment_cloud_default_includes_neutral(client, session_factory):
+    seeded = _seed_observation_sentiment_project(session_factory)
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={"project_id": seeded["project_id"], "run_id": seeded["run_id"]},
+    )
+    assert response.status_code == 200, response.text
+    cloud = response.json()["data"]
+    sentiments = {item["sentiment"] for item in cloud["items"]}
+    assert "neutral" in sentiments
+    # 默认不筛选时返回三种情感方向
+    assert sentiments == {"positive", "negative", "neutral"}
+
+
+def test_sentiment_neutral_filter_accepted_and_mixed_rejected(client, session_factory):
+    seeded = _seed_observation_sentiment_project(session_factory)
+
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_id"],
+            "sentiment": "neutral",
+        },
+    )
+    assert response.status_code == 200, response.text
+    items = response.json()["data"]["items"]
+    assert items and all(item["sentiment"] == "neutral" for item in items)
+
+    bad = client.get(
+        "/api/geo-monitoring/brand-sentiment/phrases",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_id"],
+            "sentiment": "mixed",
+        },
+    )
+    assert bad.status_code == 400
+    assert "sentiment" in bad.json()["message"]
+
+
+def test_sentiment_phrase_answers_nullable_confidence(client, session_factory):
+    """下钻 confidence：Provider 行为 null，LLM 行仍为 decimal 字符串。"""
+    seeded = _seed_observation_sentiment_project(session_factory)
+    for normalized, expected_confidence in (
+        ("归一neutral", None),
+        ("归一positive", "0.9000"),
+    ):
+        response = client.get(
+            f"/api/geo-monitoring/brand-sentiment/phrases/{normalized}/answers",
+            params={
+                "project_id": seeded["project_id"],
+                "run_id": seeded["run_id"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        item = response.json()["data"]["items"][0]
+        assert item["normalized_phrase"] == normalized
+        if expected_confidence is None:
+            assert item["confidence"] is None
+        else:
+            assert item["confidence"] == expected_confidence
 
 
 def _sentiment_by_brand_for_multi_observation() -> dict[str, BrandSentimentPhrasesLLMOutput]:
