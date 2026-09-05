@@ -199,10 +199,33 @@ def test_openai_chat_transport_aclose_closes_sdk_client(monkeypatch):
     assert closed == [True]
 
 
-def test_openai_chat_transport_aclose_falls_back_to_sync_close_when_sdk_lacks_aclose(
+def test_openai_chat_transport_aclose_falls_back_to_coroutine_close_when_sdk_lacks_aclose(
     monkeypatch,
 ):
-    # openai 1.109.x 移除 AsyncOpenAI.aclose，只保留同步 close()
+    # openai 1.109.x 移除 AsyncOpenAI.aclose，且 close() 本身返回协程，必须被等待
+    closed: list[bool] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+    transport = llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    asyncio.run(transport.aclose())
+
+    assert closed == [True]
+
+
+def test_openai_chat_transport_aclose_tolerates_sync_close_returning_none(monkeypatch):
+    # 兼容 close() 为普通同步函数、返回 None 的 SDK 变体
     closed: list[bool] = []
 
     class FakeAsyncOpenAI:
