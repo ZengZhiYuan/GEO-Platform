@@ -1,0 +1,8 @@
+{
+  "key_id": "test-key-1",
+  "secret_base64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "check_id": "00112233445566778899aabbccddeeff",
+  "deadline_epoch_ms": 1786912345678,
+  "payload": "v1\ntest-key-1\n00112233445566778899aabbccddeeff\n1786912345678",
+  "signature_hex": "05238ed4ebed94a54d55a3a54289249dd9dca26a158c720e75b46bf9880a37f0"
+}

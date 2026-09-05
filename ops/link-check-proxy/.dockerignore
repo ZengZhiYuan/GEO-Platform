@@ -1,0 +1,9 @@
+# 构建上下文仅包含 fork/（源码 + vendor）与 testdata/（测试数据）。
+# scripts/、lock 文件、artifacts/ 等不进入上下文。
+*
+!fork
+!fork/**
+!testdata
+!testdata/**
+!Dockerfile
+!.dockerignore

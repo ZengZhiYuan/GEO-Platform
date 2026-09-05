@@ -226,8 +226,9 @@ EXPECTED_MIGRATIONS = [
     "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
     # 竞品生命周期与指标作用域（合并 test 统一调度链后顺延为 0056）
     "20260827_0056-geo_monitoring_0056_competitor_lifecycle_metric_scope.py",
-    # 历史目标范围重基线、指纹口径迁移（分支基线测试未同步补录 0057/0058）
+    # 历史目标范围重建基线（同步 origin/test 2026-08-29 批次）
     "20260829_0057_geo_monitoring_history_target_scope_rebaseline.py",
+    # description 退出定义指纹（同步 origin/test 2026-08-31 批次）
     "20260831_0058_geo_monitoring_fingerprint_description_exclusion.py",
     # 模力指数 keywordEvaluations 接管品牌评价词（结构化 Provider 列与可空置信度）
     "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py",

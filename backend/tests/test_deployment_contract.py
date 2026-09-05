@@ -406,6 +406,163 @@ def test_jenkins_worker_and_scheduler_restarts_are_guarded_and_required():
     )
 
 
+def test_jenkins_requires_selected_tag_matches_origin_test():
+    """审核 P1：镜像与部署代码必须同源（绑定构建时的实际提交）。
+
+    测试流水线从所选 Tag 检出并构建镜像，Checkout 阶段记录不可变 BUILD_COMMIT；
+    Deploy 显式 fetch 该 Tag，并校验「远端 Tag 提交 == origin/test == 构建
+    提交」三者一致——部署目录本地 Tag 缺失/陈旧或被移动都会造成漂移。
+    """
+    jenkinsfile = read_root_file("Jenkinsfile")
+    checkout_stage = jenkinsfile.split("stage('Checkout')", 1)[1].split(
+        "stage('Test')", 1
+    )[0]
+    deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+
+    # Checkout 记录构建提交（env.BUILD_COMMIT 跨阶段持久）
+    assert "env.BUILD_COMMIT" in checkout_stage
+    assert "git rev-parse HEAD" in checkout_stage
+    # Deploy 显式 fetch 所选 Tag（不依赖部署目录本地 Tag）
+    assert (
+        'git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"'
+        in deploy_stage
+    )
+    assert 'TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"' in deploy_stage
+    assert 'HEAD_COMMIT="$(git rev-parse HEAD)"' in deploy_stage
+    assert '[[ -z "${BUILD_COMMIT:-}" || "$HEAD_COMMIT" != "$TAG_COMMIT" || "$HEAD_COMMIT" != "$BUILD_COMMIT" ]]' in deploy_stage
+    assert deploy_stage.index("refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}") > (
+        deploy_stage.index("git fetch --prune origin test")
+    )
+    assert deploy_stage.index("TAG_COMMIT=") > deploy_stage.index(
+        "git reset --hard origin/test"
+    )
+    assert deploy_stage.index("TAG_COMMIT=") < deploy_stage.index(
+        "docker compose config --quiet"
+    )
+
+
+def test_jenkins_deploy_sh_block_runs_under_bash():
+    """Deploy 的 sh 块使用 bash-only 语法（[[ ... ]]），必须经 bash 执行。
+
+    Jenkins sh 步骤默认用 /bin/sh -xe；Ubuntu 上 /bin/sh 是 dash，会把 [[
+    当作外部命令（[[: not found）。if 条件里失败又因 set -e 不作用于条件而
+    被静默吞掉（三路同源门禁、digest 校验形同虚设）；含 ! 的
+    [[ -z ... || ! -f ... ]] 反而恒为真，密钥文件校验无条件报错（实测构建
+    #148）。锁死块首 shebang，防止回归为默认 shell。
+    """
+    jenkinsfile = read_root_file("Jenkinsfile")
+    deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+
+    assert "sh '''#!/bin/bash\n" in deploy_stage
+
+
+def test_jenkins_link_check_bootstrap_only_starts_proxy_without_restarting_app():
+    """bootstrap-only：只启动 link-check-proxy，不停止/重启其他后台服务，
+    不启动专用 Worker（设计 §7.1 / Task 5）。"""
+    text = read_root_file("Jenkinsfile")
+    deploy = text.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
+    assert re.search(
+        r"booleanParam\(\s*name: 'LINK_CHECK_BOOTSTRAP_ONLY',\s*defaultValue: false,",
+        text,
+    )
+    branch = deploy.split('if [[ "$LINK_CHECK_BOOTSTRAP_ONLY" == "true" ]]', 1)[1]
+    branch = branch.split("fi", 1)[0]
+    assert "docker compose up -d --no-build link-check-proxy" in branch
+    assert "docker compose stop $RESTART_BACKGROUND_SERVICES" not in branch
+    assert "worker-work-link-check" not in branch
+
+
+def test_jenkins_uses_bash_proxy_build_without_powershell():
+    """Ubuntu 构建入口必须是 Bash，且交付契约不再依赖 PowerShell。"""
+    jenkinsfile = read_root_file("Jenkinsfile")
+    proxy_stage = jenkinsfile.split("stage('Link Check Proxy Image')", 1)[1].split(
+        "stage('Deploy')", 1
+    )[0]
+    build_script = ROOT / "ops" / "link-check-proxy" / "scripts" / "build.sh"
+
+    assert build_script.is_file(), "Ubuntu proxy build entrypoint must exist"
+    assert "bash scripts/build.sh" in proxy_stage
+    assert "pwsh" not in proxy_stage
+    assert "powershell" not in proxy_stage
+    assert "build.ps1" not in proxy_stage
+
+
+def test_link_check_proxy_bash_build_declares_required_gates():
+    """Bash 构建入口必须静态声明全部供应链门禁、交付产物与参数契约
+    （计划 Task 1 Step 1 / 审核修复补充；行为级覆盖见 scripts/tests/build.bats）。"""
+    build_script = (ROOT / "ops" / "link-check-proxy" / "scripts" / "build.sh").read_text(
+        encoding="utf-8"
+    )
+
+    for snippet in (
+        "set -euo pipefail",
+        "require_command bash",
+        "require_command docker",
+        "require_command git",
+        "require_command tar",
+        "require_command jq",
+        "images.lock.json",
+        "tools.lock.json",
+        "go test -race -tags nointegration ./...",
+        "go test -race ./cmd -count=1 -run",
+        "TestInvalidUpstreamProxyConfiguration",
+        "TestClientHalfCloseConnection",
+        "TestCRLEnforcement",
+        "TestGeoDeadlineGateThroughConfigFile",
+        "go vet ./...",
+        "govulncheck",
+        "geo-smokescreen.sbom.json",
+        "trivy-scan.json",
+        "link-check-proxy-image.digest",
+        "--contract-check-image",
+    ):
+        assert snippet in build_script, f"build.sh must declare: {snippet}"
+
+
+def test_link_check_proxy_bats_runner_pins_the_acceptance_command():
+    """Bats 验收命令必须可复现：固定运行镜像与 jq 安装步骤（bats/bats 镜像
+    本身不含 jq，而 build.bats 真实执行 build.sh 需要 jq 解析 lock/govulncheck/
+    trivy JSON）。计划 Task 2 Step 2/7 统一引用该包装脚本。"""
+    runner = (
+        ROOT / "ops" / "link-check-proxy" / "scripts" / "tests" / "run-bats.sh"
+    ).read_text(encoding="utf-8")
+
+    for snippet in (
+        "bats/bats:1.11.1",  # 人类可读标识保留在说明中
+        "bats/bats@sha256:",  # 实际运行镜像必须 digest-pinned（tag 可变）
+        "jq=",  # jq 必须固定版本安装，禁止裸 apk add jq
+        "build.bats",
+    ):
+        assert snippet in runner, f"run-bats.sh must pin: {snippet}"
+
+
+def test_jenkins_firewall_gate_runs_before_any_background_stop():
+    """正常部署的防火墙实时复核门禁必须发生在运行任务保护与任何 stop 之前
+    （设计 §14 门禁顺序 / 安全不变量 3，Task 5 + 审核 P0 第六轮）。
+
+    门禁 = egress 单元 active → systemctl start 复核单元（root 实时
+    清 marker→实际规则检查→重签，见 link-check-firewall-reverify.service）→
+    check-ready；无 sudo。任一失败即拒绝启动专用 Worker。"""
+    deploy = read_root_file("Jenkinsfile").split("stage('Deploy')", 1)[1].split(
+        "post {", 1
+    )[0]
+    assert "systemctl is-active --quiet link-check-egress.service" in deploy
+    assert "systemctl start link-check-firewall-reverify.service" in deploy
+    assert "/usr/local/sbin/iptables.sh check-ready" in deploy
+    assert deploy.index("systemctl is-active --quiet link-check-egress.service") < (
+        deploy.index("systemctl start link-check-firewall-reverify.service")
+    )
+    assert deploy.index(
+        "systemctl start link-check-firewall-reverify.service"
+    ) < deploy.index("iptables.sh check-ready")
+    assert deploy.index("iptables.sh check-ready") < deploy.index(
+        "check_no_running_geo_tasks"
+    )
+    assert deploy.index("iptables.sh check-ready") < deploy.index(
+        "docker compose stop $RESTART_BACKGROUND_SERVICES"
+    )
+
+
 def test_jenkins_syncs_deploy_path_to_remote_test_before_compose_config():
     jenkinsfile = read_root_file("Jenkinsfile")
     deploy_stage = jenkinsfile.split("stage('Deploy')", 1)[1].split("post {", 1)[0]
@@ -524,6 +681,46 @@ def test_prod_jenkins_syncs_deploy_path_to_selected_tag_before_compose_config():
     )
 
 
+def test_prod_jenkins_bootstrap_preserves_digest_gates_and_starts_only_proxy():
+    """生产 bootstrap-only：保留批准 digest、checksum、离线 load 与 Tag 对齐
+    全部门禁，但只启动 Proxy（设计 §7.3 / Task 6）。"""
+    text = read_root_file("Jenkinsfile.prod")
+    deploy = text.split("stage('Transfer and Deploy')", 1)[1].split("post {", 1)[0]
+    assert "name: 'LINK_CHECK_BOOTSTRAP_ONLY'" in text
+    assert 'docker image inspect "$LINK_CHECK_PROXY_IMAGE"' in deploy
+    branch = deploy.split('if [[ "$LINK_CHECK_BOOTSTRAP_ONLY" == "true" ]]', 1)[1]
+    branch = branch.split("fi", 1)[0]
+    assert "docker compose up -d --no-build --pull never link-check-proxy" in branch
+    assert "$RESTART_BACKGROUND_SERVICES" not in branch
+
+
+def test_prod_firewall_gate_precedes_running_task_guard_and_stop():
+    """生产正常部署的实时复核门禁同样必须早于运行任务保护与 stop，且全程无
+    sudo（设计 §14 / 安全不变量 3，Task 6 + 审核 P0 第六轮）。
+
+    门禁 = egress 单元 active → systemctl start 复核单元（root 实时
+    清 marker→实际规则检查→重签）→ check-ready；无 sudo。"""
+    deploy = read_root_file("Jenkinsfile.prod").split(
+        "stage('Transfer and Deploy')", 1
+    )[1].split("post {", 1)[0]
+    assert "systemctl is-active --quiet link-check-egress.service" in deploy
+    assert "systemctl start link-check-firewall-reverify.service" in deploy
+    assert "/usr/local/sbin/iptables.sh check-ready" in deploy
+    assert deploy.index("systemctl is-active --quiet link-check-egress.service") < (
+        deploy.index("systemctl start link-check-firewall-reverify.service")
+    )
+    assert deploy.index(
+        "systemctl start link-check-firewall-reverify.service"
+    ) < deploy.index("iptables.sh check-ready")
+    assert deploy.index("iptables.sh check-ready") < deploy.index(
+        "check_no_running_geo_tasks"
+    )
+    assert deploy.index("iptables.sh check-ready") < deploy.index(
+        "docker compose stop $RESTART_BACKGROUND_SERVICES"
+    )
+    assert "sudo " not in deploy
+
+
 def test_prod_jenkins_preserves_release_order_after_docker_load():
     jenkinsfile = read_root_file("Jenkinsfile.prod")
 
@@ -616,3 +813,22 @@ def test_runtime_does_not_download_playwright_browser():
     dockerfile = read_root_file("Dockerfile")
     assert requirements.count("playwright==1.61.0") == 1
     assert "playwright install" not in dockerfile
+
+
+def test_base_compose_embeds_link_check_proxy_topology():
+    """链接检查网络拓扑、secret 与 preflight 启动链内置于基础编排。
+
+    docker-compose.yml 直接定义代理、三张 /29 网络、deadline secret 与
+    专用 Worker（原 docker-compose.link-check-proxy.yml 覆盖文件已于
+    2026-09-01 并入并删除）；部署目录 .env 必配 LINK_CHECK_PROXY_IMAGE
+    与 LINK_CHECK_DEADLINE_KEYS_FILE，缺失时 compose 解析 fail-fast。
+    """
+    compose = read_root_file("docker-compose.yml")
+
+    assert "link-check-proxy:" in compose
+    assert "${LINK_CHECK_PROXY_IMAGE:?immutable proxy image digest is required}" in compose
+    assert "python -m app.worker.preflight.work_link_check" in compose
+    assert "172.30.249.0/29" in compose
+    assert "${LINK_CHECK_DEADLINE_KEYS_FILE:?deadline key file is required}" in compose
+    assert "link_check_deadline_keys" in compose
+    assert not (ROOT / "docker-compose.link-check-proxy.yml").exists()

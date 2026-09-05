@@ -551,6 +551,35 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 **回滚：** 应用回滚优先回滚镜像，不自动 downgrade 数据库；平台异常优先将对应 `*_ENABLED=false` 并重启 worker。analytics cache 回滚优先关闭 `ANALYTICS_CACHE_ENABLED` 并停止 `worker-analytics-cache`，不必回滚索引迁移。
 
+### 链接验活受控代理部署
+
+链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.yml` 直接编排（2026-09-01 起并入基础编排，原 `docker-compose.link-check-proxy.yml` 覆盖文件已删除，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。Jenkinsfile 构建流水线会自动把本次构建的代理镜像 digest 写入部署目录 `.env` 的 `LINK_CHECK_PROXY_IMAGE`，并随后台服务一并拉起代理，无需手工合并 Compose。**测试与生产首次部署的完整操作步骤（环境检查、密钥生成、bootstrap-only、root 防火墙安装与就绪契约、normal deploy、升级/重启/密钥轮换/回滚命令）见 `docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md`（2026-09-01 起为测试与生产统一手册）。**
+
+**前置条件：**
+
+- Docker Compose 必须为 2.33.1 或更高版本（固定默认路由依赖 `gw_priority`）；
+- 宿主机防火墙规则只适用于 Linux Docker Engine；Docker Desktop 网络路径不同，不受支持；
+- 部署前预检三个网段 `172.30.249.0/29`（control）、`172.30.250.0/29`（client，`internal: true`）、`172.30.251.0/29`（egress）未与宿主机、VPN、现有 Docker 网络和企业路由冲突；示例网段是设计基线，不得未经预检直接用于生产；
+- 代理镜像必须使用不可变 digest（`LINK_CHECK_PROXY_IMAGE`），不使用 `master`、浮动 tag 或 `latest`；测试 Jenkins 的 Ubuntu Agent 以 `ops/link-check-proxy/scripts/build.sh` 构建、扫描并产出 digest，前置依赖为 Bash、Docker CLI/daemon、Git、tar 与 jq。常规 CI 的 Go race/vet 只运行确定性测试：排除会直接访问第三方公网的 Smokescreen live probe，但显式保留其同文件的四项本地 cmd 安全测试；代理真实公网连通性以步骤 7 的自有、可审计端点 smoke 验收。若 Docker daemon 配置了 HTTP(S) 代理，构建脚本会只将其传给需联网的 govulncheck / Trivy 容器，loopback 代理自动使用 host network，代理值不写入仓库、日志或构建产物；生产只消费测试流水线批准的 digest，不重新构建代理。
+
+**密钥文件：** deadline 签名密钥文件（严格 JSON：`active_key_id` + `keys`，secret 为无填充 Base64URL 的 32 字节）由 Docker secret 挂载：宿主机文件路径由 `LINK_CHECK_DEADLINE_KEYS_FILE` 指定，容器内挂载到 `/run/secrets/link_check_deadline_keys`（容器内权限 0444）；宿主机源文件与 control allow 文件必须 root-only（组/其他不可写）。生产启用链接检查时 `WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE` 必填（`APP_ENV=prod` fail-fast）；env_file 会把该键带入所有服务的 Settings，但文件只在专用 Worker preflight 与代理启动时读取。密钥轮换：写入新密钥（新旧并存、`active_key_id` 指向新键）→ 代理与 Worker preflight 加载新旧密钥并通过健康检查 → 确认新签名生效后移除旧密钥；代理和 Worker 在密钥文件更新后重启生效。
+
+**Compose 启动（固定 IP、secret 与健康检查依赖由 `docker-compose.yml` 内置定义提供；Jenkinsfile 流水线部署会自动拉起代理，手工运维可用以下命令）：**
+
+```bash
+docker compose config --quiet
+docker compose up -d link-check-proxy
+docker compose ps link-check-proxy
+```
+
+**防火墙就绪契约（2026-09-01 起）：** 宿主机防火墙规则由 root 运维通过 systemd 单元 `link-check-egress.service` 安装与管理（`ExecStart=install`、`ExecStartPost=check-and-mark-ready`、`ExecReload=install + check-and-mark-ready`、`ExecStop=clear-ready`）。规则安装与 check 均成功后原子写入带当前内核 boot ID 的严格就绪契约 `/etc/link-check-proxy/firewall.ready`（root:root 0644，内容为低敏感契约字段，禁止手工伪造）；`/usr/local/sbin/iptables.sh` 按 root:root 0755 安装，使 Jenkins 可执行纯只读的 `check-ready`（校验权限、boot ID、backend、版本与固定拓扑），但不授予 sudo、不能修改防火墙。`worker-work-link-check` 以只读 bind（`create_host_path: false`）挂载该契约到容器内 `/run/link-check-firewall/firewall.ready`，preflight 无论业务开关是否开启都先严格校验——契约缺失/过期/格式错误/boot ID 不匹配时退出码 2，不启动 Dramatiq；主机重启后旧 boot ID 自动使契约失效，systemd 恢复规则并刷新契约后自动恢复。
+
+**发布顺序（两阶段门禁状态机，测试与生产首次部署相同）：** 保持 `WORK_TRACKING_LINK_CHECK_ENABLED=false` → 检查 Compose ≥ 2.33.1、firewall backend、路由与网段冲突 → 构建、扫描并签署固定 digest 的代理镜像（生产只接受测试流水线批准的 sha256 不可变 digest，禁止 tag / 浮动引用 / 本地构建替代）→ 准备 Docker secret 与 `.env`（`LINK_CHECK_PROXY_IMAGE`、`LINK_CHECK_DEADLINE_KEYS_FILE`、`LINK_CHECK_FIREWALL_BACKEND`），用 `docker compose config` 验证解析与网络成员 → **阶段 1 bootstrap-only**（Jenkins 参数 `LINK_CHECK_BOOTSTRAP_ONLY=true`：只启动 `link-check-proxy` 创建网络与 Proxy 固定端点，不重启其他服务、不启动专用 Worker）→ **root 安装防火墙**（`install + check-and-mark-ready` 写入就绪契约；`check-ready` 退出 0；验证 Worker 依赖仍可达）→ **阶段 2 normal deploy**（`LINK_CHECK_BOOTSTRAP_ONLY=false`：Jenkins 在停止任何后台服务**之前**执行只读门禁——systemd active、`.env` backend 与契约一致、`check-ready` 返回 0；通过后完成运行任务保护、stop、迁移、启动后台服务）→ 部署后 `verify-endpoints` 校验四个固定端点并从受控测试容器执行公网、SSRF、端口、签名、慢流和多跳验收（`ops/link-check-proxy/scripts/smoke.sh`）→ 下发应用配置并重建 `worker-work-link-check` → 确认 Worker 固定 IP、默认路由、代理头和队列消费 → 观察失败率、超时、拒绝、队列积压和状态写回后再完成发布。后续普通升级在 systemd、boot ID、contract version、backend 与固定拓扑契约仍有效时只执行一次 normal deploy；契约版本变化则门禁失败，必须重新 bootstrap 与 root 防火墙更新。
+
+**指标与日志：** 代理指标和结构化日志至少包含请求总数、允许/拒绝数、拒绝原因、DNS 失败、签名失败、硬超时、当前 HTTP 请求数、当前 CONNECT 隧道数、限流次数；标签不得包含完整 URL、query、签名、密钥或高基数 `check_id`。代理不可达、签名门禁失败、DNS 失败、硬超时、限流和防火墙拒绝均按请求失败（`request_failed`）处理，不直接证明作品 URL 无效，也不写 redirect/canonical 别名。
+
+**回滚（2026-09-01 起，禁止先卸载规则）：** 先将 `WORK_TRACKING_LINK_CHECK_ENABLED=false` 并重建或热更新链接检查 Worker → 确认队列不再消费新验活任务、在飞任务在 10 秒上限内结束 → 停止代理 → **移除专用 Worker 容器**（`docker compose rm -f worker-work-link-check`；`systemctl stop` 只清就绪文件不卸载规则，Worker 固定 IP 端点仍存在时显式 `uninstall` 会被拒绝且规则保持不变）→ root 显式执行 `ops/link-check-proxy/firewall/iptables.sh uninstall` → 删除专用网络前确认没有容器连接 → 保留已有作品、别名、链接状态和引用事实，不执行数据库 downgrade。应用代码需要回退时必须先关闭链接检查，旧 Worker 不会生成代理强制要求的签名头。代理镜像回滚使用已批准旧 digest 重跑正常部署，不触碰固定网络与规则。
+
 常用运维命令：
 
 ```bash

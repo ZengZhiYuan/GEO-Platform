@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+#
+# iptables mock：有状态模拟 DOCKER-USER 链（install/check/uninstall 所需子集）。
+# 状态文件 $MOCK_STATE/iptables.rules —— 每行一条规则（链后参数原文 join），
+# -L 输出与真实 iptables 的 --line-numbers + 注释格式对齐；所有调用记录到
+# $MOCK_STATE/iptables.calls。
+
+set -u
+
+state=${MOCK_STATE:?}
+rules_file="$state/iptables.rules"
+calls_file="$state/iptables.calls"
+
+record() {
+  printf '%s\n' "$*" >>"$calls_file"
+}
+
+op=$1
+shift
+
+case "$op" in
+  -A | -C)
+    chain=$1
+    shift
+    spec=$*
+    record "$op $chain $spec"
+    touch "$rules_file"
+    if [[ "$op" == "-A" ]]; then
+      if grep -Fqx -e "$spec" "$rules_file"; then
+        :
+      else
+        printf '%s\n' "$spec" >>"$rules_file"
+      fi
+    else
+      grep -Fqx -e "$spec" "$rules_file"
+    fi
+    ;;
+  -I)
+    # 插入到指定行号（iptables -I DOCKER-USER <num> <spec>；调用方用于把
+    # 本项目规则块整体插到链首 num=1，行号 1 即文件首行）
+    chain=$1
+    num=$2
+    shift 2
+    spec=$*
+    record "-I $chain $num $spec"
+    touch "$rules_file"
+    if ! grep -Fqx -e "$spec" "$rules_file"; then
+      {
+        head -n $((num - 1)) "$rules_file"
+        printf '%s\n' "$spec"
+        tail -n +"$num" "$rules_file"
+      } >"$rules_file.tmp" 2>/dev/null
+      mv "$rules_file.tmp" "$rules_file" 2>/dev/null || printf '%s\n' "$spec" >>"$rules_file"
+    fi
+    ;;
+  -D)
+    chain=$1
+    shift
+    if [[ "$1" =~ ^[0-9]+$ ]]; then
+      # 按行号删除（与真实 iptables 一致，删除后重新编号；调用方按降序删除）
+      num=$1
+      record "-D $chain $num"
+      sed -i "${num}d" "$rules_file" 2>/dev/null || true
+    else
+      spec=$*
+      record "-D $chain $spec"
+      sed -i "\|^$(printf '%s' "$spec" | sed 's/[/&|]/\\&/g')$|d" "$rules_file" 2>/dev/null || true
+    fi
+    ;;
+  -L)
+    chain=$1
+    # 仅支持 DOCKER-USER 链列出（含 --line-numbers）；链不存在时真实 iptables 报错
+    if [[ "$chain" != "DOCKER-USER" ]]; then
+      echo "iptables: No chain/target/match by that name." >&2
+      exit 1
+    fi
+    record "-L $*"
+    echo "Chain DOCKER-USER (1 references)"
+    if [[ -f "$rules_file" ]]; then
+      num=0
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        num=$((num + 1))
+        printf '%-4d %s\n' "$num" "$line"
+      done <"$rules_file"
+    fi
+    ;;
+  *)
+    record "unsupported $op $*"
+    echo "unsupported iptables invocation: $op $*" >&2
+    exit 1
+    ;;
+esac

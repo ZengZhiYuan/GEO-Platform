@@ -1,0 +1,64 @@
+# GEO 作品引用链接验活受控代理 —— 宿主机 egress 防火墙主单元（设计 §4.3）
+#
+# 安装（仅限授权 Linux 宿主机；iptables.sh 按 root:root 0755 安装，使 Jenkins
+# 可执行纯只读的 check-ready，但不授予 sudo，也不能修改防火墙）：
+#   install -m 0755 -o root -g root ops/link-check-proxy/firewall/iptables.sh /usr/local/sbin/iptables.sh
+#   install -m 0750 ops/link-check-proxy/firewall/refresh-control-allow.sh /usr/local/sbin/refresh-control-allow.sh
+#   install -m 0644 ops/link-check-proxy/firewall/nftables.nft /etc/link-check-proxy/nftables.nft
+#   install -m 0600 <root-only allow 文件> /etc/link-check-proxy/link-check-control.allow
+#   install -m 0644 ops/link-check-proxy/firewall/link-check-egress.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now link-check-egress.service
+#
+# 环境文件（可选，root-only）：/etc/link-check-proxy/firewall.env
+#   LINK_CHECK_FIREWALL_BACKEND=iptables|nftables   （必填，二选一且互斥）
+#   LINK_CHECK_CONTROL_ALLOW_FILE=/etc/link-check-proxy/link-check-control.allow
+#   LINK_CHECK_NFT_RULESET=/etc/link-check-proxy/nftables.nft
+#   LINK_CHECK_NFT_CONTROL_FILE=/etc/link-check-proxy/link-check-control.nft
+#   LINK_CHECK_WAIT_IP_SECONDS=90
+#
+# 生命周期（设计 §4.3，Task 2）：
+#   start   = install + check-and-mark-ready（规则安装并在规则完整后原子写入
+#             带当前 boot ID 的就绪契约 /etc/link-check-proxy/firewall.ready）
+#   reload  = install + check-and-mark-ready（allowlist 安全刷新，不先卸载规则）
+#   stop    = clear-ready（只清就绪文件，不隐式卸载内核规则）
+#   完整回滚 = 先停止并移除 worker-work-link-check 容器，再显式执行
+#             iptables.sh uninstall（Worker 固定 IP 端点仍存在时卸载会被拒绝）
+# After docker + network-online、Requires docker；PartOf docker 使 Docker 重启
+# 时本单元重新安装并在主机重启后重新验收规则。
+
+[Unit]
+Description=GEO link-check egress firewall (install, mark ready on start/reload, clear ready on stop)
+Documentation=docs/geo-monitor/作品引用链接验活受控代理开发设计.md
+After=docker.service network-online.target
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 显式超时（审查 Important 1）：systemd 默认 TimeoutStartSec=90，与
+# LINK_CHECK_WAIT_IP_SECONDS=90 的 IP 等待上限存在边界竞态——慢启动主机上
+# install 会在预检/安装中途被 systemd 杀停，留下半装状态。180s 覆盖
+# 预检+安装+check-and-mark-ready 全流程；冷启动耗时（Docker 拉取与容器 IP
+# 分配）属真实主机验收项。
+TimeoutStartSec=180
+EnvironmentFile=-/etc/link-check-proxy/firewall.env
+# install：安装前校验实际 subnet/IP、backend 与 allow 文件权限（root-only），
+# 幂等；首次 bootstrap 允许 Worker 尚未创建（安装拓扑检查只要求 Proxy 就位）
+ExecStart=/usr/local/sbin/iptables.sh install
+# 安装后以 root 再次检查实际规则，成功后原子写入当前 boot ID 的就绪契约；
+# 任一专用规则/集合缺失即单元失败且不写就绪文件（Worker 保持 fail-closed）
+ExecStartPost=/usr/local/sbin/iptables.sh check-and-mark-ready
+# reload：安全刷新 allowlist —— install 会全量收敛 control allow 集合（审核
+# P1：iptables 以临时集 + ipset swap、nftables 重生成集合文件，allow 文件删除
+# 的条目随之撤销旧放行），随后重新标记就绪；不先卸载规则
+ExecReload=/usr/local/sbin/iptables.sh install
+ExecReload=/usr/local/sbin/iptables.sh check-and-mark-ready
+# stop/restart 只清就绪文件，不隐式卸载内核规则；卸载必须先移除专用 Worker
+# 容器再显式执行 iptables.sh uninstall（Worker 端点存在时会被拒绝）
+ExecStop=/usr/local/sbin/iptables.sh clear-ready
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

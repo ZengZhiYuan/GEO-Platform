@@ -1,0 +1,7 @@
+*~
+/smokescreen
+*.swp
+*.swo
+*.swn
+*debug.test*
+*.iml
