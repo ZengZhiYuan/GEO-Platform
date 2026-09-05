@@ -108,6 +108,9 @@ class Observation(SegmentIdBaseModel):
     )
     page_screenshot_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     provider_sentiment: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    provider_keyword_evaluations_json: Mapped[list | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
     reasoning_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     reasoning_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     search_keywords: Mapped[list | dict | None] = mapped_column(JSON_VALUE, nullable=True)
@@ -488,7 +491,7 @@ class BrandSentimentPhrase(SegmentIdBaseModel):
     raw_phrase: Mapped[str] = mapped_column(String(100), nullable=False)
     normalized_phrase: Mapped[str] = mapped_column(String(100), nullable=False)
     evidence_text: Mapped[str] = mapped_column(Text, nullable=False)
-    confidence: Mapped[Decimal] = mapped_column(Numeric(8, 4), nullable=False)
+    confidence: Mapped[Decimal | None] = mapped_column(Numeric(8, 4), nullable=True)
     extraction_model_provider: Mapped[str | None] = mapped_column(
         String(100), nullable=True
     )

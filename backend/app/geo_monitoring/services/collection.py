@@ -838,6 +838,9 @@ def persist_observation_success(
         observation.raw_response_json = answer.raw_response
         observation.page_screenshot_url = answer.page_screenshot_url
         observation.provider_sentiment = answer.provider_sentiment
+        observation.provider_keyword_evaluations_json = (
+            answer.provider_keyword_evaluations
+        )
         observation.reasoning_summary = answer.reasoning_summary
         observation.reasoning_content = answer.reasoning_content
         observation.collected_at = now

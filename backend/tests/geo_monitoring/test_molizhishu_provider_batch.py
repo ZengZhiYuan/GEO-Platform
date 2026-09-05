@@ -1219,6 +1219,13 @@ def _completed_result_response(subtask_id: str) -> httpx.Response:
             "data": {
                 "status": "completed",
                 "answerContent": f"最终答案 {subtask_id}",
+                "keywordEvaluations": [
+                    {
+                        "keyword": "影像体验出色",
+                        "nature": "positive",
+                        "context": "影像与鸿蒙生态体验出色",
+                    }
+                ],
             },
         },
     )
@@ -1278,6 +1285,13 @@ def test_final_sweep_recovers_pending_subtasks_when_poll_limit_reached(
     assert all(obs.status == "success" for obs in observations)
     for obs in observations:
         assert obs.normalized_text.startswith("最终答案")
+        assert obs.provider_keyword_evaluations_json == [
+            {
+                "keyword": "影像体验出色",
+                "nature": "positive",
+                "context": "影像与鸿蒙生态体验出色",
+            }
+        ]
 
     batch = db.get(ProviderBatch, batch.id)
     run = db.get(MonitorRun, run.id)

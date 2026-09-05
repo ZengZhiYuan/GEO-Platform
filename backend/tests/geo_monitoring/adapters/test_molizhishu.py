@@ -1225,6 +1225,70 @@ def test_platform_answer_provider_ranking_empty_when_fields_absent():
     assert answer.provider_ranking.competitor_rankings == ()
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([], []),
+        (None, None),
+        ({"keyword": "错误外层"}, None),
+        (
+            ["bad", {"keyword": "体验好", "nature": "positive", "context": "体验很好", "extra": "drop"}],
+            [{}, {"keyword": "体验好", "nature": "positive", "context": "体验很好"}],
+        ),
+    ],
+)
+def test_extract_provider_keyword_evaluations_preserves_tristate_and_whitelist(
+    value, expected
+):
+    from app.geo_monitoring.adapters.molizhishu import (
+        _extract_provider_keyword_evaluations,
+    )
+
+    payload = {"data": {"answerContent": "体验很好"}}
+    if value is not None:
+        payload["data"]["keywordEvaluations"] = value
+    assert _extract_provider_keyword_evaluations(payload) == expected
+
+
+def test_platform_answer_carries_provider_keyword_evaluations():
+    from app.geo_monitoring.adapters.molizhishu import (
+        platform_answer_from_molizhishu_result,
+    )
+
+    items = [{
+        "keyword": "影像体验出色",
+        "nature": "positive",
+        "context": "影像与鸿蒙生态体验出色",
+    }]
+    answer = platform_answer_from_molizhishu_result(
+        {"answerContent": "影像与鸿蒙生态体验出色", "keywordEvaluations": items},
+        model="molizhishu:qianwen",
+        subtask_id="sub-1",
+    )
+    assert answer.provider_keyword_evaluations == items
+
+
+@respx.mock
+def test_query_populates_provider_keyword_evaluations_from_result():
+    items = [{
+        "keyword": "影像体验出色",
+        "nature": "positive",
+        "context": "影像与鸿蒙生态体验出色",
+    }]
+    payload = _completed_result_with_extras_payload()
+    payload["data"]["keywordEvaluations"] = items
+    respx.post(f"{BASE_URL}/task/batch/shared").mock(
+        return_value=httpx.Response(200, json=_submit_payload())
+    )
+    respx.get(f"{BASE_URL}/task/result/task-mlz-1/sub-1").mock(
+        return_value=httpx.Response(200, json=payload)
+    )
+
+    answer = asyncio.run(_adapter().query(_query(), credential=_credential()))
+
+    assert answer.provider_keyword_evaluations == items
+
+
 @respx.mock
 def test_query_populates_provider_ranking_from_result():
     respx.post(f"{BASE_URL}/task/batch/shared").mock(

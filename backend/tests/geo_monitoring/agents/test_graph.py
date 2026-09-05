@@ -83,6 +83,8 @@ def _seed_run(
     empty_answer_text: bool = False,
     contains_brand: bool = False,
     answers_per_platform: int = 1,
+    collection_source: str = "official",
+    provider_keyword_evaluations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from app.core.id_generator_runtime import next_segment_id
     from app.geo_monitoring.observation_models import (
@@ -164,6 +166,7 @@ def _seed_run(
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
         fact_integrity_status="pending",
+        collection_source=collection_source,
     )
     db.add(run)
     db.flush()
@@ -193,6 +196,7 @@ def _seed_run(
                     model_name=f"{platform_code}-model",
                     collected_at=now,
                     normalization_version=CURRENT_NORMALIZATION_VERSION,
+                    provider_keyword_evaluations_json=provider_keyword_evaluations,
                 )
             )
     db.commit()
@@ -334,6 +338,45 @@ def test_analysis_runtime_records_only_retained_stages(session_factory):
         }
         assert "classify_answers" not in runtime["stage_durations_ms"]
         assert "generate_insights" not in runtime["stage_durations_ms"]
-        assert runtime["llm_call_counts"] == runtime["sentiment_job_count"]
+        # official：sentiment LLM 调用数等于品牌级 job 数
+        assert runtime["llm_call_counts"] == runtime["sentiment_llm_call_count"]
+        assert runtime["sentiment_llm_call_count"] == runtime["sentiment_job_count"]
+    finally:
+        shutdown_id_generator()
+
+
+def test_molizhishu_analysis_provider_sentiment_zero_sentiment_llm(session_factory):
+    """molizhishu：graph 运行时 sentiment job 数大于零但 sentiment LLM 数为零。"""
+    from app.core.id_generator_runtime import shutdown_id_generator
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    try:
+        llm = FakeLLMClient()
+        with session_factory() as db:
+            seeded = _seed_run(
+                db,
+                collection_source="molizhishu",
+                provider_keyword_evaluations=[{
+                    "keyword": "推荐目标品牌",
+                    "nature": "positive",
+                    "context": "推荐目标品牌",
+                }],
+            )
+        with session_factory() as db:
+            result = run_analysis(db, seeded["run_id"], llm_client=llm)
+
+        assert result["analysis_status"] == "completed"
+        sentiment_calls = [
+            c for c in llm.calls if c.template_key == "extract_brand_sentiment_phrases"
+        ]
+        assert sentiment_calls == []
+        with session_factory() as db:
+            run = db.get(MonitorRun, seeded["run_id"])
+            runtime = (run.result_json or {}).get("analysis_runtime") or {}
+
+        assert runtime["sentiment_job_count"] > 0
+        assert runtime["sentiment_llm_call_count"] == 0
+        assert runtime["llm_call_counts"] == 0
     finally:
         shutdown_id_generator()
