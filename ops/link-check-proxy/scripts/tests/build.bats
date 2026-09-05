@@ -48,7 +48,25 @@ case "$cmd" in
   pull)    exit 0 ;;
   rm)      exit 0 ;;
   create)  echo cid-mock; exit 0 ;;
-  build|save) exit 0 ;;
+  build)
+    # 记录 <tag>|<builder>|<runtime>|<fork-digest> 状态行，供复用判定的
+    # image inspect（label 查询）回读；save 只导出既有镜像，不产生新状态。
+    prev=
+    for arg in "$@"; do
+      case "$prev" in
+        -t) tag=$arg ;;
+        --build-arg)
+          case "$arg" in
+            BUILDER_IMAGE=*) builder=${arg#BUILDER_IMAGE=} ;;
+            RUNTIME_IMAGE=*) runtime=${arg#RUNTIME_IMAGE=} ;;
+            FORK_DIGEST=*)   forkdigest=${arg#FORK_DIGEST=} ;;
+          esac ;;
+      esac
+      prev=$arg
+    done
+    printf '%s|%s|%s|%s\n' "$tag" "$builder" "$runtime" "$forkdigest" >> "$MOCK_CALLS.state"
+    exit 0 ;;
+  save) exit 0 ;;
   image)
     # docker image inspect --format FMT REF
     [ "$1" = inspect ] || exit 1
@@ -56,6 +74,21 @@ case "$cmd" in
       *'Config.User'*) echo 65532 ;;
       *'.Id}'*)        echo 'sha256:1111111111111111111111111111111111111111111111111111111111111111' ;;
       *'RepoDigests'*) echo '["registry.example/img@sha256:1111111111111111111111111111111111111111111111111111111111111111"]' ;;
+      *'geo.link-check'*)
+        # 复用判定的 label 组合查询：状态文件命中则回读 builder|runtime|fork-digest
+        if [ "${MOCK_REUSE_LABEL_MISMATCH:-0}" = 1 ]; then
+          printf '%s|%s|%s\n' \
+            'registry.example/builder@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' \
+            'registry.example/runtime@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' \
+            'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+          exit 0
+        fi
+        line=$(grep -F "$4|" "$MOCK_CALLS.state" 2>/dev/null | tail -n 1)
+        if [ -z "$line" ]; then
+          exit 1
+        fi
+        printf '%s\n' "$line" | cut -d'|' -f2-4
+        exit 0 ;;
       *) exit 1 ;;
     esac
     exit 0 ;;
@@ -492,4 +525,79 @@ MOCK
   [ -f "$SANDBOX/artifacts/rootfs.tar" ]
   run grep -q 'bin/bash' "$SANDBOX/artifacts/rootfs.tar"
   [ "$status" -ne 0 ]
+}
+
+# ──────────────────────────────────────────────────────────────────────
+# 复用既有镜像：同 fork_rev 且锁 label 一致时跳过 docker build
+# （digest 稳定契约：docker build 每次执行都注入新构建身份元数据，digest
+# 不是 fork 内容的函数；复用本机既有镜像及其 Id 才让跨业务发布 no-op）
+# ──────────────────────────────────────────────────────────────────────
+
+@test "reusing an existing image skips docker build and keeps the digest stable" {
+  # 同 sandbox（材料不变）连续两次完整构建：第二次必须命中复用——不再调用
+  # docker build（计数 == 1 是关键断言，防止实现误回退 cold）、build-summary
+  # 记录 build_mode=reused、digest 产物与第一次逐字节一致、运行时验证仍通过
+  # （复用镜像内嵌版本串 = 当前 fork_rev）。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"mode=cold"* ]]
+  grep -Eq '^build_mode=cold$' "$SANDBOX/artifacts/build-summary.txt"
+  cp "$SANDBOX/artifacts/link-check-proxy-image.digest" "$BATS_TEST_TMPDIR/digest-run1"
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"mode=reused"* ]]
+  grep -Eq '^build_mode=reused$' "$SANDBOX/artifacts/build-summary.txt"
+  run grep -c '^docker build ' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 1 ]
+  cmp -s "$BATS_TEST_TMPDIR/digest-run1" "$SANDBOX/artifacts/link-check-proxy-image.digest"
+}
+
+@test "label mismatch (stale image) falls back to a cold docker build" {
+  # 复用条件同时要求 builder/runtime/fork-digest 三个 label 与当前锁引用及
+  # 指纹一致：label 不匹配（如锁引用已更新而镜像陈旧）必须走 cold 重建，
+  # 不得静默复用陈旧镜像。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+  [ "$status" -eq 0 ]
+  export MOCK_REUSE_LABEL_MISMATCH=1
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reuse_miss_reason=label_mismatch"* ]]
+  grep -Eq '^build_mode=cold$' "$SANDBOX/artifacts/build-summary.txt"
+  grep -Eq '^reuse_miss_reason=label_mismatch$' "$SANDBOX/artifacts/build-summary.txt"
+  run grep -c '^docker build ' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 2 ]
+}
+
+@test "--no-reuse forces a cold rebuild even when a reusable image exists" {
+  # 逃生旗标：即使本机存在同 fork_rev 且 label 一致的镜像也必须全量重建。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+  [ "$status" -eq 0 ]
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify --no-reuse
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reuse_miss_reason=forced"* ]]
+  grep -Eq '^build_mode=cold$' "$SANDBOX/artifacts/build-summary.txt"
+  grep -Eq '^reuse_miss_reason=forced$' "$SANDBOX/artifacts/build-summary.txt"
+  run grep -c '^docker build ' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 2 ]
 }

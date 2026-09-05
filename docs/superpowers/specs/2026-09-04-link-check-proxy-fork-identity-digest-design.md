@@ -1,7 +1,11 @@
 # 作品引用链接验活代理 fork 身份绑定设计（业务发布不再重建代理）
 
 - 日期：2026-09-04
-- 状态：已获用户方案确认，待书面规格确认后实施
+- 状态：**已被取代**——fingerprint/版本身份部分保留，digest 稳定机制见
+  `docs/superpowers/specs/2026-09-05-link-check-proxy-digest-reuse-design.md`
+  （§3.3「fork 未变 ⇒ digest 逐字节稳定」基于「docker build 可复现」前提，
+  已被实证证伪：Jenkins 构建 153/154 同输入全缓存重建 digest 仍变）。保留本
+  文件作历史审计入口，不得按旧 §3.3 假设继续实施。
 - 范围：测试 Jenkins 的代理镜像构建入口的版本身份与 digest 稳定性；生产仍只消费测试环境批准的不可变 digest。
 
 ## 1. 背景
