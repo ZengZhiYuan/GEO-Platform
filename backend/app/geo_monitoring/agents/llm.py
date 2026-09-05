@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -265,14 +266,16 @@ class OpenAIChatTransport:
     # 会把 aclose() 排成未回收任务，事件循环被 asyncio.run 关闭后报
     # "Task exception was never retrieved / Event loop is closed"。
     # 调用方必须在自己的事件循环内调用（见 reports.storage 报告 LLM 路径）。
-    # openai 1.109.x 起移除 AsyncOpenAI.aclose、只保留同步 close()；按 SDK 提供
-    # 的方法择一调用，收尾失败不得掩盖真实的业务异常。
+    # openai 1.109.x 起移除 AsyncOpenAI.aclose，且 close() 返回协程需等待；
+    # 其他版本仍提供 aclose()。按 SDK 提供的方法择一调用并等待 awaitable 结果，
+    # 收尾失败不得掩盖真实的业务异常。
     async def aclose(self) -> None:
         close = getattr(self._client, "aclose", None)
-        if close is not None:
-            await close()
-        else:
-            self._client.close()
+        if close is None:
+            close = self._client.close
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class DashScopeGenerationTransport:
