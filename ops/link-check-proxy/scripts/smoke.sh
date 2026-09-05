@@ -96,6 +96,14 @@ expect_ipv6_fail() {
 
 compose_cmd() { docker compose "${COMPOSE_ARGS[@]}" "$@"; }
 
+# timeout 是外部命令，无法执行 shell 函数（compose_cmd 经 timeout 调用会
+# exit 127）；需要计时上限的调用点改用本包装，展开为可执行的 docker compose。
+compose_cmd_timed() {
+  local secs=$1
+  shift
+  timeout "$secs" docker compose "${COMPOSE_ARGS[@]}" "$@"
+}
+
 wait_proxy_healthy() {
   local i=0
   while [ "$i" -lt 24 ]; do
@@ -118,7 +126,7 @@ run_proxy_case() {
   local status error ms line
 
   line="$(
-    timeout 30 compose_cmd exec -T worker-work-link-check python - \
+    compose_cmd_timed 30 exec -T worker-work-link-check python - \
       "${target}" "${mode}" "${follow}" "${DEADLINE_KEYS}" "${PROXY_URL}" <<'PY'
 import sys
 import time
@@ -319,10 +327,14 @@ info "代理 ${PROXY_URL}；密钥文件（容器内）${DEADLINE_KEYS}"
 info "公网 URL 提供 ${URL_COUNT}/6 组（缺失场景自动跳过）"
 
 # 网段冲突预检：排除本功能专用网络本身，其余 Docker 网络不得占用三个 /29 网段。
+# 专用网络名带 Compose 项目前缀（如 geo-platform-backend_link-check-client），
+# 须按裸名与 *_link-check-* 前缀名两种形态排除，否则会把本项目自己的网络
+# 误判为冲突（实测 --with-firewall 被本检查拦停）。
 NET_CONFLICT=0
 for net in $(docker network ls --format '{{.Name}}'); do
   case "${net}" in
-    link-check-control | link-check-client | link-check-egress) continue ;;
+    link-check-control | link-check-client | link-check-egress | \
+    *_link-check-control | *_link-check-client | *_link-check-egress) continue ;;
   esac
   subnets="$(docker network inspect "${net}" --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null || true)"
   if printf '%s' "${subnets}" | grep -qE '172\.30\.249\.|172\.30\.250\.|172\.30\.251\.'; then
@@ -411,7 +423,7 @@ if [ "${WITH_FIREWALL}" = "1" ]; then
   if [ -n "${FW_HOST}" ]; then
     # S13 防火墙端口拒绝：Worker 直连公网宿主 22/5432/6379 必须失败。
     for p in 22 5432 6379; do
-      line="$(timeout 15 compose_cmd exec -T worker-work-link-check python - "${FW_HOST}" "${p}" <<'PY'
+      line="$(compose_cmd_timed 15 exec -T worker-work-link-check python - "${FW_HOST}" "${p}" <<'PY'
 import socket
 import sys
 host, port = sys.argv[1], int(sys.argv[2])
@@ -431,7 +443,7 @@ PY
     done
 
     # S14 Worker 绕过：直连公网 HTTPS（不经代理）必须失败。
-    line="$(timeout 15 compose_cmd exec -T worker-work-link-check python - "https://${FW_HOST}/" <<'PY'
+    line="$(compose_cmd_timed 15 exec -T worker-work-link-check python - "https://${FW_HOST}/" <<'PY'
 import sys
 import urllib.request
 try:
@@ -505,7 +517,7 @@ if [ "${RESTART_CYCLE}" = "1" ]; then
   done
 
   # S18 默认路由复查：Worker 内 /proc/net/route 至少一条默认路由。
-  routes="$(timeout 15 compose_cmd exec -T worker-work-link-check sh -c \
+  routes="$(compose_cmd_timed 15 exec -T worker-work-link-check sh -c \
     "awk 'NR>1 && \$2==\"00000000\" {printf \"%s,\", \$1}' /proc/net/route" 2>/dev/null || true)"
   if [ -n "${routes}" ]; then
     report pass "S18 default-route" "worker 默认路由 via ${routes%,}"

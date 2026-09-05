@@ -333,4 +333,38 @@ ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded46
   5.1.1 补远程公网 IP 依赖（如云上 ECS nacos）的 allow 写法；1.3 补「构建期间
   代理必须可达、运行期不依赖」说明；步骤 6.1 与「后续普通升级」补「每次新 Tag
   代理镜像 digest 必然变化、代理重建一次（十几秒），同 Tag 重复构建 no-op」
-  的预期说明；动态 DNS 刷新段补云 RDS 公网端点典型场景。
+  的预期说明；动态 DNS 刷新段补云 RDS 公网端点典型场景；5.2/5.5 修正部署账号
+  正向验证时机（规则安装后才有意义，规则未装时复核单元失败是预期 fail-closed）；
+  5.6 修正测试目标为「应用实际访问地址」（host.docker.internal 发布端口），
+  并说明 Docker 跨 bridge 直连隔离会静默 DROP 导致超时、发布端口路径不受影响；
+  6.3.2 修正为 /proc/net/route 验证（后端镜像不含 iproute2，无 ip 命令）；
+  步骤 7 示例补必填的 `LINK_CHECK_FIREWALL_BACKEND`（`--with-firewall` 强制要求）。
+
+### 同日再追加：smoke.sh 网段冲突预检误判本项目网络（实测 --with-firewall 拦停）
+
+- **现象：** `--with-firewall` 报「网段冲突：现有网络 geo-platform-backend_link-check-* 占用 …/29」并退出 2——实际被标记的是本项目自己的三张专用网络。
+- **根因：** 预检排除名单只匹配裸名 `link-check-control|client|egress`，而 Compose 创建的网络带项目前缀（`geo-platform-backend_link-check-*`），排除永不命中。
+- **修复：** `ops/link-check-proxy/scripts/smoke.sh` 排除模式增加 `*_link-check-*` 前缀形态（裸名保留）；其余 Docker 网络占用三个 /29 仍判冲突。`bash -n` 与模式微复现验证通过（本项目网络全部排除、陌生网络仍判冲突）。
+- **同脚本第二个 bug（实测 S01–S14 全部 exit 127）：** `compose_cmd` 是 shell
+  函数，却被 4 处 `timeout N compose_cmd ...` 包装调用——`timeout` 是外部命令、
+  无法执行 shell 函数，报 `failed to run command 'compose_cmd'`。修复：新增
+  `compose_cmd_timed <secs>` 包装（展开为可执行的 `docker compose ...`），
+  4 处计时调用点全部切换；`bash -n` 通过、旧写法无残留。
+
+---
+
+## 2026-09-04 追加：代理版本身份绑定 fork 内容指纹（业务发布不再重建代理）
+
+**规格：** `docs/superpowers/specs/2026-09-04-link-check-proxy-fork-identity-digest-design.md`
+
+- **背景：** 版本串原绑定业务仓库 HEAD，业务发布必然改变 digest → 代理每次
+  发布被重建一次，与实际内容无关。
+- **变更：** `build.sh` 计算 fork/ + testdata/ + Dockerfile 的确定性 sha256
+  指纹（相对路径 + LC_ALL=C 排序，前 7 位）作为 `FORK_REV`，驱动版本串注入、
+  镜像 tag、运行时验证与 build-summary（`fork_rev`；新增 `repo_rev` 记录业务
+  HEAD 完整哈希）。`Dockerfile` 的 `GIT_REV` 改名 `FORK_REV`。供应链门禁顺序、
+  Jenkinsfile、Compose、生产 digest 批准流不变。
+- **测试：** build.bats 新增指纹匹配/内容变化/空材料 fail-fast 三用例（全套
+  `run-bats.sh` 13/13 通过）；部署契约 pytest 回归。
+- **部署影响：** fork 未变时业务发布代理 no-op 不重建；fork 或锁文件变更时
+  按 Compose 语义重建一次。手册 6.1 与「后续普通升级」预期说明已同步。

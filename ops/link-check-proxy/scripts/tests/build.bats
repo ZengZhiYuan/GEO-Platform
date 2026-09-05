@@ -81,8 +81,10 @@ case "$cmd" in
     done
     case "$*" in
       *'--version'*)
-        # 模拟 versioninfo.Short()：注入的 revision 固定截断为 7 位输出
-        printf 'smokescreen version rev-%s\n' "$(printf '%s' "${MOCK_GIT_REV:-abc1234}" | cut -c1-7)"
+        # 模拟 versioninfo.Short()：二进制回显 build 阶段注入的 FORK_REV（7 位）
+        # ——从 mock 记录的 docker build 参数取回，模拟“二进制输出注入值”。
+        rev=$(grep -o 'FORK_REV=[0-9a-f]*' "$MOCK_CALLS" | tail -n1 | cut -d= -f2)
+        printf 'smokescreen version rev-%s\n' "${rev:-unknown}"
         exit 0 ;;
       *'healthcheck'*)
         exit 1 ;;
@@ -105,9 +107,9 @@ MOCK
 
   cat > "$mock/git" <<'MOCK'
 #!/bin/sh
-# build.sh 只调用 git rev-parse HEAD（版本号取完整哈希前 7 位）；mock 输出由
-# MOCK_GIT_REV 控制，默认 7 位，测试可注入更长哈希模拟大仓库的最小唯一缩写。
-echo "${MOCK_GIT_REV:-abc1234}"
+# build.sh 用 git rev-parse HEAD 记录 repo_rev（业务 HEAD 完整哈希，审计用）；
+# 输出 40 位 hex，由 MOCK_GIT_REPO_REV 覆盖，默认全 a。
+echo "${MOCK_GIT_REPO_REV:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
 exit 0
 MOCK
   chmod +x "$mock/git"
@@ -206,6 +208,8 @@ setup_sandbox() {
   mkdir -p "$SANDBOX/scripts" "$SANDBOX/artifacts" "$SANDBOX/fork" "$SANDBOX/testdata"
   cp "$BATS_TEST_DIRNAME/../build.sh" "$SANDBOX/scripts/build.sh"
   cp "$BATS_TEST_DIRNAME/../../Dockerfile" "$SANDBOX/Dockerfile"
+  # 指纹计算要求 fork/ 有内容；默认放一个占位文件，空材料场景由专项测试删除
+  echo 'package main' > "$SANDBOX/fork/main.go"
   export SB_BUILD_SCRIPT="$SANDBOX/scripts/build.sh"
 }
 
@@ -330,20 +334,63 @@ MOCK
   [ -s "$SANDBOX/artifacts/build-summary.txt" ]
 }
 
-@test "runtime verification tolerates a git rev longer than versioninfo's 7-char display" {
-  # git rev-parse --short 的最小唯一前缀长度随仓库对象数变化（大仓库可为 8+ 位，
-  # 实测 jenkins 构建失败于 rev-ded469d5 vs rev-ded469d），而二进制内嵌版本号经
-  # versioninfo.Short() 固定截断为 7 位——运行时验证必须对齐 7 位显示契约。
+@test "runtime verification matches the fork content fingerprint" {
+  # 版本串 = fork 内容指纹（与业务 git 输出解耦）；mock 二进制从 build 参数
+  # 取回注入的 FORK_REV 回显，断言运行时验证通过且摘要记录 fork_rev/repo_rev。
   setup_sandbox
   write_locks valid
   write_gvn_fixture
   install_overlay_mocks
-  export MOCK_GIT_REV='ded469d5'
 
   run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"[version] smokescreen version rev-ded469d"* ]]
+  expected=$(cd "$SANDBOX" && { find fork testdata -type f -print; echo Dockerfile; } \
+    | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-7)
+  [[ "$output" == *"[version] smokescreen version rev-$expected"* ]]
+  grep -Eq "^fork_rev=$expected$" "$SANDBOX/artifacts/build-summary.txt"
+  grep -Eq '^repo_rev=[0-9a-f]{40}$' "$SANDBOX/artifacts/build-summary.txt"
+}
+
+@test "fork content change produces a different FORK_REV" {
+  # 同一 sandbox 改一个 fork 文件后重跑：MOCK_CALLS 会累积两次 docker build
+  # 参数，故每次从捕获输出取最后一行（本次构建的 build-arg）再比较。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+  printf 'package main\n' > "$SANDBOX/fork/main.go"
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+  [ "$status" -eq 0 ]
+  run grep -o 'FORK_REV=[0-9a-f]*' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  first=$(printf '%s\n' "$output" | tail -n1)
+  [[ "$first" =~ ^FORK_REV=[0-9a-f]{7}$ ]]
+
+  printf 'package main // changed\n' > "$SANDBOX/fork/main.go"
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+  [ "$status" -eq 0 ]
+  run grep -o 'FORK_REV=[0-9a-f]*' "$MOCK_CALLS"
+  [ "$status" -eq 0 ]
+  second=$(printf '%s\n' "$output" | tail -n1)
+
+  [ "$second" != "$first" ]
+}
+
+@test "empty fork/testdata fails fast instead of hashing empty input" {
+  # 材料集合为空时 build.sh 必须以明确错误 fail-fast；禁止退化为对空 stdin
+  # 求哈希产生恒定假指纹（消息含“no files”即证明走了空材料分支）。
+  setup_sandbox
+  write_locks valid
+  write_gvn_fixture
+  install_overlay_mocks
+  rm -f "$SANDBOX"/fork/* "$SANDBOX"/testdata/*
+
+  run /bin/bash "$SB_BUILD_SCRIPT" --skip-pull --skip-runtime-verify
+
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"fork/testdata contain no files"* ]]
 }
 
 @test "race gate excludes the live upstream probe but keeps local cmd security tests" {
