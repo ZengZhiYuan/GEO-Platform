@@ -151,6 +151,9 @@ WORK_AUTHOR_NAME = (
 COMPETITIVE_REPORT_V2_NAME = (
     "20260821_0048-geo_monitoring_0048_competitive_report_v2.py"
 )
+MOLIZHISHU_KEYWORD_EVALUATIONS_NAME = (
+    "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py"
+)
 GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
     "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
 )
@@ -227,6 +230,8 @@ EXPECTED_MIGRATIONS = [
     "20260829_0057_geo_monitoring_history_target_scope_rebaseline.py",
     # description 退出定义指纹（同步 origin/test 2026-08-31 批次）
     "20260831_0058_geo_monitoring_fingerprint_description_exclusion.py",
+    # 模力指数 keywordEvaluations 接管品牌评价词（结构化 Provider 列与可空置信度）
+    "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -242,7 +247,15 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0058"]
+    assert script_directory.get_heads() == ["geo_monitoring_0059"]
+
+
+def test_molizhishu_keyword_evaluations_migration_extends_current_head():
+    migration = (VERSIONS_DIR / MOLIZHISHU_KEYWORD_EVALUATIONS_NAME).read_text(
+        encoding="utf-8"
+    )
+    assert 'revision = "geo_monitoring_0059"' in migration
+    assert 'down_revision = "geo_monitoring_0058"' in migration
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():

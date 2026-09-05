@@ -465,6 +465,79 @@ def _seed_sentiment_run_with_token(session_factory, *, token: str) -> dict:
         return seeded
 
 
+def _seed_provider_sentiment_run_with_token(session_factory, *, token: str) -> dict:
+    """molizhishu Provider 情感种子 + result_json token（stale 接管用）。"""
+    from tests.geo_monitoring.test_brand_sentiment_analysis import (
+        _seed_fact_sentiment_observation,
+    )
+
+    with session_factory() as db:
+        seeded = _seed_fact_sentiment_observation(
+            db,
+            collection_source="molizhishu",
+            provider_keyword_evaluations=[
+                {
+                    "keyword": "体验很好",
+                    "nature": "positive",
+                    "context": "杭州宋城体验很好",
+                }
+            ],
+            provider_sentiment="positive",
+        )
+        _set_run_token(db, seeded["run_id"], token)
+        return seeded
+
+
+def test_sentiment_provider_stale_token_fenced_without_writes(session_factory):
+    """Provider 情感路径被 stale token 接管时：短语/标签/状态零写入。"""
+    import asyncio
+
+    from app.geo_monitoring.observation_models import (
+        BrandSentimentPhrase,
+        ObservationAnalysisState,
+        ObservationBrand,
+    )
+    from app.geo_monitoring.services.brand_sentiment import (
+        extract_observation_brand_sentiments_for_run,
+    )
+    from tests.geo_monitoring.test_brand_sentiment_analysis import SentimentFakeLLM
+
+    seeded = _seed_provider_sentiment_run_with_token(
+        session_factory, token="tok-new"
+    )
+    with session_factory() as db:
+        with pytest.raises(AnalysisExecutionFenced):
+            asyncio.run(
+                extract_observation_brand_sentiments_for_run(
+                    db,
+                    run_id=seeded["run_id"],
+                    llm_client=SentimentFakeLLM(),
+                    brand_names={},
+                    target_brand_id=None,
+                    target_aliases=(),
+                    competitor_brand_ids=(),
+                    execution_token="stale-token",
+                )
+            )
+
+    with session_factory() as db:
+        assert db.execute(select(BrandSentimentPhrase)).scalars().all() == []
+        rows = db.execute(
+            select(ObservationBrand).where(
+                ObservationBrand.observation_id == seeded["observation_id"]
+            )
+        ).scalars().all()
+        assert rows and all(row.sentiment_label is None for row in rows)
+        assert (
+            db.execute(
+                select(ObservationAnalysisState).where(
+                    ObservationAnalysisState.analyzer_code == "sentiment"
+                )
+            ).scalars().all()
+            == []
+        )
+
+
 def test_sentiment_persist_stale_token_aborts_without_writes(session_factory):
     """情感服务被接管（token 已轮换）时：LLM 后逐品牌短写入被 fenced，零写入。"""
     import asyncio

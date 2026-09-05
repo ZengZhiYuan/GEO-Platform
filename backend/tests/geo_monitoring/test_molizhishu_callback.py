@@ -101,6 +101,13 @@ def _completed_callback_payload(
                 "siteName": "Example",
             }
         ],
+        "keywordEvaluations": [
+            {
+                "keyword": "影像体验出色",
+                "nature": "positive",
+                "context": "影像与鸿蒙生态体验出色",
+            }
+        ],
     }
 
 
@@ -259,6 +266,13 @@ def test_completed_callback_writes_answer_and_citations(
         observation = db.get(Observation, seeded["observation_id"])
         assert observation.status == "success"
         assert observation.raw_text == "推荐目标品牌。"
+        assert observation.provider_keyword_evaluations_json == [
+            {
+                "keyword": "影像体验出色",
+                "nature": "positive",
+                "context": "影像与鸿蒙生态体验出色",
+            }
+        ]
         citations = (
             db.query(ObservationCitation)
             .filter(ObservationCitation.observation_id == observation.id)

@@ -60,7 +60,9 @@ logger = logging.getLogger(__name__)
 
 AGENT_CODE = "extract_brand_sentiment_phrases"
 TEMPLATE_KEY = "extract_brand_sentiment_phrases"
-CURRENT_SENTIMENT_ANALYSIS_VERSION = 1
+# 版本 2：模力指数 Provider 评价词权威来源；旧 LLM 口径与新 Provider 口径
+# 不得进入同一兼容 cohort（读侧 require_sentiment_compatible=True 隔离）。
+CURRENT_SENTIMENT_ANALYSIS_VERSION = 2
 
 
 class LLMClientProtocol(Protocol):
@@ -71,8 +73,13 @@ class LLMClientProtocol(Protocol):
 
 
 def derive_sentiment_label(phrases: Sequence[Any]) -> SentimentLabel:
-    """从有效品牌级评价词确定性汇总情感标签。"""
-    polarities = {getattr(phrase, "sentiment", None) for phrase in phrases}
+    """从有效品牌级评价词确定性汇总情感标签（兼容 ORM 对象与 Mapping）。"""
+    polarities = set()
+    for phrase in phrases:
+        if isinstance(phrase, Mapping):
+            polarities.add(phrase.get("sentiment"))
+        else:
+            polarities.add(getattr(phrase, "sentiment", None))
     polarities.discard(None)
     if {"positive", "negative"} <= polarities:
         return "mixed"
@@ -81,6 +88,115 @@ def derive_sentiment_label(phrases: Sequence[Any]) -> SentimentLabel:
     if "negative" in polarities:
         return "negative"
     return "neutral"
+
+
+_VALID_SENTIMENTS = {"positive", "negative", "neutral"}
+# 词云/下钻查询入参允许的情感方向（与 Provider 评价词中性契约一致）
+_PHRASE_SENTIMENTS = {"positive", "negative", "neutral"}
+
+
+@dataclass(frozen=True)
+class ProviderSentimentOutcome:
+    status: str
+    phrase_payloads: tuple[dict[str, Any], ...]
+    sentiment_label: SentimentLabel | None
+    error_code: str | None
+    error_message: str | None
+    valid_count: int
+    invalid_count: int
+
+
+def _provider_failure(
+    error_code: str,
+    *,
+    invalid_count: int = 0,
+) -> ProviderSentimentOutcome:
+    messages = {
+        "provider_keyword_evaluations_unavailable": "provider keyword evaluations unavailable",
+        "provider_keyword_evaluations_invalid": "provider keyword evaluations contain no valid item",
+    }
+    return ProviderSentimentOutcome(
+        status="failed",
+        phrase_payloads=(),
+        sentiment_label=None,
+        error_code=error_code,
+        error_message=messages[error_code],
+        valid_count=0,
+        invalid_count=invalid_count,
+    )
+
+
+def build_provider_sentiment_outcome(
+    *,
+    keyword_evaluations: Any,
+    provider_sentiment: str | None,
+    answer_text: str,
+) -> ProviderSentimentOutcome:
+    """Provider 评价词校验与转换；零 LLM 调用，任何不可用都不回退评价词 LLM。
+
+    - 字段缺失或外层类型非法：unavailable；
+    - 明确空数组：合法 provider_sentiment 时无短语成功，否则 unavailable；
+    - 非空数组全部非法：invalid；部分非法：丢弃非法项，合法项继续；
+    - 不要求 keyword 是 context 的精确子串，context 必须是回答原文子串。
+    """
+    if not isinstance(keyword_evaluations, list):
+        return _provider_failure("provider_keyword_evaluations_unavailable")
+    if not keyword_evaluations:
+        sentiment = (provider_sentiment or "").strip()
+        if sentiment in _VALID_SENTIMENTS:
+            return ProviderSentimentOutcome("success", (), sentiment, None, None, 0, 0)
+        return _provider_failure("provider_keyword_evaluations_unavailable")
+
+    valid: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    invalid_count = 0
+    for item in keyword_evaluations:
+        if not isinstance(item, Mapping):
+            invalid_count += 1
+            continue
+        nature = item.get("nature")
+        keyword = item.get("keyword")
+        context = item.get("context")
+        if not isinstance(nature, str) or nature.strip() not in _VALID_SENTIMENTS:
+            invalid_count += 1
+            continue
+        if not isinstance(keyword, str) or not _normalize_phrase(keyword):
+            invalid_count += 1
+            continue
+        if not isinstance(context, str) or not context.strip():
+            invalid_count += 1
+            continue
+        evidence = context.strip()
+        if not _evidence_in_answer(evidence, answer_text):
+            invalid_count += 1
+            continue
+        phrase = _normalize_phrase(keyword)
+        key = (nature.strip(), phrase[:100])
+        if key in seen:
+            continue
+        seen.add(key)
+        valid.append({
+            "sentiment": nature.strip(),
+            "raw_phrase": phrase[:100],
+            "normalized_phrase": phrase[:100],
+            "evidence_text": evidence[:500],
+            "confidence": None,
+        })
+
+    if not valid:
+        return _provider_failure(
+            "provider_keyword_evaluations_invalid",
+            invalid_count=invalid_count,
+        )
+    return ProviderSentimentOutcome(
+        status="success",
+        phrase_payloads=tuple(valid),
+        sentiment_label=derive_sentiment_label(valid),
+        error_code=None,
+        error_message=None,
+        valid_count=len(valid),
+        invalid_count=invalid_count,
+    )
 
 
 def is_brand_directed_phrase(
@@ -157,6 +273,57 @@ def list_sentiment_target_observation_brands(
     ]
 
 
+def _persist_validated_observation_brand_sentiment_success(
+    db: Session,
+    *,
+    observation_id: int,
+    observation_brand: ObservationBrand,
+    phrase_payloads: Sequence[dict[str, Any]],
+    sentiment_label: SentimentLabel,
+    model_provider: str | None,
+    model_name: str | None,
+    analysis_version: int = CURRENT_SENTIMENT_ANALYSIS_VERSION,
+    analysis_state: ObservationAnalysisState | None = None,
+) -> SentimentLabel:
+    """来源中立成功持久化：整体替换短语、写入显式标签与品牌级 success 状态。
+
+    Provider 路径直接调用（confidence 可为 NULL、标签可来自 provider_sentiment）；
+    LLM 路径经 ``persist_observation_brand_sentiment_success`` 过滤后调用。
+    """
+    ids = next_segment_ids(len(phrase_payloads)) if phrase_payloads else []
+    rows = [
+        BrandSentimentPhrase(
+            id=fact_id,
+            observation_brand_id=observation_brand.id,
+            sentiment=item["sentiment"],
+            raw_phrase=item["raw_phrase"],
+            normalized_phrase=item["normalized_phrase"],
+            evidence_text=item["evidence_text"],
+            confidence=item.get("confidence"),
+            extraction_model_provider=model_provider,
+            extraction_model_name=model_name,
+            extraction_version=analysis_version,
+        )
+        for fact_id, item in zip(ids, phrase_payloads, strict=True)
+    ]
+    observation_repo.replace_sentiment_phrases_for_brand(
+        db, observation_brand.id, rows
+    )
+    observation_brand.sentiment_label = sentiment_label
+    observation_brand.analysis_version = analysis_version
+    observation_repo.set_observation_analysis_state(
+        db,
+        observation_id,
+        analyzer_code="sentiment",
+        status="success",
+        analysis_version=analysis_version,
+        observation_brand_id=observation_brand.id,
+        existing=analysis_state,
+    )
+    db.flush()
+    return sentiment_label
+
+
 def persist_observation_brand_sentiment_success(
     db: Session,
     *,
@@ -170,7 +337,7 @@ def persist_observation_brand_sentiment_success(
     analysis_version: int = CURRENT_SENTIMENT_ANALYSIS_VERSION,
     analysis_state: ObservationAnalysisState | None = None,
 ) -> SentimentLabel:
-    """成功路径：写短语、汇总标签、品牌级 AnalysisState=success。"""
+    """LLM 路径成功包装器：置信度/证据/品牌指向过滤后写入共享持久化内核。"""
     terms = list(brand_terms or ())
     if terms:
         filtered = filter_valid_sentiment_phrase_payloads(
@@ -208,39 +375,18 @@ def persist_observation_brand_sentiment_success(
                 }
             )
 
-    ids = next_segment_ids(len(filtered)) if filtered else []
-    rows = [
-        BrandSentimentPhrase(
-            id=fact_id,
-            observation_brand_id=observation_brand.id,
-            sentiment=item["sentiment"],
-            raw_phrase=item["raw_phrase"],
-            normalized_phrase=item["normalized_phrase"],
-            evidence_text=item["evidence_text"],
-            confidence=item["confidence"],
-            extraction_model_provider=model_provider,
-            extraction_model_name=model_name,
-            extraction_version=analysis_version,
-        )
-        for fact_id, item in zip(ids, filtered, strict=True)
-    ]
-    observation_repo.replace_sentiment_phrases_for_brand(
-        db, observation_brand.id, rows
-    )
-    label = derive_sentiment_label(rows)
-    observation_brand.sentiment_label = label
-    observation_brand.analysis_version = analysis_version
-    observation_repo.set_observation_analysis_state(
+    label = derive_sentiment_label(filtered)
+    return _persist_validated_observation_brand_sentiment_success(
         db,
-        observation_id,
-        analyzer_code="sentiment",
-        status="success",
+        observation_id=observation_id,
+        observation_brand=observation_brand,
+        phrase_payloads=filtered,
+        sentiment_label=label,
+        model_provider=model_provider,
+        model_name=model_name,
         analysis_version=analysis_version,
-        observation_brand_id=observation_brand.id,
-        existing=analysis_state,
+        analysis_state=analysis_state,
     )
-    db.flush()
-    return label
 
 
 def persist_observation_brand_sentiment_failure(
@@ -339,6 +485,15 @@ class _ObservationSentimentSkip:
     status: str = "skipped"
 
 
+@dataclass(frozen=True)
+class _ProviderSentimentJob:
+    observation_id: int
+    observation_brand_id: int
+    answer_text: str
+    keyword_evaluations: Any
+    provider_sentiment: str | None
+
+
 async def extract_observation_brand_sentiments_for_run(
     db: Session,
     *,
@@ -371,7 +526,10 @@ async def extract_observation_brand_sentiments_for_run(
     run = db.get(MonitorRun, run_id)
     run_project_id = run.project_id if run is not None else None
     run_tenant_id = run.tenant_id if run is not None else None
-    jobs: list[_ObservationSentimentJob] = []
+    # Provider 评价词权威来源仅适用于模力指数采集；其他来源保持 LLM 链路
+    is_molizhishu = run is not None and run.collection_source == "molizhishu"
+    llm_jobs: list[_ObservationSentimentJob] = []
+    provider_jobs: list[_ProviderSentimentJob] = []
     deferred_skips: list[_ObservationSentimentSkip] = []
     skipped_count = 0
 
@@ -396,15 +554,13 @@ async def extract_observation_brand_sentiments_for_run(
         .all()
     }
 
-    # 批量预加载已提及 ObservationBrand（不随 Observation 数逐条查询）
+    # 批量预加载全部 ObservationBrand（Provider 路径需要非提及品牌写 skipped，
+    # LLM 路径在物化时按 is_mentioned 过滤；不随 Observation 数逐条查询）
     observation_ids = [row.id for row in observations]
     brands_by_observation: dict[int, list[ObservationBrand]] = defaultdict(list)
     for brand_row in db.execute(
         select(ObservationBrand)
-        .where(
-            ObservationBrand.observation_id.in_(observation_ids or [-1]),
-            ObservationBrand.is_mentioned.is_(True),
-        )
+        .where(ObservationBrand.observation_id.in_(observation_ids or [-1]))
         .order_by(ObservationBrand.observation_id, ObservationBrand.id)
     ).scalars().all():
         brands_by_observation[brand_row.observation_id].append(brand_row)
@@ -438,6 +594,8 @@ async def extract_observation_brand_sentiments_for_run(
             skipped_count += 1
             continue
         for brand_row in targets:
+            if not brand_row.is_mentioned and not is_molizhishu:
+                continue
             scope = scopes.get(brand_row.run_brand_scope_id)
             if scope is None:
                 deferred_skips.append(
@@ -449,6 +607,41 @@ async def extract_observation_brand_sentiments_for_run(
                     )
                 )
                 continue
+            if is_molizhishu:
+                if scope.brand_role != "target":
+                    deferred_skips.append(
+                        _ObservationSentimentSkip(
+                            observation_id=observation.id,
+                            observation_brand_id=brand_row.id,
+                            error_code="provider_target_only",
+                            error_message=(
+                                "provider keyword evaluations only describe "
+                                "target brand"
+                            ),
+                        )
+                    )
+                elif not brand_row.is_mentioned:
+                    deferred_skips.append(
+                        _ObservationSentimentSkip(
+                            observation_id=observation.id,
+                            observation_brand_id=brand_row.id,
+                            error_code="brand_not_mentioned",
+                            error_message="target brand not mentioned",
+                        )
+                    )
+                else:
+                    provider_jobs.append(
+                        _ProviderSentimentJob(
+                            observation_id=observation.id,
+                            observation_brand_id=brand_row.id,
+                            answer_text=answer_text,
+                            keyword_evaluations=(
+                                observation.provider_keyword_evaluations_json
+                            ),
+                            provider_sentiment=observation.provider_sentiment,
+                        )
+                    )
+                continue
             brand_terms = tuple(
                 _brand_terms_for_scope(
                     scope,
@@ -459,7 +652,7 @@ async def extract_observation_brand_sentiments_for_run(
                 )
             )
             brand_name = brand_terms[0] if brand_terms else scope.display_name_snapshot
-            jobs.append(
+            llm_jobs.append(
                 _ObservationSentimentJob(
                     observation_id=observation.id,
                     observation_brand_id=brand_row.id,
@@ -527,10 +720,46 @@ async def extract_observation_brand_sentiments_for_run(
             _ObservationSentimentJob,
             AgentLLMResult | AgentLLMFailure | BaseException,
         ]
-    ] = await gather_bounded(jobs, _run_sentiment_job, limit=concurrency)
+    ] = await gather_bounded(llm_jobs, _run_sentiment_job, limit=concurrency)
+
+    # Provider jobs 同步执行纯转换（零 LLM、零外部调用），结果在持久化阶段落库
+    provider_outcomes: list[
+        tuple[_ProviderSentimentJob, ProviderSentimentOutcome]
+    ] = []
+    for job in provider_jobs:
+        outcome = build_provider_sentiment_outcome(
+            keyword_evaluations=job.keyword_evaluations,
+            provider_sentiment=job.provider_sentiment,
+            answer_text=job.answer_text,
+        )
+        if outcome.invalid_count:
+            logger.warning(
+                "molizhishu keyword evaluations partially invalid "
+                "run_id=%s obs=%s valid=%s invalid=%s",
+                run_id,
+                job.observation_id,
+                outcome.valid_count,
+                outcome.invalid_count,
+            )
+        if (
+            outcome.status == "success"
+            and job.provider_sentiment in _VALID_SENTIMENTS
+            and outcome.phrase_payloads
+            and job.provider_sentiment != outcome.sentiment_label
+        ):
+            logger.warning(
+                "molizhishu keyword/provider sentiment conflict "
+                "run_id=%s obs=%s keyword_label=%s provider_label=%s",
+                run_id,
+                job.observation_id,
+                outcome.sentiment_label,
+                job.provider_sentiment,
+            )
+        provider_outcomes.append((job, outcome))
 
     # 批量预加载落库目标 ObservationBrand 行（避免逐 job db.get）
-    brand_id_set = {job.observation_brand_id for job in jobs}
+    brand_id_set = {job.observation_brand_id for job in llm_jobs}
+    brand_id_set.update(job.observation_brand_id for job in provider_jobs)
     brand_id_set.update(skip.observation_brand_id for skip in deferred_skips)
     brand_rows_by_id: dict[int, ObservationBrand] = {
         row.id: row
@@ -689,10 +918,47 @@ async def extract_observation_brand_sentiments_for_run(
         db.commit()
         extracted_count += 1
 
+    for job, outcome in provider_outcomes:
+        brand_row = brand_rows_by_id.get(job.observation_brand_id)
+        if brand_row is None:
+            skipped_count += 1
+            db.rollback()
+            continue
+        _require_current_token()
+        if outcome.status == "success":
+            _persist_validated_observation_brand_sentiment_success(
+                db,
+                observation_id=job.observation_id,
+                observation_brand=brand_row,
+                phrase_payloads=outcome.phrase_payloads,
+                sentiment_label=outcome.sentiment_label,
+                model_provider="molizhishu",
+                model_name=None,
+                analysis_state=_existing_state(
+                    job.observation_id, job.observation_brand_id
+                ),
+            )
+            extracted_count += 1
+        else:
+            persist_observation_brand_sentiment_failure(
+                db,
+                observation_id=job.observation_id,
+                observation_brand=brand_row,
+                error_code=outcome.error_code,
+                error_message=outcome.error_message,
+                analysis_state=_existing_state(
+                    job.observation_id, job.observation_brand_id
+                ),
+            )
+            failed_count += 1
+        db.commit()
+
     return {
         "extracted_count": extracted_count,
         "failed_count": failed_count,
         "skipped_count": skipped_count,
+        # 真实 sentiment LLM 调用数：Provider 路径为 0，official 等路径等于品牌级 job 数
+        "llm_call_count": len(llm_jobs),
     }
 
 
@@ -893,6 +1159,7 @@ def get_brand_sentiment_filters(db: Session, project_id: int) -> dict[str, Any]:
         "sentiments": [
             {"value": "positive", "label": "正向"},
             {"value": "negative", "label": "负向"},
+            {"value": "neutral", "label": "中性"},
         ],
         "note": (
             "项目、平台、Prompt、Prompt 类型请复用现有 projects / platforms / "
@@ -1011,11 +1278,11 @@ def list_brand_sentiment_phrases(
         }
 
     sentiment_value = (sentiment or "").strip() or None
-    if sentiment_value and sentiment_value not in {"positive", "negative"}:
+    if sentiment_value and sentiment_value not in _PHRASE_SENTIMENTS:
         from app.core.exceptions import BusinessException
 
         raise BusinessException(
-            message="sentiment 仅支持 positive 或 negative",
+            message="sentiment 仅支持 positive、negative 或 neutral",
             code=40001,
             status_code=400,
         )
@@ -1190,11 +1457,11 @@ def list_brand_sentiment_phrase_answers(
         }
 
     sentiment_value = (sentiment or "").strip() or None
-    if sentiment_value and sentiment_value not in {"positive", "negative"}:
+    if sentiment_value and sentiment_value not in _PHRASE_SENTIMENTS:
         from app.core.exceptions import BusinessException
 
         raise BusinessException(
-            message="sentiment 仅支持 positive 或 negative",
+            message="sentiment 仅支持 positive、negative 或 neutral",
             code=40001,
             status_code=400,
         )
@@ -1314,7 +1581,11 @@ def list_brand_sentiment_phrase_answers(
                 "normalized_phrase": phrase.normalized_phrase,
                 "evidence_text": phrase.evidence_text,
                 "sentiment": phrase.sentiment,
-                "confidence": str(phrase.confidence),
+                "confidence": (
+                    str(phrase.confidence)
+                    if phrase.confidence is not None
+                    else None
+                ),
             }
         )
 
