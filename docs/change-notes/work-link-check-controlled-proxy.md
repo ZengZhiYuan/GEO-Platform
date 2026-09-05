@@ -368,3 +368,37 @@ ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded46
   `run-bats.sh` 13/13 通过）；部署契约 pytest 回归。
 - **部署影响：** fork 未变时业务发布代理 no-op 不重建；fork 或锁文件变更时
   按 Compose 语义重建一次。手册 6.1 与「后续普通升级」预期说明已同步。
+
+---
+
+## 2026-09-05 追加：digest 稳定性改为「同 fork_rev 镜像复用」（docker build 输出不可复现的实证修正）
+
+**规格：** `docs/superpowers/specs/2026-09-05-link-check-proxy-digest-reuse-design.md`
+
+- **背景：** 09-04 条目与其 spec §3.3 假设 docker build 对相同输入逐字节可复现。
+  实证证伪：Jenkins 构建 153/154（同 node、`fork_rev` 均 1765777、154 构建日志
+  全部层 CACHED）产物 digest 仍由 13b58db 变为 61f47ef；本机 Docker 29.5.3
+  复现同一 Dockerfile 冷构建 ×2 与全缓存重建均得不同 image ID（config
+  created / 层时间戳 / 构建身份每次注入；`SOURCE_DATE_EPOCH=0` 只归一 config
+  不归一 RUN 层）。→ digest 不是 fork 内容的函数，compose 按 digest no-op 的
+  目标无法靠「相同输入产出相同 digest」达成。
+- **变更：** 改为「同 fork_rev 镜像复用」：`build.sh` 指纹块拆出 64 位全量
+  `FORK_DIGEST`（`FORK_REV` 仍为前 7 位，注入版本串）；docker build 前探测
+  `geo-smokescreen:local-$FORK_REV` 的 `geo.link-check.builder/runtime/
+  fork-digest` 三个 label（Dockerfile 最终阶段重声明 ARG + LABEL），与当前
+  images.lock.json 锁引用及本次 64 位指纹全等时跳过 docker build、复用既有
+  镜像（`build_mode=reused`，digest 稳定）；否则回退 cold（`build_mode=cold` +
+  `reuse_miss_reason=image_missing|label_mismatch|forced`），绝不失败。新增
+  `--no-reuse` 逃生旗标（强制冷构建）。供应链门禁顺序不变：复用运行对既有
+  镜像全量重跑契约/SBOM/trivy/运行时验证；pull 复核锁引用的顺序与语义不变。
+- **测试：** build.bats 新增三用例——复用跳过 docker build（docker build 计数
+  == 1 且两次 digest 产物一致、summary `build_mode=reused`）/ label 不匹配回退
+  cold / `--no-reuse` 强制重建（全套 `run-bats.sh` 16/16 通过）；部署契约
+  pytest 61 passed；本机真机 docker build 验证 label 写入与探测读取一致（bats
+  mock 覆盖不到 Dockerfile 阶段内 ARG 作用域这一盲区）。
+- **部署影响：** 本机制上线后**首次发布为一次性冷构建**（Dockerfile 属指纹
+  材料，增 label 使 fork_rev 变化）；此后同 fork_rev 业务发布 digest 稳定、
+  代理 no-op；**换构建节点或镜像被清理后首跑必然 cold**（预期，非故障）。
+  build-summary 新增 `build_mode` 与 `reuse_miss_reason` 行供判读。取代 09-04
+  条目中「docker build 可复现」的假设与手册 6.1 /「后续普通升级」的无条件
+  稳定表述（手册已同步改写为条件式）。

@@ -13,7 +13,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: build.sh [--contract-check-image <immutable-image-ref>] [--skip-pull] [--skip-runtime-verify]
+Usage: build.sh [--contract-check-image <immutable-image-ref>] [--skip-pull] [--skip-runtime-verify] [--no-reuse]
 
 Builds the link-check proxy and writes audited artifacts under
 ops/link-check-proxy/artifacts/.  All image references are read from the
@@ -22,6 +22,9 @@ repository lock files and must be digest pinned.
 --contract-check-image <ref> runs ONLY the image contract checks against an
   already-built image and exits; it does not enter the build flow, so it
   needs no git/jq, lock files, fork/testdata or a clean artifacts directory.
+--no-reuse forces a cold docker build even when the local daemon already
+  holds an image for the current fork fingerprint (digest stability is
+  achieved by reusing that image; see build-summary build_mode).
 EOF
 }
 
@@ -52,6 +55,7 @@ ROOTFS_TAR="$ARTIFACTS/rootfs.tar"
 CONTRACT_CHECK_IMAGE=""
 SKIP_PULL=false
 SKIP_RUNTIME_VERIFY=false
+NO_REUSE=false
 
 while (($#)); do
   case "$1" in
@@ -66,6 +70,10 @@ while (($#)); do
       ;;
     --skip-runtime-verify)
       SKIP_RUNTIME_VERIFY=true
+      shift
+      ;;
+    --no-reuse)
+      NO_REUSE=true
       shift
       ;;
     -h|--help)
@@ -366,28 +374,71 @@ printf 'docs=%s; affecting=%s; module_level=%s; osv=%s\n' "$GVN_DOCS" "$GVN_AFFE
 # 版本身份契约：二进制内嵌版本经 versioninfo.Short() 固定截断为 7 位
 # （fork/vendor/.../versioninfo/short.go）。版本串绑定 fork 构建材料的确定性
 # 内容指纹（fork/ + testdata/ 全部文件 + Dockerfile；相对路径 + LC_ALL=C 排序
-# 保证跨机器确定性），与业务仓库 HEAD 解耦：fork 未变时跨业务发布镜像 digest
-# 稳定、代理不重建；业务提交由 repo_rev 单独记录（Jenkins BUILD_COMMIT 不变）。
+# 保证跨机器确定性），与业务仓库 HEAD 解耦；业务提交由 repo_rev 单独记录
+# （Jenkins BUILD_COMMIT 不变）。FORK_DIGEST 为同链 64 位全量哈希：docker build
+# 每次执行都会把本次构建身份/时间戳写进镜像身份（实测同输入全缓存重建仍得
+# 不同 image ID），digest 不是 fork 内容的函数，故镜像复用判定用 64 位全量值，
+# 把 7 位截断（约 2^-28）碰撞面压回 2^-256。
 FORK_MATERIALS=$(cd "$PROXY_DIR" && find fork testdata -type f | wc -l | tr -d ' ')
 (( FORK_MATERIALS > 0 )) || die "fork/testdata contain no files; cannot compute a content fingerprint"
-FORK_FINGERPRINT=$(cd "$PROXY_DIR" && { find fork testdata -type f -print; echo Dockerfile; } \
-  | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-7)
-FORK_REV="$FORK_FINGERPRINT"
+# 链尾 sha256sum 读 stdin，输出为 '<64hex>  -'，须剥离 '  -' 后缀再校验
+FORK_DIGEST=$(cd "$PROXY_DIR" && { find fork testdata -type f -print; echo Dockerfile; } \
+  | LC_ALL=C sort | xargs sha256sum | sha256sum)
+FORK_DIGEST=${FORK_DIGEST%% *}
+[[ "$FORK_DIGEST" =~ ^[0-9a-f]{64}$ ]] || die "cannot compute a valid fork content digest (got '${FORK_DIGEST:-empty}')"
+FORK_REV="${FORK_DIGEST:0:7}"
 [[ "$FORK_REV" =~ ^[0-9a-f]{7}$ ]] || die "cannot compute a valid 7-hex fork fingerprint (got '${FORK_REV:-empty}')"
 REPO_REV=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)
 [[ "$REPO_REV" =~ ^[0-9a-f]{40}$ ]] || die "cannot determine the business repo HEAD (got '${REPO_REV:-empty}')"
 IMAGE_TAG="geo-smokescreen:local-$FORK_REV"
 
+# digest 稳定性契约：docker build 每次执行都会注入新的构建身份元数据（config
+# created / 层时间戳 / 构建身份），产物 digest 必然变化，与 fork 内容无关。
+# "业务发布不重建代理"只能靠复用本机既有镜像实现：同 fork_rev（tag 一致）且
+# 镜像 config 的 builder/runtime/fork-digest 三个 label 与当前锁引用及本次
+# 指纹一致 → 跳过 docker build、沿用既有镜像 Id（digest 稳定，Compose 视为
+# no-op）；任一不满足一律回退 cold（原因记录 build-summary，绝不失败）。
+# inspect 失败（镜像缺失/旧引擎模板行为）以空输出回退 image_missing。
+BUILD_MODE=cold
+REUSE_MISS_REASON=""
+if [[ "$NO_REUSE" != true ]]; then
+  REUSE_MARKERS=$(docker image inspect \
+    --format '{{with index .Config.Labels "geo.link-check.builder"}}{{.}}{{end}}|{{with index .Config.Labels "geo.link-check.runtime"}}{{.}}{{end}}|{{with index .Config.Labels "geo.link-check.fork-digest"}}{{.}}{{end}}' \
+    "$IMAGE_TAG" 2>/dev/null || true)
+  if [[ -n "$REUSE_MARKERS" ]]; then
+    if [[ "$REUSE_MARKERS" == "$BUILDER_REF|$RUNTIME_REF|$FORK_DIGEST" ]]; then
+      BUILD_MODE=reused
+    else
+      REUSE_MISS_REASON=label_mismatch
+    fi
+  else
+    REUSE_MISS_REASON=image_missing
+  fi
+else
+  REUSE_MISS_REASON=forced
+fi
+
 write_step "docker build (static binary + final image)"
-BUILD_LOG="$ARTIFACTS/docker-build.log"
-docker build -f "$DOCKERFILE" -t "$IMAGE_TAG" \
-  --build-arg "BUILDER_IMAGE=$BUILDER_REF" \
-  --build-arg "RUNTIME_IMAGE=$RUNTIME_REF" \
-  --build-arg "FORK_REV=$FORK_REV" \
-  "$PROXY_DIR" 2>&1 | tee "$BUILD_LOG"
-IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG") || die "docker image inspect failed for $IMAGE_TAG"
-[[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || die "unexpected image ID: '$IMAGE_ID'"
-echo "[build] image ID = $IMAGE_ID"
+if [[ "$BUILD_MODE" == reused ]]; then
+  echo "[build] mode=reused: skip docker build, reuse $IMAGE_TAG (digest stays stable across business releases)"
+  printf 'docker build skipped: reuse %s (builder/runtime/fork-digest labels match lock)\n' "$IMAGE_TAG" > "$ARTIFACTS/docker-build.log"
+  IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG") \
+    || die "docker image inspect failed for $IMAGE_TAG (reuse path)"
+  [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || die "unexpected image ID: '$IMAGE_ID' (reuse path)"
+  echo "[build] image ID = $IMAGE_ID (mode=reused)"
+else
+  echo "[build] mode=cold (reuse_miss_reason=${REUSE_MISS_REASON:-none})"
+  BUILD_LOG="$ARTIFACTS/docker-build.log"
+  docker build -f "$DOCKERFILE" -t "$IMAGE_TAG" \
+    --build-arg "BUILDER_IMAGE=$BUILDER_REF" \
+    --build-arg "RUNTIME_IMAGE=$RUNTIME_REF" \
+    --build-arg "FORK_REV=$FORK_REV" \
+    --build-arg "FORK_DIGEST=$FORK_DIGEST" \
+    "$PROXY_DIR" 2>&1 | tee "$BUILD_LOG"
+  IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG") || die "docker image inspect failed for $IMAGE_TAG"
+  [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || die "unexpected image ID: '$IMAGE_ID'"
+  echo "[build] image ID = $IMAGE_ID"
+fi
 
 write_step "image contract check"
 assert_image_contract "$IMAGE_ID"
@@ -450,6 +501,7 @@ cat > "$ARTIFACTS/build-summary.txt" <<EOF
 image=$IMAGE_ID
 image_tag=$IMAGE_TAG
 fork_rev=$FORK_REV
+build_mode=$BUILD_MODE
 repo_rev=$REPO_REV
 builder=$BUILDER_REF
 runtime=$RUNTIME_REF
@@ -460,8 +512,11 @@ govulncheck_module_level=$GVN_MODULE_LEVEL
 trivy_total=$TRIVY_TOTAL
 trivy_high=$TRIVY_HIGH
 trivy_critical=$TRIVY_CRITICAL
-digest_semantics=immutable digest produced here; consumed read-only by Jenkinsfile.prod LINK_CHECK_PROXY_IMAGE_DIGEST; image transfer/load is deployment handoff
+digest_semantics=immutable digest produced here; stable across business releases only via reuse of the same fork_rev image on the build host (docker build output itself is not byte-reproducible); consumed read-only by Jenkinsfile.prod LINK_CHECK_PROXY_IMAGE_DIGEST; image transfer/load is deployment handoff
 EOF
+if [[ -n "$REUSE_MISS_REASON" ]]; then
+  echo "reuse_miss_reason=$REUSE_MISS_REASON" >> "$ARTIFACTS/build-summary.txt"
+fi
 
 echo
 echo "LINK_CHECK_PROXY_IMAGE=$IMAGE_ID"

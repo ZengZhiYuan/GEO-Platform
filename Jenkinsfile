@@ -251,6 +251,9 @@ docker build \
         //   → trivy 漏洞门禁（0 HIGH/CRITICAL）→ 运行时验证（--version、
         //   healthcheck 非零、导出 fs 检查）→ 输出不可变
         //   LINK_CHECK_PROXY_IMAGE digest。
+        // docker build 输出不可复现（每次注入构建身份/时间戳），digest 稳定靠
+        // build.sh 的同 fork_rev 镜像复用实现：fork/锁引用未变且本机持同
+        // fork_rev 镜像时跳过 docker build（build_mode=reused），否则 cold。
         // 任何门禁失败都会中止流水线，阻止 Deploy；构建产物（测试报告、
         // SBOM、漏洞扫描 JSON、digest）归档供审计。
         // 前置依赖：Ubuntu Jenkins Agent 已安装 bash、docker、git、tar 与 jq。
