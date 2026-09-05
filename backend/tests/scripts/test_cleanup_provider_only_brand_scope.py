@@ -252,6 +252,73 @@ def test_llm_batch_size_and_tail_independent_of_database_pages(db, session_facto
     assert result["planned_scope_deletes"] == 45
 
 
+def test_classify_disables_thinking_and_accepts_empty_reason_for_keep():
+    class Transport:
+        def __init__(self) -> None:
+            self.captured: dict | None = None
+
+        async def create_chat_completion(self, **kwargs):
+            self.captured = kwargs
+            return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                "results": [
+                    {"brand_key_snapshot": "故宫博物院", "verdict": "keep", "reason": ""},
+                    {"brand_key_snapshot": "地铁A口", "verdict": "delete", "reason": "车站出入口"},
+                ],
+            }, ensure_ascii=False)}}]}
+
+    transport = Transport()
+    result = asyncio.run(patch.classify_brands(transport, "model", ["故宫博物院", "地铁A口"]))
+    assert transport.captured["extra_body"] == {"enable_thinking": False}
+    assert result[0].verdict == "keep" and result[0].reason == ""
+    assert result[1].verdict == "delete" and result[1].reason == "车站出入口"
+
+
+def test_same_name_across_llm_windows_is_judged_once(db, session_factory):
+    for _ in range(25):
+        seed(db)
+    calls: list[list[str]] = []
+
+    async def classify(keys):
+        calls.append(keys)
+        return await reject(keys)
+
+    result = asyncio.run(patch.run(
+        session_factory=session_factory, classify=classify, emit=lambda _: None,
+        llm_batch_size=20, apply=True,
+    ))
+    assert len(calls) == 1  # 同名跨页/跨批只判定一次（run 内去重）
+    assert calls[0] == ["地铁A口"]
+    assert result["llm_requests"] == 1
+    assert result["deleted_scopes"] == 25
+
+
+def test_invalid_concurrency_fails_before_any_llm_call(session_factory):
+    with pytest.raises(ValueError, match="concurrency must"):
+        asyncio.run(patch.run(
+            session_factory=session_factory, classify=reject, emit=lambda _: None,
+            concurrency=0,
+        ))
+
+
+def test_transient_batch_failure_is_retried_once_then_succeeds(db, session_factory):
+    rows = [seed(db), seed(db)]
+    calls: list[list[str]] = []
+
+    async def flaky(keys):
+        calls.append(keys)
+        if len(calls) == 1:
+            raise TimeoutError("cold start")
+        return await reject(keys)
+
+    result = asyncio.run(patch.run(
+        session_factory=session_factory, classify=flaky, emit=lambda _: None, apply=True,
+    ))
+    assert len(calls) == 2  # 首次失败后整批重试一次
+    assert result["llm_requests"] == 2
+    assert result["llm_errors"] == 0
+    assert result["deleted_scopes"] == 2
+
+
 def test_duplicate_names_share_one_verdict_but_each_scope_is_cleaned(db, session_factory):
     rows = [seed(db), seed(db)]
 
