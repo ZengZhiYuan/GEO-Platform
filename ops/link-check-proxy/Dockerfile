@@ -26,17 +26,20 @@ COPY fork/ ./
 # 测试套件依赖 testdata 相对路径（../../../testdata/deadline_vectors.json）
 COPY testdata/ ../testdata/
 
-ARG GIT_REV=unknown
+ARG FORK_REV=unknown
 # Deterministic version string (review Fix round 1 / Important 1): the
 # vendored versioninfo defaults DirtyBuild=false (see PATCHES.md), so a
-# container build without .git metadata reports exactly "rev-<GIT_REV>"
+# container build without .git metadata reports exactly "rev-<FORK_REV>"
 # instead of an unconditional, meaningless "-dirty" suffix. The -X linker
 # flag only accepts string variables and cannot override the bool
-# DirtyBuild, hence the vendored default. Revision stays injected via -X.
+# DirtyBuild, hence the vendored default. FORK_REV is the fork content
+# fingerprint (fork/ + testdata/ + this Dockerfile), decoupled from the
+# business repo HEAD so business-only releases keep a stable digest.
+# Revision stays injected via -X.
 RUN CGO_ENABLED=0 go build \
         -mod=vendor \
         -trimpath \
-        -ldflags "-s -w -X github.com/carlmjohnson/versioninfo.Revision=${GIT_REV}" \
+        -ldflags "-s -w -X github.com/carlmjohnson/versioninfo.Revision=${FORK_REV}" \
         -o /out/geo-smokescreen \
         .
 

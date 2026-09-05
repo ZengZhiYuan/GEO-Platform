@@ -350,3 +350,21 @@ ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded46
   无法执行 shell 函数，报 `failed to run command 'compose_cmd'`。修复：新增
   `compose_cmd_timed <secs>` 包装（展开为可执行的 `docker compose ...`），
   4 处计时调用点全部切换；`bash -n` 通过、旧写法无残留。
+
+---
+
+## 2026-09-04 追加：代理版本身份绑定 fork 内容指纹（业务发布不再重建代理）
+
+**规格：** `docs/superpowers/specs/2026-09-04-link-check-proxy-fork-identity-digest-design.md`
+
+- **背景：** 版本串原绑定业务仓库 HEAD，业务发布必然改变 digest → 代理每次
+  发布被重建一次，与实际内容无关。
+- **变更：** `build.sh` 计算 fork/ + testdata/ + Dockerfile 的确定性 sha256
+  指纹（相对路径 + LC_ALL=C 排序，前 7 位）作为 `FORK_REV`，驱动版本串注入、
+  镜像 tag、运行时验证与 build-summary（`fork_rev`；新增 `repo_rev` 记录业务
+  HEAD 完整哈希）。`Dockerfile` 的 `GIT_REV` 改名 `FORK_REV`。供应链门禁顺序、
+  Jenkinsfile、Compose、生产 digest 批准流不变。
+- **测试：** build.bats 新增指纹匹配/内容变化/空材料 fail-fast 三用例（全套
+  `run-bats.sh` 13/13 通过）；部署契约 pytest 回归。
+- **部署影响：** fork 未变时业务发布代理 no-op 不重建；fork 或锁文件变更时
+  按 Compose 语义重建一次。手册 6.1 与「后续普通升级」预期说明已同步。

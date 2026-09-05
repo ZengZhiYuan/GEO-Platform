@@ -363,21 +363,27 @@ echo "[govulncheck] $GVN_DOCS docs, $GVN_AFFECTING affecting / $GVN_MODULE_LEVEL
 (( GVN_AFFECTING == 0 )) || die "govulncheck gate: $GVN_AFFECTING affecting finding(s) (must be 0)"
 printf 'docs=%s; affecting=%s; module_level=%s; osv=%s\n' "$GVN_DOCS" "$GVN_AFFECTING" "$GVN_MODULE_LEVEL" "$GVN_IDS" > "$ARTIFACTS/govulncheck-summary.txt"
 
-# 版本号长度契约：二进制内嵌版本经 versioninfo.Short() 固定截断为 7 位
-# （fork/vendor/.../versioninfo/short.go），而 git rev-parse --short 的最小唯一
-# 前缀长度随仓库对象数变化（大仓库可为 8+ 位，实测 rev-ded469d5 对不上
-# rev-ded469d）。取完整哈希前 7 位，与显示契约对齐，保证运行时验证恒成立。
-SHORT_REV=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)
-SHORT_REV=${SHORT_REV:0:7}
-[[ "$SHORT_REV" =~ ^[0-9a-f]{7}$ ]] || die "cannot determine a valid 7-hex git revision (got '${SHORT_REV:-empty}')"
-IMAGE_TAG="geo-smokescreen:local-$SHORT_REV"
+# 版本身份契约：二进制内嵌版本经 versioninfo.Short() 固定截断为 7 位
+# （fork/vendor/.../versioninfo/short.go）。版本串绑定 fork 构建材料的确定性
+# 内容指纹（fork/ + testdata/ 全部文件 + Dockerfile；相对路径 + LC_ALL=C 排序
+# 保证跨机器确定性），与业务仓库 HEAD 解耦：fork 未变时跨业务发布镜像 digest
+# 稳定、代理不重建；业务提交由 repo_rev 单独记录（Jenkins BUILD_COMMIT 不变）。
+FORK_MATERIALS=$(cd "$PROXY_DIR" && find fork testdata -type f | wc -l | tr -d ' ')
+(( FORK_MATERIALS > 0 )) || die "fork/testdata contain no files; cannot compute a content fingerprint"
+FORK_FINGERPRINT=$(cd "$PROXY_DIR" && { find fork testdata -type f -print; echo Dockerfile; } \
+  | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-7)
+FORK_REV="$FORK_FINGERPRINT"
+[[ "$FORK_REV" =~ ^[0-9a-f]{7}$ ]] || die "cannot compute a valid 7-hex fork fingerprint (got '${FORK_REV:-empty}')"
+REPO_REV=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)
+[[ "$REPO_REV" =~ ^[0-9a-f]{40}$ ]] || die "cannot determine the business repo HEAD (got '${REPO_REV:-empty}')"
+IMAGE_TAG="geo-smokescreen:local-$FORK_REV"
 
 write_step "docker build (static binary + final image)"
 BUILD_LOG="$ARTIFACTS/docker-build.log"
 docker build -f "$DOCKERFILE" -t "$IMAGE_TAG" \
   --build-arg "BUILDER_IMAGE=$BUILDER_REF" \
   --build-arg "RUNTIME_IMAGE=$RUNTIME_REF" \
-  --build-arg "GIT_REV=$SHORT_REV" \
+  --build-arg "FORK_REV=$FORK_REV" \
   "$PROXY_DIR" 2>&1 | tee "$BUILD_LOG"
 IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG") || die "docker image inspect failed for $IMAGE_TAG"
 [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] || die "unexpected image ID: '$IMAGE_ID'"
@@ -418,7 +424,7 @@ if [[ "$SKIP_RUNTIME_VERIFY" != true ]]; then
     || die "geo-smokescreen --version failed"
   VERSION_OUTPUT=$(printf '%s\n' "$VERSION_OUTPUT" | tr -d '\r' | awk '{$1=$1; print}')
   [[ -n "$VERSION_OUTPUT" ]] || die "geo-smokescreen --version produced no output"
-  [[ "$VERSION_OUTPUT" == *"rev-$SHORT_REV"* ]] || die "version string '$VERSION_OUTPUT' does not match rev-$SHORT_REV"
+  [[ "$VERSION_OUTPUT" == *"rev-$FORK_REV"* ]] || die "version string '$VERSION_OUTPUT' does not match rev-$FORK_REV"
   [[ "$VERSION_OUTPUT" != *"-dirty"* ]] || die "version string '$VERSION_OUTPUT' contains -dirty"
   echo "[version] $VERSION_OUTPUT"
 
@@ -443,7 +449,8 @@ printf 'LINK_CHECK_PROXY_IMAGE=%s\n' "$IMAGE_ID" > "$ARTIFACTS/link-check-proxy-
 cat > "$ARTIFACTS/build-summary.txt" <<EOF
 image=$IMAGE_ID
 image_tag=$IMAGE_TAG
-git_rev=$SHORT_REV
+fork_rev=$FORK_REV
+repo_rev=$REPO_REV
 builder=$BUILDER_REF
 runtime=$RUNTIME_REF
 govulncheck=$GVN_VERSION
