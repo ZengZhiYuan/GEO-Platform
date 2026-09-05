@@ -46,6 +46,18 @@ RUN CGO_ENABLED=0 go build \
 # ---- final：最小 non-root runtime（distroless static-debian12，UID 65532） --
 FROM ${RUNTIME_IMAGE}
 
+# 阶段内重声明顶层 ARG（顶层 ARG 只作用于 FROM 指令，不重新声明则此处值为
+# 空）：build.sh 以锁引用与 fork 内容指纹做既有镜像复用判定（跳过 docker
+# build 以保持跨业务发布 digest 稳定），label 值字符集已被 build.sh 的
+# assert_digest_ref 限定（无空格/引号/换行），双引号展开即可。若缺省 build-arg
+# 注入，label 为空字符串 → 该镜像永不满足复用条件，只多一次冷构建，fail-safe。
+ARG BUILDER_IMAGE
+ARG RUNTIME_IMAGE
+ARG FORK_DIGEST
+LABEL geo.link-check.builder="$BUILDER_IMAGE"
+LABEL geo.link-check.runtime="$RUNTIME_IMAGE"
+LABEL geo.link-check.fork-digest="$FORK_DIGEST"
+
 COPY --from=builder /out/geo-smokescreen /usr/local/bin/geo-smokescreen
 
 USER 65532
