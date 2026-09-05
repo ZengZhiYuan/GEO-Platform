@@ -199,6 +199,31 @@ def test_openai_chat_transport_aclose_closes_sdk_client(monkeypatch):
     assert closed == [True]
 
 
+def test_openai_chat_transport_aclose_falls_back_to_sync_close_when_sdk_lacks_aclose(
+    monkeypatch,
+):
+    # openai 1.109.x 移除 AsyncOpenAI.aclose，只保留同步 close()
+    closed: list[bool] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+    transport = llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    asyncio.run(transport.aclose())
+
+    assert closed == [True]
+
+
 def test_success_structured_output():
     transport = FakeTransport(
         [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
