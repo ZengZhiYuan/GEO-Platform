@@ -174,6 +174,12 @@ services:
       - link_check_deadline_keys
     cap_drop:
       - NET_RAW
+    # 应用进程以镜像 appuser + gid 65532 运行：入口脚本把命令降权到 appuser，
+    # 而宿主 deadline 密钥契约权限为 640 root:65532（与代理容器同一 gid），
+    # 缺少 gid 65532 时启用链接检查后 preflight/运行期签名读密钥会 EACCES
+    # （deadline key file is not readable）并循环重启。入口脚本检测到非 root
+    # 启动会跳过卷属主修复直接运行——本 Worker 不写 report/trace 卷，无影响。
+    user: "appuser:65532"
     command:
       - "sh"
       - "-c"

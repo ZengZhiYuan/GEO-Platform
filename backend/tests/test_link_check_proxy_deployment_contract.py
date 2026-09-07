@@ -184,6 +184,20 @@ def test_link_check_worker_drops_net_raw_only():
     assert "ALL" not in cap_drop_block
 
 
+def test_link_check_worker_runs_with_proxy_gid_to_read_deadline_keys():
+    """专用 Worker 应用进程必须以 gid 65532 运行。
+
+    入口脚本将应用命令降权到镜像 appuser（非 root）；宿主 deadline 密钥文件
+    契约权限为 640 root:65532（与代理容器 65532:65532 同一 gid 契约）。
+    WORK_TRACKING_LINK_CHECK_ENABLED=true 时，启动 preflight 与运行期签名都
+    以 appuser 读取该文件——缺少 gid 65532 会因 EACCES 报
+    「deadline key file is not readable」并进入重启循环（实测 2026-09-07
+    生产首次启用时暴露）。
+    """
+    _, _, worker_block = compose_and_blocks()
+    assert 'user: "appuser:65532"' in worker_block
+
+
 def test_link_check_worker_startup_runs_preflight_before_dramatiq():
     _, _, worker_block = compose_and_blocks()
 
