@@ -412,7 +412,7 @@
 | `latency_ms` | integer/null | 延迟毫秒 |
 | `collected_at` | string | 采集时间 |
 | `page_screenshot_url` | string/null | 对话原文截图 URL（模力指数 `data.pageScreenshot`），无则 `null` |
-| `provider_sentiment` | string/null | 对话整体情感（模力指数 `data.sentiment`，仅 `positive`/`negative`/`neutral`），无则 `null` |
+| `provider_sentiment` | string/null | 模力指数针对 `monitorKeywords` 返回的本品（目标品牌）情感（`data.sentiment`，仅 `positive`/`negative`/`neutral`），非无品牌指向的回答整体情感；无则 `null` |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 
@@ -3779,7 +3779,7 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/1/conversation-questi
 | `raw_text` / `normalized_text` | 回答正文 |
 | `collected_at` | 采集时间 ISO8601 |
 | `page_screenshot_url` | 对话原文截图 URL；无则为 `null` |
-| `provider_sentiment` | 对话整体情感（`positive`/`negative`/`neutral`）；无则为 `null` |
+| `provider_sentiment` | 模力指数针对 `monitorKeywords` 返回的本品（目标品牌）情感（`positive`/`negative`/`neutral`），非无品牌指向的回答整体情感；无则为 `null` |
 | `reasoning_text` | 展示文本；优先取 Observation 冻结的 `reasoning_content`（截断），否则从 `raw_response_json` 安全提取；无则为 `null` |
 | `reasoning_summary` | 推理摘要；无则为 `null`。列表接口**不返回**完整 `reasoning_content` |
 | `search_keywords` | 从 `raw_response_json` 安全提取；无则为 `[]` |
@@ -4854,7 +4854,9 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 
 ## 20. 品牌情绪分析
 
-对 Prompt 文案包含目标品牌（Run 创建时冻结的 `contains_brand=true`）的回答，用 Agent LLM 提取目标品牌正向/负向短语级评价词。读接口只返回**当前活动目标品牌**的提取结果；无活动目标品牌时返回空 `items` + `data_scope`。历史不补算；不进入报告导出；LLM 失败写 `failed` extraction，不影响主 run `analysis_status`。
+对 Prompt 文案包含目标品牌（Run 创建时冻结的 `contains_brand=true`）的回答提取目标品牌短语级评价词（方向含正向/负向/中性）。读接口只返回**当前活动目标品牌**的提取结果；无活动目标品牌时返回空 `items` + `data_scope`。历史不补算；不进入报告导出；提取失败写 `failed` extraction，不影响主 run `analysis_status`。
+
+> **评价词来源（2026-09-05 起）：** `collection_source=molizhishu` 的 `brand_role='target'` 品牌以 Provider `data.keywordEvaluations` 为权威——`keyword`/`nature`/`context` 分别映射短语（`raw_phrase`+`normalized_phrase`）/情感方向（`sentiment`）/证据文本（`evidence_text`），`keyword` 不要求是 `context` 的精确子串，但完整 `context` 必须是回答原文子串；分析阶段不再为该来源调用评价词 LLM。Provider 评价词 `confidence=null`、`extraction_model_provider=molizhishu`、`extraction_model_name=null`，不合成置信度。`keywordEvaluations` 字段缺失/外层类型非法/非空数组全部非法/空数组且无合法 `provider_sentiment` 时情感不可用（短语清空、`sentiment_label=null`），**任何不可用路径都不回退**评价词 LLM；`keywordEvaluations=[]` 且 `provider_sentiment` 合法时短语为空、标签采用 Provider 值。其他来源仍由 Agent LLM 提取；历史回答不回填、不从 `raw_response_json` 回退解析评价列表。
 
 > 读接口统一走 `ObservationScope` + Metric Engine：情感结果读 `BrandSentimentPhrase`（`answer_id` 为 12 位 Observation ID），presence / coverage 与目标品牌情感率使用固定 `brand_directed_valid` 分母；不兼容 sentiment / metric version 的 Run 排除。
 >
@@ -4871,7 +4873,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 
 **Query：** `project_id`（必填）。
 
-**出参 `data`：** `sentiments[]`（`value`/`label`，当前 `positive`/`negative`）与 `note`（提示项目/平台/Prompt 复用既有接口）。
+**出参 `data`：** `sentiments[]`（`value`/`label`，当前 `positive`/`negative`/`neutral`，2026-09-05 起新增 `{"value": "neutral", "label": "中性"}`）与 `note`（提示项目/平台/Prompt 复用既有接口）。
 
 ### 20.2 品牌导向情感六类结果分布
 
@@ -4910,7 +4912,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 | `items[]` | 按天聚合全平台，每天一条：`date`、`positive_rate`、`negative_rate`（decimal 字符串；无分母 `null`） |
 | `data_scope` | history scope（daily-latest），见 §2.14 |
 
-趋势分母为固定 `brand_directed_valid` presence 口径；分子：至少命中一个对应情绪短语的回答数（同一回答可同时计入正负）。`run_id` 仅锚定版本与来源（同 §2.14 history scope）。
+趋势分母为固定 `brand_directed_valid` presence 口径；分子：至少命中一个对应情绪短语的回答数（同一回答可同时计入正负）。**趋势不包含中性序列**（词云/filters 虽新增中性项，`trend` 仍只返回 `positive_rate`/`negative_rate`）。`run_id` 仅锚定版本与来源（同 §2.14 history scope）。
 
 ### 20.4 情绪词云
 
@@ -4919,7 +4921,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/brand-sentiment/phrases` |
 
-**Query 入参：** `project_id`、`run_id`、`start_at`/`end_at`、`platform_codes`、`prompt_ids`、`sentiment`、`keyword`、`page`（默认 1）、`page_size`（默认 20，最大 100）。**已移除** `prompt_type`。
+**Query 入参：** `project_id`、`run_id`、`start_at`/`end_at`、`platform_codes`、`prompt_ids`、`sentiment`（`positive`/`negative`/`neutral`；2026-09-05 起支持 `neutral`，不传默认返回三种情感方向）、`keyword`、`page`（默认 1）、`page_size`（默认 20，最大 100）。**已移除** `prompt_type`。
 
 **出参 `data`：** `items[]`（含 `normalized_phrase`、`sentiment`、`answer_count`、`answer_ids` 去重排序、`latest_seen_at` 等）、`total`/`page`/`page_size`、`data_scope`。`latest_seen_at`（ISO-8601 或 `null`）为该短语最近一次被看到的观测采集时间（按 `(sentiment, normalized_phrase)` 分组取最大 `Observation.collected_at`；`collected_at` 为 `null` 的观测不参与，组内全部为空时返回 `null`）。词云大小默认可按 `answer_count`；`answer_ids` 为 12 位 Observation ID，可用其跳转 [13.2](#132-获取答案详情)/[13.3](#133-批量获取答案详情)。
 
@@ -4930,9 +4932,9 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 | **请求方式** | `GET` |
 | **接口路径** | `/api/geo-monitoring/brand-sentiment/phrases/{normalized_phrase}/answers` |
 
-**Query 入参：** 同词云筛选（含 `run_id`），另可带 `prompt_type`、`sentiment`、`keyword`、分页。
+**Query 入参：** 同词云筛选（含 `run_id`），另可带 `prompt_type`、`sentiment`（同词云，支持 `positive`/`negative`/`neutral`）、`keyword`、分页。
 
-**出参 `data`：** 分页原始问答列表（下钻 Observation 文本，`answer_id` 为 12 位 Observation ID）+ `data_scope`。
+**出参 `data`：** 分页原始问答列表（下钻 Observation 文本，`answer_id` 为 12 位 Observation ID）+ `data_scope`。`items[]` 的 `confidence`（评价词置信度）为 `string/null`：Provider（molizhishu `keywordEvaluations`）项返回 `null`，Agent LLM 提取项返回实际置信度字符串。
 
 ---
 
