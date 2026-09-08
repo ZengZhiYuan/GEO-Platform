@@ -402,3 +402,31 @@ ERROR: version string 'smokescreen version rev-ded469d' does not match rev-ded46
   build-summary 新增 `build_mode` 与 `reuse_miss_reason` 行供判读。取代 09-04
   条目中「docker build 可复现」的假设与手册 6.1 /「后续普通升级」的无条件
   稳定表述（手册已同步改写为条件式）。
+
+---
+
+## 2026-09-07 追加：专用 Worker 应用进程 gid 契约（user: "appuser:65532"）
+
+- **现象：** 生产首次部署（Tag `v1.1.7-prod.2026090701`）normal deploy 后
+  Worker 正常（业务开关关闭，preflight 跳过密钥读取）；按手册启用链接检查并
+  `--force-recreate` 后专用 Worker 循环重启，日志
+  `work link check worker preflight failed: deadline key file is not readable`。
+- **根因：** `backend/docker/entrypoint.sh` 把应用命令降权到镜像 `appuser`
+  （非 root）；而 `docker-compose.yml` 未给 `worker-work-link-check` 声明
+  `user:`，appuser 无 gid 65532，读不了 `640 root:65532` 的 deadline 密钥。
+  2026-09-04 条目「Worker 容器以 root 运行故不受影响」的假设与入口脚本实际
+  行为不符；`docker compose exec` 以容器配置用户（root）执行，即使开关开启
+  也会误报通过，掩盖了该缺口（preflight 源码：开关开启才读取密钥，关闭时
+  只校验防火墙契约）。
+- **修复：** `docker-compose.yml` 的 `worker-work-link-check` 增加
+  `user: "appuser:65532"`（与代理 `user: "65532:65532"` 同一 gid 契约）。入口
+  脚本检测到非 root 启动会跳过卷属主修复直接运行——该 Worker 不写
+  report/trace 卷，无影响。
+- **测试：** `backend/tests/test_link_check_proxy_deployment_contract.py` 新增
+  契约断言（Red-Green：修复前失败、修复后通过）；部署契约、worker preflight、
+  deadline 与 firewall-ready 回归 120 passed。
+- **影响：** 无 API / 数据库变化；Compose 运行身份契约变化——发布新 Tag 后
+  normal deploy 会按新 user 重建专用 Worker。存量旧 Tag 环境若需立即启用链接
+  检查，可临时用 `docker-compose.override.yml` 注入同一 `user:` 契约，正式
+  发布后删除该文件。
+- **手册：** 两份部署手册（测试/生产）的密钥权限说明与排障表已同步。
