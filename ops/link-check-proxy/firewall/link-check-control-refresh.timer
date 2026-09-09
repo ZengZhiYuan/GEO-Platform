@@ -1,0 +1,21 @@
+# GEO 作品引用链接验活受控代理 —— control allow 动态源刷新定时器
+#
+# 每 5 分钟触发一次 link-check-control-refresh.service；刷新失败保留上一版
+# 集合并产生失败状态（journal + /run/link-check-proxy/control-refresh.status）。
+#
+# 发布门禁：若依赖 FQDN 地址会变化而 refresh timer 未通过真实 Linux 主机测试，
+# 必须保持链接检查关闭，不得启用本 timer（设计 §10.1/§18、计划 Task 11 Step 5）。
+
+[Unit]
+Description=Periodic refresh of GEO link-check control allow dynamic sources
+Documentation=docs/geo-monitor/作品引用链接验活受控代理开发设计.md
+After=network-online.target
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=30
+Unit=link-check-control-refresh.service
+
+[Install]
+WantedBy=timers.target

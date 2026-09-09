@@ -45,10 +45,12 @@ from app.geo_monitoring.services.observation_readers import (
     decimal_str,
     resolve_reader_scope,
 )
+from app.geo_monitoring.services.brand_scope import configured_metric_key
 from app.geo_monitoring.services.observation_scope import (
     EligibleRunScope,
     ObservationScope,
     ObservationScopeRequest,
+    attach_brand_comparison_scope,
     observation_scope_payload,
     resolve_observation_scope,
     resolve_scope_mode,
@@ -92,6 +94,12 @@ def _pick_brand_metric(
     target_brand_id: int,
     brand_key_hint: str | None,
 ) -> MetricAggregate | None:
+    # 稳定配置品牌键优先；target/competitor 统一按 configured:{brand_id} 取数
+    primary = _brand_agg(
+        aggregates, metric_code, configured_metric_key(brand.id)
+    )
+    if primary is not None:
+        return primary
     if brand.id == target_brand_id:
         return _brand_agg(aggregates, metric_code, "target")
     candidates: list[str] = []
@@ -177,6 +185,9 @@ def _observation_scope_for_competitor(
                 prompt_ids=scope.prompt_ids,
                 platform_codes=scope.platform_codes,
                 configured_brand_ids=scope.configured_brand_ids,
+                # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹，防止下游静默丢失口径
+                brand_comparison_scope=scope.brand_comparison_scope,
+                metric_definition_fingerprint=scope.metric_definition_fingerprint,
             )
         mode = "daily_latest" if len(filtered_ids) > 1 else "single_run"
         return (
@@ -258,6 +269,10 @@ class _AggBrandRow:
     rank_denominator: int = 0
     rank_metric_available: bool = False
     rank_decay_factor: Decimal | None = None
+    top1_rate: Decimal | None = None
+    # 品牌专属有效回答分母与统一数据状态（unavailable|incomplete|complete）
+    eligible_answer_count: int = 0
+    data_status: str = "unavailable"
 
 
 def _decimal_str(value: Decimal | None, *, quant: Decimal = _RATE_QUANT) -> str | None:
@@ -413,6 +428,9 @@ def _board_payload(
         "rank_observation_count": bucket.rank_observation_count,
         "rank_coverage_rate": rank_coverage_rate,
         "comprehensive_rank": comprehensive_rank,
+        "top1_rate": _decimal_str(bucket.top1_rate),
+        "eligible_answer_count": bucket.eligible_answer_count,
+        "data_status": bucket.data_status,
     }
 
 
@@ -666,6 +684,7 @@ def get_competitor_analysis(
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     brand_scope: str = "top5",
+    frozen_brand_scope: Any | None = None,
 ) -> dict[str, Any]:
     """Aggregate competitor KPIs/boards from ObservationScope + Metric Engine."""
     require_active_project(db, project_id)
@@ -684,6 +703,11 @@ def get_competitor_analysis(
         prompt_ids=prompt_ids,
         start_at=start_at,
         end_at=end_at,
+    )
+    # 竞品指标统一入口：附加品牌比较范围（每品牌专属分母口径）；
+    # 报告/重试传 frozen_brand_scope 时严格复用冻结竞品集合
+    scope = attach_brand_comparison_scope(
+        db, scope, frozen_scope=frozen_brand_scope
     )
     anchor_id = scope.eligible.anchor_run_id
     run = get_run(db, anchor_id) if anchor_id is not None else None
@@ -754,6 +778,13 @@ def get_competitor_analysis(
             target_brand_id=target_brand.id,
             brand_key_hint=hint,
         )
+        top1 = _pick_brand_metric(
+            brand_aggs,
+            "top1_rate",
+            brand=brand,
+            target_brand_id=target_brand.id,
+            brand_key_hint=hint,
+        )
         avg_val = average.metric_value if average is not None else None
         avg_n = int(average.numerator) if average and average.numerator is not None else 0
         score_val = score.metric_value if score is not None else None
@@ -783,6 +814,11 @@ def get_competitor_analysis(
             else 0,
             rank_denominator=score_d,
             rank_metric_available=score_val is not None,
+            top1_rate=top1.metric_value if top1 is not None else None,
+            eligible_answer_count=int(mention.denominator)
+            if mention and mention.denominator is not None
+            else 0,
+            data_status=mention.data_status if mention is not None else "unavailable",
         )
 
     boards = _build_boards(
@@ -797,13 +833,22 @@ def get_competitor_analysis(
         target_brand_id=target_brand.id,
         comprehensive_rank=rank_by_brand_id.get(target_brand.id),
     )
-    top1 = _brand_agg(brand_aggs, "top1_rate", "target")
+    top1 = _brand_agg(
+        brand_aggs, "top1_rate", configured_metric_key(target_brand.id)
+    )
     top1_rate = decimal_str(top1.metric_value) if top1 is not None else None
     return {
         "run_id": run.id,
         "brand_scope": normalized_scope,
         "comprehensive_rank_scope": comprehensive_rank_scope,
         "rank_source": rank_source,
+        # 审计指纹：品牌比较范围与指标定义口径（报告/缓存输入 hash 使用）
+        "brand_comparison_fingerprint": (
+            scope.brand_comparison_scope.fingerprint
+            if scope.brand_comparison_scope is not None
+            else None
+        ),
+        "metric_definition_fingerprint": scope.metric_definition_fingerprint,
         "target_brand": {
             "brand_id": target_brand.id,
             "brand_name": target_brand.brand_name,
@@ -819,6 +864,8 @@ def get_competitor_analysis(
             "top1_rate": top1_rate,
             "share_of_voice": target_row["share_of_voice"],
             "comprehensive_rank": rank_by_brand_id.get(target_brand.id),
+            "eligible_answer_count": target_row["eligible_answer_count"],
+            "data_status": target_row["data_status"],
         },
         "boards": boards,
         "data_scope": data_scope,
@@ -1068,6 +1115,7 @@ def get_competitor_metric_table(
         start_at=None,
         end_at=None,
     )
+    base_scope = attach_brand_comparison_scope(db, base_scope)
 
     def _metric_for_prompts(prompt_id_list: list[int]) -> dict[str, Any]:
         scoped = ObservationScope(
@@ -1076,6 +1124,9 @@ def get_competitor_metric_table(
             prompt_ids=tuple(sorted(set(prompt_id_list))),
             platform_codes=base_scope.platform_codes,
             configured_brand_ids=base_scope.configured_brand_ids,
+            # 手工构造 Prompt 子 scope 必须复制品牌比较范围与指标定义指纹
+            brand_comparison_scope=base_scope.brand_comparison_scope,
+            metric_definition_fingerprint=base_scope.metric_definition_fingerprint,
         )
         if metric == "comprehensive_rank":
             ranks = build_comprehensive_ranking(
@@ -1134,6 +1185,11 @@ def get_competitor_metric_table(
                     if brand.id == target_brand.id
                     else "competitor",
                     "value": value,
+                    # 分组后重新计算的品牌专属分母与统一数据状态
+                    "eligible_answer_count": int(agg.denominator)
+                    if agg is not None and agg.denominator is not None
+                    else 0,
+                    "data_status": agg.data_status if agg is not None else "unavailable",
                 }
             )
         return {"valid_answer_count": organic, "brands": brand_rows}

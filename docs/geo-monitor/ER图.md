@@ -1,6 +1,6 @@
 # GEO-Platform 数据库 ER 图
 
-> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0045`（2026-08-17），本图以当前模型和迁移为准。
+> 基线 schema 参考 `docs/geo-platform_schema.sql`；当前迁移 head 为 `geo_monitoring_0055`（2026-08-27，统一定时调度表改造单一 head），本图以当前模型和迁移为准。
 > Observation 事实矩阵（`geo_observation` 及其子表）为 SegmentIdBaseModel：ID 由 `geo_id_segment` 分配段号，表间**逻辑关联（无外键）**，图中以 `logical only` 标注。作品引用追踪状态/事件表继承通用 BaseModel；其中 `geo_work_citation_work_projection_state.work_id` 声明了指向 `geo_tracked_work.id` 的**物理外键**，其余作品引用追踪 ID 关系仍为逻辑关联（无外键）。
 
 ```mermaid
@@ -42,15 +42,34 @@ erDiagram
     bigint project_id FK
     bigint prompt_set_id FK
   }
-  GEO_MONITOR_SCHEDULE {
+  GEO_SCHEDULE {
     bigint id PK
-    bigint project_id FK
+    string code "平台任务稳定 code，部分唯一"
+    string task_class "business/system"
+    string task_type "monitor_run / 9 个平台任务"
+    string scope_type "project/global"
+    bigint scope_id "project 时为项目 ID，逻辑关联"
+    string trigger_type "cron/interval"
+    string cron_expr "nullable"
+    int interval_seconds "nullable"
+    string timezone "nullable"
+    string task_payload
+    boolean enabled
   }
-  GEO_MONITOR_SCHEDULE_EXECUTION_LOG {
+  GEO_SCHEDULE_EXECUTION_LOG {
     bigint id PK
     bigint schedule_id FK
-    bigint project_id FK
-    bigint run_id FK "nullable SET NULL"
+    timestamptz planned_fire_time
+    string status "started/success/skipped/failed"
+    string skip_reason "nullable"
+    string idempotency_key UK
+    string scope_type "project/global"
+    bigint scope_id "逻辑关联"
+    string subject_type "monitor_run 多态主体"
+    string subject_id "Run ID 字符串，逻辑关联"
+    string blocking_subject_id "nullable"
+    int attempt_count
+    timestamptz lease_expires_at "nullable"
   }
   GEO_REPORT {
     bigint id PK
@@ -249,10 +268,10 @@ erDiagram
   GEO_MONITOR_PROJECT ||--o{ GEO_MONITOR_RUN : "geo_monitor_run.project_id -> geo_monitor_project.id"
   GEO_PROMPT_SET ||--o{ GEO_MONITOR_RUN : "geo_monitor_run.prompt_set_id -> geo_prompt_set.id"
 
-  GEO_MONITOR_PROJECT ||--o{ GEO_MONITOR_SCHEDULE : "geo_monitor_schedule.project_id -> geo_monitor_project.id"
-  GEO_MONITOR_SCHEDULE ||--o{ GEO_MONITOR_SCHEDULE_EXECUTION_LOG : "geo_monitor_schedule_execution_log.schedule_id -> geo_monitor_schedule.id"
-  GEO_MONITOR_PROJECT ||--o{ GEO_MONITOR_SCHEDULE_EXECUTION_LOG : "geo_monitor_schedule_execution_log.project_id -> geo_monitor_project.id"
-  GEO_MONITOR_RUN ||--o{ GEO_MONITOR_SCHEDULE_EXECUTION_LOG : "geo_monitor_schedule_execution_log.run_id -> geo_monitor_run.id; nullable SET NULL"
+  GEO_SCHEDULE ||--o{ GEO_SCHEDULE_EXECUTION_LOG : "geo_schedule_execution_log.schedule_id -> geo_schedule.id; ondelete CASCADE"
+  GEO_MONITOR_PROJECT ||--o{ GEO_SCHEDULE : "逻辑关系（无外键）：scope_type='project' 且 scope_id = geo_monitor_project.id"
+  GEO_MONITOR_PROJECT ||--o{ GEO_SCHEDULE_EXECUTION_LOG : "逻辑关系（无外键）：scope_type='project' 且 scope_id = geo_monitor_project.id"
+  GEO_MONITOR_RUN ||--o{ GEO_SCHEDULE_EXECUTION_LOG : "逻辑关系（无外键）：subject_type='monitor_run' 且 subject_id = CAST(geo_monitor_run.id AS varchar)"
 
   GEO_MONITOR_PROJECT ||--o{ GEO_REPORT : "geo_report.project_id -> geo_monitor_project.id"
   GEO_MONITOR_RUN ||--o{ GEO_REPORT : "geo_report.run_id -> geo_monitor_run.id; nullable（周期报告无 run）"
@@ -296,7 +315,7 @@ erDiagram
   GEO_MONITOR_RUN ||--o{ GEO_PLATFORM_INSIGHT : "逻辑关系（无外键）：geo_platform_insight.run_id"
 ```
 
-作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite；`geo_monitoring_0045` 新增 `geo_work_citation_work_projection_state`（作品级投影请求控制面）与 `geo_work_citation_project_projection_state`（项目级输入校验代际 / P0 屏障 / 维护断点），并为 `geo_work_citation_projection_state` 增加 `next_retry_at` 与 `dispatched` 状态。0045 不写入 `geo_monitor_schedule` 行：60 秒兜底扫描与每日 04:00 维护由 worker 内调度完成。
+作品与引用事实之间没有持久化关联表：读取时按相同的 `url_match_version` 和 `url_match_hash` 精确匹配，别名类型标识 submitted、redirect 或 canonical 命中来源。`geo_monitoring_0041` 创建 `geo_tracked_work` 与 `geo_tracked_work_url_alias`，`geo_monitoring_0042` 调整链接复查索引以兼容 PostgreSQL 与 SQLite；`geo_monitoring_0045` 新增 `geo_work_citation_work_projection_state`（作品级投影请求控制面）与 `geo_work_citation_project_projection_state`（项目级输入校验代际 / P0 屏障 / 维护断点），并为 `geo_work_citation_projection_state` 增加 `next_retry_at` 与 `dispatched` 状态。统一定时调度表改造（0052→0055）后，旧表 `geo_monitor_schedule` / `geo_monitor_schedule_execution_log` 已物理改名并清理监测专用列：60 秒兜底扫描与每日 04:00 维护的触发由 `geo_schedule` 平台行（`work_citation.projection_recovery` / `work_citation.daily_maintenance`）表控，Handler 投递 `work_tracking` Actor，执行与调度不再耦合于 worker 内定时。
 
 投影写入业务事务统一按升序加锁，避免跨表死锁：`geo_tracked_work` → 对应 `geo_work_citation_work_projection_state` / `geo_work_citation_projection_state` → `geo_work_citation_event` → `geo_work_citation_daily`。
 

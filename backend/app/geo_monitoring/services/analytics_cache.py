@@ -25,7 +25,8 @@ from app.geo_monitoring.services.observation_scope import ObservationScope
 
 logger = logging.getLogger(__name__)
 
-_CACHE_KEY_PREFIX = "geo:analytics:v2"
+# v3 = 竞品指标品牌专属分母 / SOV 提及率归一化口径（旧 v2 键不可命中，须回源）
+_CACHE_KEY_PREFIX = "geo:analytics:v3"
 _LOCK_KEY_PREFIX = f"{_CACHE_KEY_PREFIX}:lock"
 _LOCK_VALUE = "1"
 

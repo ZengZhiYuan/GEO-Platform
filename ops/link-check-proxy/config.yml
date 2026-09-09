@@ -1,0 +1,33 @@
+# 作品引用链接验活受控代理（geo-smokescreen）配置基线
+#
+# 设计 §9：本文件随镜像一起挂载进容器（只读）。所有时限为可达性安全边界，
+# 不得在生产中放宽；端口只允许公网 TCP 80/443；allow range/address 为空，
+# 与 unsafe_allow_private_ranges: false 共同构成 SSRF fail-closed 默认值。
+# 密钥文件由 Docker secret 挂载到 /run/secrets/link_check_deadline_keys。
+
+ip: 0.0.0.0
+port: 4750
+network: ip4
+
+connect_timeout: 5s
+dns_timeout: 2s
+idle_timeout: 0s
+hard_timeout: 8s
+read_header_timeout: 2s
+read_timeout: 8s
+write_timeout: 8s
+disable_keepalives: true
+
+require_geo_deadline_header: true
+deadline_keys_file: /run/secrets/link_check_deadline_keys
+allowed_destination_ports: [80, 443]
+health_listen_address: 127.0.0.1:4751
+
+max_concurrent_requests: 4
+max_concurrent_connect_tunnels: 4
+max_request_rate: 10
+max_request_burst: 20
+
+unsafe_allow_private_ranges: false
+allow_ranges: []
+allow_addresses: []

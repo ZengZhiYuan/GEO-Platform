@@ -210,7 +210,6 @@ def create_eligible_run(
         project_id=project_id,
         prompt_set_id=prompt_set_id,
         prompt_set_version="v1",
-        brand_scope_version="bs-v1",
         collection_source="official",
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
@@ -564,8 +563,10 @@ def add_sentiment_phrase(
     sentiment: str,
     raw_phrase: str,
     evidence_text: str,
+    confidence: Decimal | None = Decimal("1.0000"),
+    model_provider: str | None = None,
 ) -> int:
-    """写入目标 ObservationBrand 的 BrandSentimentPhrase。"""
+    """写入目标 ObservationBrand 的 BrandSentimentPhrase（支持 Provider 无置信度事实）。"""
     phrase = raw_phrase.strip()
     row = BrandSentimentPhrase(
         id=next_segment_id(),
@@ -574,7 +575,8 @@ def add_sentiment_phrase(
         raw_phrase=phrase,
         normalized_phrase=phrase,
         evidence_text=evidence_text,
-        confidence=Decimal("1.0000"),
+        confidence=confidence,
+        extraction_model_provider=model_provider,
     )
     db.add(row)
     db.flush()

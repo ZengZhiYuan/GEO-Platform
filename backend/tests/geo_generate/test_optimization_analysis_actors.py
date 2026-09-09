@@ -1,16 +1,14 @@
-"""优化分析 P4：Dramatiq actor + 周 Cron 注册。"""
+"""优化分析 P4：Dramatiq actor + 表控周 Cron（静态注册已删除，Task 11）。"""
 
 from __future__ import annotations
 
 import logging
 from datetime import timedelta
 
-from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import select
 
 from app.geo_generate.models import OptimizationAnalysis
 from app.geo_generate.repositories import optimization_analyses, optimization_issues
-from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import optimization_analysis as opt_actor
 from tests.geo_generate.optimization_analysis_factories import (
     DEFAULT_PERIOD_END,
@@ -202,32 +200,25 @@ def test_batch_actor_enqueues_pending_for_eligible_project(db, session_factory, 
     assert rows[0].id == sent[0]
 
 
-def test_register_optimization_analysis_job_monday_06_shanghai():
-    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-    scheduler.start()
-    try:
-        scheduler_jobs.register_optimization_analysis_job(scheduler)
-        job = scheduler.get_job("optimization_analysis:weekly")
-        assert job is not None
-        nxt = job.next_run_time
-        assert nxt.hour == 6 and nxt.minute == 0
-        assert nxt.weekday() == 0  # Monday
-        assert str(nxt.tzinfo) in {"Asia/Shanghai", "CST"}
-    finally:
-        scheduler.shutdown()
+def test_optimization_analysis_handler_dispatches_batch_actor(
+    monkeypatch, session_factory
+):
+    """调度 Handler 只投递批次 Actor（不建批次、不读监测事实；设计 §8）。"""
+    from app.scheduler.handlers.geo_generate import handle_optimization_analysis
+    from tests.scheduler.test_schedule_handlers import global_context
 
-
-def test_optimization_analysis_fire_callback_only_sends_batch(monkeypatch):
     sent: list[tuple] = []
     monkeypatch.setattr(
-        scheduler_jobs.run_optimization_analysis_batch,
+        opt_actor.run_optimization_analysis_batch,
         "send",
         lambda *args, **kwargs: sent.append((args, kwargs)),
     )
-    scheduler_jobs.optimization_analysis_fire_callback()
-    assert len(sent) == 1
-    assert sent[0][0] == ()
-    assert sent[0][1] == {}
+    result = handle_optimization_analysis(
+        global_context("optimization_analysis"), session_factory=session_factory
+    )
+    assert result.status == "success"
+    assert result.details == {"dispatched": True, "queue": "optimization_analysis"}
+    assert sent == [((), {})]
 
 
 def test_actor_does_not_log_succeeded_when_pipeline_records_business_failure(

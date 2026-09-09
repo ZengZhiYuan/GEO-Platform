@@ -14,6 +14,7 @@ import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
+    BrandAlias,
     MonitorProject,
     MonitorRun,
     Prompt,
@@ -775,7 +776,6 @@ def _seed_board_run(
             expected_query_count=1,
             succeeded_tasks=1,
             valid_answer_count=1,
-            brand_scope_version="bs-v1",
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -1476,7 +1476,6 @@ def _seed_molizhishu_global_rank_run(
             expected_query_count=len(platforms),
             succeeded_tasks=len(platforms),
             valid_answer_count=len(platforms),
-            brand_scope_version="bs-v1",
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -4507,7 +4506,6 @@ def _seed_observation_competitor_boards(session_factory) -> dict[str, Any]:
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="molizhishu",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -4686,7 +4684,6 @@ def _seed_observation_global_rank_period(session_factory) -> dict[str, Any]:
                 project_id=project.id,
                 prompt_set_id=prompt_set.id,
                 prompt_set_version="v1",
-                brand_scope_version="bs-v1",
                 collection_source="molizhishu",
                 normalization_version=CURRENT_NORMALIZATION_VERSION,
                 metric_version=CURRENT_METRIC_VERSION,
@@ -4802,3 +4799,122 @@ def test_global_rank_same_day_multi_run_period_rerank_observation(session_factor
         seeded["run1_id"],
         seeded["run2_id"],
     }
+
+
+# ---------- Task 7：品牌专属分母契约（eligible_answer_count / data_status / null 行） ----------
+
+
+def _golden_dataset(db, session_factory):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_competitor_metric_denominators import _GoldenDataset
+    from tests.geo_monitoring.observation_factories import init_segment_ids
+
+    init_segment_ids(session_factory)
+    return _GoldenDataset(db).build_golden()
+
+
+def test_competitor_boards_carry_eligible_answer_count_and_data_status(
+    db, session_factory
+):
+    golden = _golden_dataset(db, session_factory)
+    data = competitor_analysis_service.get_competitor_analysis(
+        db,
+        golden.project.id,
+        start_at=datetime(2026, 7, 1),
+        end_at=datetime(2026, 7, 31, 23, 59, 59),
+    )
+    rows = {row["brand_id"]: row for row in data["boards"]["mention_rate"]}
+    target = rows[golden.target.id]
+    comp_a = rows[golden.comp_a.id]
+    comp_b = rows[golden.comp_b.id]
+    assert target["eligible_answer_count"] == 30
+    assert comp_a["eligible_answer_count"] == 10
+    assert comp_b["eligible_answer_count"] == 5
+    assert data["kpis"]["eligible_answer_count"] == 30
+    assert target["data_status"] == "complete"
+    assert comp_a["data_status"] == "complete"
+    # 每品牌分母口径的率值
+    assert Decimal(comp_a["mention_rate"]) == Decimal("0.8000")
+
+
+def test_active_competitor_without_samples_kept_with_null(db, session_factory):
+    golden = _golden_dataset(db, session_factory)
+    orphan = Brand(
+        project_id=golden.project.id,
+        brand_name="无样本竞品",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add(orphan)
+    db.commit()
+
+    data = competitor_analysis_service.get_competitor_analysis(
+        db,
+        golden.project.id,
+        start_at=datetime(2026, 7, 1),
+        end_at=datetime(2026, 7, 31, 23, 59, 59),
+    )
+    rows = {row["brand_id"]: row for row in data["boards"]["mention_rate"]}
+    assert orphan.id in rows
+    orphan_row = rows[orphan.id]
+    assert orphan_row["eligible_answer_count"] == 0
+    assert orphan_row["data_status"] == "unavailable"
+    assert orphan_row["mention_rate"] is None
+    assert orphan_row["share_of_voice"] is None
+    assert orphan_row["average_rank"] is None
+
+
+def test_competitor_metric_groups_carry_eligible_answer_count(db, session_factory):
+    golden = _golden_dataset(db, session_factory)
+    payload = competitor_analysis_service.get_competitor_metric_table(
+        db,
+        golden.project.id,
+        run_id=None,
+        run_ids=None,
+        prompt_ids=[prompt.id for prompt in golden.prompts],
+        platform_codes=None,
+        metric="mention_rate",
+        result_level="prompt",
+    )
+    items = payload["items"]
+    assert items
+    for item in items:
+        for brand_row in item["brands"]:
+            assert "eligible_answer_count" in brand_row
+            assert "data_status" in brand_row
+
+
+def test_load_run_context_uses_frozen_brands_after_rename(db, session_factory):
+    """Run 建档后改名/删别名：分析上下文仍使用 Run 冻结名称与别名。"""
+    from app.geo_monitoring.services.analysis import load_run_context
+
+    golden = _golden_dataset(db, session_factory)
+    run = golden.run1
+    context = load_run_context(db, run.id)
+    assert context["target_brand_name"] == "目标品牌"
+    assert "目标别名" in context["target_aliases"]
+
+    # 改名目标品牌并清空别名（live 配置变化）
+    golden.target.brand_name = "全新目标名"
+    for alias in db.query(BrandAlias).filter_by(brand_id=golden.target.id).all():
+        alias.is_deleted = True
+    db.flush()
+
+    frozen = load_run_context(db, run.id)
+    assert frozen["target_brand_name"] == "目标品牌"
+    assert "目标别名" in frozen["target_aliases"]
+    assert set(frozen["competitor_brand_ids"]) == {golden.comp_a.id, golden.comp_b.id}
+    db.rollback()
+
+
+def test_competitor_scope_service_removed():
+    """旧 services/competitor_scope.py 已物理删除，不得恢复。"""
+    import importlib
+
+    module = importlib.util.find_spec(
+        "app.geo_monitoring.services.competitor_scope"
+    )
+    assert module is None

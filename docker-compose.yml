@@ -3,6 +3,23 @@
 # 默认只编排后端 API、拆分 Dramatiq worker 和 APScheduler scheduler。
 # PostgreSQL、Redis、Nacos 均使用根目录 .env 指向的服务器服务，不在本地
 # compose 中默认启动。
+#
+# 作品引用链接验活受控代理（link-check-proxy）与专用 Worker 直接内置于本
+# 文件（原 docker-compose.link-check-proxy.yml 覆盖文件已并入，2026-09-01）：
+# * 三张 /29 专用网络与固定 IP 在本文件顶层 networks 定义；代理与专用 Worker
+#   声明 networks 后自动退出默认网络，API/scheduler/其他 Worker 保持默认网络。
+# * 代理只允许 client/egress 两网且不暴露任何宿主机端口，以非 root、
+#   read-only、全能力 drop、no-new-privileges 运行。
+# * 专用 Worker 启动链先执行独立 preflight（实际读取并校验 deadline 密钥
+#   文件），成功后才 exec dramatiq 消费进程；失败退出码 2，由 restart
+#   policy 拉起，绝不启动 Dramatiq 消费进程。
+# * 密钥 secret 只挂载代理与专用 Worker；API、scheduler 和其他 Worker 不
+#   读取或挂载该文件，可安全导入 Actor 投递消息。
+# * 代理不配置 ports：应用开关仍通过 .env/Nacos 管理，不在本文件硬编码开启。
+# * 必备 .env 变量：LINK_CHECK_PROXY_IMAGE（不可变 digest，构建产物）与
+#   LINK_CHECK_DEADLINE_KEYS_FILE（deadline 签名密钥文件路径），缺失时
+#   compose 解析即 fail-fast。代理前置条件与发布顺序见 README「链接验活
+#   受控代理部署」与 docs/geo-monitor/作品引用链接验活受控代理开发设计.md。
 
 name: geo-platform-backend
 
@@ -65,7 +82,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.collection -Q collection --processes ${COLLECTION_WORKER_PROCESSES:-4} --threads ${COLLECTION_WORKER_THREADS:-2}
+      dramatiq app.worker.actors.collection app.worker.actors.schedule_tasks -Q collection --processes ${COLLECTION_WORKER_PROCESSES:-4} --threads ${COLLECTION_WORKER_THREADS:-2}
 
   worker-work-tracking:
     <<: *backend-common
@@ -73,21 +90,106 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.work_tracking
+      dramatiq app.worker.actors.work_tracking app.worker.actors.schedule_tasks
       -Q work_tracking
       --processes ${WORK_TRACKING_WORKER_PROCESSES:-2}
       --threads ${WORK_TRACKING_WORKER_THREADS:-4}
 
+  # 链接检查受控代理：仅允许 client/egress 两网，不暴露宿主机端口，非 root、
+  # read-only、全能力 drop；SSRF / DNS rebinding 防护与硬墙钟时限在代理内强制。
+  link-check-proxy:
+    image: ${LINK_CHECK_PROXY_IMAGE:?immutable proxy image digest is required}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: ["--config-file", "/etc/link-check-proxy/config.yml"]
+    volumes:
+      - ./ops/link-check-proxy/config.yml:/etc/link-check-proxy/config.yml:ro
+    secrets:
+      - link_check_deadline_keys
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    user: "65532:65532"
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    cpus: "0.50"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/geo-smokescreen", "healthcheck", "--url", "http://127.0.0.1:4751/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      link-check-client:
+        ipv4_address: 172.30.250.3
+      link-check-egress:
+        ipv4_address: 172.30.251.3
+        gw_priority: 1
+
+  # 链接检查专用 Worker：启动链先执行 preflight（实际读取并校验 deadline 密钥
+  # 文件），成功后才 exec dramatiq 消费进程；失败退出码 2 由 restart 拉起。
+  # 与 scheduler 一样显式声明全部 environment（不用 backend-common 锚点，
+  # 避免 YAML merge key 用显式 environment list 整体覆盖锚点值）。
   worker-work-link-check:
-    <<: *backend-common
     init: true
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
-    command: >
-      dramatiq app.worker.actors.work_link_check
-      -Q work_link_check
-      --processes ${WORK_LINK_CHECK_WORKER_PROCESSES:-1}
-      --threads ${WORK_LINK_CHECK_WORKER_THREADS:-4}
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - APP_ENV=${APP_ENV:-prod}
+      - APP_DEBUG=${APP_DEBUG:-false}
+      - APP_TIMEZONE=${APP_TIMEZONE:-Asia/Shanghai}
+      - TZ=${APP_TIMEZONE:-Asia/Shanghai}
+      - DRAMATIQ_BROKER=${DRAMATIQ_BROKER:-redis}
+      - REPORT_STORAGE_DIR=/app/backend/data/reports
+      - GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS=${GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS:-25}
+      - GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS=${GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS:-1800}
+      - GEO_GENERATE_AGENT_TRACE_ENABLED=${GEO_GENERATE_AGENT_TRACE_ENABLED:-true}
+      - GEO_GENERATE_AGENT_TRACE_DIR=/app/logs/geo-generate/article_agent_trace
+      - WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=/run/secrets/link_check_deadline_keys
+      - WORK_TRACKING_LINK_CHECK_FIREWALL_READY_FILE=/run/link-check-firewall/firewall.ready
+    volumes:
+      - reports_data:/app/backend/data/reports
+      - article_agent_trace_data:/app/logs/geo-generate/article_agent_trace
+      # 宿主机防火墙就绪契约（设计 §6）：只读 bind，create_host_path: false
+      # 禁止源文件缺失时自动建目录——契约不存在 Worker preflight 即 fail-closed
+      - type: bind
+        source: /etc/link-check-proxy/firewall.ready
+        target: /run/link-check-firewall/firewall.ready
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    depends_on:
+      link-check-proxy:
+        condition: service_healthy
+    secrets:
+      - link_check_deadline_keys
+    cap_drop:
+      - NET_RAW
+    # 应用进程以镜像 appuser + gid 65532 运行：入口脚本把命令降权到 appuser，
+    # 而宿主 deadline 密钥契约权限为 640 root:65532（与代理容器同一 gid），
+    # 缺少 gid 65532 时启用链接检查后 preflight/运行期签名读密钥会 EACCES
+    # （deadline key file is not readable）并循环重启。入口脚本检测到非 root
+    # 启动会跳过卷属主修复直接运行——本 Worker 不写 report/trace 卷，无影响。
+    user: "appuser:65532"
+    command:
+      - "sh"
+      - "-c"
+      - "python -m app.worker.preflight.work_link_check && exec dramatiq app.worker.actors.work_link_check -Q work_link_check --processes ${WORK_LINK_CHECK_WORKER_PROCESSES:-1} --threads ${WORK_LINK_CHECK_WORKER_THREADS:-4}"
+    networks:
+      link-check-control:
+        ipv4_address: 172.30.249.2
+        gw_priority: 1
+      link-check-client:
+        ipv4_address: 172.30.250.2
 
   worker-analysis:
     <<: *backend-common
@@ -95,7 +197,7 @@ services:
     image: geo-platform-backend:${APP_IMAGE_TAG:-local}
     build: *backend-build
     command: >
-      dramatiq app.worker.actors.analysis -Q analysis --processes ${ANALYSIS_WORKER_PROCESSES:-1} --threads ${ANALYSIS_WORKER_THREADS:-1}
+      dramatiq app.worker.actors.analysis app.worker.actors.schedule_tasks -Q analysis --processes ${ANALYSIS_WORKER_PROCESSES:-1} --threads ${ANALYSIS_WORKER_THREADS:-1}
 
   worker-report:
     <<: *backend-common
@@ -132,6 +234,18 @@ services:
       --processes ${GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES:-2}
       --threads ${GEO_GENERATE_SKELETON_TASK_WORKER_THREADS:-1}
 
+  # maintenance 队列消费者：只消费 LLM 失败日志 / 调度执行日志清理等维护 Actor。
+  worker-maintenance:
+    <<: *backend-common
+    init: true
+    image: geo-platform-backend:${APP_IMAGE_TAG:-local}
+    build: *backend-build
+    command: >
+      dramatiq app.worker.actors.schedule_tasks
+      -Q maintenance
+      --processes ${MAINTENANCE_WORKER_PROCESSES:-1}
+      --threads ${MAINTENANCE_WORKER_THREADS:-1}
+
   scheduler:
     <<: *backend-common
     init: true
@@ -151,6 +265,31 @@ services:
       - SCHEDULER_ENABLED=true
     command: >
       python -m app.scheduler.main
+
+networks:
+  link-check-control:
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.249.0/29
+  link-check-client:
+    internal: true
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.250.0/29
+  link-check-egress:
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.30.251.0/29
+
+secrets:
+  # file secret 是宿主文件的 bind 挂载，保留宿主权限（compose 的 mode/uid/gid
+  # 对 file 型 secret 无效）；代理容器以 65532:65532 非 root 运行，宿主密钥
+  # 文件必须为 640 root:65532（部署手册步骤 2），否则代理读不了密钥循环重启。
+  link_check_deadline_keys:
+    file: ${LINK_CHECK_DEADLINE_KEYS_FILE:?deadline key file is required}
 
 volumes:
   reports_data:

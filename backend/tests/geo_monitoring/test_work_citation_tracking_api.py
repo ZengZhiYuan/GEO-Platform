@@ -434,7 +434,6 @@ def _seed_citation_facts(
             report_status="skipped",
             collection_source="official",
             platform_codes=["qwen_web", "doubao_app"],
-            brand_scope_version="v1",
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -629,7 +628,6 @@ def _seed_works_citation_facts(
             report_status="skipped",
             collection_source="official",
             platform_codes=["qwen_web"],
-            brand_scope_version="v1",
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -1563,9 +1561,42 @@ def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
             sheet["D1"].value,
         ] == ["文章链接", "文章标题", "发稿时间", "作者"]
 
+    # 模板当前产品形态：表头 + 一行示例数据（示例行 E 列含表头外的提示文字）。
+    # 解析器按业务列校验，对示例行返回 unexpected_column_data（code=42215）。
     with pytest.raises(BusinessException) as exc_info:
         work_citation_files.parse_import_file(
             template.content,
+            filename=filename,
+        )
+    assert exc_info.value.code == 42215
+    assert exc_info.value.data == {
+        "errors": [
+            {
+                "field": "file",
+                "reason": "unexpected_column_data",
+                "message": "第 2 行：不允许表头之外的业务列",
+                "row_no": 2,
+            }
+        ]
+    }
+
+    # 仅表头、无数据的文件仍按「空导入」校验（示例行是上传引导，正式上传前应删除）
+    header_only = BytesIO()
+    if file_format == "xls":
+        book = xlwt.Workbook()
+        sheet = book.add_sheet("Sheet1")
+        for column, value in enumerate(("文章链接", "文章标题", "发稿时间", "作者")):
+            sheet.write(0, column, value)
+        book.save(header_only)
+    else:
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "Sheet1"
+        sheet.append(["文章链接", "文章标题", "发稿时间", "作者"])
+        book.save(header_only)
+    with pytest.raises(BusinessException) as exc_info:
+        work_citation_files.parse_import_file(
+            header_only.getvalue(),
             filename=filename,
         )
     assert exc_info.value.code == 42215

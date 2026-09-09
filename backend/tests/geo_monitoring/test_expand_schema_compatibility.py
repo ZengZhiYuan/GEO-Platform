@@ -24,7 +24,7 @@ def test_monitor_run_exposes_nullable_fact_version_fields():
 
     columns = MonitorRun.__table__.c
     for name in (
-        "brand_scope_version",
+        "target_scope_version",
         "fact_schema_version",
         "normalization_version",
         "metric_version",

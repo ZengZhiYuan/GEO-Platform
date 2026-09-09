@@ -311,6 +311,13 @@ def _completed_payload(*, answer: str = "推荐目标品牌和竞品B。") -> di
                     "icon": "https://cdn.example.com/icon.png",
                 }
             ],
+            "keywordEvaluations": [
+                {
+                    "keyword": "影像体验出色",
+                    "nature": "positive",
+                    "context": "影像与鸿蒙生态体验出色",
+                }
+            ],
         },
     }
 
@@ -790,6 +797,13 @@ def test_completed_answer_persists_screenshot_sentiment_and_citation_fields(
         # geo_observation 结构字段
         assert observation.page_screenshot_url == "https://cdn.example.com/shot.png"
         assert observation.provider_sentiment == "positive"
+        assert observation.provider_keyword_evaluations_json == [
+            {
+                "keyword": "影像体验出色",
+                "nature": "positive",
+                "context": "影像与鸿蒙生态体验出色",
+            }
+        ]
         # geo_observation_citation 结构字段
         citations = (
             db.query(ObservationCitation)
@@ -800,6 +814,36 @@ def test_completed_answer_persists_screenshot_sentiment_and_citation_fields(
         assert len(citations) == 1
         assert citations[0].site_name == "Example"
         assert citations[0].icon_url == "https://cdn.example.com/icon.png"
+
+
+@pytest.mark.parametrize(
+    ("evaluations", "expected"),
+    [
+        (None, None),  # 字段缺失
+        ({"keyword": "错误外层"}, None),  # 外层类型非法
+        ([], []),  # Provider 明确返回空列表
+    ],
+)
+@respx.mock
+def test_completed_answer_persists_provider_keyword_evaluations_tristate(
+    molizhishu_collection_env, session_factory, evaluations, expected
+):
+    payload = _completed_payload()
+    if evaluations is None:
+        payload["data"].pop("keywordEvaluations", None)
+    else:
+        payload["data"]["keywordEvaluations"] = evaluations
+    _mock_submit_and_result(first_status="completed", terminal_payload=payload)
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_batch(seeded["batch_id"])
+
+    with session_factory() as db:
+        from app.geo_monitoring.observation_models import Observation
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        assert observation.provider_keyword_evaluations_json == expected
 
 
 @respx.mock

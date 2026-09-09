@@ -37,6 +37,13 @@ def _seed_project(
     name: str = "warm-project",
     timezone: str = "Asia/Shanghai",
 ) -> tuple[MonitorProject, PromptSet]:
+    from app.geo_monitoring.models import Prompt
+    from app.geo_monitoring.services.project_configuration import (
+        PromptDefinitionQuestion,
+        TargetBrandDefinition,
+        compute_definition_fingerprint,
+    )
+
     project = MonitorProject(
         project_name=name,
         status="active",
@@ -45,14 +52,44 @@ def _seed_project(
     )
     db.add(project)
     db.flush()
+    questions = (
+        PromptDefinitionQuestion(
+            prompt_code="P1",
+            prompt_text="监测问题",
+            prompt_type="generic",
+            core_keyword_key=None,
+            core_keyword_id=None,
+            sort_order=10,
+        ),
+    )
     prompt_set = PromptSet(
         project_id=project.id,
         set_name="集",
         version_no="v1",
         status="active",
+        definition_fingerprint=compute_definition_fingerprint(
+            platform_codes=[],
+            target=TargetBrandDefinition(
+                brand_name="目标品牌",
+                official_domain=None,
+                description=None,
+                enabled_brand_words=(),
+            ),
+            core_keywords=(),
+            questions=questions,
+        ),
     )
     db.add(prompt_set)
     db.flush()
+    db.add(
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code="P1",
+            prompt_text="监测问题",
+            prompt_type="generic",
+            sort_order=10,
+        )
+    )
     db.add(
         Brand(
             project_id=project.id,
@@ -731,7 +768,11 @@ def test_monitor_setup_save_invalidates_analytics_cache(
     save_monitor_setup 直接改写目标品牌字段、软删/复活竞品并同步别名，
     不经 brands.py 的 create/update/delete 入口，需独立失效。
     """
-    from app.geo_monitoring.schemas import MonitorSetupBrandInput, MonitorSetupSave
+    from app.geo_monitoring.schemas import (
+        MonitorSetupBrandInput,
+        MonitorSetupQuestionInput,
+        MonitorSetupSave,
+    )
     from app.geo_monitoring.services import monitor_setup as monitor_setup_service
 
     invalidated: list[int] = []
@@ -750,7 +791,12 @@ def test_monitor_setup_save_invalidates_analytics_cache(
             db,
             project_id,
             MonitorSetupSave(
-                brand=MonitorSetupBrandInput(brand_name="设置页改名后的品牌")
+                brand=MonitorSetupBrandInput(brand_name="设置页改名后的品牌"),
+                ai_questions=[
+                    MonitorSetupQuestionInput(
+                        prompt_code="P1", prompt_text="监测问题"
+                    )
+                ],
             ),
         )
     assert project_id in invalidated

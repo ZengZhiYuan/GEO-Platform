@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime
@@ -42,8 +43,6 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents.schemas import SCHEMA_VERSION
 from app.geo_monitoring.models import (
-    Brand,
-    BrandAlias,
     MonitorProject,
     MonitorRun,
 )
@@ -53,7 +52,7 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
     RunBrandScope,
 )
-from app.geo_monitoring.services.competitor_scope import resolve_competitor_brand_ids
+from app.geo_monitoring.services.brand_scope import parse_match_aliases_snapshot
 from app.geo_monitoring.services.runs import RUN_TERMINAL_STATUSES
 
 from app.models.base import BaseModel
@@ -283,8 +282,21 @@ def record_run_analysis_error(
     *,
     status: str = "failed",
     commit: bool = True,
+    execution_token: str | None = None,
 ) -> None:
-    """将脱敏后的分析失败摘要写回 run。"""
+    """将脱敏后的分析失败摘要写回 run。
+
+    传入 ``execution_token``（Actor 失败路径）时先校验仍持有当前 token：被
+    stale 接管后的旧 worker 不得把新执行的 running 状态改写为 failed，校验
+    失败抛 ``AnalysisExecutionFenced`` 由调用方安全退出。调度/入队路径（无
+    执行上下文）不传 token，保持原有行为。
+    """
+    if execution_token is not None:
+        from app.geo_monitoring.services.analysis_guard import (
+            require_execution_token,
+        )
+
+        require_execution_token(db, run.id, execution_token)
     sanitized = _sanitize_analysis_error_message(message)
     run.analysis_status = status
     run.error_message = sanitized
@@ -397,39 +409,49 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
         )
     ).scalar_one()
 
-    # 加载活跃品牌并定位目标品牌
-    brands = list(
+    # 品牌上下文只读本 Run 冻结的 RunBrandScope 与 match_aliases_snapshot，
+    # 不查询当前 Brand/BrandAlias，也不因当前配置变化漂移。
+    scope_rows = list(
         db.execute(
-            select(Brand).where(
-                Brand.project_id == run.project_id,
-                Brand.is_deleted.is_(False),
-                Brand.status == "active",
-            )
+            select(RunBrandScope)
+            .where(RunBrandScope.run_id == run_id)
+            .order_by(RunBrandScope.id.asc())
         )
         .scalars()
         .all()
     )
-    target = next((brand for brand in brands if brand.brand_type == "target"), None)
-    if target is None:
-        raise ValueError(f"run {run_id} has no active target brand")
+    if not scope_rows:
+        # 无任何冻结范围的旧 Run：与事实归一化路径相同的 freeze-on-read 兼容
+        from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 
-    # 加载目标品牌的启用别名
-    aliases = list(
-        db.execute(
-            select(BrandAlias).where(
-                BrandAlias.brand_id == target.id,
-                BrandAlias.is_deleted.is_(False),
-                BrandAlias.enabled.is_(True),
-            )
-        )
-        .scalars()
-        .all()
+        scope_rows = brand_facts_repo.freeze_run_brand_scope(db, run)
+    configured_rows = [row for row in scope_rows if row.is_configured]
+    target_row = next(
+        (row for row in configured_rows if row.brand_role == "target"), None
     )
-
+    if target_row is None:
+        raise ValueError(f"run {run_id} has no frozen target brand scope")
+    frozen_target_aliases = parse_match_aliases_snapshot(
+        target_row.match_aliases_snapshot
+    )
+    target_aliases = tuple(
+        item.raw_name
+        for item in (frozen_target_aliases or ())
+        if item.source == "configured_alias"
+    )
     competitor_ids = [
-        brand.id for brand in brands if brand.brand_type == "competitor"
+        row.configured_brand_id_snapshot
+        for row in configured_rows
+        if row.brand_role == "competitor"
+        and row.configured_brand_id_snapshot is not None
     ]
-    brand_names = {brand.id: brand.brand_name for brand in brands}
+    brand_names = {
+        row.configured_brand_id_snapshot: row.display_name_snapshot
+        for row in configured_rows
+        if row.configured_brand_id_snapshot is not None
+    }
+    target_brand_id = target_row.configured_brand_id_snapshot or 0
+    target_brand_name = target_row.display_name_snapshot
 
     # 加载本次运行下成功采集的 Observation 事实及关联引用/配置品牌事实
     # （品牌/引用事实由 load_run_data 前置的 normalize_run_observation_facts 写入）
@@ -447,18 +469,14 @@ def load_run_context(db: Session, run_id: int) -> dict[str, Any]:
     )
     _attach_observation_facts(db, answers)
 
-    resolved_competitor_ids = resolve_competitor_brand_ids(
-        brands=brands,
-        target_brand_id=target.id,
-        answers=answers,
-    )
+    resolved_competitor_ids = tuple(competitor_ids)
 
     return {
         "run": run,
         "project": project,
-        "target_brand_id": target.id,
-        "target_brand_name": target.brand_name,
-        "target_aliases": tuple(alias.alias_name for alias in aliases),
+        "target_brand_id": target_brand_id,
+        "target_brand_name": target_brand_name,
+        "target_aliases": target_aliases,
         "competitor_brand_ids": resolved_competitor_ids,
         "configured_competitor_ids": tuple(competitor_ids),
         "brand_names": brand_names,
@@ -595,6 +613,10 @@ def begin_run_analysis(db: Session, run_id: int) -> MonitorRun:
     runtime["started_at"] = now.isoformat()
     runtime["attempt"] = int(runtime.get("attempt") or 0) + 1
     runtime.setdefault("auto_retry_count", int(runtime.get("auto_retry_count") or 0))
+    # 每次认领生成新的 execution token：stale 接管产生新执行时旧 token 自动失效，
+    # 旧 worker 在写引用/缓存/分析状态/执行记录前必须持有当前 token（见
+    # services/analysis_guard.py），否则安全退出，不得覆盖新执行。
+    runtime["execution_token"] = uuid.uuid4().hex
     _write_analysis_runtime(run, runtime)
     db.commit()
     return run
@@ -607,8 +629,15 @@ def run_analysis(
     llm_client: AgentLLMClient | None = None,
     settings: Settings | None = None,
     include_state: bool = False,
+    execution_token: str | None = None,
 ) -> dict[str, Any]:
-    """执行 LangGraph 分析流程并返回运行分析状态。"""
+    """执行 LangGraph 分析流程并返回运行分析状态。
+
+    ``execution_token`` 为本次分析在 ``begin_run_analysis`` 认领时生成的执行
+    token；写阶段（引用/缓存/分析状态/执行记录）以此做 fencing，被新执行取代
+    时抛 ``AnalysisExecutionFenced``（见 services/analysis_guard.py）。不传则
+    视为无认领的 legacy/测试直调，仅当 run 当前也没有 token 时允许写入。
+    """
     from app.geo_monitoring.agents.graph import build_analysis_graph
     from app.geo_monitoring.services.domain_source_types import classify_run_source_types
 
@@ -619,10 +648,12 @@ def run_analysis(
         db,
         run_id,
         llm_client=client,
+        execution_token=execution_token,
     )
     graph = build_analysis_graph(db=db, llm_client=client)
     initial_state = {
         "run_id": run_id,
+        "execution_token": execution_token,
         "source_classifier_summary": source_classifier_summary.to_dict(),
         "source_classifier_failed_platforms": list(
             source_classifier_summary.affected_platform_codes

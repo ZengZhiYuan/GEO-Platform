@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -14,6 +17,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -23,12 +27,12 @@ from sqlalchemy import (
     select,
     update,
 )
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.exceptions import BusinessException
 from app.core.timezone import from_store, now_store
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.models import JSON_VALUE, MonitorRun
 from app.geo_monitoring.reports.renderer import (
     PeriodicReportNoData,
     build_periodic_report_context,
@@ -36,7 +40,30 @@ from app.geo_monitoring.reports.renderer import (
     render_html,
     render_markdown,
 )
+from app.geo_monitoring.reports.competitive_periodic_context import (
+    build_competitive_periodic_context,
+)
+from app.geo_monitoring.reports.competitive_periodic_renderer import (
+    render_competitive_html,
+    render_competitive_periodic_pdf,
+)
 from app.geo_monitoring.reports.pdf_renderer import render_pdf
+from app.geo_monitoring.reports.report_source_optimization import (
+    REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
+    build_report_source_optimization_fact_snapshot,
+    build_report_source_optimization_section,
+    canonical_json_hash,
+    generate_report_source_optimization_issue,
+    generate_report_source_optimization_plan,
+)
+from app.geo_monitoring.reports.template_registry import (
+    COMPETITIVE_PERIODIC_V2,
+    validate_template_for_report,
+)
+from app.geo_monitoring.services.analysis import (
+    build_agent_llm_config,
+    resolve_agent_llm_client,
+)
 from app.geo_monitoring.services.runs import get_run
 from app.geo_monitoring.services.tenant_access import (
     ensure_project_tenant_access,
@@ -69,6 +96,8 @@ class GeoReport(BaseModel):
             "report_type IN ('single_run', 'weekly', 'monthly', 'quarterly', 'yearly')",
             name="ck_geo_report_report_type",
         ),
+        # 强制再生版本链：generation_no 从 1 起，同逻辑周期内唯一
+        CheckConstraint("generation_no >= 1", name="ck_geo_report_generation_no"),
         # 报告类型组合契约（设计 §7.2）：
         # single_run 必须 run_id 非空且周期字段为空；
         # 周期报告必须 run_id 为空、周期字段非空、format='pdf'。
@@ -85,17 +114,23 @@ class GeoReport(BaseModel):
         ),
         # 周期唯一键：single_run 周期字段为 NULL，在 PG/SQLite 中均不参与唯一
         # （NULL 不冲突），故该约束只对周期报告生效；软删除行仍占用此键（不排除 is_deleted）。
+        # template_code + generation_no 参与唯一：同一自然周期可并存一期 structured
+        # 与二期 competitive_periodic_v2 报告，同模板同版本重复触发仍被拦截，
+        # 强制再生可创建 generation_no 递增的新版本。
         UniqueConstraint(
             "project_id",
             "report_type",
             "period_start",
             "period_end",
             "format",
+            "template_code",
+            "generation_no",
             name="uq_geo_report_period",
         ),
         Index("uq_geo_report_relative_storage_path", "relative_storage_path", unique=True),
         Index("ix_geo_report_project_run", "project_id", "run_id"),
         Index("ix_geo_report_tenant", "tenant_id"),
+        Index("ix_geo_report_supersedes", "supersedes_report_id"),
     )
 
     project_id: Mapped[int] = mapped_column(
@@ -113,12 +148,37 @@ class GeoReport(BaseModel):
     report_type: Mapped[str] = mapped_column(
         String(20), default="single_run", server_default="single_run", nullable=False
     )
+    # 报告模板代码：structured（一期默认）/ competitive_periodic_v2（二期）
+    template_code: Mapped[str] = mapped_column(
+        String(64), default="structured", server_default="structured", nullable=False
+    )
     # 周期边界（左闭右开，UTC aware 时间）；仅周期报告填写
     period_start: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     period_end: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # 二期报告生成时保存的轻量数据范围快照（ID、时间边界、完整度、选择规则）；
+    # 不保存完整原始回答、URL 查询参数、token 或密钥。
+    data_scope_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True, default=None
+    )
+    # 数据完整度：complete / partial / unavailable；供报告中心与 PDF 提示。
+    data_completeness: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 强制再生版本链：同一逻辑周期内的版本号（默认 1）与直接前驱版本指针。
+    # 第一代 generation_no=1、supersedes_report_id=NULL；再生只创建下一代并
+    # 指向直接前驱，绝不跨代覆盖或回写祖先记录。
+    generation_no: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    supersedes_report_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("geo_report.id"),
+        nullable=True,
+        default=None,
+    )
+    # 前驱版本关系（仅便于审计读取；不参与级联删除）
+    supersedes_report: Mapped[GeoReport | None] = relationship(
+        remote_side="GeoReport.id"
     )
     # OSS 上传返回的 ossId；上传成功后立即落库
     oss_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -135,6 +195,32 @@ class GeoReport(BaseModel):
     checksum: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # 报告 LLM 信源优化分析审计（二期竞争周期报告第 3 章）：
+    # - report_llm_input_snapshot：已脱敏、JSON 可序列化的事实输入（不含完整
+    #   Prompt、原始回答正文、完整作品 URL、密钥或 token）；
+    # - report_llm_input_hash：输入快照的规范 JSON SHA256（重试复用判据）；
+    # - report_llm_schema_version：事实包/输出 Schema 版本；
+    # - report_llm_result_json：经 Pydantic 校验后的结构化结果；
+    # - report_llm_model / report_llm_generated_at：模型与生成时间。
+    # PDF/OSS 重试只复用已保存的输入与结果，不得重复调用 LLM。
+    report_llm_input_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_llm_input_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    report_llm_schema_version: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    report_llm_result_json: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_llm_model: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    report_llm_generated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 
@@ -298,8 +384,233 @@ def _content_type_for(fmt: str) -> str:
     }.get(fmt, "application/octet-stream")
 
 
+# 解析报告 LLM 客户端：复用 AGENT_LLM_* 配置，仅用报告专用设置覆盖
+# 本次调用的 timeout_seconds / max_attempts；未配置时返回既有占位客户端
+# （generate 阶段转换为失败，报告进入 failed）。
+def _resolve_report_llm_client(
+    settings: Settings | None = None,
+):
+    from app.core.llm_failure_log import build_llm_failure_sink
+    from app.geo_monitoring.agents.llm import (
+        UnconfiguredAgentLLMClient,
+        create_agent_llm_client,
+    )
+
+    if settings is None:
+        settings = get_settings()
+    client = resolve_agent_llm_client(settings)
+    if isinstance(client, UnconfiguredAgentLLMClient):
+        return client
+    base_config = build_agent_llm_config(settings)
+    report_config = replace(
+        base_config,
+        timeout_seconds=float(settings.REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS),
+        max_attempts=settings.REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS,
+    )
+    return create_agent_llm_client(
+        report_config, failure_sink=build_llm_failure_sink(settings)
+    )
+
+
+# 二期竞争周期报告：冻结 LLM 输入 → 事务外「一次规划 + 每问题一次 detail」→
+# JSON 检查点短事务持久化。
+# 幂等可重试：完整结果（v1 或 v2 status=complete）直接返回；in_progress 检查点
+# 复用 planner 与已完成问题，只调用缺失问题；输入缺失时用传入的 context
+# （或自行构建）构造脱敏事实包并落库（input/hash/schema）；无候选信源时不调用
+# LLM（渲染 not_configured 完成语义）。调用方（渲染路径）传入已构建的 context，
+# 保证首次生成只构建一次第 1/2 章事实，不重复聚合。
+# LLM 调用、Chromium 与 OSS 均不得位于数据库长事务内；任一问题失败时报告进入
+# 既有 failed 状态，不渲染、不上传缺项 PDF，已校验问题保留在检查点中。
+def _ensure_competitive_report_llm_result(
+    db: Session,
+    report: GeoReport,
+    context: dict[str, Any] | None = None,
+) -> None:
+    # 强制再生版本：LLM 输入与结果随来源完整复制，绝不再调用报告 LLM。
+    # 缺失结果（如来源无候选信源的合法场景）时渲染 not_configured 提示。
+    if report.supersedes_report_id is not None:
+        return
+    result_json = report.report_llm_result_json
+    if result_json is not None:
+        # 完整 v1（历史 Schema 1.0）或 status=complete 的 v2：直接返回，不再调用 LLM
+        if report.report_llm_schema_version == "1.0" or "priority_rows" in result_json:
+            return
+        if result_json.get("status") == "complete":
+            return
+    if report.report_llm_input_snapshot is None:
+        if context is None:
+            options: dict = {}
+            snapshot = report.data_scope_snapshot or {}
+            if snapshot.get("prompt_ids"):
+                options["prompt_ids"] = tuple(int(pid) for pid in snapshot["prompt_ids"])
+            if snapshot.get("subscription"):
+                options["subscription"] = snapshot["subscription"]
+            context = build_competitive_periodic_context(
+                db,
+                report.project_id,
+                report.report_type,
+                report.period_start,
+                report.period_end,
+                options=options,
+            )
+        fact_snapshot = build_report_source_optimization_fact_snapshot(
+            report=report, context=context
+        )
+        report.report_llm_input_snapshot = fact_snapshot
+        report.report_llm_input_hash = canonical_json_hash(fact_snapshot)
+        report.report_llm_schema_version = REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION
+        db.commit()
+    if not (report.report_llm_input_snapshot or {}).get("source_candidates"):
+        # 无已发布作品引用事实：保留 result=None，渲染「缺少已发布作品引用事实」
+        return
+    llm_client = _resolve_report_llm_client()
+
+    async def _run_with_close():
+        try:
+            await _ensure_competitive_report_llm_result_async(
+                db=db,
+                report=report,
+                fact_snapshot=report.report_llm_input_snapshot,
+                llm_client=llm_client,
+            )
+        finally:
+            # 同一事件循环内显式关闭 AsyncOpenAI 客户端：未关闭而 GC 时，
+            # openai AsyncHttpxClientWrapper.__del__ 会把 aclose() 排成未回收
+            # 任务，loop 关闭后报 "Event loop is closed"（worker-report 报错回归）。
+            await llm_client.aclose()
+
+    asyncio.run(_run_with_close())
+
+
+# 事务外执行「规划 → 逐问题 → 完成校验」；每个已校验问题立即追加检查点并
+# 短事务提交，任一失败由既有异常路径标记 failed。LLM 客户端只创建一次。
+async def _ensure_competitive_report_llm_result_async(
+    db: Session,
+    report: GeoReport,
+    fact_snapshot: dict[str, Any],
+    llm_client,
+) -> None:
+    from app.geo_monitoring.reports.report_source_optimization import (
+        validate_report_source_optimization_checkpoint,
+    )
+
+    result_json = report.report_llm_result_json or {}
+    if result_json.get("schema_version") != "2.0":
+        # 无检查点：事务外调用 planner，校验后保存 in_progress 检查点并提交
+        plan_result, result = await generate_report_source_optimization_plan(
+            report=report,
+            fact_snapshot=fact_snapshot,
+            llm_client=llm_client,
+        )
+        checkpoint = {
+            "schema_version": REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
+            "status": "in_progress",
+            "overall_analysis": plan_result["overall_analysis"],
+            "issue_plan": plan_result["issue_plan"],
+            "issues": [],
+        }
+        report.report_llm_result_json = checkpoint
+        report.report_llm_model = result.model
+        db.commit()
+        result_json = checkpoint
+
+    plan_items = list(result_json.get("issue_plan") or [])
+    accepted = list(result_json.get("issues") or [])
+    saved_keys = {str(item.get("source_key")) for item in accepted if item.get("source_key")}
+    model_name = report.report_llm_model
+    for plan_item in plan_items:
+        source_key = str(plan_item.get("source_key") or "")
+        if source_key in saved_keys:
+            continue
+        validated, result = await generate_report_source_optimization_issue(
+            report=report,
+            fact_snapshot=fact_snapshot,
+            plan_item=plan_item,
+            accepted_issues=accepted,
+            llm_client=llm_client,
+        )
+        issue = {"source_key": source_key, "priority": plan_item.get("priority"), **validated}
+        accepted.append(issue)
+        # 校验成功后立即追加并短事务提交（已校验问题不因后续失败丢失）
+        report.report_llm_result_json = {
+            **report.report_llm_result_json,
+            "issues": accepted,
+        }
+        report.report_llm_model = result.model
+        model_name = result.model
+        db.commit()
+
+    # 全部项齐全：整体 fail-closed 校验后置 complete 并提交
+    checkpoint = {
+        "schema_version": REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION,
+        "status": "complete",
+        "overall_analysis": report.report_llm_result_json["overall_analysis"],
+        "issue_plan": plan_items,
+        "issues": accepted,
+    }
+    validate_report_source_optimization_checkpoint(
+        checkpoint_json=checkpoint,
+        fact_snapshot=fact_snapshot,
+    )
+    report.report_llm_result_json = checkpoint
+    report.report_llm_model = model_name
+    report.report_llm_generated_at = now_store()
+    db.commit()
+
+
+# 二期模板专用渲染：确定性 context -> HTML -> Chromium-only PDF。
+# 快照与完整度在渲染时落 ORM 字段，随 oss_id 同一短事务提交；
+# Chromium 失败异常上抛（进入既有失败/重试），绝不调用 ReportLab 兜底。
+def _render_competitive_periodic_content(db: Session, report: GeoReport) -> bytes:
+    if report.period_start is None or report.period_end is None:
+        raise BusinessException(message="周期报告缺少周期边界", code=40060)
+    validate_template_for_report(report.template_code, report.report_type, report.format)
+    options: dict = {}
+    snapshot = report.data_scope_snapshot or {}
+    if snapshot.get("prompt_ids"):
+        options["prompt_ids"] = tuple(int(pid) for pid in snapshot["prompt_ids"])
+    # 封面配置来自建档时刻快照（不查可变订阅表），保证同一报告重跑结果稳定
+    if snapshot.get("subscription"):
+        options["subscription"] = snapshot["subscription"]
+    # 强制再生版本：context 只从复制的冻结快照重建双周期范围；不合格快照
+    # （如不可信任务意外进入 Worker）在此抛出 40923，绝不回退实时数据。
+    is_regenerated = report.supersedes_report_id is not None
+    context = build_competitive_periodic_context(
+        db,
+        report.project_id,
+        report.report_type,
+        report.period_start,
+        report.period_end,
+        options=options,
+        frozen_scope_snapshot=report.data_scope_snapshot if is_regenerated else None,
+    )
+    # 报告 LLM 信源优化分析：冻结输入 → 事务外调用 → 校验结果；失败上抛进入 failed。
+    # 再生版本已有完整 LLM 审计复制，直接返回（绝不再次调用 LLM）。
+    _ensure_competitive_report_llm_result(db, report, context=context)
+    # 第 3 章由已保存的事实包与校验结果渲染（无候选时显示固定提示文案）
+    if report.report_llm_input_snapshot is not None:
+        context["source_optimization"] = build_report_source_optimization_section(
+            fact_snapshot=report.report_llm_input_snapshot,
+            result_json=report.report_llm_result_json,
+            schema_version=report.report_llm_schema_version,
+        )
+    if not is_regenerated:
+        # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。
+        # （prompt_ids 已由 build_data_scope_snapshot 保留；subscription 需在此合并）
+        new_snapshot = dict(context["data_scope"])
+        creation_subscription = (report.data_scope_snapshot or {}).get("subscription")
+        if creation_subscription:
+            new_snapshot["subscription"] = creation_subscription
+        report.data_scope_snapshot = new_snapshot
+        report.data_completeness = context["data_scope"].get("data_completeness")
+    html = render_competitive_html(context)
+    return render_competitive_periodic_pdf(html, context)
+
+
 # 按报告类型与格式渲染报告内容字节（不写本地文件、不调用 OSS）。
 def _render_report_content(db: Session, report: GeoReport) -> bytes:
+    if report.template_code == COMPETITIVE_PERIODIC_V2:
+        return _render_competitive_periodic_content(db, report)
     if report.report_type == "single_run":
         if report.run_id is None:
             raise BusinessException(message="报告缺少 run_id", code=40060)
@@ -561,6 +872,18 @@ def _escape_like_literal(value: str) -> str:
     )
 
 
+# 报告逻辑周期身份：与 uq_geo_report_period 唯一键的六元组一致，
+# 用于 version_scope=latest 的分区归并与 is_latest 标记。
+_REPORT_LOGICAL_IDENTITY = (
+    GeoReport.project_id,
+    GeoReport.report_type,
+    GeoReport.period_start,
+    GeoReport.period_end,
+    GeoReport.format,
+    GeoReport.template_code,
+)
+
+
 def list_project_reports(
     db: Session,
     project_id: int,
@@ -568,17 +891,29 @@ def list_project_reports(
     page: int = 1,
     page_size: int = 20,
     report_type: str | None = None,
+    template_code: str | None = None,
     status: str | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     keyword: str | None = None,
+    version_scope: str = "all",
 ) -> tuple[list[GeoReport], int]:
+    """分页查询项目报告中心。
+
+    ``version_scope="latest"`` 时，先应用项目、删除状态与调用方筛选条件，
+    再按逻辑周期身份（project_id + report_type + period_start + period_end +
+    format + template_code）分区、generation_no 逆序选择第一条；分页 total
+    与 items 同口径。默认 ``all`` 保持全量既有语义。
+    返回的每行带 ``_is_latest`` 瞬时标记（该逻辑周期内 generation_no 最大）。
+    """
     conditions = [
         GeoReport.project_id == project_id,
         GeoReport.is_deleted.is_(False),
     ]
     if report_type:
         conditions.append(GeoReport.report_type == report_type)
+    if template_code:
+        conditions.append(GeoReport.template_code == template_code)
     if status:
         conditions.append(GeoReport.status == status)
     if keyword and keyword.strip():
@@ -592,18 +927,64 @@ def list_project_reports(
             conditions.append(GeoReport.period_end > start_at)
         if end_at is not None:
             conditions.append(GeoReport.period_start < end_at)
-    total = db.scalar(select(func.count()).select_from(GeoReport).where(*conditions)) or 0
-    items = list(
-        db.execute(
-            select(GeoReport)
-            .where(*conditions)
-            .order_by(GeoReport.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+
+    if version_scope == "latest":
+        # 窗口函数：同逻辑周期内按 generation_no 逆序编号，只保留第一条
+        row_num = (
+            func.row_number()
+            .over(
+                partition_by=_REPORT_LOGICAL_IDENTITY,
+                order_by=(GeoReport.generation_no.desc(), GeoReport.id.desc()),
+            )
+            .label("rn")
         )
-        .scalars()
-        .all()
+        latest_sub = (
+            select(GeoReport.id.label("report_id"), row_num)
+            .where(*conditions)
+            .subquery()
+        )
+        total = (
+            db.scalar(
+                select(func.count())
+                .select_from(latest_sub)
+                .where(latest_sub.c.rn == 1)
+            )
+            or 0
+        )
+        items = list(
+            db.execute(
+                select(GeoReport)
+                .join(latest_sub, GeoReport.id == latest_sub.c.report_id)
+                .where(latest_sub.c.rn == 1)
+                .order_by(GeoReport.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            .scalars()
+            .all()
+        )
+        for report in items:
+            report._is_latest = True  # noqa: SLF001（序列化瞬时标记）
+        return items, total
+
+    total = db.scalar(select(func.count()).select_from(GeoReport).where(*conditions)) or 0
+    # 同查询附加窗口列计算每行在其逻辑周期内的最大 generation_no，供 is_latest 标记
+    max_generation = (
+        func.max(GeoReport.generation_no)
+        .over(partition_by=_REPORT_LOGICAL_IDENTITY)
+        .label("max_generation")
     )
+    rows = db.execute(
+        select(GeoReport, max_generation)
+        .where(*conditions)
+        .order_by(GeoReport.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    items = []
+    for report, max_generation_value in rows:
+        report._is_latest = report.generation_no == max_generation_value  # noqa: SLF001
+        items.append(report)
     return items, total
 
 

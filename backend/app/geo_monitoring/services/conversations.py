@@ -236,6 +236,9 @@ def _resolve_conversation_observation_scope(
                 prompt_ids=scope.prompt_ids,
                 platform_codes=scope.platform_codes,
                 configured_brand_ids=scope.configured_brand_ids,
+                # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹，防止下游静默丢失口径
+                brand_comparison_scope=scope.brand_comparison_scope,
+                metric_definition_fingerprint=scope.metric_definition_fingerprint,
             )
         project = require_active_project(db, project_id)
         mode = "compatible_cohort" if len(filtered_ids) > 1 else "single_run"

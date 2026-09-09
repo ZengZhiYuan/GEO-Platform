@@ -56,7 +56,6 @@ class AliasMatchMode(StrEnum):
 
 
 class PromptSetStatus(StrEnum):
-    DRAFT = "draft"
     ACTIVE = "active"
     ARCHIVED = "archived"
 
@@ -347,27 +346,6 @@ class BrandAliasOut(BaseModel):
     updated_at: datetime
 
 
-class PromptSetCreate(BaseModel):
-    set_name: str = Field(max_length=100)
-    version_no: str = Field(max_length=50)
-
-    @field_validator("set_name", "version_no")
-    @classmethod
-    # 校验并规范化 Prompt 集名称与版本号。
-    def strip_required(cls, value: str) -> str:
-        return _strip_required(value)
-
-
-class PromptSetUpdate(BaseModel):
-    set_name: str | None = Field(default=None, max_length=100)
-
-    @field_validator("set_name")
-    @classmethod
-    # 更新时若提供则校验并规范化 Prompt 集名称。
-    def strip_name(cls, value: str | None) -> str | None:
-        return _strip_required(value) if value is not None else None
-
-
 class PromptSetOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -381,50 +359,6 @@ class PromptSetOut(BaseModel):
     activated_at: datetime | None
     created_at: datetime
     updated_at: datetime
-
-
-class PromptCreate(BaseModel):
-    prompt_code: str = Field(max_length=64)
-    prompt_text: str
-    prompt_type: str = Field(default="generic", max_length=50)
-    scene_tag: str | None = Field(default=None, max_length=100)
-    core_keyword_id: int | None = Field(default=None, ge=1)
-    enabled: bool = True
-    sort_order: int = 0
-
-    @field_validator("prompt_code", "prompt_text", "prompt_type")
-    @classmethod
-    # 校验并规范化 Prompt 必填字段。
-    def strip_required(cls, value: str) -> str:
-        return _strip_required(value)
-
-    @field_validator("scene_tag")
-    @classmethod
-    # 规范化 Prompt 场景标签。
-    def strip_scene(cls, value: str | None) -> str | None:
-        return _strip_optional(value)
-
-
-class PromptUpdate(BaseModel):
-    prompt_code: str | None = Field(default=None, max_length=64)
-    prompt_text: str | None = None
-    prompt_type: str | None = Field(default=None, max_length=50)
-    scene_tag: str | None = Field(default=None, max_length=100)
-    core_keyword_id: int | None = Field(default=None, ge=1)
-    enabled: bool | None = None
-    sort_order: int | None = None
-
-    @field_validator("prompt_code", "prompt_text", "prompt_type")
-    @classmethod
-    # 更新时若提供则校验并规范化 Prompt 必填字段。
-    def strip_required_when_present(cls, value: str | None) -> str | None:
-        return _strip_required(value) if value is not None else None
-
-    @field_validator("scene_tag")
-    @classmethod
-    # 更新时规范化 Prompt 场景标签。
-    def strip_scene(cls, value: str | None) -> str | None:
-        return _strip_optional(value)
 
 
 class PromptOut(BaseModel):
@@ -1068,6 +1002,8 @@ class ScheduleCreate(BaseModel):
 
 
 class ScheduleUpdate(BaseModel):
+    # 更新白名单契约：字段集合必须与 schedules.PROJECT_SCHEDULE_MUTABLE_FIELDS 一致；
+    # 分类/作用域等通用列仅服务端注入，客户端不可写（services.schedules 更新时取白名单交集）
     name: str | None = Field(default=None, max_length=100)
     cron_expr: str | None = Field(default=None, max_length=100)
     timezone: str | None = Field(default=None, max_length=64)
@@ -1244,6 +1180,8 @@ class MonitorSetupBrandInput(BaseModel):
 
 
 class MonitorSetupCompetitorInput(BaseModel):
+    # 可选正整数：传入时按 ID 精确更新/恢复/改名；缺省按名称匹配或新建
+    id: int | None = Field(default=None, ge=1)
     brand_name: str = Field(max_length=255)
     competitor_words: list[str] = Field(default_factory=list)
 
@@ -1284,6 +1222,9 @@ class MonitorSetupQuestionInput(BaseModel):
 
 
 class MonitorSetupSave(BaseModel):
+    # 严格模式：已删除字段（如 activate_prompt_set）返回 422，不静默忽略
+    model_config = ConfigDict(extra="forbid")
+
     brand: MonitorSetupBrandInput | None = None
     competitors: list[MonitorSetupCompetitorInput] = Field(default_factory=list)
     core_keywords: list[MonitorSetupCoreKeywordInput] = Field(default_factory=list)
@@ -1292,7 +1233,6 @@ class MonitorSetupSave(BaseModel):
     deep_thinking_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
     search_enabled_by_platform: dict[str, bool] = Field(default_factory=dict)
     provider_screenshot: StrictInt | None = None
-    activate_prompt_set: bool = False
     # 项目监测频次的完整目标集合；字段缺失与 [] 在更新时均表示“不修改调度”
     monitor_frequency: list[ScheduleCreate] = Field(default_factory=list)
 
@@ -1410,7 +1350,7 @@ class AnalysisDataScopeRead(BaseModel):
     end_at: datetime | None = None
     timezone: str
     prompt_set_version: str | None = None
-    brand_scope_version: str | None = None
+    target_scope_version: str | None = None
     collection_source: str | None = None
     normalization_version: int | None = None
     metric_version: int | None = None
@@ -1500,6 +1440,9 @@ class CompetitorAnalysisKpiRead(BaseModel):
     top1_rate: str | None = None
     share_of_voice: str | None = None
     comprehensive_rank: int | None = None
+    # 目标品牌该行查询范围内的有效回答分母与统一数据状态
+    eligible_answer_count: int = 0
+    data_status: str = "unavailable"
 
 
 class CompetitorAnalysisBoardRowRead(BaseModel):
@@ -1514,6 +1457,9 @@ class CompetitorAnalysisBoardRowRead(BaseModel):
     share_of_voice: str | None = None
     is_target: bool
     comprehensive_rank: int | None = None
+    # 该品牌实际使用的有效回答分母（品牌专属 Run 集）与统一数据状态
+    eligible_answer_count: int = 0
+    data_status: str = "unavailable"
 
 
 class CompetitorAnalysisBoardsRead(BaseModel):
@@ -1568,6 +1514,9 @@ class CompetitorMetricBrandRead(BaseModel):
     brand_name: str
     brand_type: Literal["target", "competitor"]
     value: str | StrictInt | None = None
+    # 该分组内该品牌的有效回答分母与统一数据状态（分组后重新计算）
+    eligible_answer_count: int = 0
+    data_status: str = "unavailable"
 
 
 class CompetitorMetricResultLevel(StrEnum):
@@ -1696,37 +1645,3 @@ class DashboardOverviewOut(BaseModel):
     source_preview: DashboardOverviewSourcePreviewRead
     recent_questions: DashboardOverviewRecentQuestionsRead
     data_scope: AnalysisDataScopeRead | None = None
-
-
-class ProjectDraftCreate(BaseModel):
-    draft_key: str | None = Field(default=None, max_length=128)
-    current_step: int = Field(default=1, ge=1, le=3)
-    project: dict[str, Any] = Field(default_factory=dict)
-    monitor_setup: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("draft_key")
-    @classmethod
-    def strip_draft_key(cls, value: str | None) -> str | None:
-        return _strip_optional(value)
-
-
-class ProjectDraftUpdate(BaseModel):
-    draft_key: str | None = Field(default=None, max_length=128)
-    current_step: int | None = Field(default=None, ge=1, le=3)
-    project: dict[str, Any] | None = None
-    monitor_setup: dict[str, Any] | None = None
-
-    @field_validator("draft_key")
-    @classmethod
-    def strip_draft_key(cls, value: str | None) -> str | None:
-        return _strip_optional(value)
-
-
-class ProjectDraftOut(BaseModel):
-    id: int
-    draft_key: str | None
-    current_step: int
-    project: dict[str, Any] = Field(default_factory=dict)
-    monitor_setup: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime
-    updated_at: datetime

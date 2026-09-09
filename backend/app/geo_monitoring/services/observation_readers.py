@@ -15,7 +15,6 @@ from app.geo_monitoring.analysis.public_metrics import (
     to_snapshot_metric_code,
 )
 from app.geo_monitoring.models import AIPlatform, Brand, MonitorProject, MonitorRun
-from app.geo_monitoring.observation_models import PlatformInsight
 from app.geo_monitoring.services.brand_ranking_engine import (
     build_comprehensive_ranking,
     ranking_scope_for_collection_source,
@@ -37,8 +36,6 @@ from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
-_PLATFORM_INSIGHT_CODE = "platform_summary"
-
 # Public short code → overview KPI field name
 _PUBLIC_TO_KPI_FIELD = {
     "mention_rate": "brand_mention_rate",
@@ -125,6 +122,36 @@ def _quality_counts(aggregate: MetricAggregate | None) -> dict[str, Any]:
     }
 
 
+def _with_target_alias(
+    aggregates: dict[str, MetricAggregate],
+    scope: ObservationScope,
+) -> dict[str, MetricAggregate]:
+    """附加品牌范围时为 configured:{target_id} 键补 "target" 兼容别名。
+
+    读取层历史代码以 "target" 键取目标品牌指标；引擎新口径键为
+    configured:{brand_id}。别名只添加、不改写，避免分支化两套读取。
+    """
+    comparison = scope.brand_comparison_scope
+    if comparison is None:
+        return aggregates
+    from app.geo_monitoring.services.brand_scope import configured_metric_key
+
+    configured = configured_metric_key(comparison.target.brand_id)
+    has_configured_key = any(
+        key == configured or key.endswith(f":{configured}") for key in aggregates
+    )
+    if not has_configured_key:
+        return aggregates
+    out = dict(aggregates)
+    for key, value in aggregates.items():
+        if key == configured:
+            out.setdefault("target", value)
+        elif key.endswith(f":{configured}"):
+            prefix = key[: -(len(configured) + 1)]
+            out.setdefault(f"{prefix}:target", value)
+    return out
+
+
 def _brand_key_for_aggregate(
     aggregates: dict[str, MetricAggregate],
     metric_code: str,
@@ -150,43 +177,28 @@ def _load_platform_catalog(db: Session, platform_codes: Sequence[str]) -> dict[s
     return {row.platform_code: row.platform_name for row in rows}
 
 
-def _load_platform_insights(
-    db: Session, *, run_id: int | None
-) -> dict[str, PlatformInsight]:
-    if run_id is None:
-        return {}
-    rows = (
-        db.execute(
-            select(PlatformInsight).where(
-                PlatformInsight.run_id == run_id,
-                PlatformInsight.insight_code == _PLATFORM_INSIGHT_CODE,
-            )
-        )
-        .scalars()
-        .all()
-    )
-    # Prefer highest analysis_version per platform
-    by_code: dict[str, PlatformInsight] = {}
-    for row in rows:
-        current = by_code.get(row.platform_code)
-        if current is None or row.analysis_version >= current.analysis_version:
-            by_code[row.platform_code] = row
-    return by_code
-
-
-def _insight_fields(insight: PlatformInsight | None) -> dict[str, Any]:
-    if insight is None or not insight.content_json:
-        return {
-            "improvement_json": None,
-            "summary_json": None,
-            "status": insight.status if insight is not None else None,
-        }
-    content = insight.content_json
+def _retired_insight_fields() -> dict[str, Any]:
+    """保持旧 API 字段兼容，但不再读取或展示历史平台洞察。"""
     return {
-        "improvement_json": content.get("insights"),
-        "summary_json": {"risk": content.get("risk")},
-        "status": insight.status,
+        "improvement_json": None,
+        "summary_json": None,
+        "status": None,
     }
+
+
+def _anchor_analysis_status(db: Session, scope: ObservationScope) -> str | None:
+    """锚定 Run 的确定性分析状态；无锚定时返回 None。"""
+    if scope.eligible.anchor_run_id is None:
+        return None
+    run = db.get(MonitorRun, scope.eligible.anchor_run_id)
+    return run.analysis_status if run is not None else None
+
+
+def _platform_analysis_status(analysis_status: str | None) -> str:
+    """平台状态来自确定性分析状态；completed 保持历史值 success。"""
+    if analysis_status == "completed":
+        return "success"
+    return analysis_status or "success"
 
 
 def _kpis_from_brand_metrics(
@@ -338,12 +350,12 @@ def build_overview_metrics_payload(
     *,
     platform_codes: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return (kpis, platforms) from Metric Engine; insights from PlatformInsight."""
+    """Return KPI and platform payloads from deterministic Metric Engine facts."""
     if not scope.eligible.run_ids:
         return _empty_kpis(data_status="unavailable"), []
 
-    overall_brand = aggregate_brand_metrics(
-        db, scope, list(_OVERVIEW_BRAND_METRICS), ()
+    overall_brand = _with_target_alias(
+        aggregate_brand_metrics(db, scope, list(_OVERVIEW_BRAND_METRICS), ()), scope
     )
     sentiment = aggregate_metrics(
         db,
@@ -382,7 +394,7 @@ def build_overview_metrics_payload(
         codes = ordered
 
     catalog = _load_platform_catalog(db, codes)
-    insights = _load_platform_insights(db, run_id=scope.eligible.anchor_run_id)
+    anchor_analysis_status = _anchor_analysis_status(db, scope)
     platforms: list[dict[str, Any]] = []
     for code in codes:
         platform_scope = ObservationScope(
@@ -391,9 +403,15 @@ def build_overview_metrics_payload(
             prompt_ids=scope.prompt_ids,
             platform_codes=(code,),
             configured_brand_ids=scope.configured_brand_ids,
+            # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹，防止下游静默丢失口径
+            brand_comparison_scope=scope.brand_comparison_scope,
+            metric_definition_fingerprint=scope.metric_definition_fingerprint,
         )
-        brand_aggs = aggregate_brand_metrics(
-            db, platform_scope, list(_OVERVIEW_BRAND_METRICS), ()
+        brand_aggs = _with_target_alias(
+            aggregate_brand_metrics(
+                db, platform_scope, list(_OVERVIEW_BRAND_METRICS), ()
+            ),
+            platform_scope,
         )
         sent = aggregate_metrics(
             db, platform_scope, list(_SENTIMENT_TO_KPI.keys()), ()
@@ -405,13 +423,13 @@ def build_overview_metrics_payload(
             sentiment_aggs=sent_list,
             comprehensive_rank=platform_rank,
         )
-        insight = _insight_fields(insights.get(code))
+        insight = _retired_insight_fields()
         analysis.update(
             {
                 "platform_code": code,
                 "improvement_json": insight["improvement_json"],
                 "summary_json": insight["summary_json"],
-                "status": insight["status"] or "success",
+                "status": _platform_analysis_status(anchor_analysis_status),
                 "insight_run_id": scope.eligible.anchor_run_id,
                 # Compat aliases used by legacy platform card consumers
                 "brand_first_count": analysis.get("brand_mention_count"),

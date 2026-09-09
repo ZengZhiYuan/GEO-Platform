@@ -227,7 +227,6 @@ def _seed_canonical_run(
         project_id=project.id,
         prompt_set_id=prompt_set.id,
         prompt_set_version="v1",
-        brand_scope_version="bs-v1",
         collection_source=collection_source,
         platform_codes=[platform_code],
         provider_mode_by_platform=(

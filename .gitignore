@@ -9,6 +9,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 docs/other_docs
+output/
+tmp/
 
 # ---- Node / Frontend ----
 node_modules/
@@ -48,5 +50,8 @@ Thumbs.db
 data/
 
 start.sh
+
+# ---- link-check-proxy 构建产物（供应链门禁）----
+ops/link-check-proxy/artifacts/
 
 .workbuddy/

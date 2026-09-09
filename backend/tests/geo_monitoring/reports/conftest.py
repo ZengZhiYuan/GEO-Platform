@@ -232,6 +232,9 @@ def _insert_report(
     period_start: datetime | None = None,
     period_end: datetime | None = None,
     oss_id: str | None = None,
+    generation_no: int | None = None,
+    supersedes_report_id: int | None = None,
+    template_code: str | None = None,
 ) -> GeoReport:
     # single_run 默认提供本地路径（历史风格）；周期报告默认无本地路径
     if relative_storage_path is None and report_type == "single_run":
@@ -251,6 +254,9 @@ def _insert_report(
         period_start=period_start,
         period_end=period_end,
         oss_id=oss_id,
+        generation_no=generation_no,
+        supersedes_report_id=supersedes_report_id,
+        template_code=template_code,
     )
     if report_id is not None:
         report.id = report_id
