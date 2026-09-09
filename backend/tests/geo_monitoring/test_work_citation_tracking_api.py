@@ -302,22 +302,71 @@ def test_import_classifies_unknown_domain_via_llm(client, project_id, monkeypatc
     assert body["data"]["items"][0]["source_type"] == "content_social"
 
 
-def test_import_creates_works_with_default_normal_link_status(
+def test_import_creates_works_with_default_checking_link_status(
     client, project_id
 ) -> None:
-    """批量导入新建作品默认 link_status=normal（与手动新增一致）。"""
+    """批量导入新建作品默认 link_status=checking（与手动新增一致，待检查）。"""
     response = _upload_import_xlsx(
         client,
         project_id,
-        [("https://example.com/import-default-normal", "导入作品")],
+        [("https://example.com/import-default-checking", "导入作品")],
     )
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["code"] == 0, body
     assert body["data"]["created_count"] == 1
     item = body["data"]["items"][0]
-    assert item["link_status"] == "normal"
-    assert item["link_status_label"] == "正常"
+    assert item["link_status"] == "checking"
+    assert item["link_status_label"] == "待检查"
+
+
+def test_create_keeps_checking_and_recovery_scan_repairs_enqueue_failure(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    """直接投递失败时作品已提交并保持 checking；恢复扫描可补派首次检查。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    runtime_settings = SimpleNamespace(
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_CITATION_PROJECTION_ENABLED=False,
+        WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED=False,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+    )
+
+    def _send_fails(_work_id):
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(work_citation_tracking, "get_settings", lambda: runtime_settings)
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: runtime_settings)
+    monkeypatch.setattr(check_tracked_work_link, "send", _send_fails)
+
+    result = work_citation_tracking.create_works(
+        db,
+        project_id,
+        [TrackedWorkCreateInput(title="待补派作品", url="https://example.com/pending")],
+    )
+
+    assert result["link_check_queued"] is False
+    assert result["items"][0]["link_status"] == "checking"
+    db.expire_all()
+    stored = db.get(TrackedWork, result["items"][0]["work_id"])
+    assert stored.link_status == "checking"
+    assert stored.last_checked_at is None
+
+    repaired_messages = []
+    monkeypatch.setattr(
+        check_tracked_work_link,
+        "send",
+        lambda *args, **kwargs: repaired_messages.append((args, kwargs)),
+    )
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+    assert dispatched == 1
+    assert repaired_messages[0][0][0] == stored.id
 
 
 def _create_project(
@@ -695,8 +744,8 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert body["data"]["total"] == 1
     assert body["data"]["items"][0]["id"] == created["id"]
     assert body["data"]["items"][0]["source_url"].endswith("#fragment")
-    assert body["data"]["items"][0]["link_status"] == "normal"
-    assert body["data"]["items"][0]["link_status_label"] == "正常"
+    assert body["data"]["items"][0]["link_status"] == "checking"
+    assert body["data"]["items"][0]["link_status_label"] == "待检查"
 
     monitoring_v1_route = client.get(
         f"/api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works"

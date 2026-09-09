@@ -769,7 +769,7 @@ Invoke-WebRequest `
 3. 验证孤立别名、项目错配、缺失 submitted 别名均为 0，并确认 API、`worker-work-tracking`、Scheduler 已部署。
 4. 设置 `WORK_CITATION_TRACKING_ENABLED=true` 后重启服务，再执行本节只读接口验收。
 5. `WORK_TRACKING_LINK_CHECK_ENABLED` 可以继续保持 `false`。生产启用它之前，必须使用能够逐跳解析并拦截非公网地址、防 DNS rebinding、强制不可续期墙钟总时限的专用代理，并同时开启两个代理能力确认开关；Worker 本地只做 URL 语法、凭证、端口和内部域名校验，不承担可能阻塞线程的 DNS 解析。
-6. 默认每 300 秒扫描 100 条到期作品，理论容量 28,800 条/天，高于默认支持的 10,000 条作品规模；扩大规模或缩短复查周期时须同步评估批次、扫描周期和 Worker 容量。
+6. 首次检查恢复随 60 秒表控任务 `work_citation.projection_recovery` 执行，每轮按 `WORK_TRACKING_LINK_CHECK_BATCH_SIZE`（默认 100）补派；每日 04:00 周期复查只覆盖创建后默认 30 天窗口内的到期作品，单轮候选上限默认 5,000 条（`WORK_CITATION_MAINTENANCE_MAX_CANDIDATES`）。扩大作品规模或缩短复查周期时须同步评估批次与 Worker 容量。
 
 回滚时先关闭总开关和链接检查开关；不要默认 downgrade 或删除追踪表、哈希字段和已回填数据。
 
@@ -818,7 +818,7 @@ curl -O -J "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citat
 
 导入受文件大小、解压后大小和 1000 行上限约束；超限或内容错误返回 `42215`，重复作品返回 `40944`，两种情况都不会部分导入。导出受作品数和引用明细数上限保护，超过容量返回 `40945`。
 
-链接状态含义：`checking`/`unknown` 显示“待检查”，`normal` 表示最近检查正常，`invalid` 表示最近检查无效。链接状态只描述当前地址健康度，不删除或改写历史引用证据。
+链接状态含义：`checking`/`unknown` 显示“待检查”，`normal` 表示最近检查正常，`invalid` 表示最近检查无效。手工新增与批量导入的作品初始即为“待检查”（`checking`），首次链接检查成功后才显示“正常”。链接状态只描述当前地址健康度，不删除或改写历史引用证据。
 
 ---
 
@@ -925,7 +925,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/{run_id}/cancel"
 | --- | --- |
 | HTTP 404，响应 `code=40400` | 检查功能开关和项目访问权限；确认使用 `/api/geo-monitoring` 路径，旧生成域路径已删除 |
 | 概览或引用次数为空 | 检查 `data_scope.has_observation_data` / `has_citation_data`、时间区间、平台筛选和合格 Run；不要用新增作品动作触发重新采集 |
-| 链接长期 `checking`/`unknown` | 检查链接检查开关、Scheduler、`worker-work-tracking` 队列和代理验收状态 |
+| 链接长期 `checking`/`unknown` | 检查链接检查开关、Scheduler、`worker-work-tracking` 队列和代理验收状态；每日 04:00 周期复查只覆盖创建后近 30 天内的作品，窗口内仍未检查的看首次检查恢复扫描日志，超过窗口的作品保留最后状态、不再每日复查 |
 | 链接为 `invalid` | 查看最近 HTTP 状态和检查错误码；先确认目标 URL 可公开访问，不得通过放宽 SSRF 防护绕过 |
 | `42215` | 修正导入格式、行数、文件大小或重复行；整批未写入，可修正后重试 |
 | `40944` | 作品 URL 与当前项目已有有效作品重复；定位现有记录，不要重复创建 |
