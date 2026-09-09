@@ -2,7 +2,7 @@
 
 覆盖差异同步稳定性（指纹不变不重排、值变化才 UPDATE）、单行非法隔离、
 禁用/软删/不存在一轮内移除、启动前 pending Job 同步、bootstrap_tick
-恢复与仪表、九个平台 code 缺失告警，以及 MAX_INSTANCES 的 {task_type}
+恢复与仪表、十个平台 code 缺失告警，以及 MAX_INSTANCES 的 {task_type}
 标签归因（Task 4 Minor-1）。
 """
 
@@ -57,7 +57,7 @@ def utc(
 
 
 def build_test_registry() -> TaskRegistry:
-    """生产注册表：5 业务（含项目 monitor_run）+ 5 系统 = 10 个 task type。
+    """生产注册表：5 业务（含项目 monitor_run）+ 6 系统 = 11 个 task type。
 
     Task 12 已将 monitor_run 并入 register_business_task_definitions，此处
     直接复用生产注册，不再手工补注册。
@@ -619,7 +619,7 @@ def test_bootstrap_tick_recovers_stale_logs_and_refreshes_gauges(
 
 
 # ---------------------------------------------------------------------------
-# 九个平台 code 缺失：逐 code warning + gauge；补齐后 gauge 下降
+# 十个平台 code 缺失：逐 code warning + gauge；补齐后 gauge 下降
 # ---------------------------------------------------------------------------
 
 
@@ -627,6 +627,7 @@ def test_required_platform_codes_missing_warn_and_set_gauge(
     scheduler, session_factory, caplog
 ):
     deps = dependencies()
+    assert "monitoring.failed_collection_backfill" in REQUIRED_PLATFORM_SCHEDULE_CODES
     with caplog.at_level(logging.WARNING, logger="app.scheduler.bootstrap"):
         bootstrap_tick(scheduler, session_factory, deps)
     missing = len(REQUIRED_PLATFORM_SCHEDULE_CODES)
@@ -638,8 +639,12 @@ def test_required_platform_codes_missing_warn_and_set_gauge(
         and "schedule_required_platform_missing" in record.getMessage()
     ]
     assert len(warnings) == missing
+    assert any(
+        "monitoring.failed_collection_backfill" in record.getMessage()
+        for record in warnings
+    )
 
-    # 补齐 5 个 code（enabled=False 也计入存在）：缺失降为 4
+    # 补齐 5 个 code（enabled=False 也计入存在）：缺失降为 5
     present_codes = sorted(REQUIRED_PLATFORM_SCHEDULE_CODES)[:5]
     with session_factory() as db:
         for index, code in enumerate(present_codes):

@@ -20,6 +20,9 @@ from app.geo_monitoring.services import (
     fact_integrity as fact_integrity_service,
 )
 from app.geo_monitoring.services import (
+    scheduled_collection_backfill as scheduled_collection_backfill_service,
+)
+from app.geo_monitoring.services import (
     work_citation_projection as work_citation_projection_service,
 )
 from app.geo_monitoring.services import (
@@ -28,6 +31,7 @@ from app.geo_monitoring.services import (
 from app.geo_monitoring.services import schedules as schedule_service
 from app.scheduler import execution_store as execution_store_service
 from app.worker import broker as _broker  # noqa: F401
+from app.worker.actors.collection import backfill_failed_collections
 
 
 @dramatiq.actor(queue_name="collection", max_retries=3)
@@ -89,6 +93,24 @@ def run_schedule_execution_log_purge() -> None:
             cutoff=now_utc() - timedelta(days=cfg.SCHEDULE_EXECUTION_LOG_RETENTION_DAYS),
             batch_size=cfg.SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE,
         )
+
+
+@dramatiq.actor(queue_name="maintenance", max_retries=3)
+def run_failed_collection_backfill_scan(
+    planned_fire_time_iso: str, schedule_timezone: str
+) -> None:
+    """失败采集每日补采扫描（维护队列）：委托领域 Service 找候选并逐 Run 补采。
+
+    ``planned_fire_time_iso`` 与 ``schedule_timezone`` 由 Handler 透传；目标
+    日期由 Service 从计划时刻按调度时区计算，候选筛选、认领门禁与逐 Run
+    投递全部在 Service 内执行，本 Actor 不复制候选 SQL 或认领规则。
+    """
+    scheduled_collection_backfill_service.execute_scheduled_collection_backfill_scan(
+        SessionLocal,
+        planned_fire_time=datetime.fromisoformat(planned_fire_time_iso),
+        schedule_timezone=schedule_timezone,
+        dispatch=backfill_failed_collections.send,
+    )
 
 
 @dramatiq.actor(queue_name="work_tracking", max_retries=3)

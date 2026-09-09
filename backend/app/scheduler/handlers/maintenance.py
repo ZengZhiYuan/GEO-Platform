@@ -1,9 +1,10 @@
 """系统维护任务 Handler（Task 10，设计 §4.3/§8/§13.1/§13.2）。
 
-Scheduler 只投递、Worker 执行：五个 system task Handler 只做有限只读预检
-（fact_integrity_audit 允许 ``SELECT 1 LIMIT 1`` 候选预检）与 Settings 能力
-开关判断，重活全部落在领域 Actor（``app.worker.actors.schedule_tasks``）；
-投递前 Session 必须关闭。
+Scheduler 只投递、Worker 执行：六个 system task Handler 只做有限只读预检
+（fact_integrity_audit 允许 ``SELECT 1 LIMIT 1`` 候选预检）、Settings 能力
+开关判断或显式时区校验（failed_collection_backfill 只校验时区后投递，
+schedule_execution_log_purge 直接投递），重活全部落在领域 Actor
+（``app.worker.actors.schedule_tasks``）；投递前 Session 必须关闭。
 
 维护时区显式透传（设计 §13.1）：每日维护 Handler 使用自身
 ``ExecutionContext.schedule_timezone``；投影恢复 Handler 按固定 code
@@ -25,6 +26,7 @@ from app.models.schedule import GeoSchedule
 from app.scheduler.dispatch import dispatch_actor_message
 from app.scheduler.task_registry import ScheduleExecutionResult, ScheduleTaskContext
 from app.worker.actors.schedule_tasks import (
+    run_failed_collection_backfill_scan,
     run_fact_integrity_audit,
     run_llm_failure_log_purge,
     run_schedule_execution_log_purge,
@@ -222,4 +224,29 @@ def handle_work_citation_daily_maintenance(
     return ScheduleExecutionResult(
         status="success",
         details=MappingProxyType({"dispatched": True, "queue": "work_tracking"}),
+    )
+
+
+def handle_failed_collection_backfill(
+    context: ScheduleTaskContext, *, session_factory
+) -> ScheduleExecutionResult:
+    """失败采集每日补采扫描：只校验显式时区并投递 maintenance 队列。
+
+    不查询 MonitorRun、不读取 Provider 配置、不持有 Session；候选筛选与
+    认领规则全部由扫描 Actor 委托领域 Service 执行。时区取
+    ``context.schedule_timezone``（即调度行时区），缺失/非法 →
+    ``handler_pre_dispatch_failed`` 且不投递；``success`` 仅表示 Broker
+    已接受扫描消息，不代表任何 Run 已补采。
+    """
+    schedule_timezone = _require_timezone(
+        context.schedule_timezone, where="context.schedule_timezone"
+    )
+    dispatch_actor_message(
+        run_failed_collection_backfill_scan,
+        context.planned_fire_time.astimezone(timezone.utc).isoformat(),
+        schedule_timezone,
+    )
+    return ScheduleExecutionResult(
+        status="success",
+        details=MappingProxyType({"dispatched": True, "queue": "maintenance"}),
     )

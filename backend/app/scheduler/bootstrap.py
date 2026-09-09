@@ -16,7 +16,7 @@ Settings/Nacos 的 ``SCHEDULER_POLL_SECONDS`` 控制，表内 Trigger 不覆盖�
    ``sync_error_*``；
 5. 收敛过期 ``started`` 执行日志（§9.4，显式 ``db.commit()``），与同步互不
    影响；同步与恢复结果写入 telemetry 计数、快照与仪表（§18）；
-6. 九个平台必需调度 code 缺失时逐 code 输出结构化 warning 并设置
+6. 十个平台必需调度 code 缺失时逐 code 输出结构化 warning 并设置
    ``schedule_required_platform_missing`` gauge（§12.2）。
 
 数据库不可访问、表不存在或注册表初始化失败属于进程级错误：由 ``main()``
@@ -60,13 +60,14 @@ from app.scheduler.trigger import (
 
 logger = logging.getLogger(__name__)
 
-#: 九个稳定平台调度 code（Task 12 迁移建立；此处先行定义缺失告警口径，§12.2）。
+#: 十个稳定平台调度 code（Task 12 迁移建立；此处先行定义缺失告警口径，§12.2）。
 REQUIRED_PLATFORM_SCHEDULE_CODES = frozenset({
     "optimization_analysis.weekly",
     "skeleton_analysis.daily",
     "competitive_subscription.weekly",
     "skeleton.reconciliation",
     "monitoring.fact_integrity_audit",
+    "monitoring.failed_collection_backfill",
     "system.llm_failure_log_purge",
     "system.schedule_execution_log_purge",
     "work_citation.projection_recovery",
@@ -373,7 +374,7 @@ def _refresh_sync_gauges(
     - ``schedule_enabled_total``：启用且未软删行数；
     - ``schedule_registered_total``：APScheduler 中 ``geo_schedule:`` Job 数；
     - ``schedule_config_error_total``：带 ``sync_error_code`` 的行数；
-    - ``schedule_required_platform_missing``：九个平台 code 缺失个数；
+    - ``schedule_required_platform_missing``：十个平台 code 缺失个数；
     - ``schedule_execution_log_total`` / ``schedule_oldest_terminal_finished_at``：
       执行日志总量与最老终态 finished_at（同一条聚合 SQL）。
     """

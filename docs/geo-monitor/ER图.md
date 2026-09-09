@@ -46,7 +46,7 @@ erDiagram
     bigint id PK
     string code "平台任务稳定 code，部分唯一"
     string task_class "business/system"
-    string task_type "monitor_run / 9 个平台任务"
+    string task_type "monitor_run / 10 个平台任务"
     string scope_type "project/global"
     bigint scope_id "project 时为项目 ID，逻辑关联"
     string trigger_type "cron/interval"
