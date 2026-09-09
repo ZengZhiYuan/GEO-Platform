@@ -623,12 +623,14 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 | --- | --- |
 | 品牌导向情感六类结果分布（正面/中性/负面/褒贬不一/未提及/不可用） | `GET /brand-sentiment/overview?project_id=...`，可带 `run_id` / `start_at` / `end_at` / `platform_codes` / `prompt_ids`；出参各类含 `numerator`/`denominator`/`rate` 及 `brand_directed_answer_count`、`sentiment_unavailable_rate` / `sentiment_positive_presence_rate` / `sentiment_negative_presence_rate` / `sentiment_coverage_rate`、`data_status` / `data_scope`。失败进入 `unavailable`，**不得**改写为 `neutral` |
 | 正负向趋势（按天、全平台单序列） | `GET /brand-sentiment/trend?project_id=...`，可带 `run_id` |
-| 词云分页 | `GET /brand-sentiment/phrases?project_id=...&page=...`，可带 `run_id`；`items[]` 含 `latest_seen_at`（短语最近出现时间） |
-| 评价词下钻 | `GET /brand-sentiment/phrases/{normalized_phrase}/answers`，可带 `run_id` |
+| 词云分页 | `GET /brand-sentiment/phrases?project_id=...&page=...`，可带 `run_id`；`items[]` 含 `latest_seen_at`（短语最近出现时间）；2026-09-05 起含**中性词项**，`sentiment` 支持 `positive`/`negative`/`neutral`，默认不筛选返回三种情感方向 |
+| 评价词下钻 | `GET /brand-sentiment/phrases/{normalized_phrase}/answers`，可带 `run_id`（支持三种情感方向短语，含中性项） |
 | 跳转回答详情 | `GET /answers/{answer_id}` 或批量 `GET /answers?answer_ids=...`（可用词云项 `answer_ids`，12 位 Observation ID） |
-| 情绪方向枚举 | `GET /brand-sentiment/filters?project_id=...` |
+| 情绪方向枚举 | `GET /brand-sentiment/filters?project_id=...`（`sentiments[]` 2026-09-05 起含 `neutral`「中性」筛选项） |
 
 项目/平台/Prompt 筛选复用 `analysis-filter-options` 与页面级 `prompt_ids`/`platform_codes`/`start_at`/`end_at`；趋势与词云已移除 `prompt_type` 入参。
+
+**评价词数据来源（2026-09-05 起）：** `collection_source=molizhishu` 的 `brand_role='target'` 品牌以 Provider `keywordEvaluations` 为权威（词云/下钻读 Provider 短语，零评价词 LLM 调用，Provider 不可用不回退 LLM）；前端继续读标准品牌情感接口，`keywordEvaluations` 未复制进 `raw_response_safe`。Provider 词条 `confidence=null`（LLM 路径为置信度字符串），展示按可空处理。趋势**不**增加中性序列，仍只展示 `positive_rate`/`negative_rate` 两条。
 
 ## 10. 运行、采集、分析、报告闭环
 
