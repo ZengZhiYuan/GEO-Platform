@@ -501,8 +501,14 @@ docker compose ps
    > 旧触发 Settings 键已随 0055 删除：从已含 0055 的分支部署时 `--mode migrate-legacy` 返回非零并输出「Release A 已完成」，平台行直接由 `create-missing` 以静态默认值初始化；`migrate-legacy` 仅用于从 Release A 旧应用过渡。
 
 7. **启动新 Scheduler 与 maintenance Worker：** `docker compose up -d scheduler worker-maintenance`（新 Scheduler 只做 bootstrap 同步，静态领域 Job 已随改造下线；`worker-maintenance` 消费 `maintenance` 队列执行 LLM 失败日志与调度执行日志清理）；
-8. **核对九个平台 code 与启用 Job：** 确认九个稳定 code 均为 enabled 且已注册对应 Job——`optimization_analysis.weekly`、`skeleton_analysis.daily`、`competitive_subscription.weekly`、`skeleton.reconciliation`、`monitoring.fact_integrity_audit`、`system.llm_failure_log_purge`、`system.schedule_execution_log_purge`、`work_citation.projection_recovery`、`work_citation.daily_maintenance`——并核对项目调度、执行日志、指纹、Trigger、`next_run_at`、Actor 队列消费者与 `sync_error_*`；
-9. **观察窗口：** 至少覆盖 60 秒、900 秒和一个每日任务的完整触发周期。
+8. **核对十个平台 code 与启用 Job：** 确认十个稳定 code 均为 enabled 且已注册对应 Job——`optimization_analysis.weekly`、`skeleton_analysis.daily`、`competitive_subscription.weekly`、`skeleton.reconciliation`、`monitoring.fact_integrity_audit`、`monitoring.failed_collection_backfill`、`system.llm_failure_log_purge`、`system.schedule_execution_log_purge`、`work_citation.projection_recovery`、`work_citation.daily_maintenance`——并核对项目调度、执行日志、指纹、Trigger、`next_run_at`、Actor 队列消费者与 `sync_error_*`；
+9. **初始化失败采集自动补采平台行并核对幂等：** 执行 `create-missing` 插入缺失的 `monitoring.failed_collection_backfill` 行（cron `0 8 * * *`、时区 `Asia/Shanghai`、`enabled=true`），**再次执行同一命令**确认输出 JSON 中 `created=0`（幂等，不覆盖存量配置）；核对新行 `next_run_at` 为下一个 Asia/Shanghai 08:00、`sync_error_*` 为空，并确认 `worker-maintenance`（消费 `maintenance` 队列执行扫描 Actor）与 `worker-collection`（消费 `collection` 队列执行补录 Actor）在线：
+
+   ```bash
+   docker compose exec scheduler python -m app.scheduler.migrate_legacy_schedule_settings --mode create-missing
+   ```
+
+10. **观察窗口：** 至少覆盖 60 秒、900 秒和一个每日任务的完整触发周期。
 
 > **旧 Scheduler 回滚闸门：** 若必须恢复旧 Scheduler，须先强制执行 `--mode legacy-rollback`（全部平台行置为 `enabled=false`、清空 `next_run_at`，不删除调度与执行历史）并确认启用集合只剩项目 `monitor_run`，否则旧同步器会误注册平台任务：
 >

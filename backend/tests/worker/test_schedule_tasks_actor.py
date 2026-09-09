@@ -532,6 +532,38 @@ def test_daily_maintenance_task_actor_parses_planned_fire_time(monkeypatch):
     assert called["schedule_timezone"] == "Asia/Shanghai"
 
 
+def test_failed_collection_backfill_actor_parses_planned_time_and_delegates(
+    monkeypatch
+):
+    called = {}
+    sent = []
+
+    monkeypatch.setattr(
+        schedule_tasks_module.backfill_failed_collections,
+        "send",
+        lambda run_id, job_id: sent.append((run_id, job_id)),
+    )
+
+    def fake_scan(session_factory, *, planned_fire_time, schedule_timezone, dispatch):
+        called["planned_fire_time"] = planned_fire_time
+        called["schedule_timezone"] = schedule_timezone
+        dispatch(42, "job-42")
+        return SimpleNamespace(queued_run_count=0)
+
+    monkeypatch.setattr(
+        schedule_tasks_module.scheduled_collection_backfill_service,
+        "execute_scheduled_collection_backfill_scan",
+        fake_scan,
+    )
+    schedule_tasks_module.run_failed_collection_backfill_scan.fn(
+        "2026-09-09T00:00:00+00:00", "Asia/Shanghai"
+    )
+
+    assert called["planned_fire_time"] == utc(2026, 9, 9)
+    assert called["schedule_timezone"] == "Asia/Shanghai"
+    assert sent == [(42, "job-42")]
+
+
 def test_daily_maintenance_uses_planned_time_and_schedule_timezone(
     monkeypatch, session_factory
 ):
