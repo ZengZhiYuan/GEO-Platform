@@ -340,8 +340,8 @@ def create_works(
                 published_at=published_at,
                 # 导入/手工提供发稿时间时来源为文章记录，链接检查不降级覆盖
                 published_at_source="article_record" if published_at else None,
-                # 手动新增与批量导入统一默认 normal；链接检查器后续按检查结果改写
-                link_status="normal",
+                # 手工新增与批量导入在首次链接检查完成前统一为待检查。
+                link_status="checking",
             )
             stamp_tenant_fields(work)
             db.add(work)

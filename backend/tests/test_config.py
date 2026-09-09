@@ -68,6 +68,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "WORK_TRACKING_LINK_CHECK_MAX_CONCURRENCY",
         "WORK_TRACKING_LINK_CHECK_BATCH_SIZE",
         "WORK_TRACKING_LINK_CHECK_RECHECK_DAYS",
+        "WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS",
         "WORK_TRACKING_LINK_CHECK_SCAN_SECONDS",
         "WORK_TRACKING_LINK_CHECK_JITTER_SECONDS",
         "WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY",
@@ -726,6 +727,26 @@ def test_prod_link_checker_accepts_deadline_keys_file_path_without_reading_it(
 def test_work_tracking_import_rows_cannot_exceed_parser_safety_limit():
     with pytest.raises(ValidationError, match="WORK_TRACKING_IMPORT_MAX_ROWS"):
         make_settings(WORK_TRACKING_IMPORT_MAX_ROWS=1001)
+
+
+def test_work_link_recheck_window_days_default_and_override(tmp_path):
+    default_settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    custom_settings = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS="45",
+    )
+
+    assert default_settings.WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS == 30
+    assert custom_settings.WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS == 45
+
+
+@pytest.mark.parametrize("value", [0, 366])
+def test_work_link_recheck_window_days_rejects_out_of_bounds(tmp_path, value):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS=value,
+        )
 
 
 def test_prod_accepts_bearer_tokens_without_token_map_json(tmp_path, monkeypatch):

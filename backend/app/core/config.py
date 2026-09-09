@@ -319,6 +319,10 @@ class Settings(BaseSettings):
     # 周期复查以「维护业务日」为间隔；兼容发布期换算由使用方按天计算，不再直接
     # 计算 checked_at + 24 小时（任务 7 将替换边界逻辑本身）。
     WORK_TRACKING_LINK_CHECK_RECHECK_DAYS: int = Field(default=1, ge=1, le=30)
+    # 每日周期复查只覆盖维护边界前滚动 N 天内创建的作品；不限制首次检查。
+    WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS: int = Field(
+        default=30, ge=1, le=365
+    )
     WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
     WORK_TRACKING_LINK_CHECK_JITTER_SECONDS: int = Field(
         default=7200, ge=0, le=86400
