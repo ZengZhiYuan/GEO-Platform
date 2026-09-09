@@ -4972,7 +4972,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/1/reports/period
 - 作品列表/详情新增可空 `author`；手工批量添加与导入支持 `author`、`published_at`（导入「发稿时间」接受 `yyyy-MM-dd HH:mm` / `yyyy-MM-dd HH:mm:ss`，naive 按上海时区解释转 UTC，非法格式行级 `42215`）。
 - 一次引用事件按“一个 eligible Observation 对一个作品”确定性去重；同一回答中 submitted、redirect、canonical 多个 URL 命中同一作品仍只计一次。统计由 SQL/Python 计算，LLM 不参与引用次数。
 - URL 通过版本化规范化键 `url_match_version + url_match_hash` 精确匹配；存量引用哈希未完成回填前不得启用功能。
-- 作品链接状态为 `checking`、`normal`、`invalid`、`unknown`。**手工新增与批量导入的作品默认 `normal`（「正常」）**，不再出现「待检查」；开启链接检查时检查器仍按检查结果改写为 `normal`/`invalid`/`unknown`（首次检查请求失败且未达 3 次连续失败、首次 404 时保持 `normal`）。链接检查由独立 `work_link_check` 队列异步执行；业务接口不等待公网请求。
+- 作品链接状态为 `checking`、`normal`、`invalid`、`unknown`。**手工新增与批量导入的作品默认 `checking`（「待检查」）**，首次检查成功后才写 `normal`；直接投递失败（`link_check_queued=false`）不回退 `normal`，由恢复扫描补派。首次 404/410 在连续失败数为 1 时保持原状态、达到 2 时置 `invalid`；瞬时请求失败连续 3 次置 `unknown`；`unsafe_url` 立即置 `invalid`。链接检查由独立 `work_link_check` 队列异步执行；业务接口不等待公网请求。每日周期复查只覆盖维护边界前滚动 `WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS`（默认 30）内创建且已到期的作品，首次直接检查与恢复扫描不受窗口限制，超过窗口的作品保留最后状态与检查元数据。
 - 导出文件（XLSX）内的时间字段统一转换为上海时区（UTC+8）展示，格式 `YYYY-MM-DD HH:MM:SS`（无毫秒）；API JSON 响应不受影响。
 
 ### 21.3 批量、文件与安全限制

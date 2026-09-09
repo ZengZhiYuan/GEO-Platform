@@ -736,7 +736,7 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 | 原型动作 | 接口与处理 |
 | --- | --- |
-| 手工批量添加 | `POST /works/batch`；任一行错误则整批不写入，按 `data.errors[0]` 定位（`message` 已带「第 N 行：」前缀）；项目内重复 URL 返回 HTTP 409 + `40944`。新建作品 `link_status` 默认「正常」 |
+| 手工批量添加 | `POST /works/batch`；任一行错误则整批不写入，按 `data.errors[0]` 定位（`message` 已带「第 N 行：」前缀）；项目内重复 URL 返回 HTTP 409 + `40944`。新建作品 `link_status` 默认 `checking`（「待检查」），首次检查成功后才显示「正常」 |
 | 导入作品 | `POST /works/import` multipart 文件；只接受真实 `.xls`/`.xlsx`。上传反馈需展示 `skipped_items` 及原因（`duplicate_in_file` 文件内重复 / `duplicate_in_project` 项目已追踪并附 `existing_work_id`）；全部行被跳过时仍按上传完成展示（`code=0`、`created_count=0`），不弹失败提示 |
 | 下载模板 | `GET /works/import-template?format=xlsx`，按 Blob 保存；表头为「文章链接」「文章标题」（必填）与「发稿时间」「作者」（可选） |
 | 导出当前范围 | `GET /works/export`，复用当前时间/平台/关键词/来源/状态筛选并按 Blob 保存；XLSX 仅含「作品汇总」「引用明细」两张工作表（「查询范围」表已移除）；文件内时间字段按上海时区 UTC+8 展示（`YYYY-MM-DD HH:MM:SS`） |
@@ -749,6 +749,6 @@ KPI 直接来自 `GET /dashboard/overview` 的 `kpis`：
 
 - `WORK_CITATION_TRACKING_ENABLED=false` 时整页接口返回 `40400`，前端应隐藏入口或显示“功能尚未启用”，不要伪造零值。
 - `40944` 表示**手工批量添加**时 URL 在当前项目内重复（导入接口改为跳过不报错）；`40945` 表示导出范围过大，`42215` 表示批次/文件校验失败（行级错误 `message` 带「第 N 行：」前缀）。
-- 手工新增/批量导入的作品 `link_status` 默认 `normal`（「正常」），不再出现「待检查」；`checking` / `unknown` 显示为检查中/待确认，`normal` / `invalid` 显示为正常/失效；列表接口只接受 `normal|invalid` 状态筛选。
+- 手工新增/批量导入的作品 `link_status` 默认 `checking`（「待检查」），首次检查成功后才显示「正常」；`checking` / `unknown` 显示为待检查且只在“全部”结果出现，`normal` / `invalid` 显示为正常/失效；列表接口只接受 `normal|invalid` 状态筛选。
 - 文件响应不是统一 JSON，错误响应仍按统一业务 envelope 解析。
 - 本仓库本次只交付后端和接口契约；React 页面实现按[作品引用追踪前端对接接口文档](./geo-monitor/作品引用追踪前端对接接口文档.md)另行联调验收。

@@ -1102,12 +1102,19 @@ def test_link_check_writeback_aligns_next_check_at_to_maintenance_boundary(
         assert boundary != checked_utc + timedelta(days=1)
 
 
+@pytest.mark.parametrize("initial_status", ["checking", "unknown", "invalid"])
 def test_link_check_treats_forbidden_as_reachable(
-    session_factory, project_id, monkeypatch
+    session_factory, project_id, monkeypatch, initial_status
 ) -> None:
+    """403 属可达响应：checking/unknown/invalid 均可恢复 normal 并清零失败数。"""
     from app.geo_monitoring.services import work_link_checker
 
     work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.link_status = initial_status
+        work.consecutive_failures = 2
+        db.commit()
     monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
     monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
     monkeypatch.setattr(
@@ -1127,6 +1134,107 @@ def test_link_check_treats_forbidden_as_reachable(
         work = db.get(TrackedWork, work_id)
         assert work is not None
         assert work.link_status == "normal"
+        assert work.consecutive_failures == 0
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "status_code"),
+    [("checking", 404), ("normal", 404), ("checking", 410), ("normal", 410)],
+)
+def test_not_found_keeps_status_once_then_marks_invalid(
+    session_factory,
+    project_id,
+    monkeypatch,
+    initial_status,
+    status_code,
+) -> None:
+    """第一次 404/410 按连续失败数保留原状态，第二次才判定 invalid。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        db.get(TrackedWork, work_id).link_status = initial_status
+        db.commit()
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=status_code,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+            metadata=WorkPageMetadata(),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == initial_status
+        assert work.consecutive_failures == 1
+        work.next_check_at = now_store() - timedelta(seconds=1)
+        db.commit()
+
+    execute_work_link_check(work_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == "invalid"
+        assert work.consecutive_failures == 2
+
+
+def test_third_transient_failure_changes_checking_to_unknown(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """瞬时失败前两次保持原状态，第三次变为 unknown。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(httpx.ConnectTimeout("timeout")),
+    )
+
+    for attempt in range(3):
+        execute_work_link_check(work_id)
+        with session_factory() as db:
+            work = db.get(TrackedWork, work_id)
+            if attempt < 2:
+                assert work.link_status == "checking"
+                work.next_check_at = now_store() - timedelta(seconds=1)
+                db.commit()
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == "unknown"
+        assert work.consecutive_failures == 3
+
+
+def test_unsafe_url_immediately_marks_checking_work_invalid(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """URL 违反公网安全边界时立即 invalid，不等待失败计数。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(UnsafeWorkUrlError("unsafe")),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == "invalid"
+        assert work.check_error_code == "unsafe_url"
 
 
 def test_link_check_actor_only_claims_the_current_dispatch_token(
@@ -1662,6 +1770,7 @@ def _scan_dispatch_settings() -> SimpleNamespace:
         WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
         WORK_TRACKING_LINK_CHECK_JITTER_SECONDS=7200,
         WORK_CITATION_MAINTENANCE_MAX_CANDIDATES=5000,
+        WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS=30,
     )
 
 
@@ -1671,12 +1780,15 @@ def _recheckable_work(
     next_check_at: datetime,
     *,
     source_url: str = "https://short.example/article",
+    created_at: datetime | None = None,
 ) -> int:
     work_id = _create_tracked_work(session_factory, project_id, source_url=source_url)
     with session_factory() as db:
         work = db.get(TrackedWork, work_id)
         work.last_checked_at = now_utc() - timedelta(days=1)
         work.next_check_at = next_check_at
+        if created_at is not None:
+            work.created_at = created_at
         db.commit()
     return work_id
 
@@ -1724,3 +1836,182 @@ def test_dispatch_periodic_link_rechecks_threads_timezone(
         assert reserved.link_check_dispatch_token is not None
         not_reserved = check_db.get(TrackedWork, future_id)
         assert not_reserved.link_check_dispatch_token is None
+
+
+def test_periodic_rechecks_only_dispatch_recent_window_including_left_boundary(
+    monkeypatch, session_factory, project_id
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent: list[int] = []
+
+    def _fake_send_with_options(*, args, delay):
+        sent.append(args[0])
+
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", _fake_send_with_options)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    boundary = utc(2026, 9, 8, 4, 0)
+    due_at = boundary - timedelta(hours=1)
+    inside_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/inside",
+        created_at=boundary - timedelta(days=30) + timedelta(seconds=1),
+    )
+    edge_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/edge",
+        created_at=boundary - timedelta(days=30),
+    )
+    expired_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/expired",
+        created_at=boundary - timedelta(days=30, seconds=1),
+    )
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=date(2026, 9, 8),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Shanghai",
+    )
+
+    assert dispatched == 2
+    assert set(sent) == {inside_id, edge_id}
+    with session_factory() as db:
+        expired = db.get(TrackedWork, expired_id)
+        assert expired.link_check_dispatch_token is None
+        assert expired.link_status == "checking"
+        assert from_store(expired.next_check_at) == due_at
+
+
+def test_first_check_recovery_does_not_apply_periodic_age_window(
+    monkeypatch, session_factory, project_id
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.created_at = utc(2020, 1, 1)
+        db.commit()
+    sent = []
+    monkeypatch.setattr(
+        check_tracked_work_link,
+        "send",
+        lambda *args, **kwargs: sent.append((args, kwargs)),
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+
+    assert dispatched == 1
+    assert sent[0][0][0] == work_id
+
+
+def test_periodic_recheck_does_not_send_when_reservation_cas_loses(
+    monkeypatch, session_factory, project_id
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    boundary = utc(2026, 9, 8, 4, 0)
+    _recheckable_work(
+        session_factory,
+        project_id,
+        boundary - timedelta(hours=1),
+        created_at=boundary - timedelta(days=1),
+    )
+    sent = []
+
+    class _NoReservedRow:
+        def scalar_one_or_none(self):
+            return None
+
+    class _CasLosingSession:
+        def __init__(self):
+            self._session = session_factory()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._session.close()
+
+        def execute(self, statement, *args, **kwargs):
+            if getattr(statement, "is_update", False):
+                return _NoReservedRow()
+            return self._session.execute(statement, *args, **kwargs)
+
+        def commit(self):
+            self._session.commit()
+
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=_CasLosingSession,
+        maintenance_date=date(2026, 9, 8),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Shanghai",
+    )
+
+    assert dispatched == 0
+    assert sent == []
+
+
+def test_periodic_rechecks_use_configured_window_days_not_hardcoded_30(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """窗口天数来自配置：45 天边界纳入、窗口外排除，防止实现写死 30。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent: list[int] = []
+
+    def _fake_send_with_options(*, args, delay):
+        sent.append(args[0])
+
+    window_settings = SimpleNamespace(**vars(_scan_dispatch_settings()))
+    window_settings.WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS = 45
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", _fake_send_with_options)
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: window_settings)
+    boundary = utc(2026, 9, 8, 4, 0)
+    due_at = boundary - timedelta(hours=1)
+    edge_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/edge45",
+        created_at=boundary - timedelta(days=45),
+    )
+    expired_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/expired45",
+        created_at=boundary - timedelta(days=45, seconds=1),
+    )
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=date(2026, 9, 8),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Shanghai",
+    )
+
+    assert dispatched == 1
+    assert set(sent) == {edge_id}
+    with session_factory() as db:
+        expired = db.get(TrackedWork, expired_id)
+        assert expired.link_check_dispatch_token is None
+        assert from_store(expired.next_check_at) == due_at
