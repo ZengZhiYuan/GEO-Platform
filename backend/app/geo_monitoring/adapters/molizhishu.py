@@ -171,6 +171,9 @@ class MolizhishuAdapter:
             raw_response=raw_response,
             page_screenshot_url=_extract_page_screenshot(result_data),
             provider_sentiment=_extract_provider_sentiment(result_data),
+            provider_keyword_evaluations=_extract_provider_keyword_evaluations(
+                result_data
+            ),
             reasoning_summary=_extract_reasoning_summary(result_data),
             reasoning_content=_extract_reasoning_content(result_data),
             provider_ranking=_extract_provider_ranking(result_data),
@@ -536,6 +539,24 @@ def _extract_provider_sentiment(data: dict[str, Any]) -> str | None:
     return None
 
 
+_KEYWORD_EVALUATION_KEYS = ("keyword", "nature", "context")
+
+
+def _extract_provider_keyword_evaluations(
+    data: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    """data.keywordEvaluations 白名单快照；业务校验留在分析服务。"""
+    raw = _result_payload(data).get("keywordEvaluations")
+    if not isinstance(raw, list):
+        return None
+    return [
+        {key: item[key] for key in _KEYWORD_EVALUATION_KEYS if key in item}
+        if isinstance(item, dict)
+        else {}
+        for item in raw
+    ]
+
+
 def _reasoning_process(data: dict[str, Any]) -> dict[str, Any]:
     process = _result_payload(data).get("reasoningProcess")
     return process if isinstance(process, dict) else {}
@@ -868,6 +889,7 @@ def platform_answer_from_molizhishu_result(
         raw_response=raw_response or {"result": envelope},
         page_screenshot_url=_extract_page_screenshot(envelope),
         provider_sentiment=_extract_provider_sentiment(envelope),
+        provider_keyword_evaluations=_extract_provider_keyword_evaluations(envelope),
         reasoning_summary=_extract_reasoning_summary(envelope),
         reasoning_content=_extract_reasoning_content(envelope),
         provider_ranking=_extract_provider_ranking(envelope),

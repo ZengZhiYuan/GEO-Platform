@@ -25,7 +25,8 @@ def test_comprehensive_rank_uses_all_observed_brands_and_seeds_configured_brands
     )
     rows = compute_comprehensive_brand_ranks(
         histograms,
-        valid_answer_count=10,
+        provider_default_denominator=10,
+            denominator_by_identity={},
         configured_brands=(
             BrandProfile(1, "目标品牌", "target"),
             BrandProfile(2, "未出现竞品", "competitor"),
@@ -47,7 +48,8 @@ def test_same_metric_tuple_gets_competition_rank():
             ProviderRankHistogram(None, "b", "B", 2, 1, False),
             ProviderRankHistogram(None, "c", "C", 2, 1, False),
         ),
-        valid_answer_count=1,
+        provider_default_denominator=1,
+            denominator_by_identity={},
         configured_brands=(),
         decay_factor=Decimal("0.65"),
     )
@@ -64,7 +66,8 @@ def test_comprehensive_rank_can_exclude_unobserved_configured_brands():
             ProviderRankHistogram(1, "target", "目标品牌", 1, 2, True),
             ProviderRankHistogram(None, "unknown", "未知品牌", 2, 1, False),
         ),
-        valid_answer_count=2,
+        provider_default_denominator=2,
+            denominator_by_identity={},
         configured_brands=(
             BrandProfile(1, "目标品牌", "target"),
             BrandProfile(2, "未出现竞品", "competitor"),
@@ -83,7 +86,8 @@ def test_order_by_mention_count_assigns_dense_ranks_and_stable_order():
             ProviderRankHistogram(None, "a", "A", 1, 3, False),
             ProviderRankHistogram(None, "c", "C", 1, 1, False),
         ),
-        valid_answer_count=3,
+        provider_default_denominator=3,
+            denominator_by_identity={},
         configured_brands=(),
         decay_factor=Decimal("0.65"),
         include_unobserved_configured=False,

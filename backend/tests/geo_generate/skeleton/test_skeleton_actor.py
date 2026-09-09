@@ -5,11 +5,9 @@ from __future__ import annotations
 import logging
 
 import pytest
-from apscheduler.schedulers.background import BackgroundScheduler
 
 from app.geo_generate.services.skeleton.pipeline import SkeletonBatchEnqueueResult
 from app.geo_generate.services.skeleton.preparation import PreparationResult
-from app.scheduler import jobs as scheduler_jobs
 from app.worker.actors import skeleton_analysis as actor_module
 
 
@@ -182,20 +180,6 @@ def test_batch_actor_calls_enqueue_and_dispatches_prepare(monkeypatch, session_f
     assert captured["dispatch"] is actor_module._dispatch_prepare
 
 
-def test_register_skeleton_analysis_job_daily_03_shanghai():
-    scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-    scheduler.start()
-    try:
-        scheduler_jobs.register_skeleton_analysis_job(scheduler)
-        job = scheduler.get_job("skeleton_analysis:daily_scan")
-        assert job is not None
-        nxt = job.next_run_time
-        assert nxt.hour == 3 and nxt.minute == 0
-        assert str(nxt.tzinfo) in {"Asia/Shanghai", "CST"}
-    finally:
-        scheduler.shutdown()
-
-
 def test_reconcile_actor_declares_queue_and_no_retries():
     assert actor_module.reconcile_skeleton_tasks.queue_name == "skeleton_analysis"
     assert actor_module.reconcile_skeleton_tasks.options["max_retries"] == 0
@@ -228,43 +212,44 @@ def test_reconcile_actor_calls_service_with_bound_dispatch(monkeypatch, session_
     assert "now" in called["kwargs"]
 
 
-def test_register_skeleton_reconcile_job_interval_60s():
-    scheduler = BackgroundScheduler(timezone="UTC")
-    scheduler_jobs.register_skeleton_analysis_job(scheduler)
-    job = scheduler.get_job(scheduler_jobs.SKELETON_RECONCILE_JOB_ID)
-    assert job is not None
-    assert scheduler_jobs.SKELETON_RECONCILE_JOB_ID == "skeleton_analysis:reconcile"
-    assert job.trigger.interval.total_seconds() == 60
-    assert job.max_instances == 1
-    assert job.coalesce is True
-    daily = scheduler.get_job(scheduler_jobs.SKELETON_ANALYSIS_JOB_ID)
-    assert daily is not None
+def test_skeleton_analysis_handler_dispatches_batch_actor(
+    monkeypatch, session_factory
+):
+    """调度 Handler 只投递日扫批次 Actor（设计 §8）。"""
+    from app.scheduler.handlers.geo_generate import handle_skeleton_analysis
+    from tests.scheduler.test_schedule_handlers import global_context
 
-
-def test_skeleton_analysis_fire_callback_only_sends_batch(monkeypatch):
     sent: list[tuple] = []
     monkeypatch.setattr(
-        scheduler_jobs.run_skeleton_analysis_batch,
+        actor_module.run_skeleton_analysis_batch,
         "send",
         lambda *args, **kwargs: sent.append((args, kwargs)),
     )
-    scheduler_jobs.skeleton_analysis_fire_callback()
-    assert len(sent) == 1
-    assert sent[0][0] == ()
-    assert sent[0][1] == {}
+    result = handle_skeleton_analysis(
+        global_context("skeleton_analysis"), session_factory=session_factory
+    )
+    assert result.status == "success"
+    assert result.details == {"dispatched": True, "queue": "skeleton_analysis"}
+    assert sent == [((), {})]
 
 
-def test_skeleton_reconcile_fire_callback_only_sends_actor(monkeypatch):
+def test_skeleton_reconcile_handler_dispatches_actor(monkeypatch, session_factory):
+    """调度 Handler 只投递 reconcile Actor（同一领域队列；设计 §8）。"""
+    from app.scheduler.handlers.geo_generate import handle_skeleton_reconciliation
+    from tests.scheduler.test_schedule_handlers import global_context
+
     sent: list[tuple] = []
     monkeypatch.setattr(
-        scheduler_jobs.reconcile_skeleton_tasks,
+        actor_module.reconcile_skeleton_tasks,
         "send",
         lambda *args, **kwargs: sent.append((args, kwargs)),
     )
-    scheduler_jobs.skeleton_reconcile_fire_callback()
-    assert len(sent) == 1
-    assert sent[0][0] == ()
-    assert sent[0][1] == {}
+    result = handle_skeleton_reconciliation(
+        global_context("skeleton_reconciliation"), session_factory=session_factory
+    )
+    assert result.status == "success"
+    assert result.details == {"dispatched": True, "queue": "skeleton_analysis"}
+    assert sent == [((), {})]
 
 
 def test_classify_time_limit_exceeded_logs_failed(monkeypatch, session_factory, caplog):

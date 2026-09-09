@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -198,6 +199,10 @@ class UnconfiguredAgentLLMClient:
             repair_attempted=False,
         )
 
+    # 本地占位客户端不访问外部网络，关闭为空操作（与 AgentLLMClient 关闭契约一致）
+    async def aclose(self) -> None:
+        return None
+
     # 发射 setup 阶段配置缺失记录（sink 异常不影响调用方结果）
     def _emit_config_failure(
         self, request: AgentLLMRequest, message: str
@@ -256,6 +261,21 @@ class OpenAIChatTransport:
     async def create_chat_completion(self, **kwargs: Any) -> dict[str, Any]:
         response = await self._client.chat.completions.create(**kwargs)
         return response.model_dump()
+
+    # 显式关闭 SDK 客户端：未关闭而 GC 时，openai 的 AsyncHttpxClientWrapper.__del__
+    # 会把 aclose() 排成未回收任务，事件循环被 asyncio.run 关闭后报
+    # "Task exception was never retrieved / Event loop is closed"。
+    # 调用方必须在自己的事件循环内调用（见 reports.storage 报告 LLM 路径）。
+    # openai 1.109.x 起移除 AsyncOpenAI.aclose，且 close() 返回协程需等待；
+    # 其他版本仍提供 aclose()。按 SDK 提供的方法择一调用并等待 awaitable 结果，
+    # 收尾失败不得掩盖真实的业务异常。
+    async def aclose(self) -> None:
+        close = getattr(self._client, "aclose", None)
+        if close is None:
+            close = self._client.close
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class DashScopeGenerationTransport:
@@ -363,6 +383,14 @@ class AgentLLMClient:
         self._failure_sink = failure_sink
         self._sleep = sleep or asyncio.sleep
         self._random_uniform = random_uniform or random.uniform
+
+    # 显式关闭底层传输：OpenAI 兼容 SDK 客户端必须在调用方的事件循环内关闭，
+    # 避免 GC 时 SDK __del__ 创建未回收的 aclose 任务；DashScope 传输层
+    # 无异步 HTTP 客户端，视为空操作。
+    async def aclose(self) -> None:
+        close = getattr(self._transport, "aclose", None)
+        if close is not None:
+            await close()
 
     # 渲染 Prompt、调用 LLM 并解析/修复结构化 JSON 输出
     async def generate_structured(

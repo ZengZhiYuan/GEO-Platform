@@ -4,12 +4,31 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from types import MappingProxyType
 from typing import Literal
 
 
 SampleScope = Literal["all_valid", "organic_brand", "brand_directed_valid"]
 AggregateKind = Literal["rate", "count", "average", "rank", "distribution"]
+
+# 本次"竞品生命周期与指标作用域解耦"升级到 v2 的 11 个竞品指标：
+# 品牌专属分母、SOV 提及率归一化与排序口径变更属于破坏性读取算法升级。
+COMPETITOR_METRIC_CODES = (
+    "mention_rate",
+    "top1_rate",
+    "top3_rate",
+    "top10_rate",
+    "average_rank",
+    "rank_coverage_rate",
+    "rank_score",
+    "share_of_voice",
+    "brand_mention_total_count",
+    "brand_text_occurrence_count",
+    "comprehensive_rank",
+)
+_COMPETITOR_METRIC_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -55,6 +74,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="brand_mention_rate",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "top1_rate": _definition(
         metric_code="top1_rate",
@@ -64,6 +84,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         requires_brand=True,
         required_analyzers=("brand",),
         parameters={"n": 1},
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "top3_rate": _definition(
         metric_code="top3_rate",
@@ -73,6 +94,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         requires_brand=True,
         required_analyzers=("brand",),
         parameters={"n": 3},
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "top10_rate": _definition(
         metric_code="top10_rate",
@@ -82,6 +104,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         requires_brand=True,
         required_analyzers=("brand",),
         parameters={"n": 10},
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "average_rank": _definition(
         metric_code="average_rank",
@@ -90,6 +113,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="brand_average_rank",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "rank_coverage_rate": _definition(
         metric_code="rank_coverage_rate",
@@ -98,6 +122,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="brand_rank_coverage_rate",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "rank_score": _definition(
         metric_code="rank_score",
@@ -107,6 +132,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         requires_brand=True,
         required_analyzers=("brand",),
         parameters={"decay_factor": "0.5"},
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "share_of_voice": _definition(
         metric_code="share_of_voice",
@@ -115,6 +141,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="brand_share_of_voice",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "brand_mention_total_count": _definition(
         metric_code="brand_mention_total_count",
@@ -123,6 +150,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="brand_mention_total_count",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "brand_text_occurrence_count": _definition(
         metric_code="brand_text_occurrence_count",
@@ -131,6 +159,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="brand_text_occurrence_count",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "citation_rate": _definition(
         metric_code="citation_rate",
@@ -147,6 +176,7 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
         executor_code="comprehensive_rank",
         requires_brand=True,
         required_analyzers=("brand",),
+        metric_version=_COMPETITOR_METRIC_VERSION,
     ),
     "sentiment_positive_only_rate": _definition(
         metric_code="sentiment_positive_only_rate",
@@ -223,3 +253,39 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
 }
 
 METRIC_DEFINITIONS: Mapping[str, MetricDefinition] = MappingProxyType(_DEFINITIONS)
+
+
+def compute_metric_definition_fingerprint(
+    *, calculation_version: int | None = None
+) -> str:
+    """由 CALCULATION_VERSION 与竞品指标定义派生稳定的指标定义指纹。
+
+    指纹材料固定为 11 个竞品指标的
+    ``(metric_code, metric_version, sample_scope, executor_code, parameters)``；
+    分析缓存、scope 元数据与新报告快照都必须携带该指纹。
+    """
+    if calculation_version is None:
+        from app.geo_monitoring.analysis.scopes import CALCULATION_VERSION
+
+        calculation_version = CALCULATION_VERSION
+    materials = sorted(
+        (
+            definition.metric_code,
+            definition.metric_version,
+            definition.sample_scope,
+            definition.executor_code,
+            json.dumps(
+                dict(definition.parameters), sort_keys=True, ensure_ascii=False
+            ),
+        )
+        for definition in (
+            METRIC_DEFINITIONS[code] for code in sorted(COMPETITOR_METRIC_CODES)
+        )
+    )
+    payload = {
+        "calculation_version": int(calculation_version),
+        "metrics": materials,
+    }
+    return sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()

@@ -210,6 +210,9 @@ def _resolve_source_observation_scope(
                 prompt_ids=scope.prompt_ids,
                 platform_codes=scope.platform_codes,
                 configured_brand_ids=scope.configured_brand_ids,
+                # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹，防止下游静默丢失口径
+                brand_comparison_scope=scope.brand_comparison_scope,
+                metric_definition_fingerprint=scope.metric_definition_fingerprint,
             )
         project = require_active_project(db, project_id)
         mode = "compatible_cohort" if len(filtered_ids) > 1 else "single_run"
@@ -1474,12 +1477,17 @@ def get_project_source_urls(
     run_id: int | None = None,
     run_ids: Collection[int] | None = None,
     platform_codes: list[str] | None = None,
+    prompt_ids: Collection[int] | None = None,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    """项目级期间 URL 下钻：ObservationScope 内规范化 URL 去重并累加引用次数。"""
+    """项目级期间 URL 下钻：ObservationScope 内规范化 URL 去重并累加引用次数。
+
+    ``prompt_ids`` 与 source-analysis 同口径：按 ``Observation.prompt_id``
+    过滤引用并参与 scope 解析，保证下钻明细与主接口数据一致。
+    """
     requested_domain = normalize_domain(domain)
     if not requested_domain:
         raise BusinessException(code=422, message="domain 参数非法")
@@ -1491,7 +1499,7 @@ def get_project_source_urls(
         run_id=run_id,
         run_ids=run_ids,
         platform_codes=platform_codes,
-        prompt_ids=None,
+        prompt_ids=prompt_ids,
         start_at=start_at,
         end_at=end_at,
     )
@@ -1564,3 +1572,124 @@ def get_project_source_urls(
         },
         "data_scope": data_scope,
     }
+
+
+def get_source_facts_by_prompt(
+    db: Session,
+    project_id: int,
+    *,
+    prompt_ids: Collection[int],
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> dict[int, dict[str, Any]] | None:
+    """周期内各 Prompt 的信源事实：引用数 / 域名数 / 主要来源类型。
+
+    一次 scope 解析 + 一次聚合查询（按 Prompt 分组），供二期报告信源章节批量
+    读取，避免逐 Prompt 重复执行完整信源分析（N+1）。
+    引用数 / 域名数与信源分析接口同口径：normalized_domain 缺失时回退原始
+    domain / URL 主机名归一化，域名无法解析的引用不计入。
+    ``scope.prompt_ids`` 只保留项目内有效 Prompt；查询成功时请求范围内的每个
+    有效 Prompt 都有条目，无引用以引用数 0 返回（调用方展示为已知零），
+    无效 Prompt 不出现在结果。聚合失败返回 None（调用方传播为 unavailable，
+    不伪装为零）。
+    """
+    try:
+        _project, scope, _data_scope = _resolve_source_observation_scope(
+            db,
+            project_id,
+            run_id=None,
+            run_ids=None,
+            platform_codes=None,
+            prompt_ids=prompt_ids,
+            start_at=start_at,
+            end_at=end_at,
+        )
+        if not scope.eligible.run_ids:
+            # 查询成功但周期内无运行：请求范围内有效 Prompt 均为已知零
+            if scope.prompt_ids is None:
+                return {}
+            return {
+                int(pid): {"citation_count": 0, "site_count": 0, "source_type_label": "—"}
+                for pid in scope.prompt_ids
+            }
+        conditions = [
+            Observation.project_id == project_id,
+            Observation.run_id.in_(scope.eligible.run_ids),
+            Observation.status == "success",
+            Observation.is_valid.is_(True),
+            ObservationCitation.is_citation.is_(True),
+        ]
+        if scope.prompt_ids is not None:
+            conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+        rows = db.execute(
+            select(
+                Observation.prompt_id,
+                ObservationCitation.domain,
+                ObservationCitation.normalized_domain,
+                ObservationCitation.url,
+                ObservationCitation.normalized_url,
+                ObservationCitation.source_type,
+            )
+            .select_from(Observation)
+            .join(
+                ObservationCitation,
+                ObservationCitation.observation_id == Observation.id,
+            )
+            .where(*conditions)
+        ).all()
+
+        total: dict[int, int] = {}
+        domains: dict[int, set[str]] = {}
+        type_counts: dict[int, dict[str, int]] = {}
+        for (
+            prompt_id,
+            domain,
+            normalized_domain,
+            url,
+            normalized_url,
+            source_type,
+        ) in rows:
+            # 与信源分析接口同口径：normalized_domain 缺失时回退原始 domain/URL
+            # 主机名归一化；域名无法解析的引用不计入引用数与域名数
+            resolved_domain = _domain_from_citation_row(
+                normalized_domain or domain, normalized_url or url
+            )
+            if not resolved_domain:
+                continue
+            pid = int(prompt_id)
+            total[pid] = total.get(pid, 0) + 1
+            domains.setdefault(pid, set()).add(resolved_domain)
+            bucket = type_counts.setdefault(pid, {})
+            bucket[str(source_type or "")] = bucket.get(str(source_type or ""), 0) + 1
+
+        facts: dict[int, dict[str, Any]] = {}
+        for pid, count in total.items():
+            top_type = (
+                max(
+                    type_counts[pid],
+                    # 并列时以来源类型代码为次级排序键，避免随数据库返回顺序变化
+                    key=lambda t: (type_counts[pid][t], t),
+                )
+                if type_counts.get(pid)
+                else None
+            )
+            _, label = (
+                resolve_display_source_type(top_type)
+                if top_type
+                else ("", "—")
+            )
+            facts[pid] = {
+                "citation_count": count,
+                "site_count": len(domains[pid]),
+                "source_type_label": label,
+            }
+        if scope.prompt_ids is not None:
+            # 查询成功但个别 Prompt 无引用：补齐零事实，避免调用方显示为未知
+            for pid in scope.prompt_ids:
+                facts.setdefault(
+                    int(pid),
+                    {"citation_count": 0, "site_count": 0, "source_type_label": "—"},
+                )
+        return facts
+    except Exception:  # noqa: BLE001 - 聚合失败传播 unavailable，不伪装为零
+        return None

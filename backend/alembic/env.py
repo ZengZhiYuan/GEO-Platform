@@ -12,6 +12,8 @@ import app.geo_generate.models  # noqa: F401
 import app.geo_monitoring.observation_models  # noqa: F401
 import app.models.id_segment  # noqa: F401
 import app.models.llm_call_log  # noqa: F401
+# 统一定时调度公共模型（Release B 映射 geo_schedule* 最终物理表名）
+import app.models.schedule  # noqa: F401
 from app.models import Base
 
 # Alembic 配置对象

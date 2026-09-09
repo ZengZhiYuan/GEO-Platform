@@ -27,6 +27,10 @@ def render_pdf_from_html(
     *,
     timeout_ms: int,
     executable_path: str | None = None,
+    display_header_footer: bool = False,
+    header_template: str | None = None,
+    footer_template: str | None = None,
+    margin: dict[str, str] | None = None,
 ) -> bytes:
     try:
         from playwright.sync_api import Error as PlaywrightError
@@ -59,12 +63,18 @@ def render_pdf_from_html(
             try:
                 page = browser.new_page(viewport={"width": 1240, "height": 1754})
                 page.set_content(html, wait_until="networkidle", timeout=timeout_ms)
-                return page.pdf(
-                    format="A4",
-                    print_background=True,
-                    prefer_css_page_size=True,
-                    margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
-                )
+                pdf_kwargs: dict = {
+                    "format": "A4",
+                    "print_background": True,
+                    "prefer_css_page_size": True,
+                    "margin": margin
+                    or {"top": "0", "right": "0", "bottom": "0", "left": "0"},
+                }
+                if display_header_footer:
+                    pdf_kwargs["display_header_footer"] = True
+                    pdf_kwargs["header_template"] = header_template or "<span></span>"
+                    pdf_kwargs["footer_template"] = footer_template or "<span></span>"
+                return page.pdf(**pdf_kwargs)
             finally:
                 browser.close()
     except PlaywrightTimeoutError as exc:

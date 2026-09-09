@@ -141,7 +141,6 @@ def seed_observation_report_project(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=resolved_metric_version,

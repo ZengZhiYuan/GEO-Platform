@@ -46,7 +46,6 @@ def _setup_payload(*, project_name: str = "一步创建项目", platform_codes: 
                 }
             ],
             "selected_platform_codes": platform_codes or ["qwen"],
-            "activate_prompt_set": True,
             "monitor_frequency": [
                 {
                     "name": "每周一上午监测",
@@ -184,22 +183,6 @@ def test_project_setup_run_after_create_inherits_project_provider_screenshot(
     assert data["run"]["provider_screenshot"] == 1
 
 
-def test_project_setup_run_after_create_requires_activate_prompt_set(
-    client, session_factory
-):
-    _seed_platforms(session_factory, enabled_codes=["qwen"])
-
-    before = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
-    payload = _setup_payload(project_name="未激活不应创建")
-    payload["monitor_setup"]["activate_prompt_set"] = False
-    payload["run_after_create"] = True
-    response = client.post("/api/geo-monitoring/projects:setup", json=payload).json()
-    assert response["code"] == 40055
-
-    after = client.get("/api/geo-monitoring/projects").json()["data"]["total"]
-    assert after == before
-
-
 def test_project_setup_run_after_create_requires_questions(client, session_factory):
     _seed_platforms(session_factory, enabled_codes=["qwen"])
 
@@ -245,7 +228,7 @@ def test_project_setup_available_on_v1_prefix(client, session_factory):
 
 from sqlalchemy import select
 
-from app.geo_monitoring.models import MonitorSchedule
+from app.models.schedule import GeoSchedule
 
 
 def test_setup_project_creates_submitted_monitor_frequencies(client, session_factory):
@@ -282,12 +265,12 @@ def test_setup_project_creates_submitted_monitor_frequencies(client, session_fac
     with session_factory() as db:
         schedules = list(
             db.execute(
-                select(MonitorSchedule)
+                select(GeoSchedule)
                 .where(
-                    MonitorSchedule.project_id == project_id,
-                    MonitorSchedule.is_deleted.is_(False),
+                    GeoSchedule.scope_id == project_id,
+                    GeoSchedule.is_deleted.is_(False),
                 )
-                .order_by(MonitorSchedule.name)
+                .order_by(GeoSchedule.name)
             )
             .scalars()
             .all()

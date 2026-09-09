@@ -6,10 +6,21 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.geo_monitoring.agents.llm import (
+    AgentLLMError,
+    AgentLLMErrorCategory,
+    AgentLLMResult,
+)
+from app.geo_monitoring.reports import storage as storage_module
+from app.geo_monitoring.reports.report_source_optimization import (
+    ReportSourceOptimizationError,
+    ReportSourceOptimizationValidationError,
+)
 from app.geo_monitoring.reports.storage import (
     GeoReport,
     PathTraversalError,
@@ -113,3 +124,427 @@ def test_purge_expired_reports_skips_retained(session_factory, report_storage, t
         assert db.get(GeoReport, retained.id).is_deleted is False
         assert report_storage.read_bytes(retained.relative_storage_path) == b"keep"
         assert not report_storage.resolve_path(expired.relative_storage_path).exists()
+
+
+# ---------- 报告 LLM 分项调用、检查点恢复与客户端显式关闭 ----------
+# 回归：worker-report 曾出现 openai SDK 的 AsyncHttpxClientWrapper.__del__ 在
+# GC 时把 aclose() 排成未回收任务，报 "Task exception was never retrieved /
+# Event loop is closed"。修复要求 LLM 调用结束后在同一事件循环内显式关闭
+# AsyncOpenAI 客户端，__del__ 不再创建任务。
+
+
+def _source_optimization_context(*, source_keys: list[str] | None = None) -> dict:
+    keys = source_keys or ["travel.example"]
+    return {
+        "report_meta": {},
+        "data_scope": {},
+        "overview": {},
+        "periodic_comparison": {},
+        "trend_series": {},
+        "platform_snapshots": {
+            "platforms": [
+                {"platform_code": "qwen", "platform_name": "通义千问"},
+                {"platform_code": "deepseek", "platform_name": "DeepSeek"},
+            ],
+        },
+        "competitor_board": {},
+        "work_citation_tracking": {
+            "source_stats": [
+                {
+                    "source_key": key,
+                    "source_name": "站点",
+                    "source_type": "news_media",
+                    "source_type_name": "新闻/行业媒体",
+                    "platform_codes": ["qwen"],
+                }
+                for key in keys
+            ],
+        },
+    }
+
+
+def _issue_output_for(source_key: str) -> dict:
+    return {
+        "problem": f"{source_key} 当前引用集中且覆盖不足，需要补齐内容",
+        "how_to_optimize": f"建议在 {source_key} 发布专题文章并补充问答内容",
+        "article_plan": [f"在 {source_key} 发布目的地攻略", f"在 {source_key} 发布实用问答"],
+        "expected_platforms": ["qwen"],
+        "recommendation": (
+            f"建议优先补齐 {source_key} 高频问题对应内容以提升引用覆盖"
+        ),
+    }
+
+
+def _plan_output_for(source_keys: list[str]) -> dict:
+    return {
+        "overall_analysis": "基于第 1、2 章事实的总体判断",
+        "issue_plan": [
+            {"source_key": key, "priority": "P0" if index == 0 else "P1"}
+            for index, key in enumerate(source_keys)
+        ],
+    }
+
+
+class _RecordingCloseClient:
+    """按 template_key 派发 plan / issue 的 Fake LLM；记录请求与关闭。"""
+
+    def __init__(
+        self,
+        closed: list[bool],
+        *,
+        source_keys: list[str] | None = None,
+        fail_issue_key: str | None = None,
+        raises_on_issue_key: str | None = None,
+    ) -> None:
+        self.closed = closed
+        self.source_keys = source_keys or ["travel.example"]
+        self.fail_issue_key = fail_issue_key
+        self.raises_on_issue_key = raises_on_issue_key
+        self.requests = []
+
+    async def generate_structured(self, request):
+        from app.geo_monitoring.agents.schemas import (
+            ReportSourceOptimizationIssueOutput,
+            ReportSourceOptimizationPlanOutput,
+        )
+
+        self.requests.append(request)
+        if request.template_key == "report_source_optimization_plan":
+            parsed = ReportSourceOptimizationPlanOutput.model_validate(
+                _plan_output_for(self.source_keys)
+            )
+        else:
+            source_key = json.loads(
+                request.variables["source_candidate_json"]
+            )["source_key"]
+            if self.fail_issue_key == source_key:
+                # 校验失败：问题不点名信源
+                issue = _issue_output_for(source_key)
+                issue["problem"] = "当前引用集中且覆盖不足，需要补齐内容"
+                parsed = ReportSourceOptimizationIssueOutput.model_validate(issue)
+            elif self.raises_on_issue_key == source_key:
+                raise AgentLLMError(
+                    "issue provider down", category=AgentLLMErrorCategory.PROVIDER
+                )
+            else:
+                parsed = ReportSourceOptimizationIssueOutput.model_validate(
+                    _issue_output_for(source_key)
+                )
+        return AgentLLMResult(
+            parsed=parsed,
+            prompt_version="2.0.0",
+            input_metadata={},
+            model="fake-model",
+            prompt_tokens=None,
+            completion_tokens=None,
+            raw_text="{}",
+        )
+
+    async def aclose(self) -> None:
+        self.closed.append(True)
+
+
+def _v2_checkpoint(
+    *,
+    status: str,
+    source_keys: list[str],
+    issues: list[dict] | None = None,
+) -> dict:
+    return {
+        "schema_version": "2.0",
+        "status": status,
+        "overall_analysis": "基于第 1、2 章事实的总体判断",
+        "issue_plan": [
+            {"source_key": key, "priority": "P0" if index == 0 else "P1"}
+            for index, key in enumerate(source_keys)
+        ],
+        "issues": issues or [],
+    }
+
+
+def test_ensure_competitive_report_llm_result_calls_plan_once_and_each_issue_once(
+    session_factory, monkeypatch
+):
+    closed: list[bool] = []
+    client = _RecordingCloseClient(
+        closed, source_keys=["travel.example", "news.example"]
+    )
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        storage_module._ensure_competitive_report_llm_result(
+            db,
+            report,
+            context=_source_optimization_context(
+                source_keys=["travel.example", "news.example"]
+            ),
+        )
+        result = report.report_llm_result_json
+        assert result["schema_version"] == "2.0"
+        assert result["status"] == "complete"
+        assert [item["source_key"] for item in result["issues"]] == [
+            "travel.example",
+            "news.example",
+        ]
+    # 调用顺序：一次规划 + 每问题一次 detail
+    assert [r.template_key for r in client.requests] == [
+        "report_source_optimization_plan",
+        "report_source_optimization_issue",
+        "report_source_optimization_issue",
+    ]
+    assert closed == [True]
+
+
+def test_ensure_competitive_report_llm_result_resumes_checkpoint_without_replanning(
+    session_factory, monkeypatch
+):
+    """检查点已含第一个问题：重试不重跑 planner，只补缺失问题。"""
+    closed: list[bool] = []
+    client = _RecordingCloseClient(
+        closed, source_keys=["travel.example", "news.example"]
+    )
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        report.report_llm_input_snapshot = {
+            "schema_version": "2.0",
+            "report": {"report_id": 1},
+            "chapter1_metrics": {
+                "platform_snapshots": [
+                    {"platform_code": "qwen", "platform_name": "通义千问"},
+                ],
+            },
+            "chapter2_work_citations": {},
+            "source_candidates": [
+                {
+                    "source_key": "travel.example",
+                    "source_name": "旅行站",
+                    "platform_codes": ["qwen"],
+                },
+                {
+                    "source_key": "news.example",
+                    "source_name": "资讯站",
+                    "platform_codes": ["qwen"],
+                },
+            ],
+        }
+        report.report_llm_input_hash = "a" * 64
+        report.report_llm_schema_version = "2.0"
+        report.report_llm_result_json = _v2_checkpoint(
+            status="in_progress",
+            source_keys=["travel.example", "news.example"],
+            issues=[{"source_key": "travel.example", "priority": "P0", **_issue_output_for("travel.example")}],
+        )
+        db.commit()
+        storage_module._ensure_competitive_report_llm_result(db, report)
+        result = report.report_llm_result_json
+        assert result["status"] == "complete"
+        assert [item["source_key"] for item in result["issues"]] == [
+            "travel.example",
+            "news.example",
+        ]
+    assert [r.template_key for r in client.requests] == [
+        "report_source_optimization_issue"
+    ]
+    assert closed == [True]
+
+
+def test_ensure_competitive_report_llm_result_issue_failure_keeps_checkpoint(
+    session_factory, monkeypatch
+):
+    """第二个问题校验失败：第一个问题仍保存在检查点中，异常上抛。"""
+    client = _RecordingCloseClient(
+        ["closed"],
+        source_keys=["travel.example", "news.example"],
+        fail_issue_key="news.example",
+    )
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        report.report_llm_input_snapshot = {
+            "schema_version": "2.0",
+            "report": {"report_id": 1},
+            "chapter1_metrics": {
+                "platform_snapshots": [
+                    {"platform_code": "qwen", "platform_name": "通义千问"},
+                ],
+            },
+            "chapter2_work_citations": {},
+            "source_candidates": [
+                {
+                    "source_key": "travel.example",
+                    "source_name": "旅行站",
+                    "platform_codes": ["qwen"],
+                },
+                {
+                    "source_key": "news.example",
+                    "source_name": "资讯站",
+                    "platform_codes": ["qwen"],
+                },
+            ],
+        }
+        report.report_llm_input_hash = "a" * 64
+        report.report_llm_schema_version = "2.0"
+        report.report_llm_result_json = _v2_checkpoint(
+            status="in_progress",
+            source_keys=["travel.example", "news.example"],
+            issues=[],
+        )
+        db.commit()
+        with pytest.raises(ReportSourceOptimizationValidationError):
+            storage_module._ensure_competitive_report_llm_result(db, report)
+        result = report.report_llm_result_json
+        assert result["status"] == "in_progress"
+        # 第一个问题已校验并保存，第二个问题未保存
+        assert [item["source_key"] for item in result["issues"]] == [
+            "travel.example"
+        ]
+
+
+def test_ensure_competitive_report_llm_result_complete_skips_client(
+    session_factory, monkeypatch
+):
+    """检查点已完整：不解析 LLM 客户端、不调用 LLM。"""
+    monkeypatch.setattr(
+        storage_module,
+        "_resolve_report_llm_client",
+        lambda: (_ for _ in ()).throw(AssertionError("完整检查点不得创建 LLM 客户端")),
+    )
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        report.report_llm_input_snapshot = {
+            "source_candidates": [
+                {"source_key": "travel.example", "platform_codes": ["qwen"]},
+            ],
+        }
+        report.report_llm_input_hash = "a" * 64
+        report.report_llm_schema_version = "2.0"
+        report.report_llm_result_json = _v2_checkpoint(
+            status="complete",
+            source_keys=["travel.example"],
+            issues=[{"source_key": "travel.example", "priority": "P0", **_issue_output_for("travel.example")}],
+        )
+        db.commit()
+        storage_module._ensure_competitive_report_llm_result(db, report)
+        assert report.report_llm_result_json["status"] == "complete"
+
+
+def test_ensure_competitive_report_llm_result_keeps_legacy_v1_result(
+    session_factory, monkeypatch
+):
+    """历史 Schema 1.0 结果：只读复用，不调用 LLM、不改写。"""
+    monkeypatch.setattr(
+        storage_module,
+        "_resolve_report_llm_client",
+        lambda: (_ for _ in ()).throw(AssertionError("v1 结果不得创建 LLM 客户端")),
+    )
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        report.report_llm_input_snapshot = {
+            "source_candidates": [
+                {"source_key": "travel.example", "platform_codes": ["qwen"]},
+            ],
+        }
+        report.report_llm_input_hash = "a" * 64
+        report.report_llm_schema_version = "1.0"
+        report.report_llm_result_json = {
+            "overall_analysis": "历史总体分析",
+            "priority_rows": [],
+            "source_strategies": [],
+        }
+        db.commit()
+        storage_module._ensure_competitive_report_llm_result(db, report)
+        assert report.report_llm_result_json["overall_analysis"] == "历史总体分析"
+
+
+def test_ensure_competitive_report_llm_result_closes_client_after_generation(
+    session_factory, monkeypatch
+):
+    closed: list[bool] = []
+    client = _RecordingCloseClient(closed, source_keys=["travel.example"])
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        storage_module._ensure_competitive_report_llm_result(
+            db, report, context=_source_optimization_context()
+        )
+        assert report.report_llm_result_json is not None
+        assert report.report_llm_result_json["status"] == "complete"
+    assert closed == [True]
+
+
+def test_ensure_competitive_report_llm_result_closes_client_on_llm_failure(
+    session_factory, monkeypatch
+):
+    closed: list[bool] = []
+
+    class _FailingCloseClient:
+        async def generate_structured(self, request):
+            raise AgentLLMError(
+                "provider down", category=AgentLLMErrorCategory.PROVIDER
+            )
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(
+        storage_module,
+        "_resolve_report_llm_client",
+        lambda: _FailingCloseClient(),
+    )
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        with pytest.raises(ReportSourceOptimizationError):
+            storage_module._ensure_competitive_report_llm_result(
+                db, report, context=_source_optimization_context()
+            )
+    assert closed == [True]

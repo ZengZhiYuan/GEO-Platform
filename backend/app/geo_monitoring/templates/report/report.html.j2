@@ -371,9 +371,6 @@
       <tr><td>Top1(首位)提及率</td><td>{{ platform.brand_top1_mention_rate }}</td></tr>
       <tr><td>Top3(首屏)提及率</td><td>{{ platform.brand_top3_mention_rate }}</td></tr>
     </table>
-    {% if platform.summary_json %}
-    <div class="summary-box">{{ platform.summary_json.get("platform_summary", "") }}</div>
-    {% endif %}
     {% endfor %}
 
     <h2>竞品差距</h2>
@@ -472,21 +469,6 @@
       <section class="recommend-card">暂无优化建议。</section>
       {% endfor %}
     </div>
-
-    <h2>Agent 洞察</h2>
-    <table>
-      <tr><th>平台</th><th>Agent</th><th>模型</th><th>输出</th></tr>
-      {% for insight in agent_insights %}
-      <tr>
-        <td>{{ insight.platform_code or "global" }}</td>
-        <td>{{ insight.agent_code }}</td>
-        <td>{{ insight.model_name or "—" }}</td>
-        <td>{{ insight.output_json }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="4">暂无 Agent 洞察。</td></tr>
-      {% endfor %}
-    </table>
 
     <h2>原始回答摘录</h2>
     {% for answer in answers %}

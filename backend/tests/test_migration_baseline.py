@@ -148,6 +148,12 @@ WORK_CITATION_IMPORT_DEDUP_NAME = (
 WORK_AUTHOR_NAME = (
     "20260820_0047-geo_monitoring_0047_work_author.py"
 )
+COMPETITIVE_REPORT_V2_NAME = (
+    "20260821_0048-geo_monitoring_0048_competitive_report_v2.py"
+)
+MOLIZHISHU_KEYWORD_EVALUATIONS_NAME = (
+    "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py"
+)
 GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
     "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
 )
@@ -209,6 +215,23 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME,
     WORK_CITATION_IMPORT_DEDUP_NAME,
     WORK_AUTHOR_NAME,
+    COMPETITIVE_REPORT_V2_NAME,
+    "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
+    "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
+    "20260825_0051-geo_monitoring_0051_periodic_report_regeneration.py",
+    # 统一调度表迁移链（与 test 分支报告再生 0051 撞号后顺延为 0052-0055）
+    "20260826_0052-geo_monitoring_0052_expand_unified_schedule.py",
+    "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py",
+    "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py",
+    "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
+    # 竞品生命周期与指标作用域（合并 test 统一调度链后顺延为 0056）
+    "20260827_0056-geo_monitoring_0056_competitor_lifecycle_metric_scope.py",
+    # 历史目标范围重建基线（同步 origin/test 2026-08-29 批次）
+    "20260829_0057_geo_monitoring_history_target_scope_rebaseline.py",
+    # description 退出定义指纹（同步 origin/test 2026-08-31 批次）
+    "20260831_0058_geo_monitoring_fingerprint_description_exclusion.py",
+    # 模力指数 keywordEvaluations 接管品牌评价词（结构化 Provider 列与可空置信度）
+    "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -224,7 +247,15 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0047"]
+    assert script_directory.get_heads() == ["geo_monitoring_0059"]
+
+
+def test_molizhishu_keyword_evaluations_migration_extends_current_head():
+    migration = (VERSIONS_DIR / MOLIZHISHU_KEYWORD_EVALUATIONS_NAME).read_text(
+        encoding="utf-8"
+    )
+    assert 'revision = "geo_monitoring_0059"' in migration
+    assert 'down_revision = "geo_monitoring_0058"' in migration
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -350,6 +381,16 @@ def test_only_utc_migration_creates_timestamptz_columns():
             UTC_TIMESTAMPTZ_NAME,
             WORK_CITATION_PROJECTION_NAME,
             WORK_CITATION_PROJECTION_CONCURRENCY_NAME,
+            # 竞争周期报告 V2：投影/行动项/订阅表审计时间列有意使用 TIMESTAMPTZ
+            COMPETITIVE_REPORT_V2_NAME,
+            # 0049 报告 LLM 审计列 / 0050 投影表基线列沿用 TIMESTAMPTZ 约定
+            "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
+            "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
+            # 统一调度链 0052-0055：调度触发时刻/租约列沿用 TIMESTAMPTZ 约定
+            "20260826_0052-geo_monitoring_0052_expand_unified_schedule.py",
+            "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py",
+            "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py",
+            "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")

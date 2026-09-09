@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 import pytest
 
 from app.geo_monitoring.reports.period import (
-    PERIODIC_REPORT_JOB_SPECS,
     compute_previous_period,
     is_natural_period,
 )
@@ -125,15 +124,3 @@ def test_is_natural_period_validates_bounds():
 def test_invalid_report_type_rejected():
     with pytest.raises(ValueError):
         compute_previous_period("daily", datetime(2026, 7, 27, 2, 0, 0))
-
-
-def test_job_specs_cover_four_types_with_staggered_hours():
-    by_type = {spec.report_type: spec for spec in PERIODIC_REPORT_JOB_SPECS}
-    assert set(by_type) == {"weekly", "monthly", "quarterly", "yearly"}
-    assert by_type["weekly"].hour == 2 and by_type["weekly"].day_of_week == "mon"
-    assert by_type["monthly"].hour == 3 and by_type["monthly"].day == 1
-    assert by_type["quarterly"].hour == 4 and by_type["quarterly"].month == "1,4,7,10"
-    assert by_type["yearly"].hour == 5 and by_type["yearly"].month == 1
-    # job id 唯一
-    ids = [spec.job_id for spec in PERIODIC_REPORT_JOB_SPECS]
-    assert len(set(ids)) == len(ids)

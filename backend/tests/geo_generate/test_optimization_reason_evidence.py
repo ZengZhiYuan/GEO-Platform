@@ -493,6 +493,52 @@ def test_evidence_loader_includes_validated_sentiment_phrases(db):
     assert phrases[0].evidence_text == "服务很好体验佳"
 
 
+def test_evidence_loader_accepts_nullable_confidence_provider_phrase(db):
+    """Provider 无置信度评价词（confidence=None）进入目标品牌优化理由证据。"""
+    graph = seed_project_graph(db, platform_codes=("deepseek",))
+    prompt_id = graph["prompt_ids"][0]
+    run = create_eligible_run(
+        db,
+        project_id=graph["project_id"],
+        prompt_set_id=graph["prompt_set_id"],
+        platform_codes=graph["platform_codes"],
+        run_no="EV-SENT-PROVIDER",
+    )
+    obs_id = add_sentiment_observation(
+        db,
+        project_id=graph["project_id"],
+        run_id=run.id,
+        prompt_id=prompt_id,
+        platform_code="deepseek",
+        outcome="neutral",
+        raw_text="杭州宋城位置便利",
+        normalized_text="杭州宋城位置便利",
+    )
+    brand_id = _target_observation_brand_id(db, obs_id)
+    add_sentiment_phrase(
+        db,
+        observation_brand_id=brand_id,
+        sentiment="neutral",
+        raw_phrase="位置便利",
+        evidence_text="杭州宋城位置便利",
+        confidence=None,
+        model_provider="molizhishu",
+    )
+    db.commit()
+
+    bundle = load_optimization_reason_evidence(
+        db,
+        project_id=graph["project_id"],
+        target_brand_id=graph["target_brand_id"],
+        monitor_run_ids=(run.id,),
+        prompt_ids=(prompt_id,),
+    )
+    evidence = bundle.observations_by_prompt[prompt_id][0].sentiment_evidence
+    assert [(item.sentiment, item.raw_phrase, item.evidence_text) for item in evidence] == [
+        ("neutral", "位置便利", "杭州宋城位置便利")
+    ]
+
+
 def test_evidence_loader_exposes_citation_metadata_without_content_or_url(db):
     graph = seed_project_graph(db, platform_codes=("deepseek",))
     prompt_id = graph["prompt_ids"][0]

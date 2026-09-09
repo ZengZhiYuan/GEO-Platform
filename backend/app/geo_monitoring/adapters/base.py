@@ -37,8 +37,12 @@ class PlatformAnswer:
     raw_response: dict[str, Any] | None = None
     # 对话原文截图 URL（模力指数 data.pageScreenshot）
     page_screenshot_url: str | None = None
-    # provider 返回的整体情感（仅 positive/negative/neutral）
+    # provider 返回的整体情感（仅 positive/negative/neutral；模力指数针对
+    # monitorKeywords 的本品情感，不是无品牌指向的回答整体情感）
     provider_sentiment: str | None = None
+    # 模力指数 data.keywordEvaluations 白名单快照（keyword/nature/context）；
+    # 缺失或外层类型非法为 None，明确空数组为 []，非对象项为空对象 {}
+    provider_keyword_evaluations: list[dict[str, Any]] | None = None
     # 推理摘要（模力指数 data.reasoningProcess.summary）
     reasoning_summary: str | None = None
     # 完整推理内容（模力指数 data.reasoningProcess.content），不截断

@@ -5,7 +5,8 @@ from datetime import datetime
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorProject, MonitorRun, MonitorSchedule
+from app.geo_monitoring.models import MonitorProject, MonitorRun
+from app.models.schedule import GeoSchedule
 
 
 # 按 ID 查询未删除的监测项目
@@ -92,15 +93,19 @@ def soft_delete_runs_by_project(
     return int(result.rowcount or 0)
 
 
-# 软删除项目下全部未删除调度并禁用（不提交事务）
+# 软删除项目下全部未删除调度并禁用（不提交事务）。
+# Task 16（0054 后）：兼容列 project_id 已删除，只按通用 scope 谓词命中项目
+# 调度；scope_id 仅项目作用域行使用，platform/global 行（scope_type 非
+# project）不会误删。
 def soft_delete_schedules_by_project(
     db: Session, project_id: int, *, deleted_at: datetime
 ) -> int:
     result = db.execute(
-        update(MonitorSchedule)
+        update(GeoSchedule)
         .where(
-            MonitorSchedule.project_id == project_id,
-            MonitorSchedule.is_deleted.is_(False),
+            GeoSchedule.scope_id == project_id,
+            GeoSchedule.scope_type == "project",
+            GeoSchedule.is_deleted.is_(False),
         )
         .values(is_deleted=True, deleted_at=deleted_at, enabled=False)
     )

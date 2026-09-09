@@ -155,7 +155,6 @@ def large_fact_run(db, session_factory) -> LargeFactRun:
         project_id=project.id,
         prompt_set_id=prompt_set.id,
         prompt_set_version="v1",
-        brand_scope_version="bs-v1",
         collection_source="official",
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
@@ -361,7 +360,6 @@ def _seed_multi_day_eligible_scope(db, session_factory, *, days: int = 3):
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -484,3 +482,211 @@ def test_trends_workload_uses_day_grouped_sql_not_per_day_loads(
             assert day_rows["target"].metric_value == Decimal("1")
     finally:
         shutdown_id_generator()
+
+
+# ---------- Task 12：多竞品代次口径的 SQL 次数合同 ----------
+
+
+def test_competitor_member_scope_single_query_no_per_brand_n1(
+    db, session_factory
+):
+    """3 竞品 + generation 混合：成员范围解析为单批 SQL，不随竞品数量线性增长。"""
+    from sqlalchemy import event
+
+    from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
+
+    ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+    from datetime import datetime
+
+    from app.core.id_generator_runtime import next_segment_id
+    from app.geo_monitoring.models import (
+        AIPlatform,
+        Brand,
+        MonitorProject,
+        MonitorRun,
+        Prompt,
+        PromptSet,
+    )
+    from app.geo_monitoring.observation_models import (
+        CURRENT_FACT_SCHEMA_VERSION,
+        CURRENT_METRIC_VERSION,
+        CURRENT_NORMALIZATION_VERSION,
+        Observation,
+        ObservationAnalysisState,
+        ObservationBrand,
+        RunBrandScope,
+    )
+    from app.geo_monitoring.services.observation_scope import (
+        ObservationScopeRequest,
+        resolve_brand_observation_scope,
+    )
+
+    project = MonitorProject(
+        project_name="性能合同项目", status="active", timezone="Asia/Shanghai"
+    )
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id, set_name="集", version_no="v1", status="active"
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id, prompt_code="p1", prompt_text="推荐", sort_order=1
+    )
+    db.add(prompt)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="qwen",
+            platform_name="通义",
+            adapter_type="openai_compatible",
+            enabled=True,
+        )
+    )
+    target = Brand(
+        project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+    )
+    db.add(target)
+    db.flush()
+    competitors = [
+        Brand(
+            project_id=project.id,
+            brand_name=f"竞品{index}",
+            brand_type="competitor",
+            status="active",
+            activation_generation=2,
+        )
+        for index in range(3)
+    ]
+    db.add_all(competitors)
+    db.flush()
+
+    run = MonitorRun(
+        run_no="PERF-R1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        target_scope_version="tsv-p",
+        collection_source="official",
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        fact_integrity_status="passed",
+        platform_codes=["qwen"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        completed_at=datetime(2026, 7, 10, 2, 0, 0),
+        finished_at=datetime(2026, 7, 10, 2, 0, 0),
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+    )
+    db.add(run)
+    db.flush()
+    scope_rows = {}
+    for brand, role, generation in [
+        (target, "target", 1),
+        (competitors[0], "competitor", 1),  # 旧代次：干扰数据
+        (competitors[1], "competitor", 2),
+        (competitors[2], "competitor", 2),
+    ]:
+        row = RunBrandScope(
+            id=next_segment_id(),
+            run_id=run.id,
+            brand_identity_id=next_segment_id(),
+            configured_brand_id_snapshot=brand.id,
+            brand_key_snapshot=brand.brand_name,
+            display_name_snapshot=brand.brand_name,
+            brand_role=role,
+            is_configured=True,
+            is_active=True,
+            activation_generation_snapshot=generation,
+            match_aliases_snapshot=None,
+        )
+        db.add(row)
+        scope_rows[(brand.id, generation)] = row
+    obs = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+        status="success",
+        is_valid=True,
+        contains_brand=False,
+        normalized_text="回答",
+    )
+    db.add(obs)
+    db.flush()
+    db.add(
+        ObservationAnalysisState(
+            id=next_segment_id(),
+            observation_id=obs.id,
+            analyzer_code="brand",
+            status="success",
+        )
+    )
+    for (brand_id, generation), row in scope_rows.items():
+        db.add(
+            ObservationBrand(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                run_brand_scope_id=row.id,
+                is_mentioned=True,
+                mention_count=1,
+                rank_no=1,
+            )
+        )
+    db.commit()
+
+    from app.geo_monitoring.services.metric_engine import aggregate_brand_metrics
+
+    query_counts = []
+    engine = db.get_bind()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def count_sql(*args, **kwargs):
+        query_counts.append(1)
+
+    scope = resolve_brand_observation_scope(
+        db, ObservationScopeRequest(project_id=project.id)
+    )
+    query_counts.clear()
+    aggregate_brand_metrics(db, scope, ["mention_rate"], ())
+    member_queries = len(query_counts)
+
+    # 再增加一倍竞品事实 → SQL 次数不应线性增长（无 N+1）
+    for brand in competitors[:]:
+        pass
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="竞品extra",
+            brand_type="competitor",
+            status="active",
+            activation_generation=2,
+        )
+    )
+    db.commit()
+    scope2 = resolve_brand_observation_scope(
+        db, ObservationScopeRequest(project_id=project.id)
+    )
+    query_counts.clear()
+    aggregate_brand_metrics(db, scope2, ["mention_rate"], ())
+    assert len(query_counts) <= member_queries + 2
+
+    # generation 2 竞品的分母只统计本代样本（旧代次是干扰数据）
+    from app.geo_monitoring.services.brand_scope import configured_metric_key
+
+    aggs = aggregate_brand_metrics(db, scope2, ["mention_rate"], ())
+    legacy_key = configured_metric_key(competitors[0].id)
+    current_key = configured_metric_key(competitors[1].id)
+    assert legacy_key in aggs
+    # 旧代次不进入当前代次分母：scope2 成员表含 4 个 active 竞品，其中
+    # competitors[0] 当前 gen=2 而 RBS 冻结 gen=1 → 分母 0
+    assert aggs[legacy_key].metric_value is None
+    assert aggs[current_key].metric_value is not None

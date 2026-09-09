@@ -148,7 +148,6 @@ def test_periodic_context_aggregates_two_runs(db, analyzed_run, session_factory)
             project_id=run1.project_id,
             prompt_set_id=run1.prompt_set_id,
             prompt_set_version=run1.prompt_set_version,
-            brand_scope_version=run1.brand_scope_version,
             collection_source=run1.collection_source,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
