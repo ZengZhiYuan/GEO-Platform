@@ -323,6 +323,7 @@ def test_competitive_handler_uses_planned_time_for_previous_week(
 from types import SimpleNamespace  # noqa: E402
 
 from app.scheduler.handlers.maintenance import (  # noqa: E402
+    handle_failed_collection_backfill,
     handle_fact_integrity_audit,
     handle_llm_failure_log_purge,
     handle_projection_recovery,
@@ -394,10 +395,13 @@ def settings_for(projection: bool, tracking: bool, link_check: bool) -> SimpleNa
 
 @pytest.fixture
 def maintenance_actor_spies(monkeypatch) -> dict[str, HandlerActorSpy]:
-    """五个系统维护 Actor 的 send spy（key 为 task_type）。"""
+    """六个系统维护 Actor 的 send spy（key 为 task_type）。"""
     from app.worker.actors import schedule_tasks as maintenance_actors
 
     return {
+        "failed_collection_backfill": HandlerActorSpy(
+            monkeypatch, maintenance_actors.run_failed_collection_backfill_scan
+        ),
         "fact_integrity_audit": HandlerActorSpy(
             monkeypatch, maintenance_actors.run_fact_integrity_audit
         ),
@@ -652,6 +656,40 @@ def test_daily_maintenance_handler_missing_timezone_fails_before_dispatch(
             context, session_factory=session_factory
         )
     assert maintenance_actor_spies["work_citation_daily_maintenance"].calls == 0
+
+
+def test_failed_collection_backfill_handler_dispatches_planned_time_and_timezone(
+    maintenance_actor_spies, session_factory
+):
+    result = handle_failed_collection_backfill(
+        global_context("failed_collection_backfill"),
+        session_factory=session_factory,
+    )
+    assert result.status == "success"
+    assert result.details == {"dispatched": True, "queue": "maintenance"}
+    assert maintenance_actor_spies["failed_collection_backfill"].args == (
+        PLANNED.astimezone(timezone.utc).isoformat(),
+        "Asia/Shanghai",
+    )
+
+
+def test_failed_collection_backfill_handler_rejects_missing_timezone(
+    maintenance_actor_spies, session_factory
+):
+    context = ScheduleTaskContext(
+        schedule_id=1,
+        execution_log_id=1,
+        schedule_code="monitoring.failed_collection_backfill",
+        task_type="failed_collection_backfill",
+        scope_type="global",
+        scope_id=None,
+        planned_fire_time=PLANNED,
+        schedule_timezone=None,
+        payload=EmptyPayload(),
+    )
+    with pytest.raises(RuntimeError, match="context.schedule_timezone"):
+        handle_failed_collection_backfill(context, session_factory=session_factory)
+    assert maintenance_actor_spies["failed_collection_backfill"].calls == 0
 
 
 def test_purge_and_daily_handlers_do_not_query_database(

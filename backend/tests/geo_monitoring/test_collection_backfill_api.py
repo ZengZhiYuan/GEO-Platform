@@ -518,6 +518,59 @@ def test_backfill_api_dispatch_failure_closes_queued_runtime(
         assert "secret-token" not in str(runtime)
 
 
+def test_backfill_api_records_manual_trigger_source(
+    client, session_factory, monkeypatch
+):
+    seeded = _seed_backfill_run_in_new_session(session_factory, task_suffix="manual")
+    monkeypatch.setattr(
+        "app.geo_monitoring.api.runs.backfill_failed_collections.send",
+        lambda run_id, job_id: None,
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/backfill-failed-collections"
+    )
+
+    assert response.status_code == 200
+    with session_factory() as db:
+        runtime = db.get(MonitorRun, seeded["run_id"]).result_json[
+            "collection_backfill_runtime"
+        ]
+    assert runtime["trigger_source"] == "manual"
+    assert runtime["trigger_slot"] is None
+    assert runtime["schedule_code"] is None
+
+
+def test_trigger_collection_backfill_dispatches_new_job_once(
+    session_factory, db
+):
+    from app.geo_monitoring.services import collection_backfill
+
+    seeded = _seed_backfill_run_in_new_session(session_factory, task_suffix="shared")
+    sent = []
+    with session_factory() as db:
+        first = collection_backfill.trigger_collection_backfill(
+            db,
+            seeded["run_id"],
+            dispatch=lambda run_id, job_id: sent.append((run_id, job_id)),
+            trigger_source="scheduled",
+            trigger_slot=datetime.fromisoformat("2026-09-09T00:00:00+08:00"),
+            schedule_code="monitoring.failed_collection_backfill",
+        )
+        second = collection_backfill.trigger_collection_backfill(
+            db,
+            seeded["run_id"],
+            dispatch=lambda run_id, job_id: sent.append((run_id, job_id)),
+            trigger_source="scheduled",
+            trigger_slot=datetime.fromisoformat("2026-09-09T00:00:00+08:00"),
+            schedule_code="monitoring.failed_collection_backfill",
+        )
+
+    assert first.queued is True and first.deduplicated is False
+    assert second.job_id == first.job_id and second.deduplicated is True
+    assert sent == [(seeded["run_id"], first.job_id)]
+
+
 # ---------------------------------------------------------------------------
 # Task 3: Provider 状态/结果扫描与逐项失败隔离
 # ---------------------------------------------------------------------------
