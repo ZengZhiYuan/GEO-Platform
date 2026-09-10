@@ -3,10 +3,10 @@
 from dataclasses import dataclass
 from datetime import datetime
 import re
-from typing import Generic, Literal, TypeVar
+from typing import Annotated, Generic, Literal, TypeVar
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.response import ResponseModel
 from app.core.timezone import to_store
@@ -89,6 +89,53 @@ class TrackedWorkImportRow:
 
 class TrackedWorkBatchCreate(BaseModel):
     items: list[TrackedWorkCreateInput] = Field(min_length=1, max_length=100)
+
+
+class TrackedWorkBatchStatusRequest(BaseModel):
+    """批量状态查询请求；返回顺序与 ``work_ids`` 一致。"""
+
+    model_config = ConfigDict(extra="forbid")
+    work_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=100)
+
+
+class TrackedWorkBatchStatusItem(BaseModel):
+    """批量接口的轻量作品状态；刻意只暴露四个字段。
+
+    不复用 ``TrackedWorkRead`` 再裁剪字段，避免基础响应扩展时意外泄露引用统计、
+    投影状态或时间字段。
+    """
+
+    work_id: int
+    title: str
+    url: str
+    link_status: Literal["checking", "normal", "invalid", "unknown"]
+
+
+class TrackedWorkBatchStatusData(BaseModel):
+    items: list[TrackedWorkBatchStatusItem]
+
+
+class TrackedWorkUrlUpdateItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    work_id: int = Field(ge=1)
+    url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def strip_url(cls, value: str) -> str:
+        return _strip_required(value)
+
+
+class TrackedWorkBatchUrlUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[TrackedWorkUrlUpdateItem] = Field(min_length=1, max_length=100)
+
+
+class TrackedWorkBatchUrlUpdateData(BaseModel):
+    updated_count: int
+    items: list[TrackedWorkBatchStatusItem]
+    link_check_queued: bool
+    projection_pending_count: int
 
 
 class CitationTrackingPeriod(BaseModel):
@@ -388,6 +435,8 @@ class WorkCitationEvidencePage(CitationTrackingPage[WorkCitationItem]):
 
 CitationTrackingSummaryResponse = ResponseModel[CitationTrackingSummaryData]
 TrackedWorkBatchResponse = ResponseModel[TrackedWorkBatchResult]
+TrackedWorkBatchStatusResponse = ResponseModel[TrackedWorkBatchStatusData]
+TrackedWorkBatchUrlUpdateResponse = ResponseModel[TrackedWorkBatchUrlUpdateData]
 TrackedWorkImportResponse = ResponseModel[TrackedWorkImportResult]
 TrackedWorkListResponse = ResponseModel[CitationTrackingPage[TrackedWorkListItem]]
 TrackedWorkDetailResponse = ResponseModel[TrackedWorkDetail]
