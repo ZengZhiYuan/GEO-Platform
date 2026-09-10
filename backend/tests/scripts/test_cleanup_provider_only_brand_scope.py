@@ -370,6 +370,21 @@ def test_invalid_batch_size_fails_before_any_llm_call(size, session_factory):
         ))
 
 
+def test_prompt_requires_named_entity_and_rejects_works_events_and_routes():
+    prompt = patch.SYSTEM_PROMPT
+    assert "具名品牌、机构、场所或平台实体" in prompt  # keep 收窄为实体
+    assert "剧目/演出/节目/展览名称" in prompt  # 作品名 delete
+    assert "《宋城千古情》" in prompt  # 书名号作品示例
+    assert "活动/节庆/艺术季/比赛名称" in prompt
+    assert "旅游线路/产品名称" in prompt
+    assert "具名景区可以包含地名；不能因为包含地名就删除" in prompt  # 保护条款保留
+    assert "不得把" in prompt and "当作 delete" in prompt  # uncertain 安全条款保留
+
+
+def test_prompt_version_is_four():
+    assert patch.PROMPT_VERSION == 4
+
+
 def test_nacos_values_required_even_when_local_llm_config_exists():
     settings = SimpleNamespace(
         AGENT_LLM_BASE_URL="https://agent.test/v1", AGENT_LLM_API_KEY="test-key",
