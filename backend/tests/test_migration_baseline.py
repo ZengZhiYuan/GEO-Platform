@@ -154,6 +154,9 @@ COMPETITIVE_REPORT_V2_NAME = (
 MOLIZHISHU_KEYWORD_EVALUATIONS_NAME = (
     "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py"
 )
+PROJECT_SORT_ORDER_NAME = (
+    "20260912_0060_geo_monitoring_project_sort_order.py"
+)
 GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
     "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
 )
@@ -232,6 +235,8 @@ EXPECTED_MIGRATIONS = [
     "20260831_0058_geo_monitoring_fingerprint_description_exclusion.py",
     # 模力指数 keywordEvaluations 接管品牌评价词（结构化 Provider 列与可空置信度）
     "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py",
+    # 首页项目卡片展示序号（新增列 + 按 id 倒序回填，保持既有观感）
+    "20260912_0060_geo_monitoring_project_sort_order.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -247,7 +252,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0059"]
+    assert script_directory.get_heads() == ["geo_monitoring_0060"]
 
 
 def test_molizhishu_keyword_evaluations_migration_extends_current_head():
@@ -256,6 +261,17 @@ def test_molizhishu_keyword_evaluations_migration_extends_current_head():
     )
     assert 'revision = "geo_monitoring_0059"' in migration
     assert 'down_revision = "geo_monitoring_0058"' in migration
+
+
+def test_project_sort_order_migration_extends_current_head():
+    migration = (VERSIONS_DIR / PROJECT_SORT_ORDER_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0060"' in migration
+    assert 'down_revision = "geo_monitoring_0059"' in migration
+    # 回填按 id 倒序编号，保证升级后展示顺序与改动前一致
+    assert "ROW_NUMBER() OVER (ORDER BY id DESC)" in migration
+    # 列已存在时不得重写数据（防止覆盖用户已调整的排序）
+    assert "_column_exists" in migration
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():

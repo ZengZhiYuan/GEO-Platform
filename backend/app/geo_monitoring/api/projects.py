@@ -7,6 +7,7 @@ from app.core.database import get_db
 from app.core.response import fail, paginate, success
 from app.geo_monitoring.schemas import (
     ProjectCreate,
+    ProjectOrdersUpdate,
     ProjectOut,
     ProjectSetupCreate,
     ProjectStatus,
@@ -63,6 +64,16 @@ def get_project(
 ) -> dict:
     project = project_service.get_project(db, project_id)
     return success(ProjectOut.model_validate(project).model_dump(mode="json"))
+
+
+@router.put("/projects/orders", summary="批量更新项目展示序号")
+# 仅更新 sort_order：必须是固定路径，且先于 /projects/{project_id} 注册，
+# 否则 "orders" 会被当作 project_id 命中下面的更新接口
+def update_project_orders(
+    payload: ProjectOrdersUpdate, db: Session = Depends(get_db)
+) -> dict:
+    result = project_service.update_project_orders(db, payload)
+    return success(result.model_dump(mode="json"))
 
 
 @router.put("/projects/{project_id}", summary="更新监测项目")

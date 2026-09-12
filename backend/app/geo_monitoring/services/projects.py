@@ -12,9 +12,13 @@ from app.geo_monitoring.services.tenant_access import (
     ensure_tenant_access,
     list_tenant_filter,
     stamp_tenant_fields,
+    stamp_updated_by,
 )
 from app.geo_monitoring.schemas import (
     MonitorSetupSave,
+    ProjectOrderRead,
+    ProjectOrdersUpdate,
+    ProjectOrdersUpdateRead,
     ProjectOut,
     ProjectSetupCreate,
     ProjectSetupOut,
@@ -82,7 +86,15 @@ def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     from app.geo_monitoring.services import runs as run_service
     from app.geo_monitoring.schemas import MonitorRunOut
 
-    project = MonitorProject(**payload.project.model_dump(), status="active")
+    # 新项目置顶：取当前可见项目最小序号 -1；空表首个项目从 0 开始
+    min_sort_order = project_repo.get_min_sort_order(
+        db, tenant_id=list_tenant_filter()
+    )
+    project = MonitorProject(
+        **payload.project.model_dump(),
+        status="active",
+        sort_order=0 if min_sort_order is None else min_sort_order - 1,
+    )
     stamp_tenant_fields(project)
     try:
         project_repo.add(db, project)
@@ -139,6 +151,48 @@ def update_project(
     db.commit()
     db.refresh(project)
     return project
+
+
+# 批量更新项目展示序号：先整体校验可见性，再同事务写入，任一项不可见则整批不落库
+def update_project_orders(
+    db: Session, payload: ProjectOrdersUpdate
+) -> ProjectOrdersUpdateRead:
+    project_ids = [item.project_id for item in payload.items]
+    visible = {
+        project.id: project
+        for project in project_repo.list_visible_by_ids(
+            db, project_ids, tenant_id=list_tenant_filter()
+        )
+    }
+    missing = [project_id for project_id in project_ids if project_id not in visible]
+    if missing:
+        raise BusinessException(
+            message=f"监测项目不存在: {', '.join(str(item) for item in missing)}",
+            code=40400,
+        )
+
+    try:
+        for item in payload.items:
+            project = visible[item.project_id]
+            project.sort_order = item.sort_order
+            stamp_updated_by(project)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return ProjectOrdersUpdateRead(
+        updated_count=len(payload.items),
+        items=[
+            ProjectOrderRead(
+                project_id=item.project_id,
+                sort_order=item.sort_order,
+            )
+            for item in sorted(
+                payload.items, key=lambda item: (item.sort_order, item.project_id)
+            )
+        ],
+    )
 
 
 # 软删除项目：先取消未终态运行，再同事务级联软删除运行与调度
