@@ -660,10 +660,9 @@ def execute_work_link_check(
         work.resolved_url = result.final_url
         if result.status_code in {404, 410}:
             work.consecutive_failures = previous_failures + 1
-            if previous_status == "normal" and work.consecutive_failures < 2:
-                work.link_status = "normal"
-            else:
-                work.link_status = "invalid"
+            work.link_status = (
+                "invalid" if work.consecutive_failures >= 2 else previous_status
+            )
         elif 200 <= result.status_code < 300 or result.status_code in {
             401,
             403,
@@ -962,11 +961,17 @@ def dispatch_periodic_link_rechecks(
 ) -> int:
     """每日 04:00 维护调用的周期复查投递（Task 8 维护入口复用）。
 
-    只选择 ``last_checked_at IS NOT NULL AND next_check_at <= maintenance_
-    boundary`` 的到期作品；消息使用 Dramatiq ``delay`` 选项按 work/date
-    确定性抖动分散到 04:00～06:00。交付租约覆盖最大抖动与启动余量：认领后
-    ``next_check_at`` 位于未来，同一维护日重复 Job 无法再选中，即使重复消息
-    到达，Actor 的 token CAS 也只会执行一个有效 token。
+    只选择已经完成过至少一次检查（``last_checked_at IS NOT NULL``）、已到期
+    （``next_check_at <= maintenance_boundary``）且创建时间在维护边界前配置的
+    滚动窗口内（``created_at >= window_start``，窗口天数由
+    ``WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS`` 控制）的作品；窗口只
+    约束周期复查，不影响首次直接投递与 ``work_link_check_scan_callback`` 的
+    首次检查恢复。
+    消息使用 Dramatiq ``delay`` 选项按 work/date 确定性抖动分散到
+    04:00～06:00。交付租约覆盖最大抖动与启动余量：认领后 ``next_check_at``
+    位于未来，同一维护日重复 Job 无法再选中，即使重复消息到达，Actor 的
+    token CAS 也只会执行一个有效 token。合法预订后因抖动延迟到窗口外的消息
+    仍允许执行，Actor 不按实际消费时刻再次判断窗口。
 
     ``maintenance_timezone`` 非 None 时作为第 4 个消息参数透传（Task 10
     显式时区链路）；None 时保持旧 3 参数消息形态，兼容旧静态 Job 调用。
@@ -985,6 +990,18 @@ def dispatch_periodic_link_rechecks(
     max_candidates = getattr(
         runtime_settings, "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES", 5000
     )
+    window_start = maintenance_boundary - timedelta(
+        days=runtime_settings.WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS
+    )
+    # 候选 SELECT 与预订 token 的 UPDATE/CAS 复用同一组完整资格条件，防止作品
+    # 在查询与预订之间因删除、复查时间或租约并发变化而被错误认领。
+    eligible_conditions = (
+        TrackedWork.is_deleted.is_(False),
+        TrackedWork.last_checked_at.is_not(None),
+        TrackedWork.next_check_at.is_not(None),
+        TrackedWork.next_check_at <= maintenance_boundary,
+        TrackedWork.created_at >= window_start,
+    )
     now = now_store()
     dispatch_until = now + timedelta(
         seconds=jitter_seconds + WORK_LINK_DISPATCH_LEASE_SECONDS
@@ -995,12 +1012,7 @@ def dispatch_periodic_link_rechecks(
         candidate_ids = list(
             db.execute(
                 select(TrackedWork.id)
-                .where(
-                    TrackedWork.is_deleted.is_(False),
-                    TrackedWork.last_checked_at.is_not(None),
-                    TrackedWork.next_check_at.is_not(None),
-                    TrackedWork.next_check_at <= maintenance_boundary,
-                )
+                .where(*eligible_conditions)
                 .order_by(TrackedWork.next_check_at.asc(), TrackedWork.id)
                 .limit(max_candidates)
             ).scalars()
@@ -1012,13 +1024,7 @@ def dispatch_periodic_link_rechecks(
             )
             reserved_id = db.execute(
                 update(TrackedWork)
-                .where(
-                    TrackedWork.id == work_id,
-                    TrackedWork.is_deleted.is_(False),
-                    TrackedWork.last_checked_at.is_not(None),
-                    TrackedWork.next_check_at.is_not(None),
-                    TrackedWork.next_check_at <= maintenance_boundary,
-                )
+                .where(TrackedWork.id == work_id, *eligible_conditions)
                 .values(
                     next_check_at=dispatch_until,
                     link_check_dispatch_token=dispatch_token,

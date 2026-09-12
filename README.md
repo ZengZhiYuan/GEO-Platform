@@ -501,8 +501,14 @@ docker compose ps
    > 旧触发 Settings 键已随 0055 删除：从已含 0055 的分支部署时 `--mode migrate-legacy` 返回非零并输出「Release A 已完成」，平台行直接由 `create-missing` 以静态默认值初始化；`migrate-legacy` 仅用于从 Release A 旧应用过渡。
 
 7. **启动新 Scheduler 与 maintenance Worker：** `docker compose up -d scheduler worker-maintenance`（新 Scheduler 只做 bootstrap 同步，静态领域 Job 已随改造下线；`worker-maintenance` 消费 `maintenance` 队列执行 LLM 失败日志与调度执行日志清理）；
-8. **核对九个平台 code 与启用 Job：** 确认九个稳定 code 均为 enabled 且已注册对应 Job——`optimization_analysis.weekly`、`skeleton_analysis.daily`、`competitive_subscription.weekly`、`skeleton.reconciliation`、`monitoring.fact_integrity_audit`、`system.llm_failure_log_purge`、`system.schedule_execution_log_purge`、`work_citation.projection_recovery`、`work_citation.daily_maintenance`——并核对项目调度、执行日志、指纹、Trigger、`next_run_at`、Actor 队列消费者与 `sync_error_*`；
-9. **观察窗口：** 至少覆盖 60 秒、900 秒和一个每日任务的完整触发周期。
+8. **核对十个平台 code 与启用 Job：** 确认十个稳定 code 均为 enabled 且已注册对应 Job——`optimization_analysis.weekly`、`skeleton_analysis.daily`、`competitive_subscription.weekly`、`skeleton.reconciliation`、`monitoring.fact_integrity_audit`、`monitoring.failed_collection_backfill`、`system.llm_failure_log_purge`、`system.schedule_execution_log_purge`、`work_citation.projection_recovery`、`work_citation.daily_maintenance`——并核对项目调度、执行日志、指纹、Trigger、`next_run_at`、Actor 队列消费者与 `sync_error_*`；
+9. **初始化失败采集自动补采平台行并核对幂等：** 执行 `create-missing` 插入缺失的 `monitoring.failed_collection_backfill` 行（cron `0 8 * * *`、时区 `Asia/Shanghai`、`enabled=true`），**再次执行同一命令**确认输出 JSON 中 `created=0`（幂等，不覆盖存量配置）；核对新行 `next_run_at` 为下一个 Asia/Shanghai 08:00、`sync_error_*` 为空，并确认 `worker-maintenance`（消费 `maintenance` 队列执行扫描 Actor）与 `worker-collection`（消费 `collection` 队列执行补录 Actor）在线：
+
+   ```bash
+   docker compose exec scheduler python -m app.scheduler.migrate_legacy_schedule_settings --mode create-missing
+   ```
+
+10. **观察窗口：** 至少覆盖 60 秒、900 秒和一个每日任务的完整触发周期。
 
 > **旧 Scheduler 回滚闸门：** 若必须恢复旧 Scheduler，须先强制执行 `--mode legacy-rollback`（全部平台行置为 `enabled=false`、清空 `next_run_at`，不删除调度与执行历史）并确认启用集合只剩项目 `monitor_run`，否则旧同步器会误注册平台任务：
 >
@@ -640,7 +646,7 @@ docker compose down
 | `SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE` | 清理 Worker 单批物理删除的执行日志行数上限（默认 1000） |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
-| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量、LLM 域名分类（`WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED`，默认开启，新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 分类并写回 `geo_domain_source_type`）和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。默认每 300 秒扫描 100 条首次检查，一天理论调度容量 28,800 条；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发 |
+| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量、LLM 域名分类（`WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED`，默认开启，新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 分类并写回 `geo_domain_source_type`）和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。首次检查恢复由 60 秒表控任务（`geo_schedule` 平台行 `work_citation.projection_recovery`）执行，每轮按 `WORK_TRACKING_LINK_CHECK_BATCH_SIZE`（默认 100）补派从未完成首次检查的作品，`WORK_TRACKING_LINK_CHECK_SCAN_SECONDS` 已无运行时消费方、不再控制该链路；新增/导入作品在首次检查完成前保持 `link_status=checking`（待检查），检查成功后才写 `normal`；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发，但只覆盖维护边界前滚动 `WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS`（默认 30，允许 1～365）天内创建的到期作品，首次直接检查与恢复扫描不受该窗口限制 |
 | `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_MAX_ATTEMPTS` / `_DISPATCH_LEASE_SECONDS` / `_EXECUTION_LEASE_SECONDS` / `_BACKFILL_DAYS` / `WORK_CITATION_WORK_BACKFILL_DAYS` / `WORK_CITATION_MAINTENANCE_*` / `WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS` 等 | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false。投影状态由 `work_tracking` 队列的专用投影 Worker（2 进程/4 线程）消费，8 槽全局背压（P1 7 / P0 1）、同项目 P0 barrier、交付/执行双租约（120s/360s）、最多 4 次尝试（30-120-300s 退避）；作品级 30 天回看（`WORK_CITATION_WORK_BACKFILL_DAYS`）与 Run 级 180 天补偿（`WORK_CITATION_PROJECTION_BACKFILL_DAYS`）解耦。每日 04:00 维护与 60 秒兜底扫描的**触发**由 `geo_schedule` 平台行 `work_citation.daily_maintenance` / `work_citation.projection_recovery` 表控（Handler 只读能力开关并投递 `work_tracking` Actor，执行仍在投影 Worker）；旧时刻键（`_SCAN_SECONDS`、`WORK_CITATION_MAINTENANCE_ENABLED/HOUR/MINUTE/TIMEZONE`）已删除，`_LEASE_SECONDS`、`_RECHECK_HOURS` 键为更早历史删除，替换关系见 `.env.example` |
 | `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `WORK_LINK_CHECK_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` / `MAINTENANCE_WORKER_*` | 生产拆分 worker 的进程数和线程数；投影 Worker 默认 2 进程/4 线程（Compose 启动参数，不承诺 Nacos 热更新），链接检查 Worker 默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1，maintenance Worker 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS`。每投影 Worker 进程连接池常驻容量 ≥ 4 并保留至少 1 个短时溢出连接用于状态回写/恢复；部署前验证全部副本 `pool_size + max_overflow` 总和 + 运维保留 ≤ PostgreSQL `max_connections` |
 | `GEO_GENERATE_LLM_MAX_ATTEMPTS` | 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数（默认 `3`，正整数；重试只处理超时/连接/429/5xx 等可重试错误，退避基础等待固定 2 秒、指数 2、4，不新增延迟配置项） |

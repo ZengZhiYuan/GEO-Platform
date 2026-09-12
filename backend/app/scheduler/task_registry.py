@@ -487,7 +487,7 @@ def register_business_task_definitions(registry: TaskRegistry) -> None:
 
 
 def register_system_maintenance_task_definitions(registry: TaskRegistry) -> None:
-    """注册五个系统维护任务定义（设计 §4.3 固定注册）。
+    """注册六个系统维护任务定义（设计 §4.3 固定注册）。
 
     除 ``fact_integrity_audit`` 允许 SELECT 1 LIMIT 1 候选预检外，其余
     Handler 只读 Settings 能力开关并投递领域 Actor（Scheduler 只投递、
@@ -497,6 +497,7 @@ def register_system_maintenance_task_definitions(registry: TaskRegistry) -> None
     """
     from app.scheduler.handlers.maintenance import (
         handle_fact_integrity_audit,
+        handle_failed_collection_backfill,
         handle_llm_failure_log_purge,
         handle_projection_recovery,
         handle_schedule_execution_log_purge,
@@ -558,6 +559,18 @@ def register_system_maintenance_task_definitions(registry: TaskRegistry) -> None
             allowed_trigger_types=frozenset({"cron"}),
             payload_model=EmptyPayload,
             execute=handle_work_citation_daily_maintenance,
+            retry_failed_slot=False,
+            failed_slot_retry_window_seconds=None,
+            retryable_error_codes=frozenset(),
+        )
+    )
+    registry.register(
+        TaskDefinition(
+            task_type="failed_collection_backfill",
+            allowed_scopes=frozenset({"global"}),
+            allowed_trigger_types=frozenset({"cron"}),
+            payload_model=EmptyPayload,
+            execute=handle_failed_collection_backfill,
             retry_failed_slot=False,
             failed_slot_retry_window_seconds=None,
             retryable_error_codes=frozenset(),

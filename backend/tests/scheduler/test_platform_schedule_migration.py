@@ -3,7 +3,7 @@
 覆盖：create-missing 幂等与静态默认值回退、migrate-legacy 在 0054（Task 16）
 后抛 "Release A 已完成" 错误、已有 code 默认不覆盖、软删同 code 不复活且
 输出冲突、legacy-rollback 禁用不清历史且重复执行幂等、脱敏摘要无
-token/secret/api_key、十个 task type 全注册表校验与重复拒绝、CLI 返回码与
+token/secret/api_key、十一个 task type 全注册表校验与重复拒绝、CLI 返回码与
 JSON 输出。
 """
 
@@ -36,7 +36,7 @@ EXPECTED_CODES = {
     "competitive_subscription.weekly", "skeleton.reconciliation",
     "monitoring.fact_integrity_audit", "system.llm_failure_log_purge",
     "system.schedule_execution_log_purge", "work_citation.projection_recovery",
-    "work_citation.daily_maintenance",
+    "work_citation.daily_maintenance", "monitoring.failed_collection_backfill",
 }
 
 
@@ -134,7 +134,7 @@ def test_create_missing_platform_schedules_is_idempotent(db, settings):
     second = migrate_platform_schedules(
         db, settings, mode="create-missing", now=utc(2026, 8, 26)
     )
-    assert first.created == 9
+    assert first.created == 10
     assert second.created == 0
     assert set(load_platform_codes(db)) == EXPECTED_CODES
 
@@ -180,7 +180,7 @@ def test_legacy_rollback_disables_without_deleting_history(db, settings, seeded_
     summary = migrate_platform_schedules(
         db, settings, mode="legacy-rollback", now=utc(2026, 8, 27)
     )
-    assert summary.disabled == 9
+    assert summary.disabled == 10
     assert all(
         not row.enabled and row.next_run_at is None for row in load_platform_rows(db)
     )
@@ -197,7 +197,7 @@ def test_legacy_rollback_is_idempotent(db, settings):
     second = migrate_platform_schedules(
         db, settings, mode="legacy-rollback", now=utc(2026, 8, 28)
     )
-    assert first.disabled == 9
+    assert first.disabled == 10
     assert second.disabled == 0
     assert all(not row.enabled for row in load_platform_rows(db))
     assert set(load_platform_codes(db)) == EXPECTED_CODES
@@ -276,8 +276,8 @@ def test_out_of_band_non_platform_row_with_platform_code_is_ignored(db, settings
     created = migrate_platform_schedules(
         db, settings, mode="create-missing", now=utc(2026, 8, 26)
     )
-    # 带外行不被视为已存在：九个平台行全部创建，且带外行不产生软删冲突
-    assert created.created == 9
+    # 带外行不被视为已存在：十个平台行全部创建，且带外行不产生软删冲突
+    assert created.created == 10
     platform = next(
         r for r in load_platform_rows(db) if r.code == "optimization_analysis.weekly"
     )
@@ -311,10 +311,10 @@ def test_summary_safe_dict_has_no_sensitive_keys(db, settings):
     assert "secret" not in text
     assert "api_key" not in text
     assert json.loads(text)["mode"] == "create-missing"
-    assert json.loads(text)["created"] == 9
+    assert json.loads(text)["created"] == 10
 
 
-# ---------- 九个平台规格（Step 3 表格逐行核对） ----------
+# ---------- 十个平台规格（Step 3 表格逐行核对） ----------
 
 
 def test_specs_table_matches_design(db, settings):
@@ -358,6 +358,20 @@ def test_specs_table_matches_design(db, settings):
     assert rows["work_citation.daily_maintenance"].timezone == "Asia/Shanghai"
     assert rows["work_citation.daily_maintenance"].enabled is True
 
+    row = rows["monitoring.failed_collection_backfill"]
+    assert row.name == "失败采集自动补录（每日）"
+    assert row.task_class == "system"
+    assert row.task_type == "failed_collection_backfill"
+    assert row.scope_type == "global"
+    assert row.scope_id is None
+    assert row.managed_by == "platform"
+    assert row.trigger_type == "cron"
+    assert row.cron_expr == "0 8 * * *"
+    assert row.timezone == "Asia/Shanghai"
+    assert row.task_payload == {}
+    assert row.enabled is True
+    assert row.misfire_policy == "fire_once"
+
     for row in rows.values():
         assert row.scope_type == "global"
         assert row.scope_id is None
@@ -380,12 +394,12 @@ def test_specs_table_matches_design(db, settings):
 # ---------- 全注册表校验（Task 10 Minor-2 补测） ----------
 
 
-def test_platform_registry_has_all_ten_task_types_with_handlers():
-    """10 个 task type 合并注册成功、无重复、Handler 全存在（生产注册表验收）。"""
+def test_platform_registry_has_all_eleven_task_types_with_handlers():
+    """11 个 task type 合并注册成功、无重复、Handler 全存在（生产注册表验收）。"""
     registry = build_platform_task_registry()
     expected = {spec.task_type for spec in PLATFORM_SCHEDULE_SPECS} | {"monitor_run"}
     assert registry.task_types == expected
-    assert len(registry.task_types) == 10
+    assert len(registry.task_types) == 11
     for task_type in expected:
         definition = registry.get_definition(task_type)
         assert definition is not None
@@ -438,7 +452,7 @@ def test_cli_create_missing_prints_json_summary(
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["mode"] == "create-missing"
-    assert payload["created"] == 9
+    assert payload["created"] == 10
     assert set(payload["platform_codes"]) == EXPECTED_CODES
     assert payload["conflicts"] == []
 
@@ -460,7 +474,7 @@ def test_cli_rollback_mode_outputs_json(
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["mode"] == "legacy-rollback"
-    assert payload["disabled"] == 9
+    assert payload["disabled"] == 10
 
 
 def test_cli_migrate_legacy_returns_nonzero_release_a_done(

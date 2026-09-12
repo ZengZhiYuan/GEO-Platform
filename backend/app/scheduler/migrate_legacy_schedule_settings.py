@@ -1,6 +1,6 @@
 """幂等平台调度迁移 CLI（Task 12，设计 §16.4）。
 
-将九个稳定平台 code 初始化/迁移到统一调度表，并提供 legacy rollback：
+将十个稳定平台 code 初始化/迁移到统一调度表，并提供 legacy rollback：
 
 - ``--mode create-missing``（默认）：只插入缺失的平台行（回退已确认的静态
   默认值；平台行时间只由已落库值控制）；
@@ -47,7 +47,7 @@ from app.scheduler.platform_schedules import (
 def build_parser() -> ArgumentParser:
     parser = ArgumentParser(
         prog="migrate_legacy_schedule_settings",
-        description="幂等初始化/迁移九个平台调度到统一调度表",
+        description="幂等初始化/迁移十个平台调度到统一调度表",
     )
     parser.add_argument(
         "--mode",
