@@ -51,6 +51,10 @@ class MonitorProject(BaseModel):
     status: Mapped[str] = mapped_column(
         String(20), default="active", server_default="active", nullable=False
     )
+    # 首页项目卡片展示序号：升序排列，同名序号按 id 倒序；新建项目取当前最小值 -1 置顶
+    sort_order: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     official_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     report_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     report_subtitle: Mapped[str | None] = mapped_column(String(500), nullable=True)

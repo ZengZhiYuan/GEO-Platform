@@ -359,6 +359,7 @@ def list_project_overview(
                 project_name=project.project_name,
                 industry=project.industry,
                 status=project.status,
+                sort_order=project.sort_order,
                 monitoring_paused=project.monitoring_paused,
                 target_brand_name=target_brand.brand_name if target_brand else None,
                 brand_word_count=brand_word_counts.get(project.id, 0),

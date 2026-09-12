@@ -102,7 +102,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 | 模块 | 代表接口 |
 | --- | --- |
 | 探针 | `GET /api/health`、`GET /api/ready`、`GET /api/geo-monitoring/health`、`GET /api/geo-monitoring/ready` |
-| 项目 | `GET /projects`、`POST /projects:setup`（一步创建，唯一创建入口）、`POST /projects`（已封闭，返回迁移指引 `40058`）、`GET /projects/overview`、`GET /projects/options`、`POST /projects/{project_id}/pause`、`/resume`、`GET /projects/{project_id}/delete-check` |
+| 项目 | `GET /projects`、`POST /projects:setup`（一步创建，唯一创建入口）、`POST /projects`（已封闭，返回迁移指引 `40058`）、`GET /projects/overview`、`GET /projects/options`、`PUT /projects/orders`（仅批量更新展示序号 `sort_order`）、`POST /projects/{project_id}/pause`、`/resume`、`GET /projects/{project_id}/delete-check` |
 | 监测设置 | `GET/PUT /projects/{project_id}/monitor-setup`（Prompt 与监测配置唯一写入口） |
 | 品牌与核心词 | `/projects/{project_id}/brands`、`/brands/{brand_id}/aliases`、`/brand-aliases/{alias_id}`、`/projects/{project_id}/core-keywords`、`/core-keywords/{keyword_id}` |
 | Prompt | `/prompt-library`、`/projects/{project_id}/prompt-sets`、`/prompt-sets/{prompt_set_id}`、`/prompt-sets/{prompt_set_id}/prompts`（以上查询接口只读） |

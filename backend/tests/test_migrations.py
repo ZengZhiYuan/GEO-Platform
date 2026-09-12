@@ -2785,3 +2785,134 @@ def test_geo_report_0051_sqlite_upgrade_and_downgrade_schema():
             text("SELECT COUNT(*) FROM geo_report")
         ).scalar_one()
         assert count >= 1  # 历史行数据保留
+
+
+PROJECT_SORT_ORDER_NAME = "20260912_0060_geo_monitoring_project_sort_order.py"
+
+
+def _project_sort_order_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0060_project_sort_order",
+        VERSIONS_DIR / PROJECT_SORT_ORDER_NAME,
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_project_sort_order(engine, direction: str) -> None:
+    # 必须用 begin()：batch_alter_table 的 SQLite 重建路径在 connect() 未提交时会被回滚
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            getattr(_project_sort_order_module(), direction)()
+
+
+def _seed_projects_for_sort_order(engine, project_ids: list[int]) -> None:
+    """构造加列前的最小 schema：不含 sort_order。"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_project (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_name VARCHAR(100) NOT NULL,
+                    is_deleted BOOLEAN NOT NULL DEFAULT 0
+                )
+                """
+            )
+        )
+        for project_id in project_ids:
+            conn.execute(
+                text(
+                    "INSERT INTO geo_monitor_project (id, project_name) "
+                    "VALUES (:pid, :name)"
+                ),
+                {"pid": project_id, "name": f"项目{project_id}"},
+            )
+
+
+def test_project_sort_order_upgrade_backfills_newest_project_first():
+    """回填后升序展示结果必须等于改动前的 ORDER BY id DESC，且列满足 NOT NULL。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+
+    _run_project_sort_order(engine, "upgrade")
+
+    columns = {
+        column["name"]: column for column in inspect(engine).get_columns("geo_monitor_project")
+    }
+    assert columns["sort_order"]["nullable"] is False
+    with engine.connect() as conn:
+        # 先断言列默认值：新增但与业务无关的行应落到 0
+        conn.execute(
+            text(
+                "INSERT INTO geo_monitor_project (id, project_name) "
+                "VALUES (99, '回填后新增')"
+            )
+        )
+        defaulted = conn.execute(
+            text("SELECT sort_order FROM geo_monitor_project WHERE id = 99")
+        ).scalar_one()
+        assert defaulted == 0
+        ordered = conn.execute(
+            text(
+                "SELECT id FROM geo_monitor_project "
+                "WHERE id <> 99 ORDER BY sort_order ASC, id DESC"
+            )
+        ).scalars().all()
+        assigned = dict(
+            conn.execute(
+                text(
+                    "SELECT id, sort_order FROM geo_monitor_project WHERE id <> 99"
+                )
+            ).all()
+        )
+    assert ordered == [20, 11, 3]
+    # 最新项目序号最小、排最前；步长 10 预留插入空隙
+    assert assigned == {20: 10, 11: 20, 3: 30}
+
+
+def test_project_sort_order_upgrade_skips_backfill_when_column_exists():
+    """列已存在（测试库按新 ORM 建表或重复执行）时不得重写既有排序。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE geo_monitor_project "
+                "ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+        conn.execute(
+            text("UPDATE geo_monitor_project SET sort_order = 99 WHERE id = 3")
+        )
+
+    _run_project_sort_order(engine, "upgrade")
+
+    with engine.connect() as conn:
+        assigned = dict(
+            conn.execute(
+                text("SELECT id, sort_order FROM geo_monitor_project")
+            ).all()
+        )
+    assert assigned == {3: 99, 11: 0, 20: 0}
+
+
+def test_project_sort_order_downgrade_drops_column_only():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11])
+    _run_project_sort_order(engine, "upgrade")
+
+    _run_project_sort_order(engine, "downgrade")
+
+    inspector = inspect(engine)
+    assert "sort_order" not in {
+        column["name"] for column in inspector.get_columns("geo_monitor_project")
+    }
+    with engine.connect() as conn:
+        remaining = conn.execute(
+            text("SELECT id FROM geo_monitor_project ORDER BY id")
+        ).scalars().all()
+    assert remaining == [3, 11]
