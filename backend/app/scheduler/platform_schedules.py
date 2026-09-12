@@ -1,13 +1,13 @@
-"""九个平台调度规格与幂等迁移（Task 12，设计 §4.2/§4.3/§12.2/§16.4）。
+"""十个平台调度规格与幂等迁移（Task 12，设计 §4.2/§4.3/§12.2/§16.4）。
 
 平台调度是 ``managed_by=platform``、``tenant_id=NULL`` 的全局任务行，由
 一次性、幂等的运维命令初始化（Alembic 只负责 schema 与原监测数据回填）。
 本模块提供：
 
-- :data:`PLATFORM_SCHEDULE_SPECS`：九个稳定 code 的完整规格（分类列与
+- :data:`PLATFORM_SCHEDULE_SPECS`：十个稳定 code 的完整规格（分类列与
   Trigger 静态默认值；Task 16 后已无旧 Settings 触发来源）；
 - :func:`build_platform_task_registry` / :func:`validate_platform_task_registry`：
-  生产注册表（五类业务含项目 ``monitor_run`` + 五类系统维护 = 十个 task
+  生产注册表（五类业务含项目 ``monitor_run`` + 六类系统维护 = 十一个 task
   type）的构建与全量校验；
 - :func:`migrate_platform_schedules`：三种模式（create-missing /
   migrate-legacy / legacy-rollback）的幂等迁移；0054 后 migrate-legacy
@@ -85,7 +85,7 @@ class PlatformScheduleSpec:
     settings_timezone: str | None = None
 
 
-#: 九个稳定平台 code 规格（bootstrap 的 REQUIRED_PLATFORM_SCHEDULE_CODES 与之同集合）。
+#: 十个稳定平台 code 规格（bootstrap 的 REQUIRED_PLATFORM_SCHEDULE_CODES 与之同集合）。
 PLATFORM_SCHEDULE_SPECS: tuple[PlatformScheduleSpec, ...] = (
     PlatformScheduleSpec(
         code="optimization_analysis.weekly",
@@ -132,6 +132,15 @@ PLATFORM_SCHEDULE_SPECS: tuple[PlatformScheduleSpec, ...] = (
         interval_seconds=900,
     ),
     PlatformScheduleSpec(
+        code="monitoring.failed_collection_backfill",
+        name="失败采集自动补录（每日）",
+        task_class="system",
+        task_type="failed_collection_backfill",
+        trigger_type="cron",
+        cron_expr="0 8 * * *",
+        timezone="Asia/Shanghai",
+    ),
+    PlatformScheduleSpec(
         code="system.llm_failure_log_purge",
         name="LLM 失败日志清理",
         task_class="system",
@@ -173,7 +182,7 @@ PLATFORM_SCHEDULE_SPECS: tuple[PlatformScheduleSpec, ...] = (
 
 
 def build_platform_task_registry() -> TaskRegistry:
-    """生产注册表：五类业务（含项目 monitor_run）+ 五类系统维护 = 十个 task type。
+    """生产注册表：五类业务（含项目 monitor_run）+ 六类系统维护 = 十一个 task type。
 
     与 ``app.scheduler.main.build_task_registry`` 完全一致；迁移命令不导入
     main（避免拉起 APScheduler 启动路径），因此在本模块内同一口径构建。
@@ -187,10 +196,10 @@ def build_platform_task_registry() -> TaskRegistry:
 def validate_platform_task_registry(
     registry: TaskRegistry | None = None,
 ) -> TaskRegistry:
-    """全注册表校验：九个平台 task_type + 项目 monitor_run 全部注册且 Handler 可调用。
+    """全注册表校验：十个平台 task_type + 项目 monitor_run 全部注册且 Handler 可调用。
 
     重复注册由 ``TaskRegistry.register`` 内建拒绝（§8）；任一缺失或 Handler
-    不可调用抛 :class:`InvalidTaskDefinition`，保证迁移初始化时 10 个 task
+    不可调用抛 :class:`InvalidTaskDefinition`，保证迁移初始化时 11 个 task
     type 的真实进程内验证（Task 11 Important-2 验收口径）。
     """
     registry = registry if registry is not None else build_platform_task_registry()
@@ -394,7 +403,7 @@ def migrate_platform_schedules(
     """按稳定 code 幂等初始化/迁移平台调度（§16.4）。
 
     三种模式：
-    - ``create-missing``：只插入缺失的九个平台 code，存量行不覆盖；
+    - ``create-missing``：只插入缺失的十个平台 code，存量行不覆盖；
     - ``migrate-legacy``：0054（Task 16）后不可用——旧触发 Settings 键已
       删除，调用抛 :class:`LegacyMigrationUnavailable`（Release A 已完成）；
     - ``legacy-rollback``：全部平台行 enabled=false、next_run_at=NULL，

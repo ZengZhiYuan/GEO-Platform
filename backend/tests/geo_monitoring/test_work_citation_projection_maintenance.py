@@ -47,6 +47,7 @@ def _settings(**overrides):
         "WORK_CITATION_TRACKING_ENABLED": True,
         "WORK_TRACKING_LINK_CHECK_ENABLED": True,
         "WORK_TRACKING_LINK_CHECK_JITTER_SECONDS": 7200,
+        "WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS": 30,
     }
     base.update(overrides)
     return SimpleNamespace(**base)

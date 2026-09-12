@@ -56,7 +56,7 @@ def _configure_logging() -> None:
 
 
 def build_task_registry() -> TaskRegistry:
-    """生产注册表：四类表控业务任务 + 五类系统维护任务（Task 9/10，§8）。"""
+    """生产注册表：五类表控业务任务（含项目 monitor_run）+ 六类系统维护任务 = 十一个 task type（Task 9/10，§8）。"""
     registry = TaskRegistry()
     register_business_task_definitions(registry)
     register_system_maintenance_task_definitions(registry)

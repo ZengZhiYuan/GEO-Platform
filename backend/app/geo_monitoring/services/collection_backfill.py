@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
@@ -20,6 +22,10 @@ from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services import runs as run_service
 
 ACTIVE_BACKFILL_STATUSES = frozenset({"queued", "running"})
+
+
+class CollectionBackfillDispatchError(RuntimeError):
+    """补录 job 已认领，但 Broker 明确未接受消息。"""
 
 
 @dataclass(frozen=True)
@@ -171,8 +177,19 @@ def _write_collection_backfill_runtime(run: MonitorRun, runtime: dict) -> None:
     run.result_json = result_json
 
 
-def claim_collection_backfill(db: Session, run_id: int) -> CollectionBackfillTrigger:
-    """在 Run 行锁内认领补录任务：校验状态、统计候选、幂等去重并写 queued。"""
+def claim_collection_backfill(
+    db: Session,
+    run_id: int,
+    *,
+    trigger_source: Literal["manual", "scheduled"] = "manual",
+    trigger_slot: datetime | None = None,
+    schedule_code: str | None = None,
+) -> CollectionBackfillTrigger:
+    """在 Run 行锁内认领补录任务：校验状态、统计候选、幂等去重并写 queued。
+
+    trigger_source/trigger_slot/schedule_code 只在新 job 的 runtime 中落审计字段；
+    重复认领活动 job 保留原触发来源，不覆盖为本次调用来源（设计 §7.3）。
+    """
     run = run_service.get_run_for_update(db, run_id)
     if run.collection_source != "molizhishu":
         raise BusinessException(
@@ -221,6 +238,8 @@ def claim_collection_backfill(db: Session, run_id: int) -> CollectionBackfillTri
         return CollectionBackfillTrigger(
             run.id, None, "no_eligible_attempts", 0, False, False
         )
+    if trigger_slot is not None and trigger_slot.tzinfo is None:
+        raise ValueError("trigger_slot must be timezone-aware")
     job_id = str(uuid4())
     _write_collection_backfill_runtime(
         run,
@@ -233,6 +252,13 @@ def claim_collection_backfill(db: Session, run_id: int) -> CollectionBackfillTri
             "started_at": None,
             "finished_at": None,
             "error_summary": None,
+            "trigger_source": trigger_source,
+            "trigger_slot": (
+                trigger_slot.astimezone(timezone.utc).isoformat()
+                if trigger_slot is not None
+                else None
+            ),
+            "schedule_code": schedule_code,
         },
     )
     db.commit()
@@ -258,6 +284,42 @@ def mark_collection_backfill_dispatch_failed(
             },
         )
     db.commit()
+
+
+def trigger_collection_backfill(
+    db: Session,
+    run_id: int,
+    *,
+    dispatch: Callable[[int, str], object],
+    trigger_source: Literal["manual", "scheduled"],
+    trigger_slot: datetime | None = None,
+    schedule_code: str | None = None,
+) -> CollectionBackfillTrigger:
+    """人工 API 与每日扫描共用的「认领 → 投递 → 失败收尾」编排。
+
+    只在新 job 认领成功时投递一次；去重、noop 与无候选均视为正常结果。
+    Broker 明确拒绝时收敛 runtime 并抛 CollectionBackfillDispatchError，
+    由调用方决定映射（API 503 / 扫描逐 Run 隔离计数）。
+    """
+    claimed = claim_collection_backfill(
+        db,
+        run_id,
+        trigger_source=trigger_source,
+        trigger_slot=trigger_slot,
+        schedule_code=schedule_code,
+    )
+    if not claimed.queued or claimed.deduplicated or claimed.job_id is None:
+        return claimed
+    try:
+        dispatch(run_id, claimed.job_id)
+    except Exception as exc:
+        mark_collection_backfill_dispatch_failed(
+            db, run_id, claimed.job_id, exc.__class__.__name__
+        )
+        raise CollectionBackfillDispatchError(
+            f"collection backfill dispatch failed: {exc.__class__.__name__}"
+        ) from exc
+    return claimed
 
 
 @dataclass
