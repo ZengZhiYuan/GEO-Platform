@@ -8,6 +8,9 @@ from sqlalchemy.orm import Session
 from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.models.schedule import GeoSchedule
 
+# 项目列表统一排序：展示序号升序；同序号保持改动前的「最新项目在前」观感
+PROJECT_LIST_ORDER_BY = (MonitorProject.sort_order.asc(), MonitorProject.id.desc())
+
 
 # 按 ID 查询未删除的监测项目
 def get_by_id(db: Session, project_id: int) -> MonitorProject | None:
@@ -43,7 +46,7 @@ def list_projects(
         db.execute(
             select(MonitorProject)
             .where(*conditions)
-            .order_by(MonitorProject.id.desc())
+            .order_by(*PROJECT_LIST_ORDER_BY)
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -53,7 +56,7 @@ def list_projects(
     return items, total
 
 
-# 查询全部未删除项目，按 ID 倒序（供轻量切换器等全量列表使用）
+# 查询全部未删除项目（供轻量切换器等全量列表使用），与分页列表同一排序
 def list_all_projects(
     db: Session,
     *,
@@ -66,10 +69,40 @@ def list_all_projects(
         db.execute(
             select(MonitorProject)
             .where(*conditions)
-            .order_by(MonitorProject.id.desc())
+            .order_by(*PROJECT_LIST_ORDER_BY)
         )
         .scalars()
         .all()
+    )
+
+
+# 当前可见项目的最小展示序号；空表返回 None（调用方据此决定首个项目的起始序号）
+def get_min_sort_order(db: Session, *, tenant_id: int | None = None) -> int | None:
+    conditions = [MonitorProject.is_deleted.is_(False)]
+    if tenant_id is not None:
+        conditions.append(MonitorProject.tenant_id == tenant_id)
+    return db.execute(
+        select(func.min(MonitorProject.sort_order)).where(*conditions)
+    ).scalar_one_or_none()
+
+
+# 按 ID 批量查询可见项目（单次查询，供批量操作避免 N+1）
+def list_visible_by_ids(
+    db: Session,
+    project_ids: list[int],
+    *,
+    tenant_id: int | None = None,
+) -> list[MonitorProject]:
+    if not project_ids:
+        return []
+    conditions = [
+        MonitorProject.id.in_(project_ids),
+        MonitorProject.is_deleted.is_(False),
+    ]
+    if tenant_id is not None:
+        conditions.append(MonitorProject.tenant_id == tenant_id)
+    return list(
+        db.execute(select(MonitorProject).where(*conditions)).scalars().all()
     )
 
 
