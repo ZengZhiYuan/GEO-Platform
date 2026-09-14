@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -33,9 +34,11 @@ from app.geo_monitoring.reports.template_registry import (
     STRUCTURED,
 )
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    HISTORY_PROMPT_SPECS,
     append_competitive_periodic_run,
     build_v2_scope_snapshot,
     seed_competitive_periodic_project,
+    seed_history_cited_works,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -63,8 +66,28 @@ def _request(*, force_regenerate: bool = False, **overrides) -> PeriodicReportTr
     return PeriodicReportTriggerRequest(**kwargs)
 
 
+def _attach_history_snapshot(db, report: GeoReport) -> None:
+    """为「合格可再生来源」写入与报告身份一致的 2.6 冻结快照与规范 JSON hash。
+
+    与真实首次正式生成同源（同一 builder + canonical_json_hash），因此既满足
+    强制再生的新前置条件，也不让既有再生测试退化为非法来源用例。
+    """
+    from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+        build_work_citation_history_snapshot,
+    )
+    from app.geo_monitoring.reports.report_source_optimization import (
+        canonical_json_hash,
+    )
+
+    payload = build_work_citation_history_snapshot(
+        db, report.project_id, report.period_end, "Asia/Shanghai"
+    )
+    report.report_work_citation_history_snapshot = payload
+    report.report_work_citation_history_hash = canonical_json_hash(payload)
+
+
 def _seed_and_reports(session_factory):
-    """建项目并完成首次生成（gen1 completed，含完整 v2 快照与 LLM 审计）。"""
+    """建项目并完成首次生成（gen1 completed，含完整 v2 快照、2.6 快照与 LLM 审计）。"""
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     dispatched: list[int] = []
     with session_factory() as db:
@@ -78,12 +101,13 @@ def _seed_and_reports(session_factory):
         assert gen1 is not None
         gen1.status = "completed"
         gen1.completed_at = datetime(2026, 8, 20, 2, 0, 0)
-        # 模拟已上传：文件元数据与完整 v2 冻结快照、LLM 审计随行落库
+        # 模拟已上传：文件元数据与完整 v2 冻结快照、2.6 历史引用快照、LLM 审计随行落库
         gen1.file_size = 12
         gen1.checksum = "abc123"
         gen1.data_scope_snapshot = build_v2_scope_snapshot(seed)
         for field, value in _LLM_AUDIT.items():
             setattr(gen1, field, value)
+        _attach_history_snapshot(db, gen1)
         db.commit()
     return seed, gen1.id, dispatched
 
@@ -925,3 +949,441 @@ def test_frozen_citation_samples_platforms_stay_frozen(
     }
     assert frozen_names == {"通义千问"}  # 冻结样例只含旧 Run 平台
     assert "DeepSeek" not in frozen_names
+
+
+# ---------- 2.6 历史引用快照：首次冻结、失败重试复用与快照完整性 ----------
+
+
+def _seed_weekly_with_history(session_factory, *, count: int = 2):
+    """周报项目 + ``count`` 篇入库后被引用的作品（作品发布在当前周期之外）。"""
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", prompt_specs=HISTORY_PROMPT_SPECS
+    )
+    work_ids = seed_history_cited_works(session_factory, seed, count=count)
+    return seed, work_ids
+
+
+def _create_pending_weekly_report(session_factory, project_id: int) -> int:
+    with session_factory() as db:
+        result = trigger_periodic_report_for_project(
+            db, project_id, _request(), dispatch_report=lambda report_id: None
+        )
+        assert result.report is not None
+        return result.report.id
+
+
+def _forbid_report_llm(monkeypatch) -> None:
+    """无候选信源时不得创建报告 LLM 客户端（2.6 也不得触发 LLM）。"""
+    import app.geo_monitoring.reports.storage as storage_module
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("2.6 与无候选场景不得创建报告 LLM 客户端")
+
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", _forbid)
+
+
+def test_work_citation_history_snapshot_frozen_on_first_render_and_reused_on_retry(
+    session_factory, monkeypatch, report_storage
+):
+    """首次生成在 Chromium 前冻结 2.6；模拟渲染失败后修改作品与补事件，重试仍用原快照。"""
+    import app.geo_monitoring.reports.storage as storage_module
+    from app.geo_monitoring.models import WorkCitationEvent
+    from app.geo_monitoring.reports.html_to_pdf import HtmlToPdfError
+    from app.geo_monitoring.reports.report_source_optimization import (
+        canonical_json_hash,
+    )
+
+    seed, work_ids = _seed_weekly_with_history(session_factory, count=2)
+    report_id = _create_pending_weekly_report(session_factory, seed["project_id"])
+    _forbid_report_llm(monkeypatch)
+
+    def _fail_pdf(html, context):
+        # 用独立会话探测：Chromium 调用时快照必须已经提交（短事务先于渲染）
+        with session_factory() as probe:
+            row = probe.get(GeoReport, report_id)
+            assert row.report_work_citation_history_snapshot is not None
+            assert row.report_work_citation_history_hash
+        raise HtmlToPdfError("Chromium 不可用")
+
+    monkeypatch.setattr(storage_module, "render_competitive_periodic_pdf", _fail_pdf)
+    fake = _FakeOSS()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, report_id, oss_client=fake, storage=report_storage
+        )
+    assert out.status == "failed"
+    assert fake.uploads == []
+
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        first_snapshot = deepcopy(report.report_work_citation_history_snapshot)
+        assert first_snapshot is not None
+        assert report.report_work_citation_history_hash == canonical_json_hash(
+            first_snapshot
+        )
+        assert first_snapshot["schema_version"] == "1.0"
+        assert first_snapshot["project_id"] == seed["project_id"]
+        assert first_snapshot["section"]["historically_cited_work_count"] == 2
+        # 内部快照不进入对外 data_scope_snapshot，也不进入报告 LLM 事实包
+        assert "report_work_citation_history_snapshot" not in (
+            report.data_scope_snapshot or {}
+        )
+        assert "work_citation_history" not in (report.data_scope_snapshot or {})
+        assert "report_work_citation_history_snapshot" not in (
+            report.report_llm_input_snapshot or {}
+        )
+        assert "work_citation_history" not in (report.report_llm_input_snapshot or {})
+
+    # 软删除第一篇作品，并为第二篇补一条周期内引用事件（实时重建会产生不同 2.6）
+    from app.geo_monitoring.models import TrackedWork
+
+    with session_factory() as db:
+        db.get(TrackedWork, work_ids[0]).is_deleted = True
+        extra_at = datetime(2026, 8, 15, 1, 0, 0, tzinfo=timezone.utc)
+        db.add(
+            WorkCitationEvent(
+                project_id=seed["project_id"],
+                work_id=work_ids[1],
+                observation_id=999999,
+                run_id=seed["current_run_ids"][0],
+                prompt_id=seed["prompt_ids"][0],
+                platform_code="qwen",
+                business_at=extra_at,
+                stat_date=extra_at.date(),
+                matched_citation_count=1,
+                projection_version=1,
+                source_fact_schema_version=1,
+            )
+        )
+        db.commit()
+
+    captured: dict = {}
+    real_build = storage_module.build_competitive_periodic_context
+
+    def _wrapped(db, project_id, report_type, period_start, period_end, **kwargs):
+        context = real_build(
+            db,
+            project_id,
+            report_type,
+            period_start,
+            period_end,
+            options=kwargs.get("options"),
+            frozen_scope_snapshot=kwargs.get("frozen_scope_snapshot"),
+        )
+        captured["context"] = context
+        return context
+
+    monkeypatch.setattr(storage_module, "build_competitive_periodic_context", _wrapped)
+    monkeypatch.setattr(
+        storage_module,
+        "render_competitive_periodic_pdf",
+        lambda html, context: b"fake-pdf-bytes",
+    )
+    with session_factory() as db:
+        out = process_report_generation(
+            db, report_id, oss_client=fake, storage=report_storage
+        )
+    assert out.status == "completed"
+    # 重试输出与首次冻结完全一致：软删除与补算事件不改变 2.6
+    assert captured["context"]["work_citation_history"] == first_snapshot["section"]
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        assert report.report_work_citation_history_snapshot == first_snapshot
+        assert report.report_work_citation_history_hash == canonical_json_hash(
+            first_snapshot
+        )
+
+
+def test_work_citation_history_snapshot_retry_rejects_tampered_snapshot(
+    session_factory, monkeypatch, report_storage
+):
+    """已保存快照损坏或 hash 不匹配：40923，绝不重算实时历史事实。"""
+    import app.geo_monitoring.reports.storage as storage_module
+    from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+        build_work_citation_history_snapshot,
+    )
+
+    seed, _work_ids = _seed_weekly_with_history(session_factory, count=1)
+    report_id = _create_pending_weekly_report(session_factory, seed["project_id"])
+    _forbid_report_llm(monkeypatch)
+
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        report.report_work_citation_history_snapshot = (
+            build_work_citation_history_snapshot(
+                db, seed["project_id"], report.period_end, "Asia/Shanghai"
+            )
+        )
+        report.report_work_citation_history_hash = "b" * 64  # 与快照不符
+        db.commit()
+
+    monkeypatch.setattr(
+        storage_module,
+        "build_work_citation_history_snapshot",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("快照损坏时不得重算实时历史事实")
+        ),
+    )
+    fake = _FakeOSS()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, report_id, oss_client=fake, storage=report_storage
+        )
+    assert out.status == "failed"
+    assert out.oss_id is None
+    assert fake.uploads == []
+
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        _set_broken = {"schema_version": "9.9", "section": {}}
+        report.report_work_citation_history_snapshot = _set_broken
+        report.report_work_citation_history_hash = "c" * 64
+        db.commit()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, report_id, oss_client=fake, storage=report_storage
+        )
+    assert out.status == "failed"
+    assert fake.uploads == []
+
+
+# ---------- 2.6 强制再生：来源校验、深拷贝与实时查询隔离 ----------
+
+
+def _trigger_force(db, seed):
+    return trigger_periodic_report_for_project(
+        db,
+        seed["project_id"],
+        _request(force_regenerate=True),
+        dispatch_report=lambda report_id: None,
+    )
+
+
+def test_force_regenerate_deep_copies_work_citation_history_snapshot(
+    session_factory,
+):
+    """子版本与来源的 2.6 快照内容相等、hash 一致，且不是同一个可变对象。"""
+    seed, gen1_id, _dispatched = _seed_and_reports(session_factory)
+    with session_factory() as db:
+        source = db.get(GeoReport, gen1_id)
+        source_payload = deepcopy(source.report_work_citation_history_snapshot)
+        assert source_payload is not None
+        source_hash = source.report_work_citation_history_hash
+        result = _trigger_force(db, seed)
+        child = result.report
+        assert child is not None
+        assert child.report_work_citation_history_snapshot == source_payload
+        assert child.report_work_citation_history_snapshot is not (
+            source.report_work_citation_history_snapshot
+        )
+        assert child.report_work_citation_history_hash == source_hash
+
+
+def test_force_regenerate_work_citation_history_snapshot_missing_rejected(
+    session_factory,
+):
+    """legacy 来源无 2.6 快照：40923，不创建子版本，detail 不含 URL/问题正文。"""
+    seed, gen1_id, _dispatched = _seed_and_reports(session_factory)
+    with session_factory() as db:
+        source = db.get(GeoReport, gen1_id)
+        source.report_work_citation_history_snapshot = None
+        source.report_work_citation_history_hash = None
+        db.commit()
+        with pytest.raises(BusinessException) as exc:
+            _trigger_force(db, seed)
+        assert exc.value.code == 40923
+        assert exc.value.status_code == 409
+        details = exc.value.data or {}
+        assert details.get("report_id") == gen1_id
+        assert details.get("fields") == ["report_work_citation_history_snapshot"]
+        assert details.get("reason") == "missing"
+        assert "https://" not in f"{details}{exc.value.message}"
+        assert "文旅" not in f"{details}{exc.value.message}"
+    with session_factory() as db:
+        assert len(_reports_for(db, seed["project_id"])) == 1  # 不创建错误版本
+
+
+def test_force_regenerate_work_citation_history_snapshot_mismatches_rejected(
+    session_factory,
+):
+    """hash / project_id / period_end 不一致：逐项 40923，均不建行、不泄露正文。"""
+    from app.geo_monitoring.reports.report_source_optimization import (
+        canonical_json_hash,
+    )
+
+    leak_url = "https://secret.example/leak"
+    leak_question = "完整历史问题-不得泄露"
+
+    def _payload(source, project_id=None, period_end=None):
+        snapshot = {
+            "schema_version": "1.0",
+            "project_id": project_id or source.project_id,
+            "period_end": (period_end or source.period_end).isoformat(),
+            "captured_at": "2026-08-20T02:00:00Z",
+            "section": {
+                "status": {
+                    "status": "complete",
+                    "reason_code": "complete",
+                    "reason": "历史引用数据已计算",
+                },
+                "as_of": "2026-08-17 00:00:00",
+                "active_tracked_work_count": 1,
+                "historically_cited_work_count": 1,
+                "works": [
+                    {
+                        "work_id": 1,
+                        "work_title": "历史文章",
+                        "tracking_started_at": "2026-08-01T00:00:00Z",
+                        "publish_platform": "示例来源",
+                        "published_at": "2026-07-01 10:00:00",
+                        "url": leak_url,
+                        "citing_platforms": ["通义千问"],
+                        "question_count": 1,
+                        "questions": [leak_question],
+                        "citation_count": 2,
+                        "last_cited_at": "2026-08-13 09:00:00",
+                    }
+                ],
+            },
+        }
+        return snapshot
+
+    # payload 身份取自来源报告行本身（与真实 builder 同源），只篡改被测的那一项
+    cases = [
+        # hash 不匹配：内容合法但 hash 不符
+        (
+            "hash_mismatch",
+            lambda source: (_payload(source), "b" * 64),
+            ["report_work_citation_history_hash"],
+        ),
+        # project_id 不一致：hash 按该 payload 正确计算，只有身份不符
+        (
+            "project_id_mismatch",
+            lambda source: (
+                (p := _payload(source, project_id=source.project_id + 999)),
+                canonical_json_hash(p),
+            ),
+            ["report_work_citation_history_snapshot.project_id"],
+        ),
+        # period_end 不一致：hash 正确，只有周期边界不符
+        (
+            "period_end_mismatch",
+            lambda source: (
+                (p := _payload(source, period_end=source.period_end + timedelta(days=7))),
+                canonical_json_hash(p),
+            ),
+            ["report_work_citation_history_snapshot.period_end"],
+        ),
+    ]
+
+    for reason, build_case, expected_fields in cases:
+        seed, gen1_id, _dispatched = _seed_and_reports(session_factory)
+        with session_factory() as db:
+            source = db.get(GeoReport, gen1_id)
+            payload, hash_value = build_case(source)
+            source.report_work_citation_history_snapshot = payload
+            source.report_work_citation_history_hash = hash_value
+            db.commit()
+            with pytest.raises(BusinessException) as exc:
+                _trigger_force(db, seed)
+            assert exc.value.code == 40923, reason
+            details = exc.value.data or {}
+            assert details.get("report_id") == gen1_id, reason
+            assert details.get("fields") == expected_fields, reason
+            assert details.get("reason") == reason
+            leaked = f"{details}{exc.value.message}"
+            assert leak_url not in leaked, reason
+            assert leak_question not in leaked, reason
+        with session_factory() as db:
+            assert len(_reports_for(db, seed["project_id"])) == 1, reason
+
+
+def test_regenerated_child_work_citation_history_snapshot_not_rebuilt(
+    session_factory, monkeypatch, report_storage
+):
+    """Worker 再生路径不调用实时历史 builder；来源被改写也不影响子版本输出。"""
+    import app.geo_monitoring.reports.storage as storage_module
+
+    seed, gen1_id, dispatched = _seed_and_reports(session_factory)
+    with session_factory() as db:
+        gen2_id = _trigger_force(db, seed).report.id
+        frozen_section = deepcopy(
+            db.get(GeoReport, gen1_id).report_work_citation_history_snapshot[
+                "section"
+            ]
+        )
+    # 来源快照在库内被改写：子版本必须仍渲染自己的深拷贝内容
+    with session_factory() as db:
+        source = db.get(GeoReport, gen1_id)
+        source.report_work_citation_history_snapshot["section"][
+            "historically_cited_work_count"
+        ] = 987
+        source.report_work_citation_history_snapshot["section"]["works"] = []
+        db.commit()
+
+    monkeypatch.setattr(
+        storage_module,
+        "build_work_citation_history_snapshot",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("再生路径不得构建实时历史引用事实")
+        ),
+    )
+    captured: dict = {}
+    real_build = storage_module.build_competitive_periodic_context
+
+    def _wrapped(db, project_id, report_type, period_start, period_end, **kwargs):
+        context = real_build(
+            db,
+            project_id,
+            report_type,
+            period_start,
+            period_end,
+            options=kwargs.get("options"),
+            frozen_scope_snapshot=kwargs.get("frozen_scope_snapshot"),
+        )
+        captured["context"] = context
+        return context
+
+    monkeypatch.setattr(storage_module, "build_competitive_periodic_context", _wrapped)
+    monkeypatch.setattr(
+        storage_module,
+        "render_competitive_periodic_pdf",
+        lambda html, context: b"fake-pdf-bytes",
+    )
+    fake = _FakeOSS()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, gen2_id, oss_client=fake, storage=report_storage
+        )
+    assert out.status == "completed"
+    assert captured["context"]["work_citation_history"] == frozen_section
+
+
+def test_regenerated_child_work_citation_history_snapshot_missing_fails_40923(
+    session_factory, monkeypatch, report_storage
+):
+    """不可信任务让缺少 2.6 快照的子版本进入 Worker：明确失败，不回退实时数据。"""
+    import app.geo_monitoring.reports.storage as storage_module
+
+    seed, gen1_id, dispatched = _seed_and_reports(session_factory)
+    with session_factory() as db:
+        gen2_id = _trigger_force(db, seed).report.id
+        child = db.get(GeoReport, gen2_id)
+        child.report_work_citation_history_snapshot = None
+        child.report_work_citation_history_hash = None
+        db.commit()
+    monkeypatch.setattr(
+        storage_module,
+        "build_work_citation_history_snapshot",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("缺失快照时不得构建实时历史引用事实")
+        ),
+    )
+    fake = _FakeOSS()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, gen2_id, oss_client=fake, storage=report_storage
+        )
+    assert out.status == "failed"
+    assert out.oss_id is None
+    assert fake.uploads == []
