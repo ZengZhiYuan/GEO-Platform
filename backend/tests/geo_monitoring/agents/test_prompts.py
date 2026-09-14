@@ -150,8 +150,15 @@ def test_report_source_optimization_prompts_are_itemized_and_business_facing():
         assert forbidden not in issue_prompt
     assert "issue_plan" in plan_prompt
     assert "source_candidate_json" in issue_prompt
+    # 平台字段必须逐字取自请求携带的允许 code 列表，禁止名称/简称/别名
+    assert "{allowed_platform_codes_json}" in issue_prompt
+    assert "{platform_retry_instruction}" in issue_prompt
+    assert "必须非空" in issue_prompt
+    assert "逐字复制" in issue_prompt
+    assert "platform_name" in issue_prompt
+    assert "不得输出允许列表之外" in issue_prompt
     assert PROMPT_TEMPLATES["report_source_optimization_plan"].version == "2.0.0"
-    assert PROMPT_TEMPLATES["report_source_optimization_issue"].version == "2.0.0"
+    assert PROMPT_TEMPLATES["report_source_optimization_issue"].version == "2.1.0"
 
 
 def test_classify_domain_source_types_prompt_enforces_items_root_object():

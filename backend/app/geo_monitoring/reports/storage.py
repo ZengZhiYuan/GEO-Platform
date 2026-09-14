@@ -433,7 +433,8 @@ def _resolve_report_llm_client(
 # 二期竞争周期报告：冻结 LLM 输入 → 事务外「一次规划 + 每问题一次 detail」→
 # JSON 检查点短事务持久化。
 # 幂等可重试：完整结果（v1 或 v2 status=complete）直接返回；in_progress 检查点
-# 复用 planner 与已完成问题，只调用缺失问题；输入缺失时用传入的 context
+# 复用 planner 与已完成问题，只调用缺失问题（missing issue 的平台子集失败会在
+# 单问题调用内先做一次有界定向修正，不改变检查点语义）；输入缺失时用传入的 context
 # （或自行构建）构造脱敏事实包并落库（input/hash/schema）；无候选信源时不调用
 # LLM（渲染 not_configured 完成语义）。调用方（渲染路径）传入已构建的 context，
 # 保证首次生成只构建一次第 1/2 章事实，不重复聚合。
