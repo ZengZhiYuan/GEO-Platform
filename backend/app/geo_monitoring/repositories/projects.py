@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.models.schedule import GeoSchedule
 
-# 项目列表统一排序：展示序号升序；同序号保持改动前的「最新项目在前」观感
-PROJECT_LIST_ORDER_BY = (MonitorProject.sort_order.asc(), MonitorProject.id.desc())
+# 项目列表统一排序：展示序号降序（序号越大越靠前）；同序号保持改动前的
+# 「最新项目在前」观感。序号从 1 开始，新建项目取最大值 +1，因此默认仍是最新在前。
+PROJECT_LIST_ORDER_BY = (MonitorProject.sort_order.desc(), MonitorProject.id.desc())
 
 
 # 按 ID 查询未删除的监测项目
@@ -76,13 +77,13 @@ def list_all_projects(
     )
 
 
-# 当前可见项目的最小展示序号；空表返回 None（调用方据此决定首个项目的起始序号）
-def get_min_sort_order(db: Session, *, tenant_id: int | None = None) -> int | None:
+# 当前可见项目的最大展示序号；空表返回 None（调用方据此决定新建项目的序号）
+def get_max_sort_order(db: Session, *, tenant_id: int | None = None) -> int | None:
     conditions = [MonitorProject.is_deleted.is_(False)]
     if tenant_id is not None:
         conditions.append(MonitorProject.tenant_id == tenant_id)
     return db.execute(
-        select(func.min(MonitorProject.sort_order)).where(*conditions)
+        select(func.max(MonitorProject.sort_order)).where(*conditions)
     ).scalar_one_or_none()
 
 

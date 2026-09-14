@@ -1,4 +1,8 @@
-"""项目排序（sort_order）出参与排序更新接口测试。"""
+"""项目排序（sort_order）出参与排序更新接口测试。
+
+约定：`sort_order` 降序展示（序号越大越靠前），取值从 1 开始；新建项目取当前
+最大值 +1，因此在降序下仍显示在最前。
+"""
 
 from __future__ import annotations
 
@@ -93,14 +97,15 @@ def test_overview_exposes_sort_order(client, session_factory):
     assert _card(client, project_id)["sort_order"] == 30
 
 
-def test_overview_orders_projects_by_sort_order_ascending(client, session_factory):
-    late_id = _seed_project(session_factory, project_name="排序第三", sort_order=30)
-    early_id = _seed_project(session_factory, project_name="排序第一", sort_order=10)
+def test_overview_orders_projects_by_sort_order_descending(client, session_factory):
+    """序号越大越靠前：降序展示。"""
+    top_id = _seed_project(session_factory, project_name="排序第一", sort_order=30)
     middle_id = _seed_project(session_factory, project_name="排序第二", sort_order=20)
+    bottom_id = _seed_project(session_factory, project_name="排序第三", sort_order=10)
 
     ids = [item["id"] for item in _overview_items(client)]
 
-    assert ids.index(early_id) < ids.index(middle_id) < ids.index(late_id)
+    assert ids.index(top_id) < ids.index(middle_id) < ids.index(bottom_id)
 
 
 def test_overview_tie_break_keeps_newest_first(client, session_factory):
@@ -116,7 +121,7 @@ def test_overview_tie_break_keeps_newest_first(client, session_factory):
 def test_overview_tie_break_keeps_newest_first_for_default_sort_order(
     client, session_factory
 ):
-    """未显式赋值的项目共用默认序号 0，仍按 id 倒序稳定输出。"""
+    """未显式赋值的项目共用列默认值 0，仍按 id 倒序稳定输出。"""
     older_id = _seed_project(session_factory, project_name="默认序号旧")
     newer_id = _seed_project(session_factory, project_name="默认序号新")
 
@@ -126,68 +131,68 @@ def test_overview_tie_break_keeps_newest_first_for_default_sort_order(
 
 
 def test_batch_update_reorders_projects(client, session_factory):
-    first_id = _seed_project(session_factory, project_name="批量A", sort_order=10)
-    second_id = _seed_project(session_factory, project_name="批量B", sort_order=20)
+    first_id = _seed_project(session_factory, project_name="批量A", sort_order=1)
+    second_id = _seed_project(session_factory, project_name="批量B", sort_order=2)
 
     body = client.put(
         BATCH_PATH,
         json={
             "items": [
-                {"project_id": first_id, "sort_order": 20},
-                {"project_id": second_id, "sort_order": 10},
+                {"project_id": first_id, "sort_order": 2},
+                {"project_id": second_id, "sort_order": 1},
             ]
         },
     ).json()
 
     assert body["code"] == 0, body
-    # items 按更新后的序号升序返回，前端可直接套用为最新顺序
+    # items 按展示顺序（序号降序）返回，前端可直接套用为最新顺序
     assert body["data"] == {
         "updated_count": 2,
         "items": [
-            {"project_id": second_id, "sort_order": 10},
-            {"project_id": first_id, "sort_order": 20},
+            {"project_id": first_id, "sort_order": 2},
+            {"project_id": second_id, "sort_order": 1},
         ],
     }
 
     ids = [item["id"] for item in _overview_items(client)]
-    assert ids.index(second_id) < ids.index(first_id)
+    assert ids.index(first_id) < ids.index(second_id)
 
 
-def test_batch_update_persists_negative_sort_order(client, session_factory):
-    """置顶序号允许为负，概览按升序把它排在最前。"""
-    existing_id = _seed_project(session_factory, project_name="负序号存量", sort_order=10)
-    target_id = _seed_project(session_factory, project_name="负序号置顶", sort_order=20)
+def test_batch_update_persists_reordering(client, session_factory):
+    """重排后概览立即反映新顺序，序号取值为接口下发的值。"""
+    moved_id = _seed_project(session_factory, project_name="被置顶项目", sort_order=1)
+    stayed_id = _seed_project(session_factory, project_name="原位项目", sort_order=2)
 
     body = client.put(
         BATCH_PATH,
-        json={"items": [{"project_id": target_id, "sort_order": -5}]},
+        json={"items": [{"project_id": moved_id, "sort_order": 9}]},
     ).json()
 
     assert body["code"] == 0, body
-    assert _card(client, target_id)["sort_order"] == -5
+    assert _card(client, moved_id)["sort_order"] == 9
     ids = [item["id"] for item in _overview_items(client)]
-    assert ids.index(target_id) < ids.index(existing_id)
+    assert ids.index(moved_id) < ids.index(stayed_id)
 
 
 def test_batch_update_rolls_back_when_any_project_missing(client, session_factory):
-    existing_id = _seed_project(session_factory, project_name="回滚项目", sort_order=10)
+    existing_id = _seed_project(session_factory, project_name="回滚项目", sort_order=1)
 
     body = client.put(
         BATCH_PATH,
         json={
             "items": [
                 {"project_id": existing_id, "sort_order": 99},
-                {"project_id": existing_id + 999_999, "sort_order": 1},
+                {"project_id": existing_id + 999_999, "sort_order": 50},
             ]
         },
     ).json()
 
     assert body["code"] == 40400
-    assert _card(client, existing_id)["sort_order"] == 10
+    assert _card(client, existing_id)["sort_order"] == 1
 
 
 def test_batch_update_hides_soft_deleted_project(client, session_factory):
-    project_id = _seed_project(session_factory, project_name="已删除项目", sort_order=10)
+    project_id = _seed_project(session_factory, project_name="已删除项目", sort_order=1)
     with session_factory() as db:
         project = db.get(MonitorProject, project_id)
         project.is_deleted = True
@@ -202,7 +207,7 @@ def test_batch_update_hides_soft_deleted_project(client, session_factory):
 
 
 def test_batch_update_hides_cross_tenant_project(auth_enabled_client, session_factory):
-    project_id = _seed_project(session_factory, project_name="跨租户项目", sort_order=10)
+    project_id = _seed_project(session_factory, project_name="跨租户项目", sort_order=1)
     with session_factory() as db:
         project = db.get(MonitorProject, project_id)
         project.tenant_id = 100
@@ -218,20 +223,20 @@ def test_batch_update_hides_cross_tenant_project(auth_enabled_client, session_fa
 
 
 def test_batch_update_rejects_duplicate_project_id(client, session_factory):
-    project_id = _seed_project(session_factory, project_name="重复项目", sort_order=10)
+    project_id = _seed_project(session_factory, project_name="重复项目", sort_order=1)
 
     body = client.put(
         BATCH_PATH,
         json={
             "items": [
-                {"project_id": project_id, "sort_order": 10},
-                {"project_id": project_id, "sort_order": 20},
+                {"project_id": project_id, "sort_order": 1},
+                {"project_id": project_id, "sort_order": 2},
             ]
         },
     ).json()
 
     assert body["code"] == 422
-    assert _card(client, project_id)["sort_order"] == 10
+    assert _card(client, project_id)["sort_order"] == 1
 
 
 def test_batch_update_rejects_empty_items(client):
@@ -262,8 +267,36 @@ def test_batch_update_rejects_invalid_project_id(client):
     assert body["data"][0]["loc"][:3] == ["body", "items", 0]
 
 
+def test_batch_update_rejects_non_positive_sort_order(client, session_factory):
+    """序号从 1 开始：0 与负数一律拒绝，且不落库。"""
+    project_id = _seed_project(session_factory, project_name="非正序号项目", sort_order=3)
+
+    for invalid in (0, -1, -100):
+        body = client.put(
+            BATCH_PATH,
+            json={"items": [{"project_id": project_id, "sort_order": invalid}]},
+        ).json()
+
+        assert body["code"] == 422, (invalid, body)
+        assert body["data"][0]["loc"][:3] == ["body", "items", 0]
+
+    assert _card(client, project_id)["sort_order"] == 3
+
+
+def test_batch_update_accepts_minimum_sort_order_one(client, session_factory):
+    project_id = _seed_project(session_factory, project_name="最小序号项目", sort_order=7)
+
+    body = client.put(
+        BATCH_PATH,
+        json={"items": [{"project_id": project_id, "sort_order": 1}]},
+    ).json()
+
+    assert body["code"] == 0, body
+    assert _card(client, project_id)["sort_order"] == 1
+
+
 def test_batch_update_requires_explicit_sort_order(client, session_factory):
-    project_id = _seed_project(session_factory, project_name="缺序号项目", sort_order=10)
+    project_id = _seed_project(session_factory, project_name="缺序号项目", sort_order=1)
 
     body = client.put(
         BATCH_PATH,
@@ -288,9 +321,10 @@ def test_batch_update_route_is_registered_as_fixed_path(client):
     )
 
 
-def test_project_setup_places_new_project_on_top(client, session_factory):
+def test_project_setup_places_new_project_first(client, session_factory):
+    """新项目序号为当前最大值 +1，在降序展示下排在最前。"""
     _seed_platforms(session_factory, enabled_codes=["qwen"])
-    existing_id = _seed_project(session_factory, project_name="存量项目", sort_order=10)
+    existing_id = _seed_project(session_factory, project_name="存量项目", sort_order=5)
 
     body = client.post(
         "/api/geo-monitoring/projects:setup",
@@ -299,13 +333,28 @@ def test_project_setup_places_new_project_on_top(client, session_factory):
 
     assert body["code"] == 0, body
     new_id = body["data"]["project"]["id"]
-    assert _card(client, new_id)["sort_order"] == 9
+    assert _card(client, new_id)["sort_order"] == 6
     ids = [item["id"] for item in _overview_items(client)]
     assert ids.index(new_id) < ids.index(existing_id)
 
 
-def test_project_setup_uses_zero_sort_order_on_empty_table(client, session_factory):
-    """空表第一个项目的序号为 0，后续新建项目依次递减置顶。"""
+def test_project_setup_appends_after_max_with_gaps(client, session_factory):
+    """序号存在空洞时仍取最大值 +1，不复用空洞值。"""
+    _seed_platforms(session_factory, enabled_codes=["qwen"])
+    _seed_project(session_factory, project_name="空洞低位", sort_order=3)
+    _seed_project(session_factory, project_name="空洞高位", sort_order=100)
+
+    body = client.post(
+        "/api/geo-monitoring/projects:setup",
+        json=_setup_payload(project_name="空洞后新建"),
+    ).json()
+
+    assert body["code"] == 0, body
+    assert _card(client, body["data"]["project"]["id"])["sort_order"] == 101
+
+
+def test_project_setup_starts_from_one_on_empty_table(client, session_factory):
+    """空表首个项目序号为 1（最小序号从 1 开始）。"""
     _seed_platforms(session_factory, enabled_codes=["qwen"])
 
     body = client.post(
@@ -314,16 +363,40 @@ def test_project_setup_uses_zero_sort_order_on_empty_table(client, session_facto
     ).json()
 
     assert body["code"] == 0, body
-    assert _card(client, body["data"]["project"]["id"])["sort_order"] == 0
+    assert _card(client, body["data"]["project"]["id"])["sort_order"] == 1
+
+
+def test_project_setup_sequence_stays_contiguous(client, session_factory):
+    """连续新建得到 1、2、3，且降序展示为最新的在最前。"""
+    _seed_platforms(session_factory, enabled_codes=["qwen"])
+
+    new_ids = []
+    for index in range(1, 4):
+        body = client.post(
+            "/api/geo-monitoring/projects:setup",
+            json=_setup_payload(project_name=f"连续新建{index}"),
+        ).json()
+        assert body["code"] == 0, body
+        new_ids.append(body["data"]["project"]["id"])
+
+    assert [_card(client, project_id)["sort_order"] for project_id in new_ids] == [
+        1,
+        2,
+        3,
+    ]
+    ids = [item["id"] for item in _overview_items(client)]
+    assert ids.index(new_ids[2]) < ids.index(new_ids[1]) < ids.index(new_ids[0])
 
 
 def test_project_options_follows_same_sort_order(client, session_factory):
     """轻量切换器列表与概览使用同一排序，避免同一实体两套顺序。"""
-    options_late_id = _seed_project(session_factory, project_name="切换器第三", sort_order=30)
-    options_early_id = _seed_project(session_factory, project_name="切换器第一", sort_order=10)
+    options_top_id = _seed_project(session_factory, project_name="切换器靠前", sort_order=30)
+    options_bottom_id = _seed_project(
+        session_factory, project_name="切换器靠后", sort_order=10
+    )
 
     body = client.get("/api/geo-monitoring/projects/options").json()
 
     assert body["code"] == 0, body
     ids = [item["id"] for item in body["data"]["items"]]
-    assert ids.index(options_early_id) < ids.index(options_late_id)
+    assert ids.index(options_top_id) < ids.index(options_bottom_id)
