@@ -71,12 +71,12 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     tasks = _tasks_for_run(db, run.id)
 
     assert result.status == "running"
-    assert result.source_count == 10
+    assert result.source_count == 20
     assert result.url_total == 60
     assert result.elapsed_ms >= 0
     assert result.run_id == run.id
     assert persisted.status == "running"
-    assert persisted.source_count == 10
+    assert persisted.source_count == 20
     assert persisted.url_total == 60
     assert persisted.params == frozen_params
     assert persisted.started_at == FIXED_NOW
