@@ -2916,3 +2916,168 @@ def test_project_sort_order_downgrade_drops_column_only():
             text("SELECT id FROM geo_monitor_project ORDER BY id")
         ).scalars().all()
     assert remaining == [3, 11]
+
+
+PROJECT_SORT_ORDER_RENUMBER_NAME = (
+    "20260914_0061_geo_monitoring_project_sort_order_renumber.py"
+)
+
+
+def _project_sort_order_renumber_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0061_project_sort_order_renumber",
+        VERSIONS_DIR / PROJECT_SORT_ORDER_RENUMBER_NAME,
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_project_sort_order_renumber(engine, direction: str) -> None:
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            getattr(_project_sort_order_renumber_module(), direction)()
+
+
+def _apply_project_sort_order_column(engine, values: dict[int, int]) -> None:
+    """构造「0060 已执行」的状态：列已存在，序号为按 id DESC 编号的 10/20/30…"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE geo_monitor_project "
+                "ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+        for project_id, sort_order in values.items():
+            conn.execute(
+                text(
+                    "UPDATE geo_monitor_project SET sort_order = :sort_order "
+                    "WHERE id = :pid"
+                ),
+                {"sort_order": sort_order, "pid": project_id},
+            )
+
+
+def _project_display_order(engine, *, scheme: str) -> list[int]:
+    """展示顺序：``desc`` 为改造后的降序方案，``asc`` 为改造前 0060 的升序方案。"""
+    order_by = {
+        "desc": "sort_order DESC, id DESC",
+        "asc": "sort_order ASC, id DESC",
+    }[scheme]
+    with engine.connect() as conn:
+        return list(
+            conn.execute(
+                text(f"SELECT id FROM geo_monitor_project ORDER BY {order_by}")
+            ).scalars().all()
+        )
+
+
+def _project_sort_order_values(engine) -> dict[int, int]:
+    with engine.connect() as conn:
+        return dict(
+            conn.execute(
+                text("SELECT id, sort_order FROM geo_monitor_project")
+            ).all()
+        )
+
+
+def test_project_sort_order_renumber_is_one_based_and_keeps_display_order():
+    """0061 重编号：最小值为 1，且降序展示等于重编号前的升序展示顺序。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+    before = _project_display_order(engine, scheme="asc")
+    assert before == [20, 11, 3]  # 0060 后：最新项目在最前
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_display_order(engine, scheme="desc") == before
+    assigned = _project_sort_order_values(engine)
+    assert assigned == {20: 3, 11: 2, 3: 1}
+    assert min(assigned.values()) == 1
+
+
+def test_project_sort_order_renumber_gives_newest_project_largest_number():
+    """降序下最大值即最前，因此最新项目必须拿到最大序号。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assigned = _project_sort_order_values(engine)
+    assert assigned[20] == max(assigned.values()) == 3
+
+
+def test_project_sort_order_renumber_preserves_manual_order():
+    """用户手动调整过的展示顺序必须保留，不能退化为按 id 重排。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {3: 5, 11: 99, 20: 50})
+    before = _project_display_order(engine, scheme="asc")
+    assert before == [3, 20, 11]  # 非 id 顺序：项目 3 被手动置顶
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_display_order(engine, scheme="desc") == before == [3, 20, 11]
+    # 展示最前的项目拿到最大序号
+    assert _project_sort_order_values(engine) == {11: 1, 20: 2, 3: 3}
+
+
+def test_project_sort_order_renumber_is_one_shot_and_rerun_inverts_order():
+    """一次性数据迁移：重跑会把展示顺序整体反转，因此每个库只应执行一次。
+
+    重编号依赖「当前序号仍是升序语义」，而该前提无法从数据自身判定，故重编号是
+    对合变换而非幂等变换。此用例把这一限制固化为已知行为，避免被误当作可重跑。
+    """
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+    first_pass_order = _project_display_order(engine, scheme="desc")
+    first_pass_values = _project_sort_order_values(engine)
+    assert first_pass_order == [20, 11, 3]
+    assert first_pass_values == {20: 3, 11: 2, 3: 1}
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_sort_order_values(engine) == {20: 1, 11: 2, 3: 3}
+    assert _project_display_order(engine, scheme="desc") == list(
+        reversed(first_pass_order)
+    )
+
+
+def test_project_sort_order_renumber_downgrade_restores_0060_numbering():
+    """downgrade 落回 0060 的编号口径（按 id 倒序 10/20/30…），迁移链可逆。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    _run_project_sort_order_renumber(engine, "downgrade")
+
+    assert _project_sort_order_values(engine) == {20: 10, 11: 20, 3: 30}
+    assert _project_display_order(engine, scheme="asc") == [20, 11, 3]
+
+
+def test_project_sort_order_renumber_handles_empty_table():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [])
+    _apply_project_sort_order_column(engine, {})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_sort_order_values(engine) == {}
+
+
+def test_project_sort_order_renumber_handles_single_project():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [42])
+    _apply_project_sort_order_column(engine, {42: 10})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_sort_order_values(engine) == {42: 1}

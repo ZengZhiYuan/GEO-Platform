@@ -242,8 +242,8 @@ PROJECT_ORDER_BATCH_MAX = 100
 
 class ProjectOrderUpdateItem(BaseModel):
     project_id: int = Field(ge=1)
-    # 允许负数：置顶序号由「当前最小值 -1」生成，负值表示排在默认 0 之前
-    sort_order: int
+    # 序号从 1 开始且降序展示：置顶即下发比当前最大值更大的值，不需要 0 或负数
+    sort_order: int = Field(ge=1)
 
 
 class ProjectOrdersUpdate(BaseModel):
@@ -272,7 +272,7 @@ class ProjectOrderRead(BaseModel):
 
 class ProjectOrdersUpdateRead(BaseModel):
     updated_count: int
-    # 按更新后的序号升序返回，前端可直接套用为最新顺序
+    # 按展示顺序（序号降序）返回，与列表接口一致，前端可直接套用
     items: list[ProjectOrderRead] = Field(default_factory=list)
 
 
