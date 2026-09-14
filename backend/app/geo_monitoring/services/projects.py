@@ -86,14 +86,15 @@ def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     from app.geo_monitoring.services import runs as run_service
     from app.geo_monitoring.schemas import MonitorRunOut
 
-    # 新项目置顶：取当前可见项目最小序号 -1；空表首个项目从 0 开始
-    min_sort_order = project_repo.get_min_sort_order(
+    # 新项目序号取当前可见项目最大值 +1；空表首个项目从 1 开始。
+    # 展示按序号降序，因此最大值 +1 同时保证新项目排在最前。
+    max_sort_order = project_repo.get_max_sort_order(
         db, tenant_id=list_tenant_filter()
     )
     project = MonitorProject(
         **payload.project.model_dump(),
         status="active",
-        sort_order=0 if min_sort_order is None else min_sort_order - 1,
+        sort_order=1 if max_sort_order is None else max_sort_order + 1,
     )
     stamp_tenant_fields(project)
     try:
@@ -188,8 +189,9 @@ def update_project_orders(
                 project_id=item.project_id,
                 sort_order=item.sort_order,
             )
+            # 与列表接口同一展示顺序：序号降序，同序号按 project_id 倒序兜底
             for item in sorted(
-                payload.items, key=lambda item: (item.sort_order, item.project_id)
+                payload.items, key=lambda item: (-item.sort_order, -item.project_id)
             )
         ],
     )

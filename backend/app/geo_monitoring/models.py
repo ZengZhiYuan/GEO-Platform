@@ -51,7 +51,9 @@ class MonitorProject(BaseModel):
     status: Mapped[str] = mapped_column(
         String(20), default="active", server_default="active", nullable=False
     )
-    # 首页项目卡片展示序号：升序排列，同名序号按 id 倒序；新建项目取当前最小值 -1 置顶
+    # 首页项目卡片展示序号：降序排列（序号越大越靠前），同序号按 id 倒序；
+    # 序号从 1 开始，新建项目取当前最大值 +1。列默认值 0 仅作为未显式赋值时的
+    # 兜底（会排在 1 之后），业务创建路径始终显式赋值。
     sort_order: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )

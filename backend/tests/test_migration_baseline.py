@@ -157,6 +157,9 @@ MOLIZHISHU_KEYWORD_EVALUATIONS_NAME = (
 PROJECT_SORT_ORDER_NAME = (
     "20260912_0060_geo_monitoring_project_sort_order.py"
 )
+PROJECT_SORT_ORDER_RENUMBER_NAME = (
+    "20260914_0061_geo_monitoring_project_sort_order_renumber.py"
+)
 GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
     "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
 )
@@ -237,6 +240,8 @@ EXPECTED_MIGRATIONS = [
     "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py",
     # 首页项目卡片展示序号（新增列 + 按 id 倒序回填，保持既有观感）
     "20260912_0060_geo_monitoring_project_sort_order.py",
+    # 展示序号改为「1 起、降序展示」并重编存量数据（一次性数据迁移）
+    "20260914_0061_geo_monitoring_project_sort_order_renumber.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -252,7 +257,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0060"]
+    assert script_directory.get_heads() == ["geo_monitoring_0061"]
 
 
 def test_molizhishu_keyword_evaluations_migration_extends_current_head():
@@ -272,6 +277,21 @@ def test_project_sort_order_migration_extends_current_head():
     assert "ROW_NUMBER() OVER (ORDER BY id DESC)" in migration
     # 列已存在时不得重写数据（防止覆盖用户已调整的排序）
     assert "_column_exists" in migration
+
+
+def test_project_sort_order_renumber_migration_extends_current_head():
+    migration = (VERSIONS_DIR / PROJECT_SORT_ORDER_RENUMBER_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0061"' in migration
+    assert 'down_revision = "geo_monitoring_0060"' in migration
+    # 重编号取「重编号前展示顺序」的逆序，保证降序展示结果与升级前一致
+    assert "ROW_NUMBER() OVER (ORDER BY sort_order DESC, id ASC)" in migration
+    # 一次性数据迁移：离线模式不读表数据，须联机执行
+    assert "context.as_sql" in migration
+    # downgrade 落回 0060 的编号口径，保持迁移链可逆
+    assert "def downgrade" in migration
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
