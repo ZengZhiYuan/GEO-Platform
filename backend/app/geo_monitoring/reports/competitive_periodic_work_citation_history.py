@@ -1,0 +1,423 @@
+"""周报 2.6 全部追踪文章历史引用数据：历史事实聚合、冻结快照 Schema 与校验。
+
+口径（设计 §4 / §5 / §7）：
+- 候选作品为报告生成时项目内全部 ``TrackedWork.is_deleted = false`` 的作品；
+- 每篇作品独立统计 ``business_at >= TrackedWork.created_at`` 且
+  ``business_at < report.period_end`` 的 ``WorkCitationEvent``（右开上界固定为
+  报告周期结束，不使用 Worker 实际生成时刻）；
+- 引用次数为 ``COUNT(WorkCitationEvent.id)``，禁止累加 ``matched_citation_count``；
+- 只展示引用次数大于 0 的作品；符合条件的作品全部展示，不截断、不抽样；
+- 全部事实批量聚合（固定三条聚合 SQL + 两次元数据批量加载），不按作品循环查询；
+- 仅以 ``WorkCitationEvent`` 为引用事实，不与 ``WorkCitationDaily`` 相加。
+
+本模块只负责历史事实聚合、Pydantic 快照 Schema 校验和展示 context 转换；
+快照持久化与复用策略见 ``storage`` / ``periodic_service``。
+"""
+
+from __future__ import annotations
+
+import re
+from copy import deepcopy
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import BusinessException
+from app.core.timezone import from_store, now_store, to_store
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Prompt,
+    TrackedWork,
+    WorkCitationEvent,
+)
+from app.geo_monitoring.reports.competitive_periodic_model import (
+    SECTION_STATUS_COMPLETE,
+    format_local_datetime,
+    section_status,
+)
+from app.geo_monitoring.services.observation_scope import (
+    FROZEN_SCOPE_UNAVAILABLE_CODE,
+)
+
+# 2.6 冻结快照独立版本化：不复用（也不升级）data_scope_snapshot 的 scope_schema_version。
+WORK_CITATION_HISTORY_SCHEMA_VERSION = "1.0"
+
+# 快照缺失 / 损坏 / 身份不一致统一按既有 40923 终止，绝不回退实时历史查询。
+WORK_CITATION_HISTORY_UNAVAILABLE_MESSAGE = (
+    "该历史报告没有可用于强制再生的完整作品引用快照"
+)
+
+_SNAPSHOT_FIELD = "report_work_citation_history_snapshot"
+# 稳定 reason：自定义校验器只抛纯 slug；Pydantic 内建错误用其稳定 type 代码，
+# 两者都不会把 payload 原值带进错误详情。
+_STABLE_SLUG = re.compile(r"^[a-z0-9_]{1,64}$")
+_VALUE_ERROR_PREFIX = "Value error, "
+_MAX_ERROR_FIELDS = 8
+
+
+# ---------- 快照 Schema ----------
+
+
+class WorkCitationHistoryRow(BaseModel):
+    """2.6 单篇作品卡片：可见字段与 2.4 对齐，不重复展示“非上周新发”标签。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    work_id: int = Field(ge=1)
+    work_title: str
+    tracking_started_at: datetime
+    publish_platform: str
+    published_at: str | None
+    url: str
+    citing_platforms: list[str]
+    question_count: int = Field(ge=0)
+    questions: list[str]
+    # 历史引用次数至少为 1：从未被引用的作品不生成空卡片
+    citation_count: int = Field(ge=1)
+    last_cited_at: str
+
+    @model_validator(mode="after")
+    def validate_question_count(self) -> "WorkCitationHistoryRow":
+        if self.question_count != len(self.questions):
+            raise ValueError("question_count_mismatch")
+        return self
+
+
+class WorkCitationHistorySection(BaseModel):
+    """2.6 章节业务数据：计数与明细必须自洽。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: dict[str, Any]
+    as_of: str
+    active_tracked_work_count: int = Field(ge=0)
+    historically_cited_work_count: int = Field(ge=0)
+    works: list[WorkCitationHistoryRow]
+
+    @model_validator(mode="after")
+    def validate_work_count(self) -> "WorkCitationHistorySection":
+        if self.historically_cited_work_count != len(self.works):
+            raise ValueError("historically_cited_work_count_mismatch")
+        if len({row.work_id for row in self.works}) != len(self.works):
+            raise ValueError("duplicate_work_id")
+        return self
+
+
+class WorkCitationHistorySnapshot(BaseModel):
+    """正式报告内部冻结快照：报告身份 + 章节业务数据。
+
+    该 JSON 不进入 ``data_scope_snapshot``，不通过普通报告 API 返回，不写日志，
+    也不进入 ``report_llm_input_snapshot``。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"]
+    project_id: int = Field(ge=1)
+    period_end: datetime
+    captured_at: datetime
+    section: WorkCitationHistorySection
+
+
+# ---------- 错误构造 ----------
+
+
+def work_citation_history_snapshot_error(
+    *,
+    fields: list[str],
+    reason: str,
+    report_id: int | None = None,
+) -> BusinessException:
+    """快照不可用统一领域错误：只带报告 ID、字段路径与稳定 reason。
+
+    ``storage``（首次冻结 / 重试）与 ``periodic_service``（强制再生来源）共用本
+    构造函数，保证 40923 的 code、HTTP 状态与 details 结构单点维护。
+    """
+    data: dict[str, Any] = {"fields": list(fields), "reason": reason}
+    if report_id is not None:
+        data = {"report_id": report_id, **data}
+    return BusinessException(
+        message=WORK_CITATION_HISTORY_UNAVAILABLE_MESSAGE,
+        code=FROZEN_SCOPE_UNAVAILABLE_CODE,
+        status_code=409,
+        data=data,
+    )
+
+
+def _error_fields(error: ValidationError) -> list[str]:
+    """错误字段路径（仅 loc，不含输入值；列表下标以数字呈现）。"""
+    fields: list[str] = []
+    for item in error.errors():
+        path = ".".join(str(part) for part in (item.get("loc") or ()))
+        field = f"{_SNAPSHOT_FIELD}.{path}" if path else _SNAPSHOT_FIELD
+        if field not in fields:
+            fields.append(field)
+        if len(fields) >= _MAX_ERROR_FIELDS:
+            break
+    return fields or [_SNAPSHOT_FIELD]
+
+
+def _error_reason(error: ValidationError) -> str:
+    """稳定 reason：自定义校验器 slug，否则 Pydantic 稳定错误类型代码。"""
+    errors = error.errors()
+    if not errors:
+        return "invalid_snapshot"
+    message = str(errors[0].get("msg") or "")
+    if message.startswith(_VALUE_ERROR_PREFIX):
+        slug = message[len(_VALUE_ERROR_PREFIX) :]
+        if _STABLE_SLUG.match(slug):
+            return slug
+    reason = str(errors[0].get("type") or "")
+    return reason if _STABLE_SLUG.match(reason) else "invalid_snapshot"
+
+
+# ---------- 历史事实批量聚合 ----------
+
+
+def _history_conditions(project_id: int, period_end: datetime) -> tuple[Any, ...]:
+    """共享过滤条件：逐作品下界在 SQL 中表达，不把事件读进 Python 再过滤。
+
+    统一以 UTC（``to_store``）绑定右开上界，使 PostgreSQL timestamptz 与 SQLite
+    测试库（不保留 tzinfo）得到同一瞬时边界。
+    """
+    return (
+        TrackedWork.project_id == project_id,
+        TrackedWork.is_deleted.is_(False),
+        WorkCitationEvent.project_id == project_id,
+        WorkCitationEvent.business_at >= TrackedWork.created_at,
+        WorkCitationEvent.business_at < to_store(period_end),
+    )
+
+
+def _count_active_works(db: Session, project_id: int) -> int:
+    """候选全集规模：全部未删除追踪作品（不要求被引用）。"""
+    return int(
+        db.execute(
+            select(func.count())
+            .select_from(TrackedWork)
+            .where(
+                TrackedWork.project_id == project_id,
+                TrackedWork.is_deleted.is_(False),
+            )
+        ).scalar()
+        or 0
+    )
+
+
+def _aggregate_cited_works(
+    db: Session, conditions: tuple[Any, ...]
+) -> list[Any]:
+    """主聚合：每篇被引用作品一行（引用事件数 + 最近引用时间 + 展示字段）。
+
+    ``count(WorkCitationEvent.id)`` 即去重后的「作品 × 回答」事件数；绝不使用
+    ``matched_citation_count``。INNER JOIN + GROUP BY 保证每组至少 1 个事件。
+    """
+    return list(
+        db.execute(
+            select(
+                TrackedWork.id,
+                TrackedWork.title,
+                TrackedWork.source_url,
+                TrackedWork.source_name,
+                TrackedWork.normalized_domain,
+                TrackedWork.published_at,
+                TrackedWork.created_at,
+                func.count(WorkCitationEvent.id).label("citation_count"),
+                func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+            )
+            .select_from(TrackedWork)
+            .join(WorkCitationEvent, WorkCitationEvent.work_id == TrackedWork.id)
+            .where(*conditions)
+            .group_by(TrackedWork.id)
+        ).all()
+    )
+
+
+def _load_platform_names(db: Session, codes: set[str]) -> dict[str, str]:
+    if not codes:
+        return {}
+    rows = db.execute(
+        select(AIPlatform).where(AIPlatform.platform_code.in_(codes))
+    ).scalars().all()
+    return {row.platform_code: row.platform_name for row in rows}
+
+
+def _load_citing_platforms_by_work(
+    db: Session, conditions: tuple[Any, ...]
+) -> dict[int, list[str]]:
+    """每作品的引用平台去重：``work_id + platform_code`` 唯一，缺元数据回退 code。"""
+    rows = db.execute(
+        select(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
+        .select_from(WorkCitationEvent)
+        .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
+        .where(*conditions)
+        .distinct()
+    ).all()
+    name_map = _load_platform_names(
+        db, {str(code) for _work_id, code in rows if code}
+    )
+    result: dict[int, list[str]] = {}
+    for work_id, code in rows:
+        if not code:
+            continue
+        result.setdefault(int(work_id), []).append(name_map.get(str(code), str(code)))
+    return {work_id: sorted(names) for work_id, names in result.items()}
+
+
+def _load_questions_by_work(
+    db: Session, conditions: tuple[Any, ...]
+) -> dict[int, list[str]]:
+    """每作品涉及问题：``work_id + prompt_id`` 去重，按首次引用时间稳定排序。"""
+    rows = db.execute(
+        select(
+            WorkCitationEvent.work_id,
+            WorkCitationEvent.prompt_id,
+            func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+        )
+        .select_from(WorkCitationEvent)
+        .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
+        .where(*conditions)
+        .group_by(WorkCitationEvent.work_id, WorkCitationEvent.prompt_id)
+        .order_by(
+            WorkCitationEvent.work_id,
+            func.min(WorkCitationEvent.business_at),
+            WorkCitationEvent.prompt_id,
+        )
+    ).all()
+    prompt_ids = {int(row.prompt_id) for row in rows}
+    prompt_map: dict[int, str] = {}
+    if prompt_ids:
+        prompt_map = {
+            int(pid): text
+            for pid, text in db.execute(
+                select(Prompt.id, Prompt.prompt_text).where(
+                    Prompt.id.in_(tuple(prompt_ids))
+                )
+            ).all()
+        }
+    result: dict[int, list[str]] = {}
+    for row in rows:
+        result.setdefault(int(row.work_id), []).append(
+            prompt_map.get(int(row.prompt_id)) or f"Prompt #{int(row.prompt_id)}"
+        )
+    return result
+
+
+# ---------- 组装 ----------
+
+
+def _build_section(
+    db: Session,
+    project_id: int,
+    period_end: datetime,
+    timezone: str,
+) -> dict[str, Any]:
+    conditions = _history_conditions(project_id, period_end)
+    aggregate_rows = _aggregate_cited_works(db, conditions)
+    platforms_by_work = _load_citing_platforms_by_work(db, conditions)
+    questions_by_work = _load_questions_by_work(db, conditions)
+
+    rows: list[dict[str, Any]] = []
+    sort_keys: list[float] = []
+    for row in aggregate_rows:
+        work_id = int(row.id)
+        questions = questions_by_work.get(work_id) or []
+        last_cited_at = row.last_cited_at
+        rows.append(
+            {
+                "work_id": work_id,
+                "work_title": row.title,
+                "tracking_started_at": to_store(row.created_at),
+                "publish_platform": row.source_name or row.normalized_domain,
+                "published_at": format_local_datetime(row.published_at, timezone),
+                "url": row.source_url,
+                "citing_platforms": platforms_by_work.get(work_id) or [],
+                "question_count": len(questions),
+                "questions": questions,
+                "citation_count": int(row.citation_count or 0),
+                # 最近引用 = MAX(business_at)，按项目时区格式化
+                "last_cited_at": format_local_datetime(last_cited_at, timezone),
+            }
+        )
+        # datetime 不能直接取负值：保留 UTC 时间戳数值作为排序键
+        sort_keys.append(
+            from_store(last_cited_at).timestamp() if last_cited_at else 0.0
+        )
+
+    # 排序：引用次数降序 → 最近引用降序 → work_id 升序
+    ordered = sorted(
+        zip(rows, sort_keys),
+        key=lambda pair: (-pair[0]["citation_count"], -pair[1], pair[0]["work_id"]),
+    )
+    works = [row for row, _key in ordered]
+
+    return {
+        "status": section_status(
+            SECTION_STATUS_COMPLETE, "complete", "历史引用数据已计算"
+        ).to_dict(),
+        # 统计截至报告周期结束（右开上界），不使用 Worker 生成时刻
+        "as_of": format_local_datetime(period_end, timezone),
+        "active_tracked_work_count": _count_active_works(db, project_id),
+        "historically_cited_work_count": len(works),
+        "works": works,
+    }
+
+
+def build_work_citation_history_snapshot(
+    db: Session,
+    project_id: int,
+    period_end: datetime,
+    timezone: str,
+) -> dict[str, Any]:
+    """实时构建 2.6 完整结构化快照（无副作用，不写库、不调用 LLM）。
+
+    返回值已按 Schema 归一化：构建输出与校验回灌结果逐字节一致，因此可以用
+    ``canonical_json_hash()`` 直接作为冻结与复用判据。
+    """
+    payload = {
+        "schema_version": WORK_CITATION_HISTORY_SCHEMA_VERSION,
+        "project_id": project_id,
+        "period_end": to_store(period_end),
+        "captured_at": to_store(now_store()),
+        "section": _build_section(db, project_id, period_end, timezone),
+    }
+    return WorkCitationHistorySnapshot.model_validate(payload).model_dump(mode="json")
+
+
+def validate_work_citation_history_snapshot(
+    payload: dict[str, Any],
+    *,
+    project_id: int,
+    period_end: datetime,
+) -> dict[str, Any]:
+    """校验快照结构与报告身份；不合格统一抛 40923（不回退实时历史事实）。
+
+    错误详情只返回字段路径与稳定 reason，绝不回显 URL、Prompt 或快照正文。
+    """
+    if not isinstance(payload, dict):
+        raise work_citation_history_snapshot_error(
+            fields=[_SNAPSHOT_FIELD], reason="missing_or_not_a_dict"
+        )
+    try:
+        parsed = WorkCitationHistorySnapshot.model_validate(payload)
+    except ValidationError as exc:
+        raise work_citation_history_snapshot_error(
+            fields=_error_fields(exc), reason=_error_reason(exc)
+        ) from exc
+    if parsed.project_id != project_id:
+        raise work_citation_history_snapshot_error(
+            fields=[f"{_SNAPSHOT_FIELD}.project_id"], reason="project_id_mismatch"
+        )
+    if to_store(parsed.period_end) != to_store(period_end):
+        raise work_citation_history_snapshot_error(
+            fields=[f"{_SNAPSHOT_FIELD}.period_end"], reason="period_end_mismatch"
+        )
+    return parsed.model_dump(mode="json")
+
+
+def work_citation_history_section(payload: dict[str, Any]) -> dict[str, Any]:
+    """从已校验快照取出展示用 section（深拷贝，调用方修改不回写快照）。"""
+    return deepcopy(payload["section"])

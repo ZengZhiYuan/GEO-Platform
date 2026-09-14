@@ -17,7 +17,9 @@ from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_html,
 )
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    HISTORY_PROMPT_SPECS,
     seed_competitive_periodic_project,
+    seed_history_cited_works,
 )
 
 
@@ -447,3 +449,169 @@ def test_html_render_uses_shared_forbidden_terms_constant():
     )
 
     assert renderer_mod.REPORT_FORBIDDEN_VISIBLE_TERMS is REPORT_FORBIDDEN_VISIBLE_TERMS
+
+
+# ---------- 2.6 全部追踪文章历史引用数据 ----------
+
+_2_6_TITLE = "2.6 全部追踪文章历史引用数据"
+_CH3_TITLE = "3. 指标分析（优化哪个信源）"
+
+
+def _render_weekly_with_history(session_factory, *, count: int = 6) -> tuple[str, list[int]]:
+    """周报 context + 富数据历史被引作品（6 篇，含长 URL / 无发布时间 / 长问题）。"""
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        prompt_specs=HISTORY_PROMPT_SPECS,
+    )
+    work_ids = seed_history_cited_works(session_factory, seed, count=count)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    return render_competitive_html(context), work_ids
+
+
+def test_html_history_section_position_and_all_cards(session_factory):
+    """2.6 位于 2.5 与第 3 章之间；6 篇全部渲染，字段完整且不截断。"""
+    html, work_ids = _render_weekly_with_history(session_factory)
+
+    assert html.index("2.5 作品引用总结与行动建议") < html.index(_2_6_TITLE)
+    assert html.index(_2_6_TITLE) < html.index(_CH3_TITLE)
+    section_2_6 = html[html.index(_2_6_TITLE) : html.index(_CH3_TITLE)]
+
+    # 6 篇全部渲染（不截断为前 5）
+    assert section_2_6.count('class="card history-citation-card"') == 6
+    for index in range(6):
+        assert f"历史被引文章{index + 1}" in section_2_6
+    # 2.6 不展示「非上周新发」标签
+    assert "非上周新发" not in section_2_6
+    # 说明文案给出全量篇数
+    assert "仅展示至少被引用 1 次的文章，共 6 篇" in section_2_6
+
+    # 字段完整：标题 / 发布平台 / 发布时间 / 引用平台 / URL / 引用次数 / 最近引用 / 问题
+    assert "历史引用 7 次" in section_2_6
+    assert "发布平台：示例站点" in section_2_6
+    assert "引用平台：DeepSeek、通义千问" in section_2_6
+    assert "https://example.com/h1" in section_2_6
+    # 第 2 篇 source_name 为空：回退域名
+    assert "发布平台：example.com" in section_2_6
+    # 第 6 篇无发布时间：展示 ——
+    assert "发布时间：—" in section_2_6
+    # 长问题完整输出（不截断、不省略）
+    assert "涉及问题（2 个）：" in section_2_6
+    assert "请比较各文旅品牌在夏季亲子游场景下的服务体验" in section_2_6
+    # 长 URL 完整输出
+    assert "https://example.com/very/long/path/segment-abcdefghij/" in section_2_6
+
+
+def test_html_history_cards_are_self_describing_and_print_safe(session_factory):
+    """卡片样式：独立 class、长文本换行、打印不跨页拆断。"""
+    html, _work_ids = _render_weekly_with_history(session_factory)
+    assert ".history-citation-card p { margin: 6px 0; overflow-wrap: anywhere; }" in html
+    assert ".history-citation-card .src { word-break: break-all; }" in html
+    assert "break-inside: avoid" in html
+
+
+def test_html_history_escapes_user_content(session_factory):
+    """恶意标题 / URL / 问题文本一律转义（Jinja autoescape，不使用 safe）。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    context["work_citation_history"] = {
+        "status": {
+            "status": "complete",
+            "reason_code": "complete",
+            "reason": "历史引用数据已计算",
+        },
+        "as_of": "2026-09-14 08:00:00",
+        "active_tracked_work_count": 1,
+        "historically_cited_work_count": 1,
+        "works": [
+            {
+                "work_id": 1,
+                "work_title": '<script>alert("t")</script>',
+                "tracking_started_at": "2026-06-01T00:00:00Z",
+                "publish_platform": '<img src=x onerror="p">',
+                "published_at": "2026-07-01 10:00:00",
+                "url": 'https://example.com/"><script>alert("u")</script>',
+                "citing_platforms": ['<b>平台</b>'],
+                "question_count": 1,
+                "questions": ['<script>alert("q")</script>'],
+                "citation_count": 3,
+                "last_cited_at": "2026-08-13 09:00:00",
+            }
+        ],
+    }
+    html = render_competitive_html(context)
+    section_2_6 = html[html.index(_2_6_TITLE) : html.index(_CH3_TITLE)]
+    assert "<script>alert" not in section_2_6
+    assert "<img" not in section_2_6
+    assert "&lt;script&gt;" in section_2_6
+    assert "&lt;b&gt;平台&lt;/b&gt;" in section_2_6
+    assert "历史引用 3 次" in section_2_6
+
+
+def test_html_history_empty_state_without_tracked_works(session_factory):
+    """空态一：项目没有任何未删除追踪作品。"""
+    html = _render_weekly(session_factory)
+    section_2_6 = html[html.index(_2_6_TITLE) : html.index(_CH3_TITLE)]
+    assert "当前尚未登记可追踪文章。" in section_2_6
+    assert 'class="card history-citation-card"' not in section_2_6
+
+
+def test_html_history_empty_state_without_citations(session_factory):
+    """空态二：有未删除追踪作品，但截至 period_end 无入库后引用。"""
+    from datetime import timezone
+
+    from app.geo_monitoring.models import TrackedWork
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        db.add(
+            TrackedWork(
+                project_id=seed["project_id"],
+                title="零引用历史作品",
+                source_url="https://example.com/zero",
+                normalized_url="https://example.com/zero",
+                url_match_version=1,
+                url_match_hash="zero".ljust(64, "0"),
+                normalized_domain="example.com",
+                source_name="示例站点",
+                source_type="news_media",
+                published_at=None,
+                link_status="normal",
+                created_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            )
+        )
+        db.commit()
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    html = render_competitive_html(context)
+    section_2_6 = html[html.index(_2_6_TITLE) : html.index(_CH3_TITLE)]
+    assert "当前尚未登记可追踪文章。" not in section_2_6
+    assert "截至本报告周期结束，当前未删除追踪文章暂无入库后的引用记录。" in section_2_6
+    assert 'class="card history-citation-card"' not in section_2_6
+
+
+def test_html_history_section_absent_for_monthly_reports(session_factory):
+    """月报不渲染 2.6：只调整 competitive_periodic_v2 的 weekly 报告。"""
+    from zoneinfo import ZoneInfo
+
+    sh = ZoneInfo("Asia/Shanghai")
+    start = datetime(2026, 8, 1, 0, 0, 0, tzinfo=sh)
+    end = datetime(2026, 9, 1, 0, 0, 0, tzinfo=sh)
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="monthly", current_start=start
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "monthly", start, end
+        )
+    html = render_competitive_html(context)
+    assert _2_6_TITLE not in html
+    assert context["work_citation_history"]["status"]["status"] == "not_applicable"
