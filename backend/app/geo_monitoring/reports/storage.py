@@ -41,7 +41,13 @@ from app.geo_monitoring.reports.renderer import (
     render_markdown,
 )
 from app.geo_monitoring.reports.competitive_periodic_context import (
+    _project_timezone,
     build_competitive_periodic_context,
+)
+from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+    build_work_citation_history_snapshot,
+    validate_work_citation_history_snapshot,
+    work_citation_history_snapshot_error,
 )
 from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_html,
@@ -222,6 +228,18 @@ class GeoReport(BaseModel):
     )
     report_llm_generated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # 周报 2.6（全部追踪文章历史引用数据）内部冻结快照：
+    # - report_work_citation_history_snapshot：逐作品 [created_at, period_end) 的
+    #   历史引用聚合（含完整文章 URL 与完整问题文本）；
+    # - report_work_citation_history_hash：规范 JSON SHA256（重试/强制再生复用判据）。
+    # 两者都不进入 data_scope_snapshot、report_llm_input_snapshot、普通报告 API、
+    # 日志或错误详情；历史报告保持 NULL，不回填。
+    report_work_citation_history_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_work_citation_history_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
     )
 
 
@@ -558,6 +576,48 @@ async def _ensure_competitive_report_llm_result_async(
     db.commit()
 
 
+# 周报 2.6 历史引用快照的冻结与复用：首次正式生成在 Chromium/OSS 之前构建、
+# 校验并短事务提交；同一报告重试只读已保存快照，绝不重新查询历史作品事实。
+# 强制再生版本（supersedes_report_id 非空）必须已由来源深拷贝快照，缺失即 40923。
+def _ensure_report_work_citation_history_snapshot(
+    db: Session, report: GeoReport
+) -> dict[str, Any]:
+    """返回已校验的 2.6 冻结快照；首次生成时构建、落库并立即提交短事务。"""
+    if report.period_end is None:
+        raise BusinessException(message="周期报告缺少周期边界", code=40060)
+    payload = report.report_work_citation_history_snapshot
+    if payload is None:
+        if report.supersedes_report_id is not None:
+            # 来源缺失快照（legacy 报告）：绝不回退实时历史事实
+            raise work_citation_history_snapshot_error(
+                report_id=report.id,
+                fields=["report_work_citation_history_snapshot"],
+                reason="missing",
+            )
+        payload = build_work_citation_history_snapshot(
+            db,
+            report.project_id,
+            report.period_end,
+            _project_timezone(db, report.project_id),
+        )
+        # 先持久化再渲染：Chromium / OSS 失败后重试读取同一份快照，不随实时数据漂移
+        report.report_work_citation_history_snapshot = payload
+        report.report_work_citation_history_hash = canonical_json_hash(payload)
+        db.commit()
+        return payload
+
+    payload = validate_work_citation_history_snapshot(
+        payload, project_id=report.project_id, period_end=report.period_end
+    )
+    if canonical_json_hash(payload) != report.report_work_citation_history_hash:
+        raise work_citation_history_snapshot_error(
+            report_id=report.id,
+            fields=["report_work_citation_history_hash"],
+            reason="hash_mismatch",
+        )
+    return payload
+
+
 # 二期模板专用渲染：确定性 context -> HTML -> Chromium-only PDF。
 # 快照与完整度在渲染时落 ORM 字段，随 oss_id 同一短事务提交；
 # Chromium 失败异常上抛（进入既有失败/重试），绝不调用 ReportLab 兜底。
@@ -572,6 +632,12 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
     # 封面配置来自建档时刻快照（不查可变订阅表），保证同一报告重跑结果稳定
     if snapshot.get("subscription"):
         options["subscription"] = snapshot["subscription"]
+    # 2.6 历史引用快照：首次正式生成在构建 context 之前冻结并短事务提交（先于
+    # Chromium / OSS）；同一报告重试与强制再生只读已保存快照，不查询实时历史。
+    if report.report_type == "weekly":
+        options["work_citation_history_snapshot"] = (
+            _ensure_report_work_citation_history_snapshot(db, report)
+        )
     # 强制再生版本：context 只从复制的冻结快照重建双周期范围；不合格快照
     # （如不可信任务意外进入 Worker）在此抛出 40923，绝不回退实时数据。
     is_regenerated = report.supersedes_report_id is not None

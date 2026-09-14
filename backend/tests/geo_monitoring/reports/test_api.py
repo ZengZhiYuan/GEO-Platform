@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 import app.geo_monitoring.reports.storage  # noqa: F401
@@ -669,9 +671,52 @@ def test_manual_periodic_report_api_returns_completed_without_redispatch(
 # ---------- 周期报告强制再生（force_regenerate） ----------
 
 
+_HISTORY_LEAK_URL = "https://secret.example/path"
+_HISTORY_LEAK_QUESTION = "完整历史问题"
+
+
+def _work_citation_history_payload(project_id: int) -> dict:
+    """含完整 URL 与完整问题文本的合法 2.6 内部快照（用于 API 泄露断言）。"""
+    return {
+        "schema_version": "1.0",
+        "project_id": project_id,
+        "period_end": "2026-07-26T16:00:00Z",
+        "captured_at": "2026-07-27T02:00:00Z",
+        "section": {
+            "status": {
+                "status": "complete",
+                "reason_code": "complete",
+                "reason": "历史引用数据已计算",
+            },
+            "as_of": "2026-07-26 23:59:59",
+            "active_tracked_work_count": 1,
+            "historically_cited_work_count": 1,
+            "works": [
+                {
+                    "work_id": 1,
+                    "work_title": "内部历史文章",
+                    "tracking_started_at": "2026-06-01T00:00:00Z",
+                    "publish_platform": "示例来源",
+                    "published_at": "2026-07-01 10:00:00",
+                    "url": _HISTORY_LEAK_URL,
+                    "citing_platforms": ["通义千问"],
+                    "question_count": 1,
+                    "questions": [_HISTORY_LEAK_QUESTION],
+                    "citation_count": 2,
+                    "last_cited_at": "2026-07-25 09:00:00",
+                }
+            ],
+        },
+    }
+
+
 def _insert_completed_v2_periodic_report(db, *, project_id, generation_no=1, snapshot=None):
-    """插入一条 completed 的 V2 周报（默认带完整 v2 冻结快照）。"""
+    """插入一条 completed 的 V2 周报（默认带完整 v2 冻结快照与 2.6 历史快照）。"""
     from datetime import datetime
+
+    from app.geo_monitoring.reports.report_source_optimization import (
+        canonical_json_hash,
+    )
 
     if snapshot is None:
         snapshot = {
@@ -686,6 +731,7 @@ def _insert_completed_v2_periodic_report(db, *, project_id, generation_no=1, sna
             "platform_codes": ["qwen"],
             "comparison": {"comparable": True, "reason_code": None, "reason_text": None},
         }
+    history_payload = _work_citation_history_payload(project_id)
     report = GeoReport(
         project_id=project_id,
         run_id=None,
@@ -702,6 +748,8 @@ def _insert_completed_v2_periodic_report(db, *, project_id, generation_no=1, sna
         data_completeness="complete",
         oss_id="OSS-G1",
         completed_at=datetime(2026, 7, 27, 2, 0, 0),
+        report_work_citation_history_snapshot=history_payload,
+        report_work_citation_history_hash=canonical_json_hash(history_payload),
     )
     db.add(report)
     db.commit()
@@ -804,3 +852,80 @@ def test_periodic_force_regenerate_invalid_source_returns_40923(
     assert "report_id" in details
     assert "scope_schema_version" in details
     assert sent_report_ids == []
+
+
+# ---------- 2.6 内部历史引用快照：普通 API 响应必须完全隔离 ----------
+
+_INTERNAL_HISTORY_FIELDS = (
+    "report_work_citation_history_snapshot",
+    "report_work_citation_history_hash",
+)
+
+
+def _assert_no_history_leak(payload, *, label: str) -> None:
+    serialized = json.dumps(payload, ensure_ascii=False)
+    for field in _INTERNAL_HISTORY_FIELDS:
+        assert field not in serialized, f"{label} 泄露内部字段 {field}"
+    assert _HISTORY_LEAK_URL not in serialized, f"{label} 泄露完整文章 URL"
+    assert _HISTORY_LEAK_QUESTION not in serialized, f"{label} 泄露完整问题文本"
+
+
+def test_report_payload_omits_work_citation_history_snapshot(
+    db, analyzed_run, session_factory
+):
+    """报告详情 payload 不含 2.6 内部快照与其 hash（行内已保存完整 URL 与问题）。"""
+    from app.geo_monitoring.api.reports import _report_payload
+
+    report = _insert_completed_v2_periodic_report(
+        db, project_id=analyzed_run["project_id"]
+    )
+    assert report.report_work_citation_history_snapshot  # 行内确有内容
+    payload = _report_payload(report)
+    _assert_no_history_leak(payload, label="详情 payload")
+    for field in _INTERNAL_HISTORY_FIELDS:
+        assert field not in payload
+    assert payload["data_scope_snapshot"]["template_code"] == "competitive_periodic_v2"
+    assert "work_citation_history" not in payload["data_scope_snapshot"]
+
+
+def test_periodic_api_create_and_list_and_detail_hide_history_snapshot(
+    client, analyzed_run, session_factory, monkeypatch
+):
+    """创建（强制再生）响应、列表与详情均不返回两个内部字段与完整正文。"""
+    sent_report_ids: list[int] = []
+    monkeypatch.setattr(report_actor.generate_report_task, "send", sent_report_ids.append)
+    project_id = analyzed_run["project_id"]
+    with session_factory() as db:
+        _insert_completed_v2_periodic_report(db, project_id=project_id)
+
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/reports/periodic",
+        json={
+            "report_type": "weekly",
+            "period_start": "2026-07-19T16:00:00Z",
+            "period_end": "2026-07-26T16:00:00Z",
+            "template_code": "competitive_periodic_v2",
+            "force_regenerate": True,
+        },
+    )
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["action"] == "regenerated"
+    _assert_no_history_leak(body["data"], label="创建响应")
+    for field in _INTERNAL_HISTORY_FIELDS:
+        assert field not in body["data"]["report"]
+
+    listed = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"status": "completed", "template_code": "competitive_periodic_v2"},
+    ).json()
+    assert listed["code"] == 0
+    assert listed["data"]["items"], "应有 completed 报告"
+    _assert_no_history_leak(listed["data"], label="列表响应")
+
+    report_id = body["data"]["report"]["id"]
+    detail = client.get(f"/api/geo-monitoring/reports/{report_id}").json()
+    assert detail["code"] == 0
+    _assert_no_history_leak(detail["data"], label="详情响应")
+    for field in _INTERNAL_HISTORY_FIELDS:
+        assert field not in detail["data"]

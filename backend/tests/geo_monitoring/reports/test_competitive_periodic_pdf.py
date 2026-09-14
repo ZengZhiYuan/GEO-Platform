@@ -147,6 +147,79 @@ def test_pdf_smoke_a4_multipage_with_real_chromium(session_factory):
     assert "第 " in text and " 页" in text  # 页脚页码
 
 
+@pytest.mark.skipif(not _chromium_available(), reason="Chromium 不可用，跳过 smoke")
+def test_pdf_history_section_rich_data_multipage(session_factory):
+    """富数据多页 PDF：2.6 顺序正确、6 篇全部出现、长 URL/长问题不越出页面。"""
+    import pymupdf
+
+    from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+        HISTORY_PROMPT_SPECS,
+        seed_history_cited_works,
+    )
+
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", prompt_specs=HISTORY_PROMPT_SPECS
+    )
+    seed_history_cited_works(session_factory, seed, count=6)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    html = render_competitive_html(context)
+    pdf_bytes = render_competitive_periodic_pdf(html, context)
+    assert pdf_bytes[:4] == b"%PDF"
+
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    assert doc.page_count >= 2, "富数据历史引用卡片应产生多页输出"
+    page_texts = [doc[i].get_text() for i in range(doc.page_count)]
+    full = "".join(page_texts)
+
+    # 2.6 位于 2.5 与第 3 章之间（目录的 <ol> 自动编号也会被抽取为 "3. …"，故从 2.5 之后搜索）
+    index_2_5 = full.index("2.5 作品引用总结与行动建议")
+    index_2_6 = full.index("2.6 全部追踪文章历史引用数据", index_2_5)
+    index_3 = full.index("3. 指标分析（优化哪个信源）", index_2_6)
+    assert index_2_5 < index_2_6 < index_3
+    # 6 篇历史被引作品全部出现（不截断）
+    for index in range(6):
+        assert f"历史被引文章{index + 1}" in full
+    assert "历史引用 7 次" in full
+    # 长 URL 完整输出且未越界
+    assert "segment-abcdefghij" in full
+    # 无发布时间展示为 ——
+    assert "发布时间：—" in full
+    # 2.1～2.5 与页脚页码保持正常
+    for expected in ("2.1 上周作品效果概览", "2.5 作品引用总结与行动建议"):
+        assert expected in full
+    assert "第 " in full and " 页" in full
+
+    # 卡片不被跨页拆断：2.6 卡片以「历史引用」标识（2.4 用「本周期引用」），
+    # 含 2.6 卡片的页面上「文章链接」「历史引用」「涉及问题」三者数量必须一致
+    history_cards = 0
+    for index in range(doc.page_count):
+        page_text = page_texts[index]
+        cards = page_text.count("历史引用 ")
+        if not cards:
+            continue
+        history_cards += cards
+        assert page_text.count("文章链接：") == cards, f"第 {index + 1} 页出现 2.6 卡片跨页拆断"
+        assert page_text.count("涉及问题（") == cards, (
+            f"第 {index + 1} 页出现 2.6 卡片跨页拆断"
+        )
+    assert history_cards == 6  # 6 篇全部渲染，无遗漏
+
+    # 版面越界检查：所有文本块都必须落在页面矩形内（1pt 容差）
+    for index in range(doc.page_count):
+        page = doc[index]
+        width, height = page.rect.width, page.rect.height
+        for block in page.get_text("blocks"):
+            if block[6] != 0:  # 仅文本块
+                continue
+            x0, y0, x1, y1 = block[:4]
+            assert x0 >= -1 and y0 >= -1, f"第 {index + 1} 页文本越出左上边界: {block[:4]}"
+            assert x1 <= width + 1, f"第 {index + 1} 页文本越出右边界: {block[:4]}"
+            assert y1 <= height + 1, f"第 {index + 1} 页文本越出下边界: {block[:4]}"
+
+
 def _context_with_v2_source_optimization(session_factory) -> dict:
     from tests.geo_monitoring.reports.test_competitive_periodic_html import (
         _context_with_v2_source_optimization as _build,

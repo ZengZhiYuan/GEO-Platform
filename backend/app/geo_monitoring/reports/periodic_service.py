@@ -334,6 +334,54 @@ def _validate_regeneration_source(db: Session, source: GeoReport) -> None:
             data=details,
         ) from exc
 
+    _validate_regeneration_history_snapshot(source)
+
+
+def _validate_regeneration_history_snapshot(source: GeoReport) -> None:
+    """校验来源报告的 2.6 冻结快照；不合格一律 40923，不回退实时历史事实。
+
+    历史已完成报告没有该快照，无法忠实补回原生成时刻的未删除作品集合与字段值，
+    因此不能作为含 2.6 新模板的再生来源。details 只携带报告 ID、字段路径与稳定
+    reason，绝不包含文章 URL、Prompt 文本或快照正文。
+    """
+    from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+        validate_work_citation_history_snapshot,
+        work_citation_history_snapshot_error,
+    )
+    from app.geo_monitoring.reports.report_source_optimization import (
+        canonical_json_hash,
+    )
+
+    if source.report_work_citation_history_snapshot is None:
+        raise work_citation_history_snapshot_error(
+            report_id=source.id,
+            fields=["report_work_citation_history_snapshot"],
+            reason="missing",
+        )
+    try:
+        validated = validate_work_citation_history_snapshot(
+            source.report_work_citation_history_snapshot,
+            project_id=source.project_id,
+            period_end=source.period_end,
+        )
+    except BusinessException as exc:
+        if exc.code != _REGENERATION_SOURCE_ERROR_CODE:
+            raise
+        details = dict(exc.data or {})
+        details.setdefault("report_id", source.id)
+        raise BusinessException(
+            message=exc.message,
+            code=_REGENERATION_SOURCE_ERROR_CODE,
+            status_code=_REGENERATION_SOURCE_ERROR_STATUS,
+            data=details,
+        ) from exc
+    if canonical_json_hash(validated) != source.report_work_citation_history_hash:
+        raise work_citation_history_snapshot_error(
+            report_id=source.id,
+            fields=["report_work_citation_history_hash"],
+            reason="hash_mismatch",
+        )
+
 
 def _rebuild_child_snapshot(
     db: Session,
@@ -422,6 +470,12 @@ def _create_child_generation(
         supersedes_report_id=source.id,
         data_scope_snapshot=_rebuild_child_snapshot(db, project_id, source),
         data_completeness=source.data_completeness,
+        # 2.6 历史引用冻结快照：深拷贝来源（禁止共享可变对象），Worker 只读副本；
+        # 来源快照缺失或非法时由 _validate_regeneration_source 在 db.add 之前拒绝。
+        report_work_citation_history_snapshot=deepcopy(
+            source.report_work_citation_history_snapshot
+        ),
+        report_work_citation_history_hash=source.report_work_citation_history_hash,
         # 报告 LLM 审计复用：Worker 不得再次调用报告 LLM
         report_llm_input_snapshot=deepcopy(source.report_llm_input_snapshot),
         report_llm_input_hash=source.report_llm_input_hash,
