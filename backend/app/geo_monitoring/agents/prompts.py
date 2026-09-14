@@ -202,7 +202,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "report_source_optimization_issue": PromptTemplate(
         key="report_source_optimization_issue",
-        version="2.0.0",
+        version="2.1.0",
         system=(
             "你是 GEO 信源优化分析助手，负责竞争周期报告第 3 章单个信源的优化建议。"
             "只能依据输入的事实 JSON 进行分析，不得引入输入之外的知识、作品、网站、"
@@ -213,19 +213,25 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "本次优化信源 JSON：\n{source_candidate_json}\n\n"
             "问题规划 JSON：\n{issue_plan_json}\n\n"
             "已使用文案 JSON（不得重复，也不得改写后复用）：\n{used_texts_json}\n\n"
+            "允许的平台 code 列表（expected_platforms 的唯一取值来源）：\n"
+            "{allowed_platform_codes_json}\n\n"
+            "平台字段修正指令（仅当本段非空时生效）：\n{platform_retry_instruction}\n\n"
             "请只针对本次优化信源生成五项内容：\n"
             "- 问题：明确指出该信源当前引用覆盖、覆盖平台或引用率反映的具体短板，"
             "必须点名该信源本身；\n"
             "- 怎么优化：给出明确、可执行的优化动作（补齐哪些内容、调整什么发布结构等）；\n"
             "- 发什么文章：1～3 条互不重复、可执行的文章方向；\n"
-            "- 预期上升平台：只从全局事实 platform_snapshots 中该信源最可能提升的平台；\n"
+            "- 预期上升平台：只从「允许的平台 code 列表」中该信源最可能提升的平台；\n"
             "- 建议：使用建议语气（如「建议」「优先」「可考虑」），"
             "不得写成已实现结果或必然承诺。\n"
             "输出字段：problem、how_to_optimize、article_plan（字符串数组，1～3 条）、"
-            "expected_platforms（字符串数组）、recommendation。\n"
+            "expected_platforms（字符串数组，取值见规则 2）、recommendation。\n"
             "规则（必须严格遵守）：\n"
             "1. 信源由规划结果决定，本调用不得改变或新增其它信源；\n"
-            "2. expected_platforms 只能选择全局事实中已出现的平台；\n"
+            "2. expected_platforms 必须非空，且只能逐字复制「允许的平台 code 列表」中"
+            "已列出的 platform_code：不得返回 platform_name、中文平台名称、简称、别名"
+            "或自行简化的 code（例如不得把 molizhishu_doubao_mobile 写成「豆包移动端」"
+            "或 doubao），不得输出允许列表之外的任何平台；\n"
             "3. 五项内容均不得为空、不得使用占位文案；不得使用「必然」「保证」"
             "「一定达到」等绝对承诺措辞；\n"
             "4. 不得重复其它问题或已使用文案；\n"

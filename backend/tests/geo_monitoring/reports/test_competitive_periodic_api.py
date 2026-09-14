@@ -422,6 +422,7 @@ class _FakeReportLLM:
         unknown_source=False,
         fail_last_issue=False,
         fail_issue_attempts=1,
+        platform_fail_last_issue=False,
     ):
         self.call_count = 0
         self.last_request = None
@@ -431,6 +432,7 @@ class _FakeReportLLM:
         self._unknown_source = unknown_source
         self._fail_last_issue = fail_last_issue
         self._fail_issue_left = fail_issue_attempts
+        self._platform_fail_last_issue = platform_fail_last_issue
         self._planned_keys: list[str] = []
 
     def __call__(self, *args, **kwargs):
@@ -491,6 +493,13 @@ class _FakeReportLLM:
             candidate = json.loads(request.variables["source_candidate_json"])
             source_key = str(candidate["source_key"])
             platforms = candidate.get("platform_codes") or []
+            if (
+                self._platform_fail_last_issue
+                and self._planned_keys
+                and source_key == self._planned_keys[-1]
+            ):
+                # 平台字段始终非法（返回 platform_name）→ 定向修正后仍 fail-closed
+                platforms = ["通义千问"]
             issue = self._issue_output(source_key, platforms)
             if (
                 self._fail_last_issue
@@ -626,6 +635,55 @@ def test_v2_issue_failure_keeps_first_issue_failed_no_upload(
     # 已校验问题保留；最后一个规划问题校验失败，不保存
     assert saved_keys == plan_keys[:1]
     assert fake.uploads == []
+
+
+def test_v2_issue_platform_retry_failure_marks_failed_no_upload(
+    db, session_factory, report_storage, monkeypatch
+):
+    """平台字段两次非法：只做一次定向修正即失败；报告 failed、失败 issue 不落检查点、不上传 PDF。"""
+    import app.geo_monitoring.reports.storage as storage_mod
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_v2_works_with_events(
+        session_factory,
+        seed["project_id"],
+        domains=["travel.example", "news.example"],
+        run_id=seed["current_run_ids"][0],
+    )
+    fake_llm = _FakeReportLLM(platform_fail_last_issue=True)
+    monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
+    monkeypatch.setattr(
+        storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2"
+    )
+    report = _make_v2_report(db, seed)
+
+    fake = _FakeOSS()
+    out = process_report_generation(db, report.id, oss_client=fake, storage=report_storage)
+    assert out.status == "failed"
+    # 失败摘要脱敏：只含字段与错误类别，不复述 LLM 返回的平台名
+    assert out.error_message and "平台" in out.error_message
+    assert "通义千问" not in out.error_message
+    result = out.report_llm_result_json
+    assert result["status"] == "in_progress"
+    plan_keys = [item["source_key"] for item in result["issue_plan"]]
+    saved_keys = [item["source_key"] for item in result["issues"]]
+    # 已校验问题保留；两次非法的 issue 不进入检查点
+    assert saved_keys == plan_keys[:1]
+    assert "通义千问" not in json.dumps(result, ensure_ascii=False)
+    assert fake.uploads == []
+    # 有界：一次规划 + 每问题一次 detail + 失败问题一次定向修正
+    assert [r.template_key for r in fake_llm.requests] == [
+        "report_source_optimization_plan",
+        "report_source_optimization_issue",
+        "report_source_optimization_issue",
+        "report_source_optimization_issue",
+    ]
+    # 定向修正请求携带允许 code 列表，且不复述 LLM 原文
+    retry_request = fake_llm.requests[-1]
+    instruction = retry_request.variables["platform_retry_instruction"]
+    assert instruction and "平台" in instruction
+    assert "通义千问" not in instruction
+    assert json.loads(retry_request.variables["allowed_platform_codes_json"])
 
 
 def test_v2_retry_resumes_checkpoint_and_only_calls_missing_issue(
