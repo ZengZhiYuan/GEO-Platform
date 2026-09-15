@@ -242,6 +242,8 @@ EXPECTED_MIGRATIONS = [
     "20260912_0060_geo_monitoring_project_sort_order.py",
     # 展示序号改为「1 起、降序展示」并重编存量数据（一次性数据迁移）
     "20260914_0061_geo_monitoring_project_sort_order_renumber.py",
+    # 周报 2.6 全部追踪文章历史引用的内部冻结快照列（同步 origin/test !210 批次）
+    "20260914_0062_geo_monitoring_report_work_citation_history_snapshot.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -257,7 +259,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0061"]
+    assert script_directory.get_heads() == ["geo_monitoring_0062"]
 
 
 def test_molizhishu_keyword_evaluations_migration_extends_current_head():
