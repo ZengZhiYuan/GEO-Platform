@@ -26,10 +26,16 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
     NO_DATA_STATUS,
     NOT_CONFIGURED_STATUS,
     SECTION_STATUS_COMPLETE,
+    SECTION_STATUS_NOT_APPLICABLE,
     SECTION_STATUS_NOT_CONFIGURED,
     SECTION_STATUS_PARTIAL,
     SectionStatus,
     section_status,
+)
+from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+    build_work_citation_history_snapshot,
+    validate_work_citation_history_snapshot,
+    work_citation_history_section,
 )
 from app.geo_monitoring.reports.competitive_periodic_scope import (
     SCOPE_SCHEMA_VERSION,
@@ -993,6 +999,16 @@ def build_competitive_periodic_context(
     if subscription.get("display_subtitle"):
         report_meta["subtitle"] = subscription["display_subtitle"]
     section_statuses = _build_section_statuses()
+    # 2.6 全部追踪文章历史引用数据：预览实时构建；正式生成由 Worker 注入已冻结
+    # 并校验的快照（只读快照，不再查询实时历史事实）。
+    work_citation_history = _work_citation_history_section(
+        db,
+        project_id,
+        report_type,
+        period_end,
+        timezone,
+        options=options,
+    )
 
     context: dict[str, Any] = {
         "report_meta": report_meta,
@@ -1045,6 +1061,9 @@ def build_competitive_periodic_context(
             timezone,
             run_ids=_report_citation_run_ids(snapshot),
         ),
+        # 2.6：跨周历史引用事实（逐作品 [created_at, period_end)），与 2.1～2.5
+        # 的发布窗口 / 本周引用窗口口径互相独立；不并入 data_scope。
+        "work_citation_history": work_citation_history,
         "section_statuses": section_statuses,
     }
     context["section_statuses"] = {
@@ -1057,6 +1076,7 @@ def build_competitive_periodic_context(
         "source_optimization": context["source_optimization"]["status"],
         "work_citation_tracking": context["work_citation_tracking"]["status"],
         "work_citation_summary": context["work_citation_summary"]["status"],
+        "work_citation_history": context["work_citation_history"]["status"],
     }
     return context
 
@@ -1114,6 +1134,45 @@ def _source_optimization_placeholder() -> dict[str, Any]:
         "issues": [],
         "note": "正式报告生成时形成信源优化分析",
     }
+
+
+def _work_citation_history_section(
+    db: Session,
+    project_id: int,
+    report_type: str,
+    period_end: datetime,
+    timezone: str,
+    *,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """2.6 章节：仅周报构建；收到冻结快照时先校验再取展示数据，不查实时历史。
+
+    设计范围仅 ``competitive_periodic_v2`` 的 ``weekly`` 报告；月报/季报保持
+    not_applicable，既不查询历史事实也不改变既有章节。
+    """
+    if report_type != "weekly":
+        return {
+            "status": section_status(
+                SECTION_STATUS_NOT_APPLICABLE,
+                "not_weekly_report",
+                "该章节仅适用于周报",
+            ).to_dict(),
+            "as_of": None,
+            "active_tracked_work_count": 0,
+            "historically_cited_work_count": 0,
+            "works": [],
+        }
+    snapshot = (options or {}).get("work_citation_history_snapshot")
+    if snapshot is None:
+        snapshot = build_work_citation_history_snapshot(
+            db, project_id, period_end, timezone
+        )
+    else:
+        # 冻结路径：身份 / Schema 不合格统一 40923，绝不回退实时历史事实
+        snapshot = validate_work_citation_history_snapshot(
+            snapshot, project_id=project_id, period_end=period_end
+        )
+    return work_citation_history_section(snapshot)
 
 
 def _work_citation_section(
@@ -1226,5 +1285,6 @@ def _build_section_statuses() -> dict[str, dict[str, str]]:
             "source_optimization",
             "work_citation_tracking",
             "work_citation_summary",
+            "work_citation_history",
         )
     }

@@ -7,7 +7,8 @@
 - 调用复用的 Agent LLM 客户端（provider / base URL / 模型 / 密钥仍来自
   ``AGENT_LLM_*``），报告专用开关、超时与重试由 ``Settings`` 提供；
 - 生成采用「一次规划 + 每问题一次 detail」：规划只输出总体分析与问题清单；
-  每次 detail 只接收一个候选信源，输出五项业务内容；
+  每次 detail 只接收一个候选信源，输出五项业务内容；平台字段（expected_platforms）
+  未通过允许列表子集校验时，只追加一次有界定向修正（不删除、不替换、不放宽）；
 - 结构化结果保存前必须通过 fail-closed 质量校验；本模块不持有 ``Session``、
   不执行数据库写入；
 - 输入快照、日志与异常不包含完整 Prompt、原始回答正文、完整作品 URL、密钥或 token；
@@ -20,9 +21,10 @@ import hashlib
 import json
 import re
 import unicodedata
+from dataclasses import replace
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from app.core.config import get_settings
 from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
@@ -130,11 +132,62 @@ def _monitored_platform_codes(fact_snapshot: dict[str, Any]) -> set[str]:
     }
 
 
+def _allowed_platform_codes(fact_snapshot: dict[str, Any]) -> list[str]:
+    """允许平台 code 列表：唯一事实源为第 1 章平台快照，去重后按字典序稳定排序。"""
+    return sorted(_monitored_platform_codes(fact_snapshot))
+
+
 def _validation_error(category: str, field: str | None = None) -> ReportSourceOptimizationValidationError:
     """脱敏校验错误：只含错误类别与字段名，绝不携带 LLM 原文、域名、Prompt 或 token。"""
     detail = f"（{field} {category}）" if field else f"（{category}）"
     return ReportSourceOptimizationValidationError(
         f"报告 LLM 输出校验失败{detail}"
+    )
+
+
+# 平台子集校验的脱敏错误类别：可进入定向修正指令，但不含 LLM 原文与具体平台值。
+# 该错误发生在结构解析成功之后，结构化 repair 不覆盖，因此需要一次定向修正。
+PLATFORM_OUTSIDE_ALLOWLIST_CATEGORY = "platform_outside_allowlist"
+
+# 平台字段定向修正指令：只复述脱敏错误类别与硬约束，绝不回填 LLM 原文或被拒绝的值。
+_PLATFORM_RETRY_INSTRUCTION_TEMPLATE = (
+    "上一次输出的 expected_platforms 未通过平台校验"
+    "（错误类别：{category}，即出现允许列表外的平台）。"
+    "本次必须重新输出完整五项内容，且 expected_platforms 只能逐字使用上方"
+    "「允许的平台 code 列表」中的 platform_code；不得删除后改用列表外的其它平台，"
+    "也不得返回 platform_name、中文平台名称、简称或别名。"
+)
+
+
+class _PlatformSubsetError(ReportSourceOptimizationValidationError):
+    """expected_platforms 未通过允许列表子集校验；携带脱敏类别供一次定向修正使用。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            str(_validation_error("引用报告监测平台外平台", "expected_platforms"))
+        )
+
+    category = PLATFORM_OUTSIDE_ALLOWLIST_CATEGORY
+
+
+def _platform_retry_instruction(category: str) -> str:
+    """定向修正指令：只携带脱敏错误类别与硬约束，不复述 LLM 原文或被拒绝的值。"""
+    return _PLATFORM_RETRY_INSTRUCTION_TEMPLATE.format(category=category)
+
+
+def _validate_issue_output(
+    *,
+    parsed: BaseModel,
+    fact_snapshot: dict[str, Any],
+    plan_item: dict[str, Any],
+    accepted_issues: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """已解析输出的单问题校验入口：避免在修正路径重复展开参数。"""
+    return validate_report_source_optimization_issue(
+        issue_json=parsed.model_dump(mode="json"),
+        fact_snapshot=fact_snapshot,
+        plan_item=plan_item,
+        accepted_issues=accepted_issues,
     )
 
 
@@ -227,8 +280,12 @@ def validate_report_source_optimization_issue(
     candidate = candidates[source_key]
     monitored = _monitored_platform_codes(fact_snapshot)
     codes = output.expected_platforms
-    if not monitored or not codes or not set(codes) <= monitored:
+    if not monitored:
+        # 事实包没有监测平台：定向修正无法解决，不进入修正流程
         raise _validation_error("引用报告监测平台外平台", "expected_platforms")
+    if not set(codes) <= monitored:
+        # 只允许严格子集：混合数组、名称、简称与别名一律拒绝，不做交集过滤
+        raise _PlatformSubsetError()
 
     # 先以已接受问题的归一化文案初始化重复判定集合（不同问题之间不得重复）
     seen_full: set[str] = set()
@@ -594,9 +651,13 @@ async def generate_report_source_optimization_issue(
 ) -> tuple[dict[str, Any], AgentLLMResult]:
     """事务外调用 Agent LLM 生成单个问题：只携带一个候选信源，不持有 Session。
 
-    请求变量为「全局最小事实 + 单个候选信源 + 该问题规划 + 已使用文案摘要」；
-    单次请求绝不包含其他候选信源数据。request ID 对 source_key 取 SHA256 短摘要，
-    日志不暴露原始域名。
+    请求变量为「全局最小事实 + 单个候选信源 + 该问题规划 + 已使用文案摘要 +
+    允许平台 code 列表」；单次请求绝不包含其他候选信源数据。request ID 对
+    source_key 取 SHA256 短摘要，日志不暴露原始域名。
+
+    ``expected_platforms`` 未通过允许列表子集校验时（结构化 repair 不覆盖的业务
+    语义错误），追加一次有界定向修正：仍以同一允许列表严格校验，不做删除、替换或
+    放宽；第二次仍不合法时 fail-closed 抛出脱敏校验错误。
     """
     _ensure_report_llm_enabled()
     source_key = str(plan_item.get("source_key") or "")
@@ -652,6 +713,12 @@ async def generate_report_source_optimization_issue(
                 ensure_ascii=False,
                 sort_keys=True,
             ),
+            # 允许平台 code 列表：与校验共用同一事实源，LLM 只能逐字复制
+            "allowed_platform_codes_json": json.dumps(
+                _allowed_platform_codes(fact_snapshot), ensure_ascii=False
+            ),
+            # 首次生成无修正指令；仅平台子集校验失败时由修正请求填充
+            "platform_retry_instruction": "",
         },
         output_schema=ReportSourceOptimizationIssueOutput,
         agent_code="report_source_optimization",
@@ -659,12 +726,49 @@ async def generate_report_source_optimization_issue(
         failure_context=failure_context,
     )
     result = await _generate_structured(request, llm_client)
-    validated = validate_report_source_optimization_issue(
-        issue_json=result.parsed.model_dump(mode="json"),
-        fact_snapshot=fact_snapshot,
-        plan_item=plan_item,
-        accepted_issues=accepted_issues,
-    )
+    try:
+        validated = _validate_issue_output(
+            parsed=result.parsed,
+            fact_snapshot=fact_snapshot,
+            plan_item=plan_item,
+            accepted_issues=accepted_issues,
+        )
+    except _PlatformSubsetError as exc:
+        retry_result = await _generate_structured(
+            replace(
+                request,
+                variables={
+                    **request.variables,
+                    "platform_retry_instruction": _platform_retry_instruction(
+                        exc.category
+                    ),
+                },
+                request_id=f"{request.request_id}-platform-retry",
+                # 修正是一次独立调用：使用新的 call_id 供失败审计幂等落库
+                failure_context=LLMCallContext.new(
+                    source=LLMFailureSource.GEO_MONITORING_REPORT,
+                    operation="report_source_optimization_issue",
+                    biz_type="geo_report",
+                    biz_id=str(getattr(report, "id", "")),
+                    project_id=getattr(report, "project_id", None),
+                    tenant_id=getattr(report, "tenant_id", None),
+                ),
+            ),
+            llm_client,
+        )
+        try:
+            validated = _validate_issue_output(
+                parsed=retry_result.parsed,
+                fact_snapshot=fact_snapshot,
+                plan_item=plan_item,
+                accepted_issues=accepted_issues,
+            )
+        except _PlatformSubsetError as retry_exc:
+            # 第二次仍含允许列表外平台：fail-closed，不再重试
+            raise _validation_error(
+                "引用报告监测平台外平台", "expected_platforms"
+            ) from retry_exc
+        return validated, retry_result
     return validated, result
 
 

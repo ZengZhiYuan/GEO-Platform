@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -871,3 +871,241 @@ def test_report_work_citations_use_selected_run_union(session_factory, monkeypat
     )
     assert expected  # 两期均应有有效 Run
     assert captured == [expected]
+
+
+# ---------- 2.6 全部追踪文章历史引用数据（context 接线） ----------
+
+
+def build_test_history_snapshot(project_id: int, period_end: datetime) -> dict:
+    """与 Worker 冻结快照同构的最小 2.6 快照（字段与 Schema 一致）。"""
+    return {
+        "schema_version": "1.0",
+        "project_id": project_id,
+        "period_end": period_end.isoformat(),
+        "captured_at": period_end.isoformat(),
+        "section": {
+            "status": {
+                "status": "complete",
+                "reason_code": "complete",
+                "reason": "历史引用数据已计算",
+            },
+            "as_of": "2026-09-14 08:00:00",
+            "active_tracked_work_count": 1,
+            "historically_cited_work_count": 1,
+            "works": [
+                {
+                    "work_id": 9001,
+                    "work_title": "历史文章",
+                    "tracking_started_at": "2026-08-01T00:00:00Z",
+                    "publish_platform": "示例来源",
+                    "published_at": "2026-07-31 08:00:00",
+                    "url": "https://example.com/history",
+                    "citing_platforms": ["通义千问"],
+                    "question_count": 1,
+                    "questions": ["历史问题"],
+                    "citation_count": 2,
+                    "last_cited_at": "2026-09-01 09:00:00",
+                }
+            ],
+        },
+    }
+
+
+def test_context_includes_live_work_citation_history(session_factory, monkeypatch):
+    """实时路径：调用 builder 实时构建，并写入顶层 context 与章节状态。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    captured: dict = {}
+
+    def fake_build(db, project_id, period_end, timezone):
+        captured.update(
+            project_id=project_id, period_end=period_end, timezone=timezone
+        )
+        return build_test_history_snapshot(project_id, period_end)
+
+    monkeypatch.setattr(
+        context_module, "build_work_citation_history_snapshot", fake_build
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+        )
+    assert context["work_citation_history"]["historically_cited_work_count"] == 1
+    assert context["work_citation_history"]["works"][0]["work_title"] == "历史文章"
+    assert context["section_statuses"]["work_citation_history"]["status"] == "complete"
+    assert captured["project_id"] == seed["project_id"]
+    assert captured["period_end"] == seed["period_end"]
+    assert captured["timezone"] == "Asia/Shanghai"
+
+
+def test_context_uses_supplied_history_snapshot_without_live_query(
+    session_factory, monkeypatch
+):
+    """收到冻结快照时先校验再深拷贝展示数据，绝不查询实时历史。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen_history = build_test_history_snapshot(seed["project_id"], seed["period_end"])
+    monkeypatch.setattr(
+        context_module,
+        "build_work_citation_history_snapshot",
+        lambda *args, **kwargs: pytest.fail("不得查询实时历史引用数据"),
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            options={"work_citation_history_snapshot": frozen_history},
+        )
+    assert context["work_citation_history"] == frozen_history["section"]
+    assert context["section_statuses"]["work_citation_history"]["status"] == "complete"
+    # 冻结快照不并入 data_scope，也不作为 data_scope 的新字段
+    assert "work_citation_history" not in context["data_scope"]
+    assert "report_work_citation_history_snapshot" not in context["data_scope"]
+
+
+def test_context_frozen_history_section_is_independent_copy(
+    session_factory, monkeypatch
+):
+    """冻结路径返回深拷贝：渲染期修改 section 不回写传入快照。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    frozen_history = build_test_history_snapshot(seed["project_id"], seed["period_end"])
+    monkeypatch.setattr(
+        context_module,
+        "build_work_citation_history_snapshot",
+        lambda *args, **kwargs: pytest.fail("不得查询实时历史引用数据"),
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            options={"work_citation_history_snapshot": frozen_history},
+        )
+    context["work_citation_history"]["works"].clear()
+    assert len(frozen_history["section"]["works"]) == 1
+
+
+def test_context_rejects_mismatched_frozen_history_snapshot(session_factory):
+    """冻结快照身份不一致（project_id / period_end）：40923，绝不回退实时数据。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            build_competitive_periodic_context(
+                db,
+                seed["project_id"],
+                "weekly",
+                seed["current_start"],
+                seed["period_end"],
+                options={
+                    "work_citation_history_snapshot": build_test_history_snapshot(
+                        seed["project_id"] + 1, seed["period_end"]
+                    )
+                },
+            )
+    assert exc.value.code == 40923
+    assert exc.value.status_code == 409
+
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            build_competitive_periodic_context(
+                db,
+                seed["project_id"],
+                "weekly",
+                seed["current_start"],
+                seed["period_end"],
+                options={
+                    "work_citation_history_snapshot": build_test_history_snapshot(
+                        seed["project_id"], seed["period_end"] + timedelta(days=7)
+                    )
+                },
+            )
+    assert exc.value.code == 40923
+
+
+def test_context_broken_frozen_history_snapshot_raises_40923_without_leak(
+    session_factory,
+):
+    """损坏快照（schema 不支持）：40923，错误详情不含 URL 与问题正文。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    broken = build_test_history_snapshot(seed["project_id"], seed["period_end"])
+    broken["schema_version"] = "9.9"
+    with session_factory() as db:
+        with pytest.raises(BusinessException) as exc:
+            build_competitive_periodic_context(
+                db,
+                seed["project_id"],
+                "weekly",
+                seed["current_start"],
+                seed["period_end"],
+                options={"work_citation_history_snapshot": broken},
+            )
+    assert exc.value.code == 40923
+    leaked = f"{exc.value.data}{exc.value.message}"
+    assert "https://example.com/history" not in leaked
+    assert "历史问题" not in leaked
+
+
+def test_context_history_section_is_weekly_only(session_factory, monkeypatch):
+    """月报不构建 2.6：不查询实时历史，章节状态为 not_applicable。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    monkeypatch.setattr(
+        context_module,
+        "build_work_citation_history_snapshot",
+        lambda *args, **kwargs: pytest.fail("非周报不得查询实时历史引用数据"),
+    )
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="monthly", current_start=MONTH_START
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "monthly", seed["current_start"], MONTH_END
+        )
+    assert context["work_citation_history"]["status"]["status"] == "not_applicable"
+    assert context["work_citation_history"]["status"]["reason_code"] == (
+        "not_weekly_report"
+    )
+    assert context["work_citation_history"]["works"] == []
+    assert context["section_statuses"]["work_citation_history"]["status"] == (
+        "not_applicable"
+    )
+
+
+def test_context_history_uses_frozen_scope_period_end(session_factory, monkeypatch):
+    """冻结范围路径同样以报告周期右开边界构建 2.6（不使用生成时刻）。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    captured: dict = {}
+
+    def fake_build(db, project_id, period_end, timezone):
+        captured["period_end"] = period_end
+        return build_test_history_snapshot(project_id, period_end)
+
+    monkeypatch.setattr(
+        context_module, "build_work_citation_history_snapshot", fake_build
+    )
+    with session_factory() as db:
+        build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=build_v2_scope_snapshot(seed),
+        )
+    assert captured["period_end"] == seed["period_end"]

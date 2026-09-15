@@ -9,7 +9,7 @@ platform_codes、analysis_status 均可配置，用于 scope 与可比性断言�
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -44,9 +44,103 @@ from tests.geo_monitoring.observation_factories import (
 __all__ = [
     "seed_competitive_periodic_project",
     "append_competitive_periodic_run",
+    "seed_history_cited_works",
     "build_v2_scope_snapshot",
     "shutdown_id_generator",
+    "HISTORY_PROMPT_SPECS",
+    "HISTORY_LONG_QUESTION",
+    "HISTORY_CITED_AT",
+    "HISTORY_WORK_CREATED_AT",
 ]
+
+# 2.6 富数据夹具的时间基准：入库时间固定、引用落在报告周期内（右开上界之前）。
+# 2026-08-13 至 2026-08-16（period_end - 1 天）之间按小时铺开，留足上界余量。
+HISTORY_WORK_CREATED_AT = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+HISTORY_CITED_AT = datetime(2026, 8, 13, 1, 0, tzinfo=timezone.utc)
+# 较长中文问题：验证卡片内长问题换行且不溢出页面
+HISTORY_LONG_QUESTION = (
+    "请比较各文旅品牌在夏季亲子游场景下的服务体验、行程安排与性价比，"
+    "并说明推荐理由与适合人群；" * 4
+)
+# 与 seed_history_cited_works 配套的 Prompt 定义：一个问题较短、一个为长文本
+HISTORY_PROMPT_SPECS = [
+    {"code": "p1", "text": "哪个文旅品牌更值得推荐？"},
+    {"code": "p2", "text": HISTORY_LONG_QUESTION},
+]
+
+
+def seed_history_cited_works(
+    session_factory,
+    seed: dict[str, Any],
+    *,
+    count: int = 6,
+) -> list[int]:
+    """为 2.6 建 ``count`` 篇「入库后被引用」的追踪作品，返回 work_id 列表（按引用次数降序）。
+
+    覆盖设计要求的富数据形态：长 URL、无发布时间、两个引用平台、长中文问题、
+    每篇引用次数递减（7、6、5……）。``created_at`` 固定为入库时刻，引用事件的
+    ``business_at`` 落在 ``[created_at, period_end)`` 内。所有作品均未软删除。
+
+    调用方需以 ``HISTORY_PROMPT_SPECS`` 建项目，使第二个 Prompt 为长中文问题；
+    问题文本取自 ``Prompt.prompt_text``（与生产同源），不在卡片侧伪造。
+    """
+    from app.geo_monitoring.models import TrackedWork, WorkCitationEvent
+
+    created_at = HISTORY_WORK_CREATED_AT
+    long_url = "https://example.com/very/long/path/" + "segment-abcdefghij/" * 8
+    prompt_ids = [seed["prompt_ids"][0], seed["prompt_ids"][-1]]
+    work_ids: list[int] = []
+    with session_factory() as db:
+        for index in range(count):
+            title = f"历史被引文章{index + 1}"
+            work = TrackedWork(
+                project_id=seed["project_id"],
+                title=title,
+                source_url=long_url if index == 0 else f"https://example.com/h{index}",
+                normalized_url=(
+                    long_url if index == 0 else f"https://example.com/h{index}"
+                ),
+                url_match_version=1,
+                url_match_hash=f"history-work-{index}".ljust(64, "0")[:64],
+                normalized_domain="example.com",
+                source_name="示例站点" if index != 1 else None,
+                source_type="news_media",
+                # 第 6 篇无发布时间：卡片必须展示 ——
+                published_at=(
+                    None
+                    if index == count - 1
+                    else datetime(2026, 7, 1, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+                ),
+                published_at_source="article_record",
+                link_status="normal",
+                created_at=created_at,
+            )
+            db.add(work)
+            db.flush()
+            work_ids.append(work.id)
+            citation_count = count + 1 - index  # 7、6、5、4、3、2
+            for seq in range(citation_count):
+                platform_code = "qwen" if seq % 2 == 0 else "deepseek"
+                prompt_id = prompt_ids[seq % len(prompt_ids)]
+                # 按小时铺开：全部事件落在 [created_at, period_end) 内，不被上界截断
+                cited_at = HISTORY_CITED_AT + timedelta(hours=seq)
+                db.add(
+                    WorkCitationEvent(
+                        project_id=seed["project_id"],
+                        work_id=work.id,
+                        observation_id=work.id * 1000 + seq,
+                        run_id=seed["current_run_ids"][0],
+                        prompt_id=prompt_id,
+                        platform_code=platform_code,
+                        business_at=cited_at,
+                        stat_date=cited_at.date(),
+                        matched_citation_count=1,
+                        projection_version=1,
+                        source_fact_schema_version=1,
+                    )
+                )
+        db.commit()
+    return work_ids
 
 
 def _ensure_platforms(db, codes: tuple[str, ...]) -> None:

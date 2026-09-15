@@ -89,6 +89,10 @@
   .card h4 { margin: 0 0 8px; font-size: 15px; color: var(--navy); }
   .card table { margin: 6px 0 0; }
 
+  /* 2.6 历史引用卡片：长 URL / 长问题必须换行，不得溢出 A4 边界 */
+  .history-citation-card p { margin: 6px 0; overflow-wrap: anywhere; }
+  .history-citation-card .src { word-break: break-all; }
+
   ul.narration { margin: 6px 0 10px 18px; padding: 0; font-size: 13px; }
   footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; text-align: center; }
 
@@ -99,6 +103,8 @@
     /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
     h3 { break-after: avoid; page-break-after: avoid; }
     object, .chart { break-inside: avoid; }
+    /* 2.6 卡片尽量不跨页拆断（超长内容自然分页时由 Chromium 处理） */
+    .history-citation-card { break-inside: avoid; page-break-inside: avoid; }
   }
   @media (max-width: 800px) {
     .paper { padding: 20px 16px; margin: 0; }
@@ -319,6 +325,25 @@
   <ul class="narration">{% for s in work_citation_summary.suggestions %}<li>{{ s }}</li>{% endfor %}</ul>
   {% endif %}
   <p class="note">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出。</p>
+
+  {% if report_meta.report_type == 'weekly' %}
+  <h3>2.6 全部追踪文章历史引用数据</h3>
+  {% if work_citation_history.active_tracked_work_count == 0 %}
+  <p class="sec-note">当前尚未登记可追踪文章。</p>
+  {% elif work_citation_history.works %}
+  <p class="sec-note">统计当前未删除追踪文章自入库起至本报告周期结束前的全部引用；仅展示至少被引用 1 次的文章，共 {{ work_citation_history.historically_cited_work_count }} 篇。</p>
+  {% for work in work_citation_history.works %}
+  <div class="card history-citation-card">
+    <p><strong>{{ work.work_title }}</strong></p>
+    <p>发布平台：{{ work.publish_platform or '—' }} ｜ 发布时间：{{ work.published_at or '—' }} ｜ 引用平台：{{ work.citing_platforms | join('、') if work.citing_platforms else '—' }}</p>
+    <p>文章链接：<span class="src">{{ work.url }}</span> ｜ 历史引用 {{ work.citation_count }} 次，最近引用 {{ work.last_cited_at }}</p>
+    <p>涉及问题（{{ work.question_count }} 个）：{{ work.questions | join('；') if work.questions else '—' }}</p>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="sec-note">截至本报告周期结束，当前未删除追踪文章暂无入库后的引用记录。</p>
+  {% endif %}
+  {% endif %}
 
   <!-- 3 指标分析（优化哪个信源） -->
   <h2 id="s3">3. 指标分析（优化哪个信源）</h2>
