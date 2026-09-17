@@ -312,41 +312,6 @@ def test_unified_schedule_expand_backfill_and_global_rows_on_postgresql(
     assert current_revision(database_url) == _head_revision()
 
 
-@pytest.mark.skip(
-    reason=(
-        "geo_monitoring_0043 无自动 downgrade（生产安全：异常时恢复备份/PITR），"
-        "迁移链不可回滚到 0043 以下；0004 报告/调度迁移的 downgrade 语义在 0043 "
-        "合入后已不可在链上验证（本套件在 0043 前已存在，此前长期 PG 门控跳过）"
-    )
-)
-def test_schedule_report_migration_roundtrip_on_postgresql(
-    migration_test_database_url,
-):
-    database_url = migration_test_database_url
-    head = _head_revision()
-
-    upgrade_test_database_to_head(database_url)
-    assert current_revision(database_url) == head
-    assert table_exists(database_url, "geo_monitor_schedule")
-    assert table_exists(database_url, "geo_report")
-
-    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0003")
-    assert downgrade_result.returncode == 0, (
-        downgrade_result.stderr or downgrade_result.stdout
-    )
-    assert current_revision(database_url) == "geo_monitoring_0003"
-    assert not table_exists(database_url, "geo_report")
-    assert not table_exists(database_url, "geo_monitor_schedule")
-
-    reupgrade_result = run_alembic(database_url, "upgrade", "head")
-    assert reupgrade_result.returncode == 0, (
-        reupgrade_result.stderr or reupgrade_result.stdout
-    )
-    assert current_revision(database_url) == head
-    assert table_exists(database_url, "geo_report")
-    assert table_exists(database_url, "geo_monitor_schedule")
-
-
 def test_geo_report_rejects_absolute_storage_path_on_postgresql(
     migrated_head_database,
 ):
@@ -668,118 +633,6 @@ def test_molizhishu_migration_on_postgresql(migrated_head_database):
         engine.dispose()
 
 
-@pytest.mark.skip(
-    reason=(
-        "geo_monitoring_0043 无自动 downgrade（生产安全：异常时恢复备份/PITR），"
-        "迁移链不可回滚到 0043 以下；0011 molizhishu 迁移的 downgrade 语义在 "
-        "0043 合入后已不可在链上验证（本套件在 0043 前已存在，此前长期 PG 门控跳过）"
-    )
-)
-def test_molizhishu_downgrade_preserves_extra_platform_on_postgresql(
-    migration_test_database_url,
-):
-    database_url = migration_test_database_url
-    recreate_migration_test_database(database_url)
-    try:
-        upgrade_test_database_to_head(database_url)
-
-        engine = create_engine(database_url, pool_pre_ping=True)
-        try:
-            with engine.begin() as connection:
-                connection.execute(
-                    text(
-                        """
-                        INSERT INTO geo_ai_platform (
-                            platform_code,
-                            platform_name,
-                            adapter_type,
-                            search_enabled,
-                            citation_supported,
-                            max_concurrency,
-                            timeout_seconds,
-                            enabled,
-                            extra_config
-                        )
-                        VALUES (
-                            'molizhishu_custom_manual',
-                            '手工配置平台',
-                            'molizhishu',
-                            true,
-                            true,
-                            2,
-                            120,
-                            true,
-                            '{}'::jsonb
-                        )
-                        """
-                    )
-                )
-        finally:
-            engine.dispose()
-
-        downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0010")
-        assert downgrade_result.returncode == 0, (
-            downgrade_result.stderr or downgrade_result.stdout
-        )
-
-        engine = create_engine(database_url, pool_pre_ping=True)
-        try:
-            with engine.connect() as connection:
-                remaining_codes = set(
-                    connection.execute(
-                        text(
-                            """
-                            SELECT platform_code
-                            FROM geo_ai_platform
-                            WHERE platform_code LIKE 'molizhishu_%'
-                            ORDER BY platform_code
-                            """
-                        )
-                    ).scalars()
-                )
-                assert remaining_codes == {"molizhishu_custom_manual"}
-                for code in MOLIZHISHU_SEED_PLATFORM_CODES:
-                    assert code not in remaining_codes
-        finally:
-            engine.dispose()
-    finally:
-        recreate_migration_test_database(database_url)
-        restore_result = run_alembic(database_url, "upgrade", "head")
-        assert restore_result.returncode == 0, restore_result.stderr or restore_result.stdout
-
-
-@pytest.mark.skip(
-    reason=(
-        "geo_monitoring_0043 无自动 downgrade（生产安全：异常时恢复备份/PITR），"
-        "迁移链不可回滚到 0043 以下；0018 调度执行日志迁移的 downgrade 语义在 "
-        "0043 合入后已不可在链上验证（本套件在 0043 前已存在，此前长期 PG 门控跳过）"
-    )
-)
-def test_schedule_execution_log_migration_roundtrip_on_postgresql(
-    migration_test_database_url,
-):
-    database_url = migration_test_database_url
-    head = _head_revision()
-
-    upgrade_test_database_to_head(database_url)
-    assert current_revision(database_url) == head
-    assert table_exists(database_url, "geo_monitor_schedule_execution_log")
-
-    downgrade_result = run_alembic(database_url, "downgrade", "geo_monitoring_0017")
-    assert downgrade_result.returncode == 0, (
-        downgrade_result.stderr or downgrade_result.stdout
-    )
-    assert current_revision(database_url) == "geo_monitoring_0017"
-    assert not table_exists(database_url, "geo_monitor_schedule_execution_log")
-
-    reupgrade_result = run_alembic(database_url, "upgrade", "head")
-    assert reupgrade_result.returncode == 0, (
-        reupgrade_result.stderr or reupgrade_result.stdout
-    )
-    assert current_revision(database_url) == head
-    assert table_exists(database_url, "geo_monitor_schedule_execution_log")
-
-
 def _check_constraint_def(
     database_url: str, table_name: str, constraint_name: str
 ) -> str | None:
@@ -918,8 +771,6 @@ def test_work_citation_projection_concurrency_migration_roundtrip_on_postgresql(
     # 清理独立临时库（失败遗留由下次运行 recreate 的 DROP IF EXISTS 覆盖）
     recreate_migration_test_database(database_url)
 
-
-# ---------- 统一定时调度表改造 contract（0053）PostgreSQL 集成 ----------
 
 # 0053 后最终 schema 的约束/索引名称（§6.2/§6.3/§6.5 + 0018 遗留验证项）
 _FINAL_SCHEDULE_CHECKS = (
