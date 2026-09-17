@@ -785,7 +785,8 @@ curl -G "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation
   --data-urlencode "page_size=10"
 ```
 
-批量添加最多 100 条，整批原子提交；任一 URL 非法或重复时整批不写入：
+批量添加最多 100 条，整批原子提交；URL 非法或同一批次内重复时整批不写入。项目内
+已追踪的 URL 不重复创建，该行按已有作品返回（`created_count` 只计实际新建行）：
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch" \
@@ -928,7 +929,7 @@ curl -X POST "http://127.0.0.1:8000/api/geo-monitoring/runs/{run_id}/cancel"
 | 链接长期 `checking`/`unknown` | 检查链接检查开关、Scheduler、`worker-work-tracking` 队列和代理验收状态；每日 04:00 周期复查只覆盖创建后近 30 天内的作品，窗口内仍未检查的看首次检查恢复扫描日志，超过窗口的作品保留最后状态、不再每日复查 |
 | 链接为 `invalid` | 查看最近 HTTP 状态和检查错误码；先确认目标 URL 可公开访问，不得通过放宽 SSRF 防护绕过 |
 | `42215` | 修正导入格式、行数、文件大小或重复行；整批未写入，可修正后重试 |
-| `40944` | 作品 URL 与当前项目已有有效作品重复；定位现有记录，不要重复创建 |
+| `40944` | 作品 URL 重复：手工批量添加对项目内已有 URL 复用已有作品、不再报错，仅同一批次内重复才是请求错误（删掉重复行重试）；批量修改 URL 或导入并发冲突时定位现有记录，改用其他 URL 或刷新后重试 |
 | `40945` | 缩小筛选范围或拆分导出，不要提高上限绕过容量保护 |
 
 ---

@@ -6,14 +6,14 @@ import asyncio
 import json
 import logging
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import case, select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -64,6 +64,11 @@ _MAX_TITLE_CHARS = 120
 _MAX_TITLES_PER_DOMAIN = 2
 _DEFAULT_MAX_BATCH_DOMAINS = 100
 _DEFAULT_MAX_BATCH_CHARS = 12_000
+
+# 规范站点名来源：provider 表示分析流程按同域名 site_name 样本自动归一化；
+# manual 表示人工配置，自动归一化永不覆盖。
+AUTO_CANONICAL_SITE_NAME_SOURCE = "provider"
+MANUAL_CANONICAL_SITE_NAME_SOURCE = "manual"
 
 # 父域名 reconcile 的安全约束：已知多段公共后缀（registrable domain 之上）不得作为分类锚点。
 # 这是一份防御性子集，并非完整 PSL；组合下方的 generic-SLD-under-ccTLD 启发式共同收紧边界。
@@ -259,6 +264,31 @@ def _load_valid_cache(db: Session, domains: set[str]) -> dict[str, str]:
         )
     ).scalars()
     return {row.domain: row.source_type for row in rows}
+
+
+def load_canonical_site_names(
+    db: Session, domains: Collection[str]
+) -> dict[str, str]:
+    """批量读取 domain -> 规范站点展示名（单次查询，禁止 N+1）。
+
+    只返回未软删除且 trim 后非空的规范名；未归一化（``NULL``）与空白值不出现在
+    结果中，调用方据此按「规范名 → 原始 site_name → 规范化 domain」回退。
+    """
+    wanted = {domain for domain in domains if domain}
+    if not wanted:
+        return {}
+    rows = db.execute(
+        select(DomainSourceType.domain, DomainSourceType.canonical_site_name).where(
+            DomainSourceType.domain.in_(wanted),
+            DomainSourceType.is_deleted.is_(False),
+            DomainSourceType.canonical_site_name.is_not(None),
+        )
+    ).all()
+    return {
+        domain: name.strip()
+        for domain, name in rows
+        if isinstance(name, str) and name.strip()
+    }
 
 
 def _load_official_domains_by_project(db: Session, project_id: int) -> set[str]:
@@ -755,6 +785,70 @@ async def _classify_unknown_domains_with_llm(
     return classified, failed, len(batches), model_name, batch_diagnostics
 
 
+def _select_canonical_site_name(counter: Counter[str]) -> str | None:
+    """从同域名 site_name 样本中选出规范名：最高频；票数并列取名称字典序最小。
+
+    并列时按名称做确定性 tie-break，避免同一批引用因返回顺序不同（SQL 无 ORDER BY、
+    跨方言行序差异）在多次运行间抖动，也让分类结果重试持久化时保持幂等。
+    样本在 ``_DomainSample.add`` 已 trim 并截断到 ``_MAX_SITE_NAME_CHARS``。
+    """
+    if not counter:
+        return None
+    return min(counter.items(), key=lambda item: (-item[1], item[0]))[0]
+
+
+def _canonical_site_names_from_samples(
+    samples: Mapping[str, _DomainSample],
+) -> dict[str, str]:
+    """为每个已采集到非空 site_name 的域名生成候选规范名。"""
+    names: dict[str, str] = {}
+    for domain, sample in samples.items():
+        name = _select_canonical_site_name(sample.site_names)
+        if name:
+            names[domain] = name
+    return names
+
+
+def _update_canonical_site_names(
+    db: Session,
+    names: Mapping[str, str],
+    *,
+    now: datetime,
+) -> None:
+    """按 domain 写入自动归一化的规范站点名。
+
+    单条 UPDATE + CASE（与 ``_backfill_current_run`` 同口径），避免按 domain 多次
+    往返。只更新已存在的缓存行：本 Run 新分类的域名由 ``_upsert_cache`` 在同一写
+    事务内先插入，因此这里可见。只补写尚未归一化的行或现存来源不是 ``manual``
+    的行，人工配置永不被覆盖；没有任何缓存行的域名（例如 LLM 降级域名）不写缓存
+    也不写规范名。
+    """
+    if not names:
+        return
+    name_by_domain = dict(names)
+    db.execute(
+        update(DomainSourceType)
+        .where(
+            DomainSourceType.domain.in_(tuple(name_by_domain)),
+            DomainSourceType.is_deleted.is_(False),
+            or_(
+                DomainSourceType.canonical_site_name_source.is_(None),
+                DomainSourceType.canonical_site_name_source
+                != MANUAL_CANONICAL_SITE_NAME_SOURCE,
+            ),
+        )
+        .values(
+            canonical_site_name=case(
+                name_by_domain,
+                value=DomainSourceType.domain,
+                else_=DomainSourceType.canonical_site_name,
+            ),
+            canonical_site_name_source=AUTO_CANONICAL_SITE_NAME_SOURCE,
+            canonical_site_name_updated_at=now,
+        )
+    )
+
+
 def _upsert_cache(
     db: Session,
     rows: dict[str, tuple[str, str, str | None]],
@@ -1075,6 +1169,7 @@ def classify_run_source_types(
         summary,
         classifications,
         cache_rows,
+        canonical_site_names=_canonical_site_names_from_samples(samples),
         started_at=started_at,
         finished_at=finished_at,
     )
@@ -1089,6 +1184,7 @@ def persist_classified_run_write(
     classifications: dict[str, str],
     cache_rows: dict[str, tuple[str, str, str | None]],
     *,
+    canonical_site_names: Mapping[str, str] | None = None,
     started_at: datetime,
     finished_at: datetime,
 ) -> None:
@@ -1099,11 +1195,14 @@ def persist_classified_run_write(
     Run 的并发写，并校验 ``execution_token`` 仍为当前执行；stale 接管后旧
     worker 被 fence（``AnalysisExecutionFenced``），不写引用/缓存/执行记录。
     DeadlockDetected（40P01）仅重试本短事务，指数退避、有限次数。
+    ``canonical_site_names`` 为该 Run 同域名 site_name 样本的归一化结果，在
+    缓存 upsert 之后、同一短事务内写入（``manual`` 来源永不被覆盖）。
     """
     from app.geo_monitoring.services.analysis_guard import persist_analysis_write
 
     def _write(db: Session) -> None:
         _upsert_cache(db, cache_rows, now=finished_at)
+        _update_canonical_site_names(db, canonical_site_names or {}, now=finished_at)
         _backfill_current_run(db, run_id, classifications)
         _upsert_classifier_execution(
             db,
