@@ -1201,3 +1201,315 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
         assert filtered["data"]["has_citation_data"] is False
     finally:
         _shutdown_ids()
+
+
+# ---------------------------------------------------------------------------
+# 域名规范站点名：同一 domain 跨 provider siteName 统一为一条站点记录
+# ---------------------------------------------------------------------------
+
+from app.geo_monitoring.models import DomainSourceType as _DomainSourceType
+
+
+def _seed_canonical_site_run(
+    db,
+    *,
+    citations: list[tuple[str, str, str | None]],
+    canonical_names: list[tuple[str, str | None, str | None]] | None = None,
+) -> dict[str, Any]:
+    """种子：同 domain 跨平台的引用事实，site_name 逐条指定。
+
+    ``citations`` 每项为 ``(platform_code, domain, site_name)``；
+    ``canonical_names`` 每项为 ``(domain, canonical_site_name, source)``。
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    from app.geo_monitoring.services.domain_source_types import CLASSIFIER_VERSION
+
+    _ensure_fact_tables(db)
+    _init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
+    now = datetime.now(timezone.utc)
+
+    project = MonitorProject(
+        project_name="规范站点名测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="规范站点名集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="哪个文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    platforms = list(dict.fromkeys(code for code, _domain, _name in citations))
+    for code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+    db.flush()
+
+    run = MonitorRun(
+        run_no="RUN-CANON-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=platforms,
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=len(platforms),
+        expected_query_count=len(platforms),
+        succeeded_tasks=len(platforms),
+        valid_answer_count=len(platforms),
+        collection_source="official",
+        fact_schema_version=_CFS,
+        normalization_version=_CNV,
+        metric_version=_CMV,
+        fact_integrity_status="passed",
+        completed_at=now,
+        finished_at=now,
+    )
+    db.add(run)
+    db.flush()
+    _brand_facts_repo.freeze_run_brand_scope(db, run)
+
+    by_platform: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    for platform_code, domain, site_name in citations:
+        by_platform[platform_code].append((domain, site_name))
+
+    for platform_code, items in by_platform.items():
+        text = f"{platform_code} 推荐目标品牌。"
+        observation = _Observation(
+            id=_next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text=text,
+            normalized_text=text,
+            model_name=f"{platform_code}-model",
+            collected_at=now,
+            normalization_version=_CNV,
+        )
+        db.add(observation)
+        db.flush()
+        for index, (domain, site_name) in enumerate(items, start=1):
+            url = f"https://{domain}/a{index}"
+            db.add(
+                _ObsCitation(
+                    id=_next_segment_id(),
+                    observation_id=observation.id,
+                    citation_no=index,
+                    title=f"t{index}",
+                    url=url,
+                    domain=domain,
+                    normalized_url=url,
+                    normalized_domain=domain,
+                    source_type="news_media",
+                    site_name=site_name,
+                    is_citation=True,
+                )
+            )
+
+    for domain, canonical_name, source in canonical_names or []:
+        db.add(
+            _DomainSourceType(
+                domain=domain,
+                source_type="news_media",
+                classification_source="llm",
+                classifier_version=CLASSIFIER_VERSION,
+                classified_at=now,
+                canonical_site_name=canonical_name,
+                canonical_site_name_source=source,
+                canonical_site_name_updated_at=now if canonical_name else None,
+            )
+        )
+
+    db.commit()
+    return {"project_id": project.id, "run_id": run.id}
+
+
+def test_source_analysis_merges_same_domain_site_names_via_canonical(
+    session_factory,
+):
+    """设置 canonical 后，同一 domain 的不同 provider siteName 只输出一条站点记录。"""
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", "news.example.com", "新闻站"),
+                ("deepseek", "news.example.com", "News Site"),
+            ],
+        )
+    try:
+        with session_factory() as db:
+            before = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        # 未归一化时按原始 site_name 拆行，这正是本次要修的现状
+        assert before["sites"]["total"] == 2
+        assert {
+            item["source_name"] for item in before["sites"]["items"]
+        } == {"新闻站", "News Site"}
+
+        with session_factory() as db:
+            db.add(
+                _DomainSourceType(
+                    domain="news.example.com",
+                    source_type="news_media",
+                    classification_source="llm",
+                    classifier_version="domain-source-type-v1.1.0",
+                    classified_at=datetime.now(timezone.utc),
+                    canonical_site_name="新闻站",
+                    canonical_site_name_source="provider",
+                    canonical_site_name_updated_at=datetime.now(timezone.utc),
+                )
+            )
+            db.commit()
+
+        with session_factory() as db:
+            after = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert after["sites"]["total"] == 1
+        item = after["sites"]["items"][0]
+        assert item["domain"] == "news.example.com"
+        assert item["source_name"] == "新闻站"
+        assert item["link_count"] == 2
+        assert after["kpi"]["site_count"] == 1
+        assert after["kpi"]["citation_count"] == 2
+    finally:
+        _shutdown_ids()
+
+
+def test_source_analysis_falls_back_to_raw_site_name_without_canonical(
+    session_factory,
+):
+    """无 canonical（含显式 NULL）时继续使用原始 site_name。"""
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", "news.example.com", "新闻站"),
+                ("deepseek", "news.example.com", "News Site"),
+            ],
+            canonical_names=[("news.example.com", None, None)],
+        )
+    try:
+        with session_factory() as db:
+            data = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert data["sites"]["total"] == 2
+        assert {
+            item["source_name"] for item in data["sites"]["items"]
+        } == {"新闻站", "News Site"}
+    finally:
+        _shutdown_ids()
+
+
+def test_source_analysis_falls_back_to_domain_when_site_name_blank(session_factory):
+    """原始名称为空且无 canonical 时回退为规范化 domain。"""
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", "blank.example.com", None),
+                ("deepseek", "blank.example.com", "   "),
+            ],
+            # 人工写入的空白规范名同样不得进入输出，读取侧须回落原始名称
+            canonical_names=[("blank.example.com", "  ", "manual")],
+        )
+    try:
+        with session_factory() as db:
+            data = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert data["sites"]["total"] == 1
+        item = data["sites"]["items"][0]
+        assert item["domain"] == "blank.example.com"
+        assert item["source_name"] == "blank.example.com"
+        assert item["link_count"] == 2
+    finally:
+        _shutdown_ids()
+
+
+def test_source_analysis_loads_canonical_names_in_single_query(session_factory):
+    """canonical 名称批量读取：GET 读路径单次查询且不写库（禁止 N+1）。"""
+    from sqlalchemy import event
+
+    domains = [f"site{index}.example.com" for index in range(5)]
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", domain, f"站点{index}")
+                for index, domain in enumerate(domains)
+            ],
+            canonical_names=[
+                (domain, f"规范站{index}", "provider")
+                for index, domain in enumerate(domains)
+            ],
+        )
+    try:
+        with session_factory() as db:
+            selects: list[str] = []
+            writes: list[str] = []
+            engine = db.get_bind()
+
+            def _record(_conn, _cursor, statement, _params, _context, _many):
+                sql = str(statement).lstrip().lower()
+                if "geo_domain_source_type" not in sql:
+                    return
+                if sql.startswith(("select", "with")):
+                    selects.append(sql)
+                else:
+                    writes.append(sql)
+
+            event.listen(engine, "before_cursor_execute", _record)
+            try:
+                data = source_analysis_svc.get_source_analysis(
+                    db, seeded["project_id"], run_id=seeded["run_id"]
+                )
+            finally:
+                event.remove(engine, "before_cursor_execute", _record)
+
+        assert len(selects) == 1, f"期望单次批量查询，实际 {len(selects)} 条"
+        assert writes == [], "GET 读路径不得写 geo_domain_source_type"
+        assert data["sites"]["total"] == 5
+        assert {item["source_name"] for item in data["sites"]["items"]} == {
+            f"规范站{index}" for index in range(5)
+        }
+    finally:
+        _shutdown_ids()

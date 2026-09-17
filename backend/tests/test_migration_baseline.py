@@ -166,6 +166,9 @@ GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
 GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME = (
     "20260817_0047-geo_generate_0010_skeleton_guide_run_id.py"
 )
+DOMAIN_CANONICAL_SITE_NAME_NAME = (
+    "20260917_0063_geo_monitoring_domain_canonical_site_name.py"
+)
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -244,6 +247,8 @@ EXPECTED_MIGRATIONS = [
     "20260914_0061_geo_monitoring_project_sort_order_renumber.py",
     # 周报 2.6 全部追踪文章历史引用的内部冻结快照列（同步 origin/test !210 批次）
     "20260914_0062_geo_monitoring_report_work_citation_history_snapshot.py",
+    # 域名规范站点名：跨 provider siteName 统一信源展示名的三列与一致性约束
+    DOMAIN_CANONICAL_SITE_NAME_NAME,
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -259,7 +264,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0062"]
+    assert script_directory.get_heads() == ["geo_monitoring_0063"]
 
 
 def test_molizhishu_keyword_evaluations_migration_extends_current_head():
@@ -293,6 +298,36 @@ def test_project_sort_order_renumber_migration_extends_current_head():
     # 一次性数据迁移：离线模式不读表数据，须联机执行
     assert "context.as_sql" in migration
     # downgrade 落回 0060 的编号口径，保持迁移链可逆
+    assert "def downgrade" in migration
+
+
+def test_domain_canonical_site_name_migration_extends_current_head():
+    migration = (VERSIONS_DIR / DOMAIN_CANONICAL_SITE_NAME_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0063"' in migration
+    assert 'down_revision = "geo_monitoring_0062"' in migration
+    # 只新增可空列，不 backfill 历史数据
+    assert (
+        'sa.Column("canonical_site_name", sa.String(length=255), nullable=True)'
+        in migration
+    )
+    assert (
+        'sa.Column("canonical_site_name_source", sa.String(length=20), '
+        "nullable=True)" in migration
+    )
+    assert (
+        'sa.Column(\n            "canonical_site_name_updated_at",\n'
+        "            sa.DateTime(timezone=True),\n"
+        "            nullable=True,\n"
+        "        )" in migration
+    )
+    assert migration.count("op.add_column") == 3
+    # 三列要么同时为空、要么同时有值且来源受枚举约束：人工配置不被静默覆盖
+    assert "ck_geo_domain_source_type_canonical_site_name" in migration
+    assert "'manual', 'provider'" in migration
+    assert migration.count("op.create_check_constraint") == 1
     assert "def downgrade" in migration
 
 
@@ -429,6 +464,8 @@ def test_only_utc_migration_creates_timestamptz_columns():
             "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py",
             "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py",
             "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
+            # 0063 域名规范站点名：与同表 classified_at 一致沿用 TIMESTAMPTZ 约定
+            DOMAIN_CANONICAL_SITE_NAME_NAME,
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
