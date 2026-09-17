@@ -1426,3 +1426,211 @@ def test_resolve_source_types_cache_lookup_is_single_query(db) -> None:
     finally:
         event.remove(engine, "before_cursor_execute", _record)
     assert len(hits) == 1
+
+
+# ---------------------------------------------------------------------------
+# 域名规范站点名：同域名 site_name 样本归一化写入 canonical_site_name
+# ---------------------------------------------------------------------------
+
+
+def _canonical_rows_by_domain(db, domains: set[str]) -> dict[str, DomainSourceType]:
+    return {
+        row.domain: row
+        for row in db.execute(
+            select(DomainSourceType).where(DomainSourceType.domain.in_(domains))
+        ).scalars()
+    }
+
+
+def test_classify_writes_most_frequent_site_name_as_canonical(session_factory):
+    """同域名多个 provider siteName：出现次数最高者写入 canonical_site_name。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec(
+                    "news.example.com", "https://news.example.com/a", site_name="新闻站"
+                ),
+                _CitationSpec(
+                    "news.example.com", "https://news.example.com/b", site_name="新闻站"
+                ),
+                _CitationSpec(
+                    "news.example.com",
+                    "https://news.example.com/c",
+                    site_name="News Site",
+                ),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [{"domain": "news.example.com", "source_type": "news_media"}]
+    )
+
+    with session_factory() as db:
+        classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    with session_factory() as db:
+        row = _canonical_rows_by_domain(db, {"news.example.com"})["news.example.com"]
+        assert row.canonical_site_name == "新闻站"
+        assert row.canonical_site_name_source == "provider"
+        assert row.canonical_site_name_updated_at is not None
+
+
+def test_classify_canonical_site_name_tie_break_is_order_independent(
+    session_factory,
+):
+    """票数并列时按名称字典序取最小，与引用出现顺序无关（运行间不抖动）。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                # tie-a：字典序较大者先出现；tie-b：字典序较小者先出现
+                _CitationSpec(
+                    "tie-a.example.com", "https://tie-a.example.com/1", site_name="Beta"
+                ),
+                _CitationSpec(
+                    "tie-a.example.com", "https://tie-a.example.com/2", site_name="Alpha"
+                ),
+                _CitationSpec(
+                    "tie-b.example.com", "https://tie-b.example.com/1", site_name="Alpha"
+                ),
+                _CitationSpec(
+                    "tie-b.example.com", "https://tie-b.example.com/2", site_name="Beta"
+                ),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [
+            {"domain": "tie-a.example.com", "source_type": "news_media"},
+            {"domain": "tie-b.example.com", "source_type": "news_media"},
+        ]
+    )
+
+    with session_factory() as db:
+        classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    with session_factory() as db:
+        rows = _canonical_rows_by_domain(
+            db, {"tie-a.example.com", "tie-b.example.com"}
+        )
+        assert rows["tie-a.example.com"].canonical_site_name == "Alpha"
+        assert rows["tie-b.example.com"].canonical_site_name == "Alpha"
+
+
+def test_classify_never_overwrites_manual_canonical_site_name(session_factory):
+    """人工配置的 canonical 名称不被自动归一化覆盖（分类结果仍可更新）。"""
+    with session_factory() as db:
+        db.add(
+            DomainSourceType(
+                domain="manual.example.com",
+                source_type="news_media",
+                classification_source="manual",
+                classifier_version="domain-source-type-v1.0.0",
+                classified_at=datetime.now(timezone.utc),
+                canonical_site_name="人工规范名",
+                canonical_site_name_source="manual",
+                canonical_site_name_updated_at=datetime.now(timezone.utc),
+            )
+        )
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec(
+                    "manual.example.com",
+                    "https://manual.example.com/a",
+                    site_name="站点甲",
+                ),
+                _CitationSpec(
+                    "manual.example.com",
+                    "https://manual.example.com/b",
+                    site_name="站点甲",
+                ),
+            ],
+        )
+    llm = FakeDomainClassifierLLM(
+        [{"domain": "manual.example.com", "source_type": "content_social"}]
+    )
+
+    with session_factory() as db:
+        classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    with session_factory() as db:
+        row = _canonical_rows_by_domain(db, {"manual.example.com"})[
+            "manual.example.com"
+        ]
+        assert row.canonical_site_name == "人工规范名"
+        assert row.canonical_site_name_source == "manual"
+        # 分类结果本身仍按现有口径更新，规范名保护不改变分类语义
+        assert row.source_type == "content_social"
+        assert row.classification_source == "llm"
+
+
+def test_classify_ignores_blank_site_names_for_canonical(session_factory):
+    """空白 site_name 不参与归一化：规则命中域名保持无 canonical。"""
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec(
+                    "baike.baidu.com", "https://baike.baidu.com/a", site_name=None
+                ),
+                _CitationSpec(
+                    "baike.baidu.com", "https://baike.baidu.com/b", site_name="   "
+                ),
+            ],
+        )
+    llm = FakeDomainClassifierLLM()
+
+    with session_factory() as db:
+        classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    with session_factory() as db:
+        row = _canonical_rows_by_domain(db, {"baike.baidu.com"})["baike.baidu.com"]
+        assert row.canonical_site_name is None
+        assert row.canonical_site_name_source is None
+        assert row.canonical_site_name_updated_at is None
+
+
+def test_classify_clips_canonical_site_name_to_existing_limit(session_factory):
+    """规范名沿用既有 site_name 采集长度上限（trim + 截断 80 字符）。"""
+    long_name = "长" * 200
+    with session_factory() as db:
+        seeded = _seed_classifier_run(
+            db,
+            citations=[
+                _CitationSpec(
+                    "baike.baidu.com",
+                    "https://baike.baidu.com/a",
+                    site_name=f"  {long_name}  ",
+                ),
+            ],
+        )
+    llm = FakeDomainClassifierLLM()
+
+    with session_factory() as db:
+        classify_run_source_types(db, seeded["run_id"], llm_client=llm)
+
+    with session_factory() as db:
+        row = _canonical_rows_by_domain(db, {"baike.baidu.com"})["baike.baidu.com"]
+        assert row.canonical_site_name == long_name[:80]
+        assert len(row.canonical_site_name) == 80
+
+
+def test_canonical_site_name_requires_declared_source(session_factory):
+    """规范名必须与来源成对：手工 UPDATE 漏写来源时直接报错而非被静默覆盖。"""
+    from sqlalchemy.exc import IntegrityError
+
+    with session_factory() as db:
+        db.add(
+            DomainSourceType(
+                domain="pairing.example.com",
+                source_type="news_media",
+                classification_source="manual",
+                classifier_version=CLASSIFIER_VERSION,
+                classified_at=datetime.now(timezone.utc),
+                canonical_site_name="人工规范名",
+                canonical_site_name_source=None,
+                canonical_site_name_updated_at=datetime.now(timezone.utc),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
