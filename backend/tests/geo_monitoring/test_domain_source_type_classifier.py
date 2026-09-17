@@ -10,7 +10,6 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
 
-import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.agents.llm import (
     AgentLLMConfig,
     AgentLLMFailure,
@@ -1199,49 +1198,6 @@ def test_run_analysis_classifies_and_records_degradation(session_factory):
         assert citation.source_type == "other"
         assert execution.status == "failed"
         assert execution.output_json["degraded_count"] == 1
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_run_analysis_uses_classified_types_in_source_analysis_api(
-    client, session_factory, monkeypatch
-):
-    llm = FakeDomainClassifierLLM(
-        [{"domain": "unknown.example.com", "source_type": "news_media"}]
-    )
-    monkeypatch.setattr(
-        "app.geo_monitoring.services.analysis.resolve_agent_llm_client",
-        lambda *_args, **_kwargs: llm,
-    )
-    monkeypatch.setattr(
-        "app.worker.actors.analysis.resolve_agent_llm_client",
-        lambda *_args, **_kwargs: llm,
-    )
-    monkeypatch.setattr(
-        "app.geo_monitoring.api.analysis.create_agent_llm_client",
-        lambda *_args, **_kwargs: llm,
-    )
-    with session_factory() as db:
-        seeded = _seed_classifier_run(
-            db,
-            citations=[
-                _CitationSpec("unknown.example.com", "https://unknown.example.com/a")
-            ],
-        )
-
-    # Direct service call avoids patching the async actor while still exercising
-    # the same run_analysis integration used by the API worker.
-    with session_factory() as db:
-        result = run_analysis(db, seeded["run_id"], llm_client=llm)
-    assert result["analysis_status"] == "completed"
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={"source_type": "news_media"},
-    )
-    data = response.json()["data"]
-    assert data["kpi"]["citation_count"] == 1
-    assert data["type_distribution"][0]["source_type"] == "news_media"
-    assert data["sites"]["items"][0]["source_type"] == "news_media"
 
 
 def test_source_only_classifier_degradation_keeps_partial_success(session_factory):
