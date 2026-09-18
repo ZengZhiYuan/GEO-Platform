@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +44,41 @@ def _pct_filter(value: Any) -> str | None:
     return _fmt_percent(_parse_decimal(value))
 
 
+_TREND_PERCENT_QUANT = Decimal("0.01")
+_TREND_RANK_QUANT = Decimal("0.01")
+
+
+def _trend_value_filter(value: Any, unit: str) -> str:
+    """趋势点展示格式：由后端 unit 元数据决定精度，口径与前端 JS 一致。
+
+    percent 两位小数百分比、rank / score 两位小数、rank_int 整数；``null``
+    （空分母或缺日）显示「—」，绝不补 0。固定两位小数（不做 ``normalize``），
+    并且统一按 **ROUND_HALF_UP** 处理末位进位，与前端 ``toFixed(2)`` /
+    ``Math.round`` 的「远离零进位」一致（等价：0.03125 → 3.13%）。
+
+    已知边界：前端把 JSON 里的十进制字符串转成 IEEE-754 双精度再格式化，
+    因此当末位进位发生在**非二进制精确**的十进制 tie 上时仍可能相差 1 个末位
+    （例：``0.28495`` → 服务端 28.50%、前端 28.49%）。带 4 位小数量化
+    （``_RATE_QUANT``）的常规比率取值不会命中这一类 tie。
+    """
+    if value is None or value == "":
+        return "—"
+    try:
+        decimal = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return "—"
+    if unit == "percent":
+        percent = (decimal * 100).quantize(
+            _TREND_PERCENT_QUANT, rounding=ROUND_HALF_UP
+        )
+        return f"{format(percent, 'f')}%"
+    if unit == "rank_int":
+        return str(int(decimal.quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+    return format(decimal.quantize(_TREND_RANK_QUANT, rounding=ROUND_HALF_UP), "f")
+
+
 _COMPETITIVE_JINJA_ENV.filters["pct"] = _pct_filter
+_COMPETITIVE_JINJA_ENV.filters["trend_value"] = _trend_value_filter
 
 TEMPLATE_NAME = "competitive_periodic_v2.html.j2"
 

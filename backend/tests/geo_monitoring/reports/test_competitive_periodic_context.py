@@ -7,8 +7,7 @@
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -21,7 +20,6 @@ from app.core.exceptions import BusinessException
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.competitive_periodic_context import (
     _assemble_narration,
-    _build_trend_svg,
     _change_text,
     _competitor_summary,
     _fmt_percent,
@@ -245,8 +243,8 @@ def test_weekly_trend_has_day_granularity_points(session_factory):
     # 默认种子只有两天有数据 → 其余为空点（gap），不补零
     assert trend["gaps"] == 12
     assert all(p["gap"] is (p["value"] is None) for p in primary)
-    assert trend["svg"] is not None
-    assert trend["svg"].startswith("<svg")
+    # 静态趋势 SVG 已下线：章节只保留状态与缺口计数（图表由 trend_interactive 承载）
+    assert "svg" not in trend and "series" not in trend
     # 缺口不标记 partial：缺数据日为常态，状态保持 complete（gaps 字段保留供审计）
     assert trend["status"]["status"] == "complete"
 
@@ -599,99 +597,20 @@ def test_p13_subscription_cover_config_reaches_context(session_factory):
     assert "杭州" in html
 
 
-def _svg_points(period: str, values: list[float | None]) -> list[dict[str, Any]]:
-    return [
-        {"label": f"2026-08-{10 + i:02d}", "value": v, "period": period, "gap": v is None}
-        for i, v in enumerate(values)
-    ]
-
-
-def test_svg_connects_points_across_gaps():
-    """无数据日不断线：跨缺口连成一条连续平滑曲线（不插值、不补零）。"""
-    points = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, None, 0.7])
-    svg = _build_trend_svg({"mention_rate": points})
-    assert svg is not None
-    assert svg.count("<polyline") == 0
-    match = re.search(r'<path[^>]*d="([^"]+)"', svg)
-    assert match is not None
-    d = match.group(1)
-    assert d.startswith("M ")
-    assert d.count("C ") == 3  # 4 个数据点 → 3 段贝塞尔，跨缺口不断线
-
-
-def test_svg_renders_three_smooth_series():
-    full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
-    svg = _build_trend_svg(
-        {"mention_rate": full, "top1_rate": full, "share_of_voice": full}
-    )
-    assert svg.count("<path") == 3
-    assert "#14508C" in svg and "#4777E6" in svg and "#B7791F" in svg
-    assert 'stroke-dasharray="4 4"' in svg
-    # P2-6：上周/本周分隔虚线只输出一条（以 mention_rate 首个 current 点计算）
-    assert svg.count("stroke-dasharray") == 1
-    # 底部改为逐点日期标签（见 test_svg_axis_labels_by_report_type），不再输出上周/本周区间
-
-
-def test_svg_flat_series_centered_not_bottom_aligned():
-    """P2-3：全部同值点（span==0）时曲线画在绘图区垂直中点，不贴底边。
-
-    绘图区垂直中点 y = height - pad - 0.5 * (height - 2*pad) = 220-40-70 = 110.0；
-    旧实现把同值线画在 y = height - pad = 180.0（底边）且与四条网格线混淆。
-    """
-    full = _svg_points("previous", [0.5, 0.5]) + _svg_points("current", [0.5, 0.5])
-    svg = _build_trend_svg({"mention_rate": full})
-    assert svg is not None
-    match = re.search(r'<path[^>]*d="([^"]+)"', svg)
-    assert match is not None, "同值点也应画出曲线"
-    coords = re.findall(r"([\d.]+),([\d.]+)", match.group(1))
-    y_vals = [float(y) for _, y in coords]
-    assert y_vals and all(abs(y - 110.0) < 1e-9 for y in y_vals), y_vals
-    # 网格线标签按该常数输出（四线同值 50%，不再与底边混淆）
-    assert svg.count("50%") == 4
-
-
-def test_svg_returns_none_when_all_gaps():
-    assert _build_trend_svg({"mention_rate": []}) is None
-
-
-def test_svg_axis_labels_by_report_type():
-    full = _svg_points("previous", [0.5, 0.55]) + _svg_points("current", [0.6, 0.65])
-    weekly = _build_trend_svg({"mention_rate": full}, "weekly")
-    assert weekly is not None
-    assert "08-10" in weekly and "08-11" in weekly   # 逐点 MM-DD 日期（4 个点：08-10/08-11 重复两期）
-    assert "上周" not in weekly and "本周" not in weekly
-    assert "～" not in weekly                          # 不再输出区间文本
-    monthly = _build_trend_svg(
-        {"mention_rate": [
-            {"label": "2026-W32", "value": 0.5, "period": "previous", "gap": False},
-            {"label": "2026-W34", "value": 0.6, "period": "current", "gap": False},
-        ]},
-        "monthly",
-    )
-    assert monthly is not None
-    assert "W32" in monthly and "W34" in monthly
-    quarterly = _build_trend_svg(
-        {"mention_rate": [
-            {"label": "2026-06", "value": 0.5, "period": "previous", "gap": False},
-            {"label": "2026-08", "value": 0.6, "period": "current", "gap": False},
-        ]},
-        "quarterly",
-    )
-    assert quarterly is not None
-    assert "2026-06" in quarterly and "2026-08" in quarterly
-
-
-def test_trend_section_series_contract(session_factory):
+def test_trend_section_keeps_only_status_and_gaps(session_factory):
+    """静态 SVG 下线后：trend_series 只保留状态与缺口计数（图表由 trend_interactive 承载）。"""
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as db:
         context = build_competitive_periodic_context(
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
         )
     trend = context["trend_series"]
-    assert [s["code"] for s in trend["series"]] == [
-        "mention_rate", "top1_rate", "share_of_voice"
-    ]
-    assert "svg" in trend and trend["svg"]  # 富数据夹具下应有图
+    assert set(trend) == {"status", "granularity", "points", "gaps"}
+    # 只为缺口计数保留提及率一条序列（top1_rate / SOV 无消费方，不再重复聚合）
+    assert list(trend["points"]) == ["mention_rate"]
+    assert trend["points"]["mention_rate"]
+    assert trend["gaps"] == sum(1 for p in trend["points"]["mention_rate"] if p["gap"])
+    assert "svg" not in trend
     assert "metric_label" not in trend
 
 
@@ -1109,3 +1028,473 @@ def test_context_history_uses_frozen_scope_period_end(session_factory, monkeypat
             frozen_scope_snapshot=build_v2_scope_snapshot(seed),
         )
     assert captured["period_end"] == seed["period_end"]
+
+
+# ---------- Task 4：第 1.2 节交互趋势数据集（trend_interactive） ----------
+
+# 依赖契约的字面量八指标与顺序（数据来源见 task-4 设计 §5.1）
+_TREND_METRIC_CODES = (
+    "mention_rate",
+    "top1_rate",
+    "top3_rate",
+    "top10_rate",
+    "share_of_voice",
+    "average_rank",
+    "rank_score",
+    "comprehensive_rank",
+)
+
+# 数据点契约字段（Task 3 冻结）
+_TREND_POINT_KEYS = {
+    "date",
+    "period",
+    "value",
+    "numerator",
+    "denominator",
+    "organic_answer_count",
+    "excluded_brand_directed_count",
+    "data_status",
+}
+
+_TREND_KEYWORD_PROMPT_SPECS = [
+    {"code": "p1", "text": "哪个文旅品牌更值得推荐？", "core_keyword": "文旅演艺"},
+    {"code": "p2", "text": "夏季亲子游怎么选？", "core_keyword": None},
+]
+
+
+def _trend_context(session_factory, **kwargs) -> tuple[dict[str, Any], dict[str, Any]]:
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly", **kwargs)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    return seed, context
+
+
+def test_trend_interactive_matches_dataset_contract(session_factory):
+    """trend_interactive 直通 Task 3 数据集：八指标元数据、筛选维度与点字段。"""
+    _seed, context = _trend_context(session_factory)
+    trend = context["trend_interactive"]
+    assert [metric["code"] for metric in trend["metrics"]] == list(_TREND_METRIC_CODES)
+    for metric in trend["metrics"]:
+        assert set(metric) == {"code", "label", "unit", "direction", "axis_reversed"}
+    assert trend["default_selection"] == {
+        "metric_code": "mention_rate",
+        "core_keyword_id": None,
+        "platform_code": None,
+    }
+    assert trend["platforms"] == [
+        {"value": "deepseek", "label": "DeepSeek"},
+        {"value": "qwen", "label": "通义千问"},
+    ]
+    # 四类筛选组合键齐备（默认种子无核心词 → 只有全部核心词一类）
+    for metric_code in _TREND_METRIC_CODES:
+        for platform in ("*", "deepseek", "qwen"):
+            assert f"{metric_code}|*|{platform}" in trend["series_by_filter"]
+    for point in trend["series_by_filter"]["mention_rate|*|*"]:
+        assert set(point) == _TREND_POINT_KEYS
+
+
+def test_trend_interactive_passes_combined_scope_and_period_boundary(
+    session_factory, monkeypatch
+):
+    """必须传合并两期 scope 与本期首日：否则对比期点静默消失且无任何报错。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    captured: dict[str, Any] = {}
+    real_builder = context_module.build_report_trend_dataset
+
+    def _spy(db, scope, **kwargs):
+        captured["run_ids"] = tuple(scope.eligible.run_ids)
+        captured["kwargs"] = kwargs
+        result = real_builder(db, scope, **kwargs)
+        captured["result"] = result
+        return result
+
+    monkeypatch.setattr(context_module, "build_report_trend_dataset", _spy)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    kwargs = captured["kwargs"]
+    assert kwargs["metric_codes"] == _TREND_METRIC_CODES
+    assert kwargs["platform_codes"] == ("deepseek", "qwen")
+    assert kwargs["timezone"] == "Asia/Shanghai"
+    # 本期首日（上海时区自然日）= 2026-08-10
+    assert kwargs["current_period_start"] == date(2026, 8, 10)
+    assert set(captured["run_ids"]) == {
+        *seed["current_run_ids"],
+        *seed["previous_run_ids"],
+    }
+    # 直通：上下文不二次加工数据集
+    assert context["trend_interactive"] is captured["result"]
+
+
+def test_trend_interactive_has_current_and_comparison_points(session_factory):
+    """current_period_start 生效：对比期点必须真实存在（本周/上周同图）。"""
+    _seed, context = _trend_context(session_factory)
+    trend = context["trend_interactive"]
+    for metric in trend["metrics"]:
+        points = trend["series_by_filter"][f"{metric['code']}|*|*"]
+        assert {point["period"] for point in points} == {"current", "comparison"}, (
+            metric["code"]
+        )
+    mention_points = trend["series_by_filter"]["mention_rate|*|*"]
+    comparison = [point for point in mention_points if point["period"] == "comparison"]
+    assert any(point["value"] is not None for point in comparison)
+
+
+def test_trend_interactive_core_keywords_cover_observed_prompts(session_factory):
+    """核心词分组并集精确覆盖有观测 Prompt（含未归类），否则全部序列静默少算。"""
+    from app.geo_monitoring.models import CoreKeyword
+
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=_TREND_KEYWORD_PROMPT_SPECS,
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    trend = context["trend_interactive"]
+    options = trend["core_keywords"]
+    assert len(options) == 2
+    # 「未归类」必须有稳定非空 value（空串会被前端当成“全部核心词”）
+    assert all(item["value"] for item in options)
+    assert any(item["label"] == "未归类" for item in options)
+    with session_factory() as db:
+        keyword_id = db.execute(
+            select(CoreKeyword.id).where(CoreKeyword.project_id == seed["project_id"])
+        ).scalar_one()
+    assert str(keyword_id) in {item["value"] for item in options}
+
+    def _by_date(key: str) -> dict[str, dict[str, Any]]:
+        return {point["date"]: point for point in trend["series_by_filter"][key]}
+
+    all_by_date = _by_date("mention_rate|*|*")
+    per_option = [_by_date(f"mention_rate|{item['value']}|*") for item in options]
+    checked = 0
+    for day, point in all_by_date.items():
+        if point["value"] is None:
+            continue
+        # 分母相加 == 全部序列分母 → 每个有观测回答恰好被一个分组计入
+        total = sum(int(series[day]["denominator"] or 0) for series in per_option)
+        assert total == int(point["denominator"]), day
+        checked += 1
+    assert checked > 0
+    # 两个 Prompt × 两个平台 = 4 条自然样本，全部被并集覆盖
+    current_points = [
+        point
+        for point in all_by_date.values()
+        if point["period"] == "current" and point["value"] is not None
+    ]
+    assert current_points and all(
+        int(point["denominator"]) == 4 for point in current_points
+    )
+
+
+def _freeze_scope(session_factory, seed) -> dict[str, Any]:
+    """请求受理时物化本行 fresh 范围快照（schema v4，含 trend_filter_scope）。"""
+    from app.geo_monitoring.reports.competitive_periodic_scope import (
+        build_fresh_periodic_scope_snapshot,
+    )
+    from app.geo_monitoring.reports.template_registry import COMPETITIVE_PERIODIC_V2
+
+    with session_factory() as db:
+        return build_fresh_periodic_scope_snapshot(
+            db,
+            project_id=seed["project_id"],
+            period_start=seed["current_start"].date(),
+            period_end=seed["period_end"].date(),
+            timezone="Asia/Shanghai",
+            template_code=COMPETITIVE_PERIODIC_V2,
+            prompt_ids=tuple(seed["prompt_ids"]),
+        )
+
+
+def _frozen_context(session_factory, seed, frozen: dict[str, Any]) -> dict[str, Any]:
+    with session_factory() as db:
+        return build_competitive_periodic_context(
+            db,
+            seed["project_id"],
+            "weekly",
+            seed["current_start"],
+            seed["period_end"],
+            frozen_scope_snapshot=frozen,
+        )
+
+
+def _current_points_by_denominator(trend: dict[str, Any], key: str) -> list[int]:
+    return [
+        int(point["denominator"] or 0)
+        for point in trend["series_by_filter"][key]
+        if point["period"] == "current" and point["value"] is not None
+    ]
+
+
+def test_trend_interactive_frozen_scope_uses_frozen_dimensions(session_factory):
+    """冻结 v4 范围：核心词/平台选项来自快照冻结维度，且并集覆盖冻结观测 Prompt。"""
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=_TREND_KEYWORD_PROMPT_SPECS,
+    )
+    fresh = _freeze_scope(session_factory, seed)
+    context = _frozen_context(session_factory, seed, fresh)
+    trend = context["trend_interactive"]
+    frozen_entries = fresh["trend_filter_scope"]["core_keywords"]
+    assert [entry["label"] for entry in frozen_entries] == ["文旅演艺"]
+    frozen_values = {str(entry["id"]) for entry in frozen_entries}
+    assert frozen_values.issubset({item["value"] for item in trend["core_keywords"]})
+    assert trend["platforms"] == [
+        {"value": entry["code"], "label": entry["label"]}
+        for entry in fresh["trend_filter_scope"]["platforms"]
+    ]
+    # 冻结条目 Prompt + 未归类 Prompt 全部计入：本期分母 = 2 Prompt × 2 平台
+    denominators = _current_points_by_denominator(trend, "mention_rate|*|*")
+    assert denominators
+    assert all(value == 4 for value in denominators)
+
+
+def test_trend_interactive_frozen_dimension_survives_reclassification(session_factory):
+    """冻结后重新归类核心词：选项与标签仍是冻结维度，且报告不报错。
+
+    冻结分组的「单元格」由快照条目 id 声明，因此冻结后被改挂走的 Prompt 只是
+    落在该单元格之外（该核心词序列收窄、极端情况下为空），而不是让报告生成失败；
+    「全部核心词」序列仍由分组并集定义，样本不会从总量里丢失。
+    """
+    from app.geo_monitoring.models import CoreKeyword, Prompt
+
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=_TREND_KEYWORD_PROMPT_SPECS,
+    )
+    fresh = _freeze_scope(session_factory, seed)
+    frozen_entry = fresh["trend_filter_scope"]["core_keywords"][0]
+    classified_prompt_id, unclassified_prompt_id = seed["prompt_ids"]
+    # 冻结之后改动分类：原核心词问题改挂到新建核心词（当前分类与冻结维度不再一致）
+    with session_factory() as db:
+        new_keyword = CoreKeyword(
+            project_id=seed["project_id"], keyword="新核心词", sort_order=5, enabled=True
+        )
+        db.add(new_keyword)
+        db.flush()
+        db.get(Prompt, classified_prompt_id).core_keyword_id = new_keyword.id
+        db.commit()
+
+    trend = _frozen_context(session_factory, seed, fresh)["trend_interactive"]
+    # 选项 / 标签 / value 全部来自冻结维度：不出现冻结后新建的核心词
+    assert [item["label"] for item in trend["core_keywords"]] == [
+        frozen_entry["label"],
+        "未归类",
+    ]
+    assert trend["core_keywords"][0]["value"] == str(frozen_entry["id"])
+    # 被改挂走的唯一 Prompt 已不在该核心词的单元格内 → 冻结核心词序列收窄为空
+    frozen_key = f"mention_rate|{frozen_entry['id']}|*"
+    assert _current_points_by_denominator(trend, frozen_key) == []
+    # 全部序列仍覆盖两个 Prompt（并集口径，样本不丢）
+    all_denominators = _current_points_by_denominator(trend, "mention_rate|*|*")
+    assert all_denominators and set(all_denominators) == {4}
+
+
+def test_trend_interactive_frozen_dimension_survives_keyword_soft_delete(
+    session_factory,
+):
+    """冻结后软删除核心词：冻结分组与序列保持不变（重试口径不漂移）。"""
+    from app.geo_monitoring.models import CoreKeyword
+
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=_TREND_KEYWORD_PROMPT_SPECS,
+    )
+    fresh = _freeze_scope(session_factory, seed)
+    frozen_entry = fresh["trend_filter_scope"]["core_keywords"][0]
+    with session_factory() as db:
+        keyword = db.get(CoreKeyword, int(frozen_entry["id"]))
+        keyword.is_deleted = True
+        db.commit()
+
+    trend = _frozen_context(session_factory, seed, fresh)["trend_interactive"]
+    assert [item["label"] for item in trend["core_keywords"]] == [
+        frozen_entry["label"],
+        "未归类",
+    ]
+    frozen_key = f"mention_rate|{frozen_entry['id']}|*"
+    frozen_denominators = _current_points_by_denominator(trend, frozen_key)
+    assert frozen_denominators and set(frozen_denominators) == {2}
+    all_denominators = _current_points_by_denominator(trend, "mention_rate|*|*")
+    assert all_denominators and set(all_denominators) == {4}
+
+
+def test_trend_interactive_partial_retag_keeps_generating(session_factory):
+    """多 Prompt 冻结组只被改走一个 Prompt：生成不得失败，冻结标签/单元格不变。
+
+    冻结分组把条目 ``id`` 作为已声明单元格，数据集不再按当前归类解析该组，
+    因此不会触发「同组跨越多个 core_keyword_id」硬失败（旧实现会让本行报告
+    在生成与每次重试时都 ValueError）。
+    """
+    from app.geo_monitoring.models import CoreKeyword, Prompt
+
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=[
+            {"code": "p1", "text": "哪个文旅品牌更值得推荐？", "core_keyword": "文旅演艺"},
+            {"code": "p2", "text": "夏季亲子游怎么选？", "core_keyword": "文旅演艺"},
+            {"code": "p3", "text": "小众目的地怎么挑？", "core_keyword": None},
+        ],
+    )
+    fresh = _freeze_scope(session_factory, seed)
+    frozen_entry = fresh["trend_filter_scope"]["core_keywords"][0]
+    assert len(frozen_entry["prompt_ids"]) == 2
+    # 冻结之后只把其中一个 Prompt 改挂到新建核心词（部分改挂）
+    with session_factory() as db:
+        other_keyword = CoreKeyword(
+            project_id=seed["project_id"], keyword="新核心词", sort_order=7, enabled=True
+        )
+        db.add(other_keyword)
+        db.flush()
+        db.get(Prompt, frozen_entry["prompt_ids"][0]).core_keyword_id = other_keyword.id
+        db.commit()
+
+    context = _frozen_context(session_factory, seed, fresh)  # 不得抛错
+    trend = context["trend_interactive"]
+    assert [item["label"] for item in trend["core_keywords"]] == [
+        frozen_entry["label"],
+        "未归类",
+    ]
+    assert trend["core_keywords"][0]["value"] == str(frozen_entry["id"])
+    # 冻结单元格（声明的 id）只收录仍留在该核心词上的 Prompt：1 Prompt × 2 平台
+    frozen_key = f"mention_rate|{frozen_entry['id']}|*"
+    frozen_denominators = _current_points_by_denominator(trend, frozen_key)
+    assert frozen_denominators and set(frozen_denominators) == {2}
+
+
+def test_combined_scope_resolved_once_per_build(session_factory, monkeypatch):
+    """合并两期 scope 每份报告只解析一次（状态/缺口与交互数据集共用同一 cohort）。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    calls: list[dict[str, Any]] = []
+    real_resolve = context_module.resolve_observation_scope
+
+    def _counting_resolve(db, request):
+        calls.append({"start_at": request.start_at, "end_at": request.end_at})
+        return real_resolve(db, request)
+
+    monkeypatch.setattr(context_module, "resolve_observation_scope", _counting_resolve)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    assert len(calls) == 1, calls
+    assert context["trend_series"]["points"]["mention_rate"]
+    assert context["trend_interactive"]["series_by_filter"]["mention_rate|*|*"]
+
+
+def test_frozen_and_live_paths_share_unclassified_option(session_factory):
+    """冻结路径与实时路径的「未归类」选项必须完全一致（同一份筛选策略）。"""
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=_TREND_KEYWORD_PROMPT_SPECS,
+    )
+    fresh = _freeze_scope(session_factory, seed)
+    frozen_trend = _frozen_context(session_factory, seed, fresh)["trend_interactive"]
+    with session_factory() as db:
+        live_context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+    live_trend = live_context["trend_interactive"]
+    assert frozen_trend["core_keywords"] == live_trend["core_keywords"]
+    unclassified = [
+        item for item in frozen_trend["core_keywords"] if item["label"] == "未归类"
+    ]
+    assert unclassified and unclassified[0]["value"] == "unclassified"
+    assert sorted(frozen_trend["series_by_filter"]) == sorted(
+        live_trend["series_by_filter"]
+    )
+
+
+def test_trend_interactive_unclassified_excludes_other_exclusions(session_factory):
+    """未归类只收「无核心词」的 Prompt：因软删除被排除的 Prompt 不得被扫入。
+
+    补集实现（观测集 − 已归类集）会把「已软删除、仍关联核心词」的 Prompt 扫进未归类，
+    使同一分组跨越 NULL 与核心词两个 ``core_keyword_id``，触发数据集校验并把报告
+    生成打成失败；因此用「生成成功 + 未归类分母」双向断言区分两种实现。
+    """
+    from app.geo_monitoring.models import Prompt
+
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=[
+            {"code": "p1", "text": "哪个文旅品牌更值得推荐？", "core_keyword": "文旅演艺"},
+            {"code": "p2", "text": "夏季亲子游怎么选？", "core_keyword": None},
+            {"code": "p3", "text": "小众目的地怎么挑？", "core_keyword": "文旅演艺"},
+        ],
+    )
+    # 冻结前软删除 p3：它仍有观测、仍关联核心词，但不属于冻结维度
+    with session_factory() as db:
+        db.get(Prompt, seed["prompt_ids"][2]).is_deleted = True
+        db.commit()
+    fresh = _freeze_scope(session_factory, seed)
+    context = _frozen_context(session_factory, seed, fresh)
+    trend = context["trend_interactive"]
+    labels = [item["label"] for item in trend["core_keywords"]]
+    assert labels == ["文旅演艺", "未归类"]
+    unclassified = next(
+        item["value"] for item in trend["core_keywords"] if item["label"] == "未归类"
+    )
+    # 未归类只含 p2（1 Prompt × 2 平台）；p3 的样本不得被扫入
+    assert set(_current_points_by_denominator(trend, f"mention_rate|{unclassified}|*")) == {2}
+    # 全部序列 = 冻结维度 p1 + 未归类 p2 = 2 Prompt × 2 平台（p3 被软删除排除）
+    assert set(_current_points_by_denominator(trend, "mention_rate|*|*")) == {4}
+
+
+def test_trend_interactive_available_for_monthly_report(session_factory):
+    """月报 / 季报共用同一模板：交互数据集不可为空，第 1.2 节不得留白。"""
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="monthly", current_start=MONTH_START
+    )
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "monthly", seed["current_start"], MONTH_END
+        )
+    trend = context["trend_interactive"]
+    assert trend["default_selection"]["metric_code"] == "mention_rate"
+    points = trend["series_by_filter"]["mention_rate|*|*"]
+    assert points
+    assert {point["period"] for point in points} == {"current", "comparison"}
+
+
+def test_trend_interactive_section_status_kept_for_trend_series(session_factory):
+    """#10：章节状态码保持 trend_series，不新增平行状态键。"""
+    _seed, context = _trend_context(session_factory)
+    assert set(context["section_statuses"]) == {
+        "overview",
+        "periodic_comparison",
+        "trend_series",
+        "platform_snapshots",
+        "competitor_board",
+        "sample_coverage",
+        "source_optimization",
+        "work_citation_tracking",
+        "work_citation_summary",
+        "work_citation_history",
+    }
+    assert context["section_statuses"]["trend_series"]["status"] in {
+        "complete",
+        "partial",
+    }

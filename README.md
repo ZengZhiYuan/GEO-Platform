@@ -9,7 +9,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 - 监测业务 API 前缀：`/api/geo-monitoring`
 - 监测兼容 API 前缀：`/api/v1/geo-monitoring`
 - GEO 生成与分析 API 前缀：`/api/geo-generate`
-- 当前 Alembic head：`geo_monitoring_0059`（`alembic heads` 为唯一 head）
+- 当前 Alembic head：`geo_monitoring_0063`（`alembic heads` 为唯一 head）
 - 默认配置文件：仓库根目录 `.env`
 - 报告存储：新报告统一上传 OSS，不再写入本地；`REPORT_STORAGE_DIR`（本地 `./data/reports`，容器内 `/app/backend/data/reports`）仅用于兼容读取历史本地报告
 
@@ -262,12 +262,16 @@ geo_monitoring_0001
   -> geo_monitoring_0056
   -> geo_monitoring_0057
   -> geo_monitoring_0058
-  -> geo_monitoring_0059 (head)
+  -> geo_monitoring_0059
+  -> geo_monitoring_0060
+  -> geo_monitoring_0061
+  -> geo_monitoring_0062
+  -> geo_monitoring_0063 (head)
 ```
 
 空库和已有数据库都必须通过 Alembic 升级，并以 `alembic heads` 的输出为准。
 
-`scripts/init_geo_monitoring.sql` 是空库一次性建表脚本，转录依据为 head = `geo_monitoring_0055`（2026-08-27），**不包含** 0056～0059，仅用于空库初始化（对非空库执行会重复建对象报错）；执行后仍需 `alembic upgrade head`，不能替代 Alembic 迁移。
+`scripts/init_geo_monitoring.sql` 是空库一次性建表脚本，转录依据为 head = `geo_monitoring_0055`（2026-08-27），**不包含** 0056～0063，仅用于空库初始化（对非空库执行会重复建对象报错）；执行后仍需 `alembic upgrade head`，不能替代 Alembic 迁移。
 
 ### 3. 启动 API
 
@@ -456,17 +460,17 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 
 ### 周期报告与报告中心
 
-竞争订阅周批次由统一调度表 `geo_schedule` 平台行 `competitive_subscription.weekly` 表控（cron `0 7 * * mon`、时区 `Asia/Shanghai`，二期模板仅支持 weekly）。触发时按**计划触发时刻**（而非实际 Handler 开始时间）计算上一个自然周（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（唯一键 `project_id+report_type+period_start+period_end+format`）并投递 **单报告 Actor** 渲染 PDF 并走 OSS-only 上链。周期报告 `run_id=NULL`、`format=pdf`、确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
+竞争订阅周批次由统一调度表 `geo_schedule` 平台行 `competitive_subscription.weekly` 表控（cron `0 7 * * mon`、时区 `Asia/Shanghai`，二期模板仅支持 weekly）。触发时按**计划触发时刻**（而非实际 Handler 开始时间）计算上一个自然周（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（逻辑版本键 `project_id+report_type+period_start+period_end+template_code+generation_no`，`format` 不参与，版本序号跨格式连续）并投递 **单报告 Actor** 渲染产物并走 OSS-only 上链。周期报告 `run_id=NULL`：新生成的 `competitive_periodic_v2` 周报 `format=html`（自包含 HTML，第 1.2 节交互图由报告内脚本提供，不引用外部资源），历史 `format=pdf` 报告保持合法、可查询、可下载、可重试，不重命名也不批量转换；确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
 
 > **报告 LLM 信源优化分析：** `competitive_periodic_v2` 报告第 3 章「指标分析（优化哪个信源）」
 > 由 `worker-report` 在报告生成阶段同步等待一次 Agent LLM 调用（API 与 Scheduler 不等待）。
 > LLM 输入只来自监测域：第 1 章确定性指标、`geo_tracked_work` 与作品引用事实的确定性聚合；
 > `source_key` 固定为 `TrackedWork.normalized_domain`，输出必须通过候选边界校验。
 > 无已发布作品引用事实时不调用 LLM，第 3 章显示「缺少已发布作品引用事实，无法形成信源优化分析」；
-> LLM 未配置/超时/解析或校验失败时报告进入 `failed`，不交付缺失第 3 章的 PDF。
+> LLM 未配置/超时/解析或校验失败时报告进入 `failed`，不交付缺失第 3 章的产物。
 > 输入与成功结果先落 `geo_report` 审计列（`report_llm_input_snapshot` /
 > `report_llm_input_hash` / `report_llm_schema_version` / `report_llm_result_json` /
-> `report_llm_model` / `report_llm_generated_at`），PDF/OSS 重试只复用已保存结果，不重复调用 LLM。
+> `report_llm_model` / `report_llm_generated_at`），渲染/OSS 重试只复用已保存结果，不重复调用 LLM。
 > 生产启用前需确认 `AGENT_LLM_BASE_URL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_MODEL` 显式配置、
 > `REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED=true`、超时/重试（默认 90s / 2 次）、
 > `geo_llm_call_log` 失败审计表与 `worker-report` 的网络可达性。
@@ -536,7 +540,7 @@ docker compose ps
 
 ### 统一调度切换（0052→0055，一次性停机升级）
 
-**主口径（本分支终态）：** 统一调度表迁移链 0052→0055 线性，该链路完成时的 head 为 `geo_monitoring_0055`（当前 head 为 `geo_monitoring_0059`）：0052 expand（含首次回填与 7 个关键部分索引，在旧物理表名上建立）→ 0053 最终约束（在线校验/补建缺失索引，删旧索引与监测域外键）→ 0054 物理改名 `geo_schedule` / `geo_schedule_execution_log`（反向只做反向命名）→ 0055 删除旧兼容列（无索引操作；upgrade 自带数据审计校验，不一致整体回滚）。本分支发布物只映射最终物理表名 `geo_schedule*`，**不包含**映射旧表名 `geo_monitor_schedule*` 的 Release A 中间发布物（无兼容视图/双写），因此不能停在第 0052/0053 中间态后发布本分支应用——0054 改名后旧实例会立即丢表。正确发布方式是**短停机窗口一次性升级**（与上方「发布命令」一致）：`docker compose stop` 全部后端 → `alembic upgrade head` 顺序执行整条链到当前 head → 启动新服务。以下步骤只在「从旧应用分两批过渡且持有单独构建的 Release A 发布物」时按序执行：
+**主口径（本分支终态）：** 统一调度表迁移链 0052→0055 线性，该链路完成时的 head 为 `geo_monitoring_0055`（当前 head 为 `geo_monitoring_0063`）：0052 expand（含首次回填与 7 个关键部分索引，在旧物理表名上建立）→ 0053 最终约束（在线校验/补建缺失索引，删旧索引与监测域外键）→ 0054 物理改名 `geo_schedule` / `geo_schedule_execution_log`（反向只做反向命名）→ 0055 删除旧兼容列（无索引操作；upgrade 自带数据审计校验，不一致整体回滚）。本分支发布物只映射最终物理表名 `geo_schedule*`，**不包含**映射旧表名 `geo_monitor_schedule*` 的 Release A 中间发布物（无兼容视图/双写），因此不能停在第 0052/0053 中间态后发布本分支应用——0054 改名后旧实例会立即丢表。正确发布方式是**短停机窗口一次性升级**（与上方「发布命令」一致）：`docker compose stop` 全部后端 → `alembic upgrade head` 顺序执行整条链到当前 head → 启动新服务。以下步骤只在「从旧应用分两批过渡且持有单独构建的 Release A 发布物」时按序执行：
 
 1. **备份：** 导出当前固定任务与 Nacos 调度配置摘要，完成数据库备份；
 2. **expand 迁移：** 仅两批过渡场景，在旧物理表名上停到 `geo_monitoring_0052`（含首次回填），Release A 期间执行**显式停点**而非 `upgrade head`（后者直达 0055 物理改名）：
@@ -583,7 +587,7 @@ docker compose ps
 > docker compose run --rm api python -m alembic -c backend/alembic.ini downgrade geo_monitoring_0052
 > ```
 
-「平台任务开始表控」与「静态注册停止」必须在同一 Scheduler 切换窗口完成，不能让同一业务任务被两套 Job 同时触发。Release B（contract 改名与清理）在短维护窗口停止写入后执行 0053/0054/0055，发布只映射新物理表名的 contract 应用；若失败可执行已演练的反向改名 revision（`alembic downgrade geo_monitoring_0052`）回到 Release A 态，通用列与发布期间数据全部保留。部署后 `alembic heads` 必须为单一 head；本次统一调度切换完成时的 head 为 `geo_monitoring_0055`，当前 head 为 `geo_monitoring_0059`。`scripts/init_geo_monitoring.sql` 的转录依据同样是 0055，0056～0059 仍需通过 Alembic 升级。
+「平台任务开始表控」与「静态注册停止」必须在同一 Scheduler 切换窗口完成，不能让同一业务任务被两套 Job 同时触发。Release B（contract 改名与清理）在短维护窗口停止写入后执行 0053/0054/0055，发布只映射新物理表名的 contract 应用；若失败可执行已演练的反向改名 revision（`alembic downgrade geo_monitoring_0052`）回到 Release A 态，通用列与发布期间数据全部保留。部署后 `alembic heads` 必须为单一 head；本次统一调度切换完成时的 head 为 `geo_monitoring_0055`，当前 head 为 `geo_monitoring_0063`。`scripts/init_geo_monitoring.sql` 的转录依据同样是 0055，0056～0063 仍需通过 Alembic 升级。
 
 **数据库连接预算：** 每个投影 Worker 进程的数据库连接池常驻容量不得低于 4 个执行线程，并至少保留 1 个短时溢出连接用于状态回写/恢复（即每投影进程 `pool_size + max_overflow ≥ 5`）；Scheduler、API 和 link-check 进程按各自峰值单独核算。部署前必须验证「所有 API / worker / scheduler 副本的 `pool_size + max_overflow` 总和 + 运维保留连接」不超过 PostgreSQL `max_connections`（`SHOW max_connections;`），并监控连接获取等待，避免把 Worker 线程并行度转换成数据库连接排队。Worker 进程数和线程数属于 Compose 进程启动参数，不承诺通过 Nacos 热更新。
 
@@ -742,7 +746,7 @@ docker compose down
 
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
-- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_generate_0007`（生成域骨架任务表）→ `geo_monitoring_0043`（全表时间戳统一 UTC，timestamp → timestamptz 对齐）→ `geo_monitoring_0044`（作品引用事件/日汇总/投影状态三张表，时间戳列均为 TIMESTAMPTZ）→ `geo_monitoring_0045`（作品/项目两级投影并发控制状态表，RunState 增加 `next_retry_at` 与 `dispatched` 状态）→ `geo_generate_0008`（骨架 `guide_json` 与 `llm_input_url_ids`）→ `geo_generate_0009`（骨架 task / guide 业务主键关联去重）→ `geo_generate_0010`（guide 冗余不可变 `run_id`）→ `geo_monitoring_0046`（作品标题转 TEXT）→ `geo_monitoring_0047`（作品作者列）→ `geo_monitoring_0048`（二期竞争周期报告模板元数据 / 投影 / 行动项 / 订阅）→ `geo_monitoring_0049`（周期报告 LLM 信源优化分析审计列）→ `geo_monitoring_0050`（删除无消费者的报告投影与历史行动项残留）→ `geo_monitoring_0051`（周期报告强制再生版本链 `generation_no` / `supersedes_report_id`）→ `geo_monitoring_0052` / `0053` / `0054` / `0055`（统一调度 Release A expand → contract → 物理改名 → cleanup）→ `geo_monitoring_0056`（竞品生命周期与指标作用域解耦，并物理删除 `geo_project_draft` 表与 draft PromptSet；收缩迁移、不可自动回退）→ `geo_monitoring_0057`（历史 Run 目标范围重基线，一次性数据迁移、不可自动回退）→ `geo_monitoring_0058`（刷新 active PromptSet 定义指纹，`description` 退出指纹，一次性数据迁移）→ `geo_monitoring_0059`（模力指数 `keywordEvaluations` 结构化列与可空情感置信度）。0031 为破坏性迁移且 downgrade 不可用；0056 / 0057 为不可自动回退的数据迁移；当前唯一 head 为 **`geo_monitoring_0059`**。
+- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_generate_0007`（生成域骨架任务表）→ `geo_monitoring_0043`（全表时间戳统一 UTC，timestamp → timestamptz 对齐）→ `geo_monitoring_0044`（作品引用事件/日汇总/投影状态三张表，时间戳列均为 TIMESTAMPTZ）→ `geo_monitoring_0045`（作品/项目两级投影并发控制状态表，RunState 增加 `next_retry_at` 与 `dispatched` 状态）→ `geo_generate_0008`（骨架 `guide_json` 与 `llm_input_url_ids`）→ `geo_generate_0009`（骨架 task / guide 业务主键关联去重）→ `geo_generate_0010`（guide 冗余不可变 `run_id`）→ `geo_monitoring_0046`（作品标题转 TEXT）→ `geo_monitoring_0047`（作品作者列）→ `geo_monitoring_0048`（二期竞争周期报告模板元数据 / 投影 / 行动项 / 订阅）→ `geo_monitoring_0049`（周期报告 LLM 信源优化分析审计列）→ `geo_monitoring_0050`（删除无消费者的报告投影与历史行动项残留）→ `geo_monitoring_0051`（周期报告强制再生版本链 `generation_no` / `supersedes_report_id`）→ `geo_monitoring_0052` / `0053` / `0054` / `0055`（统一调度 Release A expand → contract → 物理改名 → cleanup）→ `geo_monitoring_0056`（竞品生命周期与指标作用域解耦，并物理删除 `geo_project_draft` 表与 draft PromptSet；收缩迁移、不可自动回退）→ `geo_monitoring_0057`（历史 Run 目标范围重基线，一次性数据迁移、不可自动回退）→ `geo_monitoring_0058`（刷新 active PromptSet 定义指纹，`description` 退出指纹，一次性数据迁移）→ `geo_monitoring_0059`（模力指数 `keywordEvaluations` 结构化列与可空情感置信度）→ `geo_monitoring_0060`（项目展示序号 `geo_monitor_project.sort_order` 与批量更新接口）→ `geo_monitoring_0061`（项目展示序号改为「从 1 起、降序展示」并重编存量数据）→ `geo_monitoring_0062`（周报 2.6 全部追踪文章历史引用的内部冻结快照列）→ `geo_monitoring_0063`（周期报告跨格式逻辑版本唯一键 + 周期报告允许 `html`）。0031 为破坏性迁移且 downgrade 不可用；0056 / 0057 为不可自动回退的数据迁移；当前唯一 head 为 **`geo_monitoring_0063`**。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库，也不默认删除投影表。
 - **作品引用追踪上线门禁**：测试环境先升级到 0042，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。
