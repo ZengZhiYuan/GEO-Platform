@@ -561,6 +561,15 @@ class DomainSourceType(BaseModel):
             "classification_source IN ('rule', 'llm', 'manual', 'provider')",
             name="ck_geo_domain_source_type_classification_source",
         ),
+        # 规范名与来源必须成对：人工配置必须显式声明 manual，漏写来源时直接报错，
+        # 而不是在下次分析时被自动归一化静默覆盖。用 `IS NULL` 成对比较而非 OR
+        # 组合——后者在 NULL 参与时结果为 NULL，CHECK 只在 FALSE 时拒绝，会静默放行。
+        CheckConstraint(
+            "(canonical_site_name IS NULL) = (canonical_site_name_source IS NULL) "
+            "AND (canonical_site_name_source IS NULL "
+            "OR canonical_site_name_source IN ('manual', 'provider'))",
+            name="ck_geo_domain_source_type_canonical_site_name",
+        ),
         Index("ix_geo_domain_source_type_source_type", "source_type"),
     )
 
@@ -571,6 +580,18 @@ class DomainSourceType(BaseModel):
     model_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     classified_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
+    )
+    # 跨 provider 统一的规范站点展示名；provider 原始名仍保留在
+    # geo_observation_citation.site_name（事实不反写）。来源为 manual 时
+    # 自动归一化永不覆盖。
+    canonical_site_name: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    canonical_site_name_source: Mapped[str | None] = mapped_column(
+        String(20), nullable=True
+    )
+    canonical_site_name_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
 
