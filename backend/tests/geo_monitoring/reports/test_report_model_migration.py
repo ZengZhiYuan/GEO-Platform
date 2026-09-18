@@ -378,3 +378,53 @@ def test_report_llm_audit_columns_roundtrip(db):
     assert report.report_llm_result_json["overall_analysis"] == "结论"
     assert report.report_llm_model == "fake-report-model"
     assert report.report_llm_generated_at is not None
+
+
+# ---------- 跨格式逻辑版本唯一键与 HTML 周期报告（geo_monitoring_0064） ----------
+
+
+def test_periodic_format_constraint_allows_v2_html_weekly(db):
+    """格式检查约束允许二期 HTML 周报（新生成报告的首选格式）。"""
+    report = _periodic_report(format="html", file_name="gen.html")
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    assert report.format == "html"
+    assert report.generation_no == 1
+
+
+def test_same_generation_cannot_be_reused_across_formats(db):
+    """同一逻辑周期不能用不同 format 复用同一 generation_no。
+
+    逻辑版本键不含 format：project_id + report_type + period_start +
+    period_end + template_code + generation_no。
+    """
+    db.add(_periodic_report(format="pdf", file_name="gen1.pdf"))
+    db.commit()
+    db.add(_periodic_report(format="html", file_name="gen1.html"))
+    with pytest.raises(IntegrityError) as excinfo:
+        db.commit()
+    # 必须由版本唯一键拒绝；若报的是格式检查约束，说明 html 行根本插不进去，
+    # 本用例就没有覆盖到「format 不再参与版本唯一键」这条契约。
+    assert "CHECK constraint failed" not in str(excinfo.value)
+    assert "UNIQUE" in str(excinfo.value)
+    db.rollback()
+
+
+def test_generation_numbers_are_continuous_across_formats(db):
+    """同一逻辑周期允许 generation_no=1 与 generation_no=2 分别为 PDF、HTML。"""
+    gen1 = _periodic_report(format="pdf", file_name="第38周.pdf")
+    db.add(gen1)
+    db.commit()
+    gen2 = _periodic_report(
+        format="html",
+        file_name="第38周(2).html",
+        generation_no=2,
+        supersedes_report_id=gen1.id,
+    )
+    db.add(gen2)
+    db.commit()
+    db.refresh(gen2)
+    assert (gen1.format, gen1.generation_no) == ("pdf", 1)
+    assert (gen2.format, gen2.generation_no) == ("html", 2)
+    assert gen2.supersedes_report_id == gen1.id

@@ -14,14 +14,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.models import AIPlatform, CoreKeyword, MonitorRun, Prompt
+from app.geo_monitoring.observation_models import Observation
 from app.geo_monitoring.reports.period import compute_previous_period
 from app.geo_monitoring.reports.template_registry import COMPETITIVE_PERIODIC_V2
 from app.geo_monitoring.services.brand_scope import (
@@ -39,11 +41,19 @@ from app.geo_monitoring.services.observation_scope import (
 # 二期 data_scope_snapshot 冻结范围 schema 版本：
 # 2 = 含 current/previous 双周期 Run 集合（legacy，强制再生允许作源）
 # 3 = 追加 metric_definition_fingerprint 与冻结 brand_comparison_scope
+# 4 = force 请求受理时物化的 fresh 周期范围（scope_origin/scope_materialized +
+#     趋势筛选维度），Worker 只消费本行冻结范围，不再实时重选 Run
 SCOPE_SCHEMA_VERSION = 3
-_SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3})
+FRESH_SCOPE_SCHEMA_VERSION = 4
+FRESH_SCOPE_ORIGIN = "fresh_period_request"
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3, FRESH_SCOPE_SCHEMA_VERSION})
 _FROZEN_SCOPE_UNAVAILABLE_MESSAGE = (
     "该历史报告没有可用于强制再生的完整冻结数据范围"
 )
+# fresh 快照只服务二期周报（模板注册表当前仅允许 competitive_periodic_v2 + weekly）；
+# 若注册表放宽报告类型，需同步在此登记新的周期类型
+_FRESH_SCOPE_REPORT_TYPE = "weekly"
+
 
 @dataclass(frozen=True)
 class PeriodRunSummary:
@@ -229,6 +239,185 @@ def build_competitive_scope_snapshot(
     )
 
 
+def _fresh_scope_observation_prompt_ids(
+    db: Session, *, project_id: int, run_ids: tuple[int, ...]
+) -> tuple[int, ...]:
+    """冻结 Run 集合内实际有有效观测的 Prompt ID（有序去重）。"""
+    if not run_ids:
+        return ()
+    rows = db.execute(
+        select(Observation.prompt_id)
+        .where(
+            Observation.project_id == project_id,
+            Observation.run_id.in_(run_ids),
+            Observation.is_valid.is_(True),
+        )
+        .distinct()
+    ).scalars().all()
+    return tuple(sorted({int(prompt_id) for prompt_id in rows if prompt_id}))
+
+
+def _fresh_scope_core_keywords(
+    db: Session, *, prompt_ids: tuple[int, ...]
+) -> list[dict[str, Any]]:
+    """按核心词归组当前报告基础 Prompt 范围（无核心词的问题归入“未归类”）。
+
+    只保留实际存在观测的 Prompt 所属核心词；Prompt 域与指标口径一致（仅排除已删除
+    Prompt，不因后续 enable/disable 改写历史分组）；输出按 core_keyword_id 升序、
+    prompt_ids 去重升序，保证快照序列化稳定。
+    """
+    if not prompt_ids:
+        return []
+    rows = db.execute(
+        select(CoreKeyword.id, CoreKeyword.keyword, Prompt.id)
+        .join(Prompt, Prompt.core_keyword_id == CoreKeyword.id)
+        .where(
+            Prompt.id.in_(prompt_ids),
+            Prompt.is_deleted.is_(False),
+            CoreKeyword.is_deleted.is_(False),
+        )
+        .order_by(CoreKeyword.id.asc(), Prompt.id.asc())
+    ).all()
+    grouped: dict[int, dict[str, Any]] = {}
+    for keyword_id, keyword, prompt_id in rows:
+        entry = grouped.setdefault(
+            int(keyword_id), {"id": int(keyword_id), "label": keyword, "prompt_ids": []}
+        )
+        if int(prompt_id) not in entry["prompt_ids"]:
+            entry["prompt_ids"].append(int(prompt_id))
+    return list(grouped.values())
+
+
+def _fresh_scope_platforms(
+    db: Session, *, platform_codes: tuple[str, ...]
+) -> list[dict[str, str]]:
+    """冻结范围内的平台维度（code 升序；未登记平台回退平台代码作为展示名）。"""
+    if not platform_codes:
+        return []
+    names = {
+        row.platform_code: row.platform_name
+        for row in db.execute(
+            select(AIPlatform).where(AIPlatform.platform_code.in_(platform_codes))
+        ).scalars().all()
+    }
+    return [
+        {"code": code, "label": names.get(code) or code}
+        for code in sorted(set(platform_codes))
+    ]
+
+
+def build_fresh_periodic_scope_snapshot(
+    db: Session,
+    *,
+    project_id: int,
+    period_start: date,
+    period_end: date,
+    timezone: str,
+    template_code: str,
+    prompt_ids: tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """在请求受理时解析并冻结本期、对比期及指标口径（schema v4）。
+
+    ``period_start`` / ``period_end`` 为该周期在 ``timezone``（自然周期业务时区）
+    下的自然日日期，此处还原为精确边界后随快照落库，保证与报告行周期一致。
+    ``prompt_ids`` 为本次请求勾选的 Prompt 范围（None = 全量）。
+
+    复用既有 ``build_competitive_scope_snapshot``（同源 cohort 解析 + 品牌比较范围
+    冻结）与 ``build_data_scope_snapshot``，只追加 fresh 语义字段与交互筛选维度：
+    快照中全部 ID / 平台 code 均有序去重，序列化结果稳定，便于 hash、重试与断言。
+    只保存 ID、时间边界、完整度与指标口径，不保存回答正文、URL、token 或密钥。
+    """
+    zone = ZoneInfo(timezone)
+    start_at = datetime.combine(period_start, time.min, tzinfo=zone)
+    end_at = datetime.combine(period_end, time.min, tzinfo=zone)
+    # 请求参数先去重排序：快照内容只依赖请求语义，与调用方传入顺序无关
+    normalized_prompt_ids = (
+        tuple(sorted({int(pid) for pid in prompt_ids})) if prompt_ids else None
+    )
+    report_type = _FRESH_SCOPE_REPORT_TYPE
+    snapshot = build_competitive_scope_snapshot(
+        db,
+        project_id,
+        report_type,
+        start_at,
+        end_at,
+        prompt_ids=normalized_prompt_ids,
+    )
+    from app.geo_monitoring.reports.competitive_periodic_context import (
+        build_data_scope_snapshot,
+    )
+
+    completeness = (
+        "complete"
+        if snapshot.current is not None and snapshot.current.analysis_complete
+        else "partial"
+    )
+    payload = build_data_scope_snapshot(
+        db,
+        project_id,
+        report_type,
+        start_at,
+        end_at,
+        snapshot,
+        completeness=completeness,
+        prompt_ids=normalized_prompt_ids,
+    )
+    current_run_ids = tuple(snapshot.current.run_ids) if snapshot.current else ()
+    anchor_versions = (
+        snapshot.current_scope.eligible.versions
+        if snapshot.current_scope is not None
+        else None
+    )
+    anchor_prompt_set_version = (
+        anchor_versions.prompt_set_version if anchor_versions is not None else None
+    )
+    observed_prompt_ids = _fresh_scope_observation_prompt_ids(
+        db, project_id=project_id, run_ids=current_run_ids
+    )
+    if normalized_prompt_ids:
+        requested = set(normalized_prompt_ids)
+        observed_prompt_ids = tuple(
+            pid for pid in observed_prompt_ids if pid in requested
+        )
+    payload.update(
+        {
+            "scope_schema_version": FRESH_SCOPE_SCHEMA_VERSION,
+            "scope_origin": FRESH_SCOPE_ORIGIN,
+            "scope_materialized": True,
+            "comparison_period_start": snapshot.previous_start.isoformat(),
+            "comparison_period_end": snapshot.previous_end.isoformat(),
+            # 冻结 cohort 锚点 Run 的 Prompt 集版本（同 cohort 版本必须兼容，故唯一）
+            "prompt_set_version": anchor_prompt_set_version,
+            "trend_filter_scope": {
+                "core_keywords": _fresh_scope_core_keywords(
+                    db, prompt_ids=observed_prompt_ids
+                ),
+                "platforms": _fresh_scope_platforms(
+                    db, platform_codes=tuple(snapshot.current.platform_codes)
+                    if snapshot.current
+                    else (),
+                ),
+            },
+        }
+    )
+    return payload
+
+
+def is_fresh_scope_snapshot(data_scope_snapshot: dict[str, Any] | None) -> bool:
+    """本行是否携带请求受理时物化的 fresh 范围快照（schema v4）。
+
+    Worker 依此区分「fresh 版本」（只消费本行冻结 Run 与筛选维度）与
+    「legacy replay」（历史 supersedes 继承行，缺失必需快照时以 40923 安全失败）。
+    """
+    if not isinstance(data_scope_snapshot, dict):
+        return False
+    return (
+        data_scope_snapshot.get("scope_schema_version") == FRESH_SCOPE_SCHEMA_VERSION
+        and data_scope_snapshot.get("scope_origin") == FRESH_SCOPE_ORIGIN
+        and data_scope_snapshot.get("scope_materialized") is True
+    )
+
+
 def _frozen_scope_error(*, fields: list[str], reason: str) -> BusinessException:
     """冻结数据范围不合格的统一 40923 领域错误（不泄露 Run ID / 审计内容）。"""
     return BusinessException(
@@ -261,9 +450,12 @@ def _as_utc_instant(value: datetime) -> datetime:
 
 def _snapshot_instant_matches(value: datetime, expected: datetime) -> bool:
     if expected.tzinfo is None:
-        # SQLite 测试库不保留 tzinfo：读回的 naive 值等于写入时的墙钟值，
-        # 与快照 iso 的墙钟部分比较（生产 timestamptz 恒为 aware，不走此分支）。
-        return value.replace(tzinfo=None) == expected
+        # SQLite 测试库不保留 tzinfo：读回的 naive 值等于写入时的墙钟值，可能是 UTC
+        # 或项目周期时区表示。同一瞬时按「墙钟相等」或「naive 视为 UTC」任一解释
+        # 成立即视为一致（生产 timestamptz 恒为 aware，不走此分支）。
+        return value.replace(tzinfo=None) == expected or _as_utc_instant(
+            value
+        ) == expected.replace(tzinfo=timezone.utc)
     return _as_utc_instant(value) == _as_utc_instant(expected)
 
 
@@ -324,20 +516,21 @@ def validate_frozen_scope_snapshot(
     period_start: datetime,
     period_end: datetime,
 ) -> dict[str, Any]:
-    """校验来源报告的冻结快照满足强制再生资格；不合格抛出 40923。
+    """校验报告自身的冻结范围快照；不合格抛出 40923。
 
-    校验 scope_schema_version=2、模板为 competitive_periodic_v2、current/previous
-    双周期 Run 集合存在且为 int 数组、快照元数据与报告逻辑周期一致。
-    返回原快照 dict，供后续深拷贝复用。
+    校验 scope_schema_version（v2 / v3 / v4）、模板为 competitive_periodic_v2、
+    current/previous 双周期 Run 集合存在且为 int 数组、快照元数据与报告逻辑周期
+    一致。v4（force 受理时物化的 fresh 范围）额外要求 scope_origin 为
+    ``fresh_period_request`` 且 scope_materialized=true，保证 Worker 不会把
+    “未物化”范围当作已冻结数据消费。
+    返回原快照 dict，供后续复用。
     """
     if not isinstance(data_scope_snapshot, dict):
         raise _frozen_scope_error(
             fields=["data_scope_snapshot"], reason="missing_or_not_a_dict"
         )
-    if (
-        data_scope_snapshot.get("scope_schema_version")
-        not in _SUPPORTED_SCHEMA_VERSIONS
-    ):
+    schema_version = data_scope_snapshot.get("scope_schema_version")
+    if schema_version not in _SUPPORTED_SCHEMA_VERSIONS:
         raise _frozen_scope_error(
             fields=["scope_schema_version"], reason="unsupported_schema_version"
         )
@@ -362,6 +555,16 @@ def validate_frozen_scope_snapshot(
         raise _frozen_scope_error(
             fields=["current.run_ids"], reason="empty_current_run_ids"
         )
+    if schema_version == FRESH_SCOPE_SCHEMA_VERSION:
+        # v4：必须显式声明来源与物化状态（fresh 范围不接受未物化/来源不明快照）
+        if data_scope_snapshot.get("scope_origin") != FRESH_SCOPE_ORIGIN:
+            raise _frozen_scope_error(
+                fields=["scope_origin"], reason="unsupported_scope_origin"
+            )
+        if data_scope_snapshot.get("scope_materialized") is not True:
+            raise _frozen_scope_error(
+                fields=["scope_materialized"], reason="scope_not_materialized"
+            )
     return data_scope_snapshot
 
 
@@ -371,7 +574,7 @@ def build_competitive_scope_snapshot_from_frozen(
     project_id: int,
     data_scope_snapshot: dict[str, Any],
 ) -> CompetitiveScopeSnapshot:
-    """从 schema v2 冻结快照重建跨期 scope（强制再生专用）。
+    """从 schema v2 / v3 / v4 冻结快照重建跨期 scope（fresh 版本与历史重放专用）。
 
     当前/上期/合并窗口均只使用冻结 Run ID（``resolve_frozen_observation_scope``），
     不触发实时 cohort 解析；数据完整度取自快照而非运行时的 analysis_status。
@@ -413,14 +616,14 @@ def build_competitive_scope_snapshot_from_frozen(
     platform_codes = data_scope_snapshot.get("platform_codes")
     if platform_codes is not None and not isinstance(platform_codes, list):
         raise _frozen_scope_error(fields=["platform_codes"], reason="not_a_list")
-    # v3：必须携带可解析的冻结品牌比较范围；缺失/非法安全失败，不查实时配置补齐。
+    # v3 / v4：必须携带可解析的冻结品牌比较范围；缺失/非法安全失败，不查实时配置补齐。
     # v2 legacy：无冻结竞品集合，按当前生效范围解析（不得把 v2 误称为已冻结集合）。
     schema_version = data_scope_snapshot.get("scope_schema_version")
     frozen_brand_scope: BrandComparisonScope | None = None
     stored_metric_fingerprint = data_scope_snapshot.get(
         "metric_definition_fingerprint"
     )
-    if schema_version == SCOPE_SCHEMA_VERSION:
+    if schema_version in (SCOPE_SCHEMA_VERSION, FRESH_SCOPE_SCHEMA_VERSION):
         brand_payload = data_scope_snapshot.get("brand_comparison_scope")
         if not isinstance(brand_payload, dict):
             raise _frozen_scope_error(

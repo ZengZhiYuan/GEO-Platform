@@ -3081,3 +3081,238 @@ def test_project_sort_order_renumber_handles_single_project():
     _run_project_sort_order_renumber(engine, "upgrade")
 
     assert _project_sort_order_values(engine) == {42: 1}
+
+
+# ---------- 周期报告跨格式逻辑版本键与 html：geo_monitoring_0064 ----------
+
+PERIODIC_HTML_NAME = "20260917_0064_geo_monitoring_periodic_html.py"
+
+_GEO_REPORT_0062_COLUMNS = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id BIGINT NOT NULL,
+    run_id BIGINT,
+    report_type VARCHAR(20) NOT NULL DEFAULT 'single_run',
+    template_code VARCHAR(64) NOT NULL DEFAULT 'structured',
+    period_start DATETIME,
+    period_end DATETIME,
+    generation_no INTEGER NOT NULL DEFAULT 1,
+    supersedes_report_id BIGINT,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    format VARCHAR(20) NOT NULL,
+    file_name VARCHAR(255) NOT NULL,
+    relative_storage_path VARCHAR(500)
+"""
+
+_LEGACY_PERIOD_UNIQUE_SQL = (
+    "(project_id, report_type, period_start, period_end, format, "
+    "template_code, generation_no)"
+)
+
+
+def _seed_geo_report_0062_sqlite(engine) -> None:
+    """建 0062 基线 geo_report（含 format 的七列唯一约束）与一行历史 PDF 周报。
+
+    注意：SQLAlchemy 2.0.51 的 SQLite 约束反射正则不支持 ``UNIQUE`` 与 ``(``
+    之间的换行，约束必须与左括号保持同一行。
+    """
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE geo_report (
+                    {_GEO_REPORT_0062_COLUMNS},
+                    CONSTRAINT uq_geo_report_period UNIQUE {_LEGACY_PERIOD_UNIQUE_SQL},
+                    CONSTRAINT ck_geo_report_type_combo CHECK (((report_type = 'single_run' AND run_id IS NOT NULL AND period_start IS NULL AND period_end IS NULL) OR (report_type IN ('weekly','monthly','quarterly','yearly') AND run_id IS NULL AND period_start IS NOT NULL AND period_end IS NOT NULL AND format = 'pdf'))),
+                    CONSTRAINT ck_geo_report_format CHECK (format IN ('md', 'html', 'pdf'))
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_report (
+                    project_id, report_type, template_code, status, format,
+                    file_name, period_start, period_end, generation_no
+                ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'completed',
+                          'pdf', '历史周报.pdf', '2026-08-10 00:00:00',
+                          '2026-08-17 00:00:00', 1)
+                """
+            )
+        )
+
+
+def _periodic_html_migration_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0064_periodic_html",
+        VERSIONS_DIR / PERIODIC_HTML_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_periodic_html_migration(engine, operation: str) -> None:
+    """执行 0064 的 upgrade/downgrade；SQLite 需 per-migration 真实事务提交。"""
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            with context.begin_transaction(_per_migration=True):
+                getattr(_periodic_html_migration_module(), operation)()
+
+
+def _insert_geo_report_row(
+    engine,
+    *,
+    period_start: str,
+    period_end: str,
+    fmt: str,
+    generation_no: int,
+    file_name: str,
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_report (
+                    project_id, report_type, template_code, status, format,
+                    file_name, period_start, period_end, generation_no
+                ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'pending',
+                          :fmt, :file_name, :period_start, :period_end, :generation_no)
+                """
+            ),
+            {
+                "fmt": fmt,
+                "file_name": file_name,
+                "period_start": period_start,
+                "period_end": period_end,
+                "generation_no": generation_no,
+            },
+        )
+
+
+def _assert_insert_rejected(engine, *, expect: str, **row) -> None:
+    with pytest.raises(Exception, match=expect):
+        _insert_geo_report_row(engine, **row)
+
+
+def test_periodic_html_migration_sqlite_upgrade_schema_and_data():
+    """0064 SQLite upgrade：跨格式逻辑版本键 + 周期 html 合法，历史行原样保留。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_geo_report_0062_sqlite(engine)
+
+    _run_periodic_html_migration(engine, "upgrade")
+
+    inspector = inspect(engine)
+    unique_by_name = {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints("geo_report")
+    }
+    assert unique_by_name["uq_geo_report_period"] == [
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "template_code",
+        "generation_no",
+    ]
+
+    # 历史 PDF 周报行不被改写
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT format, file_name, generation_no, status FROM geo_report "
+                "WHERE id = 1"
+            )
+        ).one()
+    assert tuple(row) == ("pdf", "历史周报.pdf", 1, "completed")
+
+    # 新周期：html 周期报告合法
+    _insert_geo_report_row(
+        engine,
+        period_start="2026-09-14 00:00:00",
+        period_end="2026-09-21 00:00:00",
+        fmt="html",
+        generation_no=1,
+        file_name="新周报.html",
+    )
+    # 同一逻辑周期：不同 format 不能复用同一 generation_no
+    _assert_insert_rejected(
+        engine,
+        expect="UNIQUE",
+        period_start="2026-08-10 00:00:00",
+        period_end="2026-08-17 00:00:00",
+        fmt="html",
+        generation_no=1,
+        file_name="历史周报(html).html",
+    )
+    # 跨格式版本序号连续：同一逻辑周期 generation_no=2 / html 合法
+    _insert_geo_report_row(
+        engine,
+        period_start="2026-08-10 00:00:00",
+        period_end="2026-08-17 00:00:00",
+        fmt="html",
+        generation_no=2,
+        file_name="历史周报(2).html",
+    )
+    # md 仍不是合法周期格式
+    _assert_insert_rejected(
+        engine,
+        expect="CHECK constraint failed: ck_geo_report_type_combo",
+        period_start="2026-09-21 00:00:00",
+        period_end="2026-09-28 00:00:00",
+        fmt="md",
+        generation_no=1,
+        file_name="非法周报.md",
+    )
+
+
+def test_periodic_html_migration_sqlite_downgrade_restores_legacy_constraints():
+    """0064 SQLite downgrade：恢复含 format 的七列唯一键与「周期仅 pdf」检查。
+
+    含 html 周期报告的数据无法通过重建，需先按业务处理这些行（生产回滚默认
+    不 downgrade 数据库）。
+    """
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_geo_report_0062_sqlite(engine)
+    _run_periodic_html_migration(engine, "upgrade")
+    _insert_geo_report_row(
+        engine,
+        period_start="2026-08-10 00:00:00",
+        period_end="2026-08-17 00:00:00",
+        fmt="html",
+        generation_no=2,
+        file_name="历史周报(2).html",
+    )
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM geo_report WHERE format = 'html'"))
+
+    _run_periodic_html_migration(engine, "downgrade")
+
+    inspector = inspect(engine)
+    unique_by_name = {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints("geo_report")
+    }
+    assert unique_by_name["uq_geo_report_period"] == [
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "format",
+        "template_code",
+        "generation_no",
+    ]
+    with engine.connect() as conn:
+        count = conn.execute(text("SELECT COUNT(*) FROM geo_report")).scalar_one()
+    assert count == 1  # 历史 PDF 行保留
+    # 恢复后 html 周期报告重新被拒（周期仅 pdf）
+    _assert_insert_rejected(
+        engine,
+        expect="CHECK constraint failed: ck_geo_report_type_combo",
+        period_start="2026-09-14 00:00:00",
+        period_end="2026-09-21 00:00:00",
+        fmt="html",
+        generation_no=1,
+        file_name="回滚后周报.html",
+    )

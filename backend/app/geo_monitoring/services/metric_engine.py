@@ -7,7 +7,7 @@ Aggregation is SQL conditional aggregation (``count(distinct Observation.id)`` /
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import date
 from decimal import Decimal
 from typing import Literal, cast
@@ -29,10 +29,15 @@ from sqlalchemy import (
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import ColumnElement
 
+from app.geo_monitoring.analysis.comprehensive_rankings import (
+    assign_competition_ranks,
+    metric_sort_key,
+)
 from app.geo_monitoring.analysis.metric_registry import (
     METRIC_DEFINITIONS,
     MetricDefinition,
 )
+from app.geo_monitoring.models import Prompt
 from app.geo_monitoring.observation_models import (
     Observation,
     ObservationAnalysisState,
@@ -265,29 +270,25 @@ def aggregate_brand_metrics_by_day(
             raise ValueError(f"{definition.metric_code} is not a brand metric")
 
     members = _brand_stat_members(scope)
-    out: dict[date, dict[str, MetricAggregate]] = {day: {} for day, _ in partitions}
     if members is not None:
-        quality_by_day = _sql_quality_by_day(db, scope)
-        stats_by_scope: dict[str, dict[date, dict[str, _BrandStat]]] = {}
-        for sample_scope, scoped_defs in _group_brand_definitions(definitions).items():
-            stats_by_scope[sample_scope] = _sql_member_day_stats_for_scope(
-                db, scope, members, sample_scope, scoped_defs
-            )
-        for definition in definitions:
-            day_stats = stats_by_scope[definition.sample_scope]
-            for day, _run_ids in partitions:
-                day_rows = _member_aggregates_from_stats(
-                    definition,
-                    members,
-                    day_stats.get(day, {}),
-                    quality=quality_by_day.get(day, _empty_quality()),
-                )
-                if len(metric_codes) == 1:
-                    out[day].update(day_rows)
-                else:
-                    for brand_key, aggregate in day_rows.items():
-                        out[day][f"{definition.metric_code}:{brand_key}"] = aggregate
-        return out
+        # 无额外维度的成员路径直接委托多维实现，避免同一套日合并逻辑两份。
+        grouped = aggregate_brand_metrics_by_day_filters(
+            db, scope, metric_codes, group_by=()
+        )
+        aggregated: dict[date, dict[str, MetricAggregate]] = {
+            day: {} for day, _ in partitions
+        }
+        for aggregate in grouped.get((), []):
+            day = cast(date, aggregate.group_key[0])
+            brand_key = cast(str, aggregate.group_key[-1])
+            # 保持既有读取契约：day 是外层键，group_key 仍为 (member_key,)。
+            day_aggregate = dataclass_replace(aggregate, group_key=(brand_key,))
+            day_rows = aggregated.setdefault(day, {})
+            if len(metric_codes) == 1:
+                day_rows[brand_key] = day_aggregate
+            else:
+                day_rows[f"{aggregate.metric_code}:{brand_key}"] = day_aggregate
+        return aggregated
 
     quality_by_day = _sql_quality_by_day(db, scope)
     cohort = _sql_cohort_brand_keys(db, scope)
@@ -297,19 +298,22 @@ def aggregate_brand_metrics_by_day(
             db, scope, sample_scope, scoped_defs
         )
 
+    legacy_out: dict[date, dict[str, MetricAggregate]] = {
+        day: {} for day, _ in partitions
+    }
     for definition in definitions:
         day_stats = legacy_stats_by_scope[definition.sample_scope]
         for day, _run_ids in partitions:
-            quality = quality_by_day.get(day, _empty_quality())
+            quality = quality_by_day.get((day,), _empty_quality())
             day_rows = _brand_aggregates_from_stats(
                 definition, cohort, quality, day_stats.get(day, {})
             )
             if len(metric_codes) == 1:
-                out[day].update(day_rows)
+                legacy_out[day].update(day_rows)
             else:
                 for brand_key, aggregate in day_rows.items():
-                    out[day][f"{definition.metric_code}:{brand_key}"] = aggregate
-    return out
+                    legacy_out[day][f"{definition.metric_code}:{brand_key}"] = aggregate
+    return legacy_out
 
 
 def _require_definition(metric_code: str) -> MetricDefinition:
@@ -317,6 +321,222 @@ def _require_definition(metric_code: str) -> MetricDefinition:
     if definition is None:
         raise KeyError(f"unknown metric_code: {metric_code}")
     return definition
+
+
+MetricGroupDimension = Literal["core_keyword_id", "platform_code"]
+
+_SUPPORTED_GROUP_DIMENSIONS = frozenset({"core_keyword_id", "platform_code"})
+
+# 综合排名输入列：与 compute_comprehensive_brand_ranks 的排序键同源。
+_RANK_INPUT_DEFINITIONS = ("rank_score", "rank_coverage_rate", "average_rank")
+
+
+def aggregate_brand_metrics_by_day_filters(
+    db: Session,
+    scope: ObservationScope,
+    metric_codes: Sequence[str],
+    *,
+    group_by: Sequence[MetricGroupDimension],
+) -> dict[tuple[object, ...], list[MetricAggregate]]:
+    """按指定维度批量聚合，统一排除品牌导向问题。
+
+    自然样本池固定为 Metric Registry 的 ``organic_brand``（
+    ``Observation.contains_brand = false``）：八项品牌指标及其分母共享同一
+    过滤口径，品牌导向问题只进入 ``MetricQuality.brand_directed_answer_count``。
+
+    返回 ``{分组维度值元组: [MetricAggregate, ...]}``：外层键按 ``group_by``
+    给定顺序取值（``core_keyword_id`` 为 ``None`` 表示「未归类」）；内层覆盖
+    所有请求指标 × 所有自然日 × 所有冻结品牌成员，每个聚合的
+    ``group_key`` 为 ``(day, *分组维度值, member_key)``。
+
+    无额外维度时覆盖 scope 的每个自然日（含无观测日）；带维度时只覆盖实际
+    存在的组合。查询形状固定：每维度组合一次分母集合 + 一次成员统计 + 一次
+    每日质量，不随核心词 × 平台 × 指标 × 日期数增长。
+
+    ``scope`` 必须已附加冻结品牌比较范围（``attach_brand_comparison_scope``）；
+    ``comprehensive_rank`` 在同一分组内对目标品牌与冻结竞品集合排名。
+    """
+    dimensions = tuple(dict.fromkeys(str(dimension) for dimension in group_by))
+    for dimension in dimensions:
+        if dimension not in _SUPPORTED_GROUP_DIMENSIONS:
+            raise ValueError(f"unsupported group_by field: {dimension}")
+    if not metric_codes:
+        return {}
+
+    partitions = _day_partitions(scope)
+    if not partitions:
+        return {}
+
+    definitions = [_require_definition(code) for code in metric_codes]
+    for definition in definitions:
+        if not definition.requires_brand:
+            raise ValueError(f"{definition.metric_code} is not a brand metric")
+    members = _brand_stat_members(scope)
+    if members is None:
+        raise ValueError(
+            "aggregate_brand_metrics_by_day_filters requires brand_comparison_scope"
+        )
+
+    requested_codes = {definition.metric_code for definition in definitions}
+    needs_rank = any(
+        definition.executor_code == "comprehensive_rank"
+        for definition in definitions
+    )
+    stat_definitions = [
+        definition
+        for definition in definitions
+        if definition.executor_code != "comprehensive_rank"
+    ]
+    if needs_rank:
+        stat_definitions.extend(
+            METRIC_DEFINITIONS[code]
+            for code in _RANK_INPUT_DEFINITIONS
+            if code not in requested_codes
+        )
+
+    definitions_by_scope = _group_brand_definitions(stat_definitions)
+    stats_by_scope: dict[str, dict[tuple[object, ...], dict[str, _BrandStat]]] = {}
+    for sample_scope, scoped_definitions in definitions_by_scope.items():
+        stats_by_scope[sample_scope] = _sql_member_day_stats_for_scope(
+            db,
+            scope,
+            members,
+            sample_scope,
+            scoped_definitions,
+            group_dimensions=dimensions,
+        )
+    quality_by_cell = _sql_quality_by_day(db, scope, dimensions)
+
+    if dimensions:
+        cells = sorted(
+            {
+                *quality_by_cell,
+                *(
+                    cell
+                    for per_scope in stats_by_scope.values()
+                    for cell in per_scope
+                ),
+            },
+            key=_cell_order_key,
+        )
+    else:
+        cells = [(day,) for day, _run_ids in partitions]
+
+    out: dict[tuple[object, ...], list[MetricAggregate]] = {}
+    for cell in cells:
+        quality = quality_by_cell.get(cell, _empty_quality())
+        aggregates_by_code: dict[str, dict[str, MetricAggregate]] = {}
+        for sample_scope, scoped_definitions in definitions_by_scope.items():
+            cell_stats = stats_by_scope[sample_scope].get(cell, {})
+            for definition in scoped_definitions:
+                aggregates_by_code[definition.metric_code] = (
+                    _member_aggregates_from_stats(
+                        definition, members, cell_stats, quality=quality
+                    )
+                )
+        if needs_rank:
+            aggregates_by_code["comprehensive_rank"] = (
+                _member_comprehensive_ranks(members, aggregates_by_code)
+            )
+        rows = out.setdefault(cell[1:], [])
+        for definition in definitions:
+            member_rows = aggregates_by_code.get(definition.metric_code)
+            if member_rows is None:
+                continue
+            for member in members:
+                aggregate = member_rows.get(member.key)
+                if aggregate is None:
+                    continue
+                rows.append(
+                    dataclass_replace(
+                        aggregate, group_key=(cell[0], *cell[1:], member.key)
+                    )
+                )
+    return out
+
+
+def _cell_order_key(cell: tuple[object, ...]) -> tuple[object, ...]:
+    """分组值稳定排序键：日期在前，缺失值（未归类）与数值统一可比较。"""
+    return (
+        cell[0],
+        *(
+            (1, "") if value is None else (0, str(value))
+            for value in cell[1:]
+        ),
+    )
+
+
+def _member_comprehensive_ranks(
+    members: Sequence[_BrandMember],
+    aggregates_by_code: Mapping[str, Mapping[str, MetricAggregate]],
+) -> dict[str, MetricAggregate]:
+    """同一分组内对目标品牌与冻结竞品集合分配 competition ranking 综合名次。
+
+    复用 ``metric_sort_key`` / ``assign_competition_ranks``，与
+    ``compute_comprehensive_brand_ranks(ranking_scope="configured")`` 同口径：
+    排序键来自同一分组内已聚合的成员桶（rank_score / 覆盖率 / 观测数 /
+    平均排名），零分母成员保留行并返回 null 但不占名次，并列仍为 ``1, 1, 3``。
+    """
+    definition = METRIC_DEFINITIONS["comprehensive_rank"]
+    score_rows = aggregates_by_code.get("rank_score", {})
+    coverage_rows = aggregates_by_code.get("rank_coverage_rate", {})
+    average_rows = aggregates_by_code.get("average_rank", {})
+
+    entries: list[tuple[_BrandMember, tuple, bool]] = []
+    for member in members:
+        score = score_rows.get(member.key)
+        coverage = coverage_rows.get(member.key)
+        average = average_rows.get(member.key)
+        observation_count = (
+            int(average.denominator)
+            if average is not None and average.denominator is not None
+            else 0
+        )
+        denominator = (
+            int(coverage.denominator)
+            if coverage is not None and coverage.denominator is not None
+            else 0
+        )
+        entries.append(
+            (
+                member,
+                metric_sort_key(
+                    rank_score=score.metric_value if score is not None else None,
+                    rank_coverage_rate=(
+                        coverage.metric_value if coverage is not None else None
+                    ),
+                    rank_observation_count=observation_count,
+                    average_rank=average.metric_value if average is not None else None,
+                ),
+                denominator > 0,
+            )
+        )
+
+    rankable = sorted(
+        (entry for entry in entries if entry[2]),
+        key=lambda entry: (entry[1], entry[0].brand_id),
+    )
+    ranks = assign_competition_ranks([entry[1] for entry in rankable])
+    rank_by_key = {
+        entry[0].key: rank
+        for entry, rank in zip(rankable, ranks, strict=True)
+    }
+
+    out: dict[str, MetricAggregate] = {}
+    for member, _sort_key, _rankable in entries:
+        score = score_rows.get(member.key)
+        rank = rank_by_key.get(member.key)
+        out[member.key] = MetricAggregate(
+            metric_code=definition.metric_code,
+            metric_version=definition.metric_version,
+            group_key=(member.key,),
+            numerator=None,
+            denominator=None,
+            metric_value=Decimal(rank) if rank is not None else None,
+            data_status=score.data_status if score is not None else "unavailable",
+            quality=score.quality if score is not None else _empty_quality(),
+        )
+    return out
 
 
 def _group_brand_definitions(
@@ -434,9 +654,23 @@ def _group_columns(group_by: tuple[str, ...]) -> list[ColumnElement]:
             cols.append(Observation.prompt_id)
         elif field == "run_id":
             cols.append(Observation.run_id)
+        elif field == "core_keyword_id":
+            # 核心词归属在 Prompt；Observation 只保存 prompt_id。
+            cols.append(Prompt.core_keyword_id)
         else:
             raise ValueError(f"unsupported group_by field: {field}")
     return cols
+
+
+def _join_group_dimensions(stmt, group_by: tuple[str, ...]):
+    """为需要额外表的维度补连接：``core_keyword_id`` 外连 Prompt。
+
+    外连保证缺失 Prompt 或 ``core_keyword_id IS NULL`` 的观测归入 NULL 分组，
+    不被静默丢弃。
+    """
+    if "core_keyword_id" in group_by:
+        return stmt.outerjoin(Prompt, Prompt.id == Observation.prompt_id)
+    return stmt
 
 
 def _sample_predicate(sample_scope: str) -> ColumnElement[bool]:
@@ -489,11 +723,17 @@ def _run_day_map(scope: ObservationScope) -> dict[int, date]:
 def _sql_quality_by_day(
     db: Session,
     scope: ObservationScope,
-) -> dict[date, MetricQuality]:
-    """Quality per calendar day via run_id aggregation + Python day merge."""
+    group_dimensions: tuple[str, ...] = (),
+) -> dict[tuple[object, ...], MetricQuality]:
+    """Quality per calendar day via run_id aggregation + Python day merge.
+
+    返回键为 ``(day, *分组维度值)``；``group_dimensions`` 为空时即 ``(day,)``，
+    兼容既有按日调用。
+    """
     if not scope.eligible.run_ids:
         return {}
     run_day = _run_day_map(scope)
+    group_cols = _group_columns(group_dimensions)
     BrandState = aliased(ObservationAnalysisState)
     brand_success = and_(
         Observation.status == "success",
@@ -503,6 +743,10 @@ def _sql_quality_by_day(
     stmt = (
         select(
             Observation.run_id.label("run_id"),
+            *(
+                column.label(dimension)
+                for dimension, column in zip(group_dimensions, group_cols)
+            ),
             func.count(Observation.id).label("expected"),
             func.coalesce(
                 func.sum(case((Observation.status == "success", 1), else_=0)), 0
@@ -568,15 +812,18 @@ def _sql_quality_by_day(
             ),
         )
         .where(*_scope_observation_filters(scope))
-        .group_by(Observation.run_id)
     )
-    acc: dict[date, dict[str, int]] = {}
+    stmt = _join_group_dimensions(stmt, group_dimensions).group_by(
+        Observation.run_id, *group_cols
+    )
+    acc: dict[tuple[object, ...], dict[str, int]] = {}
     for row in db.execute(stmt).all():
         day = run_day.get(int(row.run_id))
         if day is None:
             continue
+        cell = (day, *(row[index] for index in range(1, len(group_cols) + 1)))
         bucket = acc.setdefault(
-            day,
+            cell,
             {
                 "expected": 0,
                 "collected": 0,
@@ -593,7 +840,7 @@ def _sql_quality_by_day(
         bucket["directed"] += int(row.directed or 0)
         bucket["brand_success"] += int(row.brand_success or 0)
     return {
-        day: _quality_from_counts(
+        cell: _quality_from_counts(
             expected=vals["expected"],
             collected=vals["collected"],
             valid=vals["valid"],
@@ -602,7 +849,7 @@ def _sql_quality_by_day(
             brand_success=vals["brand_success"],
             brand_total_valid=vals["valid"],
         )
-        for day, vals in acc.items()
+        for cell, vals in acc.items()
     }
 
 
@@ -690,6 +937,7 @@ def _sql_quality_by_group(
         )
         .where(*_scope_observation_filters(scope))
     )
+    stmt = _join_group_dimensions(stmt, group_by)
     if group_cols:
         stmt = stmt.group_by(*group_cols)
 
@@ -1271,6 +1519,7 @@ def _build_member_den_stmt(
     sample_pred,
     *,
     by_run: bool,
+    group_dimensions: tuple[str, ...] = (),
 ):
     """每成员分母：按 Run 预聚合 + 成员 Run 集，避免 成员 × 观察 笛卡尔积。
 
@@ -1278,11 +1527,21 @@ def _build_member_den_stmt(
     参与的 Run"（target=全部 cohort Run，competitor=代次匹配的 RBS Run），
     两者按 run_id 外连求和。语义与"target 统计公共自然样本、competitor 与
     专属 Run 集相交"一致，无逐行相关子查询（PG 上关联子查询会执行数百万次）。
+
+    ``group_dimensions`` 追加分组维度列（如 ``core_keyword_id``），仅支持
+    ``by_run=True``：分母集合与成员统计必须按同一维度键对齐。
     """
+    if group_dimensions and not by_run:
+        raise ValueError("group_dimensions requires by_run=True")
+    group_cols = _group_columns(group_dimensions)
     BrandState = aliased(ObservationAnalysisState)
     run_stats = (
         select(
             Observation.run_id.label("run_id"),
+            *(
+                column.label(dimension)
+                for dimension, column in zip(group_dimensions, group_cols)
+            ),
             # 每 Run 内 Observation.id 唯一且 BrandState 外连至多一行
             # （uq_geo_analysis_state_observation_analyzer 部分唯一），
             # count(DISTINCT id) ≡ count(*)，免 DISTINCT 排序。
@@ -1318,7 +1577,10 @@ def _build_member_den_stmt(
             *_member_observation_extra_filters(scope),
             sample_pred,
         )
-        .group_by(Observation.run_id)
+    )
+    run_stats = (
+        _join_group_dimensions(run_stats, group_dimensions)
+        .group_by(Observation.run_id, *group_cols)
         .cte("run_stats")
     )
     all_runs = (
@@ -1356,10 +1618,12 @@ def _build_member_den_stmt(
         .cte("member_runs")
     )
     if by_run:
+        # 列顺序固定为 (run_id, member_key, *分组维度, ...)：调用方按位置读取维度。
         return (
             select(
-                member_runs.c.member_key.label("member_key"),
                 member_runs.c.run_id.label("run_id"),
+                member_runs.c.member_key.label("member_key"),
+                *(run_stats.c[dimension] for dimension in group_dimensions),
                 func.coalesce(run_stats.c.sample_den, 0).label("sample_den"),
                 func.coalesce(run_stats.c.incomplete_count, 0).label(
                     "incomplete_count"
@@ -1513,8 +1777,13 @@ def _sql_member_day_stats_for_scope(
     members: Sequence[_BrandMember],
     sample_scope: str,
     definitions: Sequence[MetricDefinition],
-) -> dict[date, dict[str, _BrandStat]]:
-    """每成员 × 每自然日：SQL 按 run_id 聚合，Python 按日合并，分母逐日重算。"""
+    group_dimensions: tuple[str, ...] = (),
+) -> dict[tuple[object, ...], dict[str, _BrandStat]]:
+    """每成员 × 每自然日（× 分组维度）：SQL 按 run_id 聚合，Python 按日合并。
+
+    返回键为 ``(day, *分组维度值)``；``group_dimensions`` 为空时即 ``(day,)``。
+    分母逐单元格重算，成员 Run 集与观察行均按同一维度切片。
+    """
     if not scope.eligible.run_ids:
         return {}
     run_day = _run_day_map(scope)
@@ -1522,17 +1791,33 @@ def _sql_member_day_stats_for_scope(
     sample_pred = _sample_predicate(sample_scope)
     n_values = _top_n_values(definitions)
     decay = _decay_factor_for_stats(definitions)
+    group_cols = _group_columns(group_dimensions)
     members_cte = _members_cte(members)
 
-    den_stmt = _build_member_den_stmt(
-        scope, members_cte, cohort_ids, sample_pred, by_run=True
-    )
-    den_by_day: dict[date, dict[str, list[int]]] = {}
-    for row in db.execute(den_stmt).all():
+    # 两个语句的列前缀固定为 (run_id, member_key, *分组维度)：维度从索引 2 起。
+    def _cell(row) -> tuple[object, ...] | None:
         day = run_day.get(int(row.run_id))
         if day is None:
+            return None
+        return (
+            day,
+            *(row[index] for index in range(2, 2 + len(group_dimensions))),
+        )
+
+    den_stmt = _build_member_den_stmt(
+        scope,
+        members_cte,
+        cohort_ids,
+        sample_pred,
+        by_run=True,
+        group_dimensions=group_dimensions,
+    )
+    den_by_cell: dict[tuple[object, ...], dict[str, list[int]]] = {}
+    for row in db.execute(den_stmt).all():
+        cell = _cell(row)
+        if cell is None:
             continue
-        bucket = den_by_day.setdefault(day, {})
+        bucket = den_by_cell.setdefault(cell, {})
         sample_den, incomplete = bucket.get(str(row.member_key), [0, 0])
         bucket[str(row.member_key)] = [
             sample_den + int(row.sample_den or 0),
@@ -1557,6 +1842,7 @@ def _sql_member_day_stats_for_scope(
         select(
             member_rbs.c.run_id.label("run_id"),
             member_rbs.c.member_key.label("member_key"),
+            *(column.label(dimension) for dimension, column in zip(group_dimensions, group_cols)),
             _count_case(mentioned).label("mention_obs"),
             *top_n_cols,
             func.coalesce(
@@ -1584,14 +1870,18 @@ def _sql_member_day_stats_for_scope(
                 sample_pred,
             ),
         )
-        .group_by(member_rbs.c.run_id, member_rbs.c.member_key)
     )
-    merged: dict[date, dict[str, dict[str, object]]] = {}
+    stats_stmt = _join_group_dimensions(stats_stmt, group_dimensions).group_by(
+        member_rbs.c.run_id,
+        member_rbs.c.member_key,
+        *group_cols,
+    )
+    merged: dict[tuple[object, ...], dict[str, dict[str, object]]] = {}
     for row in db.execute(stats_stmt).all():
-        day = run_day.get(int(row.run_id))
-        if day is None:
+        cell = _cell(row)
+        if cell is None:
             continue
-        bucket = merged.setdefault(day, {}).setdefault(
+        bucket = merged.setdefault(cell, {}).setdefault(
             str(row.member_key),
             {
                 "mention_obs": 0,
@@ -1620,12 +1910,12 @@ def _sql_member_day_stats_for_scope(
         )
 
     member_keys = [member.key for member in members]
-    out: dict[date, dict[str, _BrandStat]] = {}
-    all_days = set(den_by_day) | set(merged)
-    for day in all_days:
-        dens = den_by_day.get(day, {})
-        stats = merged.get(day, {})
-        day_out: dict[str, _BrandStat] = {}
+    out: dict[tuple[object, ...], dict[str, _BrandStat]] = {}
+    all_cells = set(den_by_cell) | set(merged)
+    for cell in all_cells:
+        dens = den_by_cell.get(cell, {})
+        stats = merged.get(cell, {})
+        cell_out: dict[str, _BrandStat] = {}
         for key in member_keys:
             sample_den, incomplete_count = dens.get(key, [0, 0])
             values = stats.get(
@@ -1639,7 +1929,7 @@ def _sql_member_day_stats_for_scope(
                     "text_occurrences": 0,
                 },
             )
-            day_out[key] = _BrandStat(
+            cell_out[key] = _BrandStat(
                 mention_obs=int(values["mention_obs"]),
                 top_n_by_n=dict(cast(dict[int, int], values["top_n_by_n"])),
                 rank_sum=int(values["rank_sum"]),
@@ -1649,7 +1939,7 @@ def _sql_member_day_stats_for_scope(
                 sample_den=sample_den,
                 incomplete=incomplete_count > 0,
             )
-        out[day] = day_out
+        out[cell] = cell_out
     return out
 
 
@@ -1854,6 +2144,7 @@ def _sql_citation_metrics(
         )
         .where(*_scope_observation_filters(scope))
     )
+    stmt = _join_group_dimensions(stmt, group_by)
     if group_cols:
         stmt = stmt.group_by(*group_cols)
 

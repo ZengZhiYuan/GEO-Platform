@@ -71,8 +71,7 @@ def test_html_contains_target_layout_elements(session_factory):
     assert "目录" in html                          # 目录
     assert "class=\"kpi-grid\"" in html and html.count("class=\"kpi-card\"") == 4  # 封面 4 KPI
     assert "最强" in html and "最弱" in html        # 平台结论句
-    assert 'fill="#5E6B7A">08-10</text>' in html     # 趋势图 x 轴逐点日期标签（MM-DD）
-    assert 'class="legend"' in html              # 图例容器（trend_series.series 存在时渲染）
+    assert 'class="legend"' in html              # 1.2 本期/上期图例容器
     assert "GEO 品牌竞争分析周报" in html
     assert "2026 年第 33 周" in html
 
@@ -137,16 +136,31 @@ def test_html_escapes_user_content(session_factory):
 
 def test_html_has_no_external_resources(session_factory):
     html = _render_weekly(session_factory)
-    # 仅内联 SVG 命名空间允许 http://www.w3.org；其余外链一律禁止
-    normalized = html.replace("http://www.w3.org/2000/svg", "SVG-NS")
-    for forbidden in ("http://", "https://", "src=", "@import", "url(", "<script"):
-        assert forbidden not in normalized, f"模板不得引用外部资源: {forbidden}"
+    # 报告完全自包含：无 CDN / 外链 / 远程字体 / 运行时请求（内联脚本与内联 SVG 允许）
+    for forbidden in (
+        "http://",
+        "https://",
+        "src=",
+        "@import",
+        "url(",
+        "<link",
+        "<img",
+        "<iframe",
+        "fetch(",
+        "XMLHttpRequest",
+        "WebSocket",
+        "importScripts",
+        "echarts",
+        "Chart.js",
+    ):
+        assert forbidden not in html, f"模板不得引用外部资源: {forbidden}"
 
 
-def test_html_trend_svg_inline(session_factory):
+def test_html_trend_chart_is_inline_svg_and_script(session_factory):
     html = _render_weekly(session_factory)
-    assert "<svg" in html and "xmlns" in html
-    assert "stroke-dasharray" in html
+    assert "<svg" in html and 'id="trend-chart"' in html
+    assert "createElementNS" in html          # 内联 SVG 由原生脚本绘制
+    assert 'type="application/json" id="trend-data"' in html
 
 
 def test_html_handles_monthly_and_quarterly_titles(session_factory):
@@ -615,3 +629,199 @@ def test_html_history_section_absent_for_monthly_reports(session_factory):
     html = render_competitive_html(context)
     assert _2_6_TITLE not in html
     assert context["work_citation_history"]["status"]["status"] == "not_applicable"
+
+
+# ---------- Task 4：第 1.2 节交互式趋势图 ----------
+
+_TREND_METRIC_CODES = (
+    "mention_rate",
+    "top1_rate",
+    "top3_rate",
+    "top10_rate",
+    "share_of_voice",
+    "average_rank",
+    "rank_score",
+    "comprehensive_rank",
+)
+
+
+def _trend_context(session_factory, **kwargs) -> dict:
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", **kwargs
+    )
+    with session_factory() as db:
+        return build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+
+
+def _trend_node(html: str) -> str:
+    """取出交互数据 JSON 节点原文。"""
+    return html.split('id="trend-data">', 1)[1].split("</script>", 1)[0]
+
+
+def test_html_trend_section_drops_static_svg(session_factory):
+    """第 1.2 节不再依赖 trend_series.svg | safe（其余章节不变）。"""
+    context = _trend_context(session_factory)
+    context["trend_series"]["svg"] = '<svg id="static-trend-sentinel"></svg>'
+    html = render_competitive_html(context)
+    assert "static-trend-sentinel" not in html
+    assert "1.3 分平台快照" in html  # 相邻章节保持原样
+
+
+def test_html_contains_interactive_trend_controls_and_safe_json(session_factory):
+    html = render_competitive_html(_trend_context(session_factory))
+    for marker in (
+        'id="trend-metric"',
+        'id="trend-core-keyword"',
+        'id="trend-platform"',
+        'id="trend-chart"',
+        'id="trend-tooltip"',
+        'id="trend-data"',
+        'type="application/json"',
+    ):
+        assert marker in html, f"缺少交互趋势元素: {marker}"
+    # 数据节点承载全部八项指标（前端只切换、不重算）
+    node = _trend_node(html)
+    for code in _TREND_METRIC_CODES:
+        assert f'"code": "{code}"' in node
+    assert '"series_by_filter"' in node
+    assert '"default_selection"' in node
+    # tooltip 使用 textContent 组装文案，不用 innerHTML 注入业务文本
+    assert "textContent" in html
+    assert "innerHTML" not in html
+
+
+def test_html_trend_json_escapes_business_text(session_factory):
+    """核心词/平台/品牌名含特殊字符时无法闭合 script 标签或注入 HTML。"""
+    context = _trend_context(session_factory)
+    hostile = "</script><script>alert(1)</script>"
+    context["trend_interactive"]["core_keywords"] = [
+        {"value": "99", "label": hostile}
+    ]
+    context["trend_interactive"]["platforms"] = [
+        {"value": "qwen", "label": '"><img src=x onerror=alert(1)>'}
+    ]
+    context["competitor_board"]["target"]["brand_name"] = hostile
+    html = render_competitive_html(context)
+    assert hostile not in html
+    assert "</script><script>" not in html
+    assert "<img src=x" not in html
+    # tojson 将 < > & ' 转义为 \\uXXXX，JSON.parse 仍可还原为纯文本
+    assert "\\u003c/script\\u003e" in html
+    assert "\\u003cimg src=x" in html
+
+
+def test_html_trend_static_table_for_no_javascript(session_factory):
+    """无脚本环境仍展示默认指标的数据表：第 1.2 节不得为空白。"""
+    context = _trend_context(session_factory)
+    html = render_competitive_html(context)
+    points = context["trend_interactive"]["series_by_filter"]["mention_rate|*|*"]
+    assert 'class="trend-static"' in html
+    assert "默认筛选组合" in html
+    start = html.index('class="trend-static"')
+    table = html[start : html.index("</table>", start)]
+    assert "日期" in table and "自然样本" in table and "排除品牌导向" in table
+    for point in points:
+        assert point["date"] in table
+    # 默认指标（提及率）按百分比两位小数展示，与前端 JS 格式一致
+    non_null = [point for point in points if point["value"] is not None]
+    assert non_null
+    expected = f"{float(non_null[0]['value']) * 100:.2f}%"
+    assert expected in table
+
+
+def test_html_trend_print_css_pins_default_combination(session_factory):
+    html = render_competitive_html(_trend_context(session_factory))
+    assert "@media print" in html
+    assert ".trend-controls { display: none; }" in html
+    assert "#trend-static { display: block; }" in html
+    # 活动筛选说明随交互变化，打印时与固定默认组合口径冲突 → 打印隐藏
+    assert "#trend-active-filters { display: none; }" in html
+    note = html.split('class="trend-print-note"', 1)[1].split("</p>", 1)[0]
+    assert "打印版固定为默认筛选组合" in note
+    assert "提及率" in note and "全部核心词" in note and "全部平台" in note
+
+
+def test_trend_value_filter_matches_frontend_rounding_rules():
+    """服务端 trend 格式化：单位决定精度，末位进位与前端一致（HALF_UP）。"""
+    from app.geo_monitoring.reports.competitive_periodic_renderer import (
+        _trend_value_filter,
+    )
+
+    # 百分比：两位小数；0.03125 → 3.125 的 tie 必须进位到 3.13（前端 toFixed(2) 同值）
+    assert _trend_value_filter("0.03125", "percent") == "3.13%"
+    assert _trend_value_filter("0.375", "percent") == "37.50%"
+    assert _trend_value_filter("1", "percent") == "100.00%"
+    assert _trend_value_filter("0", "percent") == "0.00%"
+    assert _trend_value_filter("0.28495", "percent") == "28.50%"
+    # 名次 / 分值：两位小数，同样按 HALF_UP 进位
+    assert _trend_value_filter("2.005", "rank") == "2.01"
+    assert _trend_value_filter("3.0000000000000000000000000000", "rank") == "3.00"
+    assert _trend_value_filter("0.5", "score") == "0.50"
+    # 综合排名：整数，与前端 Math.round 一致
+    assert _trend_value_filter("2.5", "rank_int") == "3"
+    assert _trend_value_filter("1.5", "rank_int") == "2"
+    assert _trend_value_filter("2.0000000000000000000000000000", "rank_int") == "2"
+    # 缺日 / 空分母：显示 —，绝不补 0
+    assert _trend_value_filter(None, "percent") == "—"
+    assert _trend_value_filter("", "rank") == "—"
+
+
+def test_html_trend_no_metrics_hides_controls_and_shows_one_message(session_factory):
+    """无指标数据集：不渲染筛选控件，空态文案只出现一条。"""
+    context = _trend_context(session_factory)
+    context["trend_interactive"] = {
+        "metrics": [],
+        "core_keywords": [],
+        "platforms": [],
+        "series_by_filter": {},
+        "default_selection": {
+            "metric_code": None,
+            "core_keyword_id": None,
+            "platform_code": None,
+        },
+    }
+    html = render_competitive_html(context)
+    assert 'id="trend-metric"' not in html
+    assert 'id="trend-core-keyword"' not in html
+    assert 'id="trend-platform"' not in html
+    assert 'id="trend-data"' in html
+    # 静态数据表退化为一条空态说明，模板不再输出「暂无足够趋势数据绘制曲线」以外的第二处提示
+    assert html.count("当前周期暂无趋势数据。") == 1
+
+
+def test_html_trend_data_node_covers_comparison_period(session_factory):
+    """对比期点真实存在于数据节点：整份 HTML 里的日期串可能来自第 1 章窗口说明。"""
+    import json
+
+    html = render_competitive_html(_trend_context(session_factory))
+    node = json.loads(_trend_node(html))
+    points = node["series_by_filter"]["mention_rate|*|*"]
+    comparison = [point for point in points if point["period"] == "comparison"]
+    assert comparison, "数据节点必须包含对比期点（current_period_start 未传入时会全部丢失）"
+    dated = [point for point in comparison if point["date"] == "2026-08-04"]
+    assert dated, [point["date"] for point in comparison]
+    assert dated[0]["value"] is not None
+    assert dated[0]["numerator"] is not None and dated[0]["denominator"] is not None
+
+
+def test_html_trend_data_excludes_debug_and_sensitive_fields(session_factory):
+    """产物不含模板调试对象、密钥、内部存储路径等敏感字段。"""
+    html = render_competitive_html(_trend_context(session_factory))
+    for forbidden in (
+        "{{",
+        "{%",
+        "Undefined",
+        "api_key",
+        "API_KEY",
+        "secret",
+        "password",
+        "sk-",
+        "oss://",
+        "C:\\",
+        "/var/",
+        "/home/",
+        "DEBUG",
+    ):
+        assert forbidden not in html, f"产物不得包含: {forbidden}"
