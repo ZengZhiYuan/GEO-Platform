@@ -6,7 +6,7 @@ import logging
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -14,6 +14,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
+from app.geo_monitoring.reports.competitive_periodic_scope import (
+    build_fresh_periodic_scope_snapshot,
+)
 from app.geo_monitoring.reports.period import (
     PERIODIC_REPORT_TIMEZONE,
     PERIODIC_REPORT_TYPES,
@@ -23,9 +26,13 @@ from app.geo_monitoring.reports.storage import GeoReport, is_stale_generating_re
 from app.geo_monitoring.reports.template_registry import (
     COMPETITIVE_PERIODIC_V2,
     STRUCTURED,
+    preferred_periodic_format,
     validate_template_for_report,
 )
 from app.geo_monitoring.services.analysis_scope import resolve_metric_scope
+from app.geo_monitoring.services.project_configuration import (
+    lock_project_configuration,
+)
 from app.geo_monitoring.services.tenant_access import stamp_tenant_fields
 
 logger = logging.getLogger(__name__)
@@ -38,6 +45,9 @@ _PDF_EXTENSION = ".pdf"
 # 强制再生来源不合格的统一业务错误码（HTTP 409），与冻结范围校验共用
 _REGENERATION_SOURCE_ERROR_CODE = 40923
 _REGENERATION_SOURCE_ERROR_STATUS = 409
+# 周期版本唯一键：fresh 强制生成的并发冲突只重试版本分配与插入
+_PERIODIC_GENERATION_UNIQUE_KEY = "uq_geo_report_period"
+_MAX_FRESH_GENERATION_RETRIES = 3
 
 
 @dataclass(frozen=True)
@@ -107,11 +117,14 @@ def periodic_file_name(
     *,
     brand_name: str,
     template_code: str = STRUCTURED,
+    fmt: str | None = None,
 ) -> str:
     """按周期类型与模板生成报告展示名（写入 ``GeoReport.file_name``）。
 
     一期 ``structured`` 维持“综合监测分析报告”命名；二期
     ``competitive_periodic_v2`` 使用“品牌竞争分析报告”命名，互不覆盖。
+    ``fmt`` 缺省按模板首选格式（二期 html / 一期 pdf）；历史与重放路径显式传
+    ``fmt="pdf"``，保证既有 PDF 名字逐字不变。
     """
     brand = (brand_name or "").strip() or "未命名品牌"
     local_start = (
@@ -119,15 +132,52 @@ def periodic_file_name(
         if period_start.tzinfo
         else period_start
     )
+    extension = f".{fmt or preferred_periodic_format(template_code)}"
     if template_code == COMPETITIVE_PERIODIC_V2:
         return _fit_file_name(
             brand,
-            _period_suffix(report_type, local_start, suffix_text="品牌竞争分析报告.pdf"),
+            _period_suffix(
+                report_type, local_start, suffix_text=f"品牌竞争分析报告{extension}"
+            ),
         )
     return _fit_file_name(
         brand,
-        _period_suffix(report_type, local_start, suffix_text="综合监测分析报告.pdf"),
+        _period_suffix(
+            report_type, local_start, suffix_text=f"综合监测分析报告{extension}"
+        ),
     )
+
+
+def versioned_file_name(base_stem: str, generation_no: int, extension: str) -> str:
+    """按版本序号生成文件名：第 1 版无后缀，第 N 版为 ASCII ``(N)`` 且置于扩展名前。
+
+    序号后缀只在新建报告上生成；历史 ``（第 N 版）.pdf`` 不重命名。文件名总长受
+    ``PERIODIC_FILE_NAME_MAX_LEN`` 约束，必要时截断 base_stem，保证不超库字段上限。
+    """
+    suffix = "" if generation_no == 1 else f"({generation_no})"
+    budget = max(PERIODIC_FILE_NAME_MAX_LEN - len(suffix) - len(extension), 0)
+    return f"{base_stem[:budget]}{suffix}{extension}"
+
+
+def _fresh_file_name(
+    request: PeriodicReportTriggerRequest,
+    *,
+    brand_name: str,
+    generation_no: int,
+) -> str:
+    """新建报告的展示名：按模板首选格式命名并追加版本序号。"""
+    fmt = preferred_periodic_format(request.template_code)
+    extension = f".{fmt}"
+    base_name = periodic_file_name(
+        request.report_type,
+        request.period_start,
+        request.period_end,
+        brand_name=brand_name,
+        template_code=request.template_code,
+        fmt=fmt,
+    )
+    stem = base_name[: -len(extension)] if base_name.endswith(extension) else base_name
+    return versioned_file_name(stem, generation_no, extension)
 
 
 def _repair_existing_periodic_pdf_file_name(db: Session, report: GeoReport) -> None:
@@ -219,8 +269,40 @@ def _validate_period_request(request: PeriodicReportTriggerRequest) -> None:
         raise BusinessException(message=f"非法周期类型: {request.report_type}", code=40060)
     if not is_natural_period(request.report_type, request.period_start, request.period_end):
         raise BusinessException(message="非法自然周期边界", code=40060)
-    # 模板 × 类型/格式组合校验（二期拒绝 yearly / 非 PDF）
-    validate_template_for_report(request.template_code, request.report_type, "pdf")
+    # 模板 × 类型/格式组合校验：新建周期报告按模板首选格式校验
+    # （二期 weekly + html；历史 pdf 行与历史重放仍合法）
+    validate_template_for_report(
+        request.template_code,
+        request.report_type,
+        preferred_periodic_format(request.template_code),
+    )
+
+
+def _latest_generation_row(
+    db: Session,
+    *,
+    project_id: int,
+    report_type: str,
+    period_start: datetime,
+    period_end: datetime,
+    template_code: str,
+) -> GeoReport | None:
+    """同逻辑键（项目 + 类型 + 周期 + 模板）下 generation_no 最大的记录。
+
+    含软删除行——软删除行仍占用唯一键与版本序号。``format`` 不参与逻辑键：
+    历史 ``generation_no=1 / pdf`` 与新的 ``generation_no=2 / html`` 属于同一版本链。
+    """
+    return db.execute(
+        select(GeoReport)
+        .where(
+            GeoReport.project_id == project_id,
+            GeoReport.report_type == report_type,
+            GeoReport.period_start == period_start,
+            GeoReport.period_end == period_end,
+            GeoReport.template_code == template_code,
+        )
+        .order_by(GeoReport.generation_no.desc(), GeoReport.id.desc())
+    ).scalars().first()
 
 
 def _find_existing_report(
@@ -232,20 +314,17 @@ def _find_existing_report(
     """同逻辑周期下的报告（含软删除行，软删除仍是屏障）。
 
     按 ``generation_no DESC, id DESC`` 取最新版本：同一逻辑周期可并存多代，
-    默认请求与强制再生一致基于最新版本做状态决策（含软删除行，软删除仍是屏障）。
+    默认请求与强制再生一致基于最新版本做状态决策；历史 PDF 与新 HTML 属于同一
+    版本链，任何 ``format`` 都必须被找到（否则会误判“无既有报告”并插入撞号行）。
     """
-    return db.execute(
-        select(GeoReport)
-        .where(
-            GeoReport.project_id == project_id,
-            GeoReport.report_type == request.report_type,
-            GeoReport.period_start == request.period_start,
-            GeoReport.period_end == request.period_end,
-            GeoReport.format == "pdf",
-            GeoReport.template_code == request.template_code,
-        )
-        .order_by(GeoReport.generation_no.desc(), GeoReport.id.desc())
-    ).scalars().first()
+    return _latest_generation_row(
+        db,
+        project_id=project_id,
+        report_type=request.report_type,
+        period_start=request.period_start,
+        period_end=request.period_end,
+        template_code=request.template_code,
+    )
 
 
 def _find_latest_report(
@@ -265,8 +344,11 @@ def _find_latest_report(
 def _versioned_file_name(base_name: str, generation_no: int) -> str:
     """第 2 代及后续版本在 .pdf 前追加“（第 N 版）”后缀，与第一代文件名区分。
 
-    ``base_name`` 可能已被 ``_fit_file_name`` 截断到 255 字符；此处为版本后缀
-    预留长度后再截断 stem，保证最终文件名不超 ``GeoReport.file_name`` 上限。
+    只属于保留的一期 legacy 派生分支（该分支当前不可达，见
+    ``_trigger_legacy_force_regenerated``）；二期新建报告统一使用 ASCII ``(N)`` 的
+    ``versioned_file_name``。``base_name`` 可能已被 ``_fit_file_name`` 截断到 255
+    字符；此处为版本后缀预留长度后再截断 stem，保证最终文件名不超
+    ``GeoReport.file_name`` 上限。
     """
     if generation_no <= 1:
         return base_name
@@ -281,12 +363,16 @@ def _versioned_file_name(base_name: str, generation_no: int) -> str:
 
 
 def _validate_regeneration_source(db: Session, source: GeoReport) -> None:
-    """校验来源报告是否具备强制再生资格；不合格抛 40923，绝不回退实时数据。
+    """校验来源报告是否具备一期派生资格；不合格抛 40923，绝不回退实时数据。
 
     只支持 completed 的 competitive_periodic_v2 weekly PDF，且必须携带完整
     schema v2 冻结数据范围（current/previous 双周期 Run 集合），快照元数据
     与报告逻辑周期一致。details 携带 report_id、scope_schema_version 与
     缺失/非法字段，不泄露 Run ID 与 LLM 审计内容。
+
+    现状：仅由保留的一期派生分支调用，且该分支当前不可达（见
+    ``_trigger_legacy_force_regenerated``）；其首个模板检查即决定了对现有调用方
+    永远抛 40923，故后续快照/历史校验分支同样不可达。
     """
     if source.template_code != COMPETITIVE_PERIODIC_V2:
         raise BusinessException(
@@ -338,7 +424,10 @@ def _validate_regeneration_source(db: Session, source: GeoReport) -> None:
 
 
 def _validate_regeneration_history_snapshot(source: GeoReport) -> None:
-    """校验来源报告的 2.6 冻结快照；不合格一律 40923，不回退实时历史事实。
+    """校验一期来源报告的 2.6 冻结快照；不合格一律 40923，不回退实时历史事实。
+
+    现状：仅由 ``_validate_regeneration_source`` 在校验通过后调用，随该调用链
+    一并处于不可达状态（保留，见 ``_trigger_legacy_force_regenerated``）。
 
     历史已完成报告没有该快照，无法忠实补回原生成时刻的未删除作品集合与字段值，
     因此不能作为含 2.6 新模板的再生来源。details 只携带报告 ID、字段路径与稳定
@@ -388,11 +477,14 @@ def _rebuild_child_snapshot(
     project_id: int,
     source: GeoReport,
 ) -> dict | None:
-    """强制再生子版本快照：保留冻结 Run/Prompt/平台/周期与比较元数据，
+    """一期 legacy 派生版本的子快照：保留冻结 Run/Prompt/平台/周期与比较元数据，
     按再生时点重新冻结当前品牌比较范围与指标定义指纹（schema v3）。
 
     不简单 deepcopy 整个来源快照；来源为 legacy v2 时不回填 v2 父记录，
     只在子版本写入 v3 字段。
+
+    现状：仅由 ``_create_child_generation`` 调用，而该派生分支当前不可达
+    （见 ``_trigger_legacy_force_regenerated`` 说明），保留原因同该处。
     """
     if not isinstance(source.data_scope_snapshot, dict):
         return deepcopy(source.data_scope_snapshot)
@@ -444,8 +536,12 @@ def _create_child_generation(
     重新解析；报告 LLM 审计字段全部深拷贝（禁止共享可变对象），文件名追加
     版本后缀，与旧文件 OSS 对象互不覆盖。返回 (报告行, 是否因并发唯一键
     冲突回读合并了既有版本)。
+
+    现状：只属于保留的一期派生分支，该分支当前不可达（见
+    ``_trigger_legacy_force_regenerated``）；二期 fresh 路径使用
+    ``_create_fresh_generation``，版本号由 ``allocate_periodic_generation`` 分配。
     """
-    next_no = (source.generation_no or 1) + 1
+    next_no = _next_generation(source)
     report = GeoReport(
         project_id=project_id,
         run_id=None,
@@ -458,6 +554,8 @@ def _create_child_generation(
                 request.period_end,
                 brand_name=_resolve_target_brand_name(db, project_id),
                 template_code=source.template_code,
+                # 一期 legacy 派生产物固定为 PDF，命名与历史一致
+                fmt="pdf",
             ),
             next_no,
         ),
@@ -506,7 +604,11 @@ def _create_child_generation(
 def _lock_report_for_update(db: Session, report_id: int) -> GeoReport | None:
     """对最新版本行加锁重读，串行化并发强制请求的决策（PostgreSQL 生效）。
 
-    SQLite 测试库忽略 ``FOR UPDATE``（无行锁语义），由数据库唯一键兜底。
+    只被保留的一期派生分支的 completed 分支调用（见
+    ``_trigger_legacy_force_regenerated``）；该分支仍会被非二期 force 请求进入并
+    执行本函数，随后在来源校验处 40923 终止，因此本函数是活跃代码。二期 fresh
+    路径改用项目行锁 ``lock_project_configuration``。SQLite 测试库忽略
+    ``FOR UPDATE``（无行锁语义），由数据库唯一键兜底。
     """
     return db.execute(
         select(GeoReport).where(GeoReport.id == report_id).with_for_update()
@@ -521,7 +623,11 @@ def _resolve_latest_state(
     *,
     dispatch_report: Callable[[int], None],
 ) -> PeriodicReportTriggerResult:
-    """非 completed 最新版本的状态处理：软删除屏障 / generating 合并 / 失败重试。"""
+    """非 completed 最新版本的状态处理：软删除屏障 / generating 合并 / 失败重试。
+
+    这是一期 structured force 的**可达**分支（非二期请求在此按最新版本状态决策）；
+    二期 fresh 路径不经过本函数。
+    """
     if latest.is_deleted:
         # 最新版本已软删除：延续既有软删除屏障，不复活、不新建
         return PeriodicReportTriggerResult(project_id, "deleted", None)
@@ -545,18 +651,32 @@ def _resolve_latest_state(
 _MAX_REGENERATION_RETRIES = 3
 
 
-def _trigger_force_regenerated(
+def _trigger_legacy_force_regenerated(
     db: Session,
     project_id: int,
     request: PeriodicReportTriggerRequest,
     *,
     dispatch_report: Callable[[int], None],
 ) -> PeriodicReportTriggerResult:
-    """强制再生状态机：只从最新已完成合格版本派生下一代。
+    """一期 structured 强制再生状态机（原样保留；当前只有非 completed 分支可达）。
 
-    并发控制：completed 分支对最新版本行加锁并重读（PostgreSQL 行锁串行决策），
-    数据库唯一键是最终裁决；唯一键冲突后重新读取最新版本——非终态则合并复用，
-    completed 则以该版本为来源受控再生成（不抛 500），循环上限防活锁。
+    **可达部分**：非二期模板（结构化）的 force 请求进入本函数后，由
+    ``_resolve_latest_state`` 按最新版本状态返回 ``deleted`` / ``generating`` /
+    ``reused``；这部分仍是一期生产的既有行为。
+
+    **``completed`` 分支**：本函数会进入该分支并执行 ``_lock_report_for_update``
+    与 ``_validate_regeneration_source``（非二期来源在此必然以 40923 终止，由
+    ``test_force_rejects_non_v2_template`` 覆盖）——这两个函数是活跃的，不要当作
+    死代码删除。
+
+    **不可达部分**：来源校验之后的派生链路
+    （``_validate_regeneration_history_snapshot`` → ``_rebuild_child_snapshot`` →
+    ``_create_child_generation`` → ``_versioned_file_name``）。原因：来源校验只接受
+    ``competitive_periodic_v2`` 来源，而非二期请求在到达派生前必然被 40923 拒绝，
+    因此这些函数对任何输入都不会执行，也没有活跃测试引用；不要据此推断生产行为。
+
+    **保留理由**：设计 Global Constraints 冻结一期行为（“一期 structured … 不改写”），
+    删除该派生链路属于跨阶段清理，不属本特性分支范围。
     """
     for _attempt in range(_MAX_REGENERATION_RETRIES):
         latest = _find_latest_report(db, project_id=project_id, request=request)
@@ -615,6 +735,216 @@ def _trigger_force_regenerated(
     )
 
 
+def allocate_periodic_generation(
+    db: Session,
+    *,
+    project_id: int,
+    report_type: str,
+    period_start: datetime,
+    period_end: datetime,
+    template_code: str,
+) -> tuple[int, int | None]:
+    """返回下一个 generation_no 和审计用的最新报告 ID。
+
+    版本序号取同逻辑键全部记录（含失败、进行中与软删除行）的最大值加一，序号不回收；
+    无历史版本时返回 ``(1, None)``。读取在**共享项目行锁**
+    ``lock_project_configuration`` 内完成（与 Monitor Setup、Run 创建同一把锁，
+    不另建平行实现）；SQLite 测试库忽略 ``FOR UPDATE``，由
+    ``uq_geo_report_period`` 唯一键 + 冲突重试兜底。
+    """
+    lock_project_configuration(db, project_id)
+    latest = _latest_generation_row(
+        db,
+        project_id=project_id,
+        report_type=report_type,
+        period_start=period_start,
+        period_end=period_end,
+        template_code=template_code,
+    )
+    if latest is None:
+        return 1, None
+    return int(latest.generation_no or 1) + 1, latest.id
+
+
+def _is_periodic_generation_conflict(exc: IntegrityError) -> bool:
+    """只识别周期版本唯一键冲突；其它完整性错误必须原样上抛。"""
+    text = f"{exc.orig or exc}"
+    if _PERIODIC_GENERATION_UNIQUE_KEY in text:
+        return True
+    if "UNIQUE constraint failed" not in text:
+        return False
+    columns = (
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "template_code",
+        "generation_no",
+    )
+    return all(column in text for column in columns)
+
+
+def _period_local_date(moment: datetime, zone: ZoneInfo) -> date:
+    """周期边界在业务时区下的自然日日期（naive 按业务时区墙钟解释）。"""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=zone)
+    return moment.astimezone(zone).date()
+
+
+def _fresh_scope_snapshot(
+    db: Session,
+    project_id: int,
+    request: PeriodicReportTriggerRequest,
+) -> dict | None:
+    """请求受理时解析并冻结本期/对比期范围；请求周期无可用数据时返回 None。
+
+    no_data 口径与默认建档路径一致：冻结 Run 集合为空，或勾选 Prompt 范围内没有
+    有效观测时不建档、不投递。订阅封面配置同样在受理时冻结（渲染期不查可变订阅表）。
+    """
+    if request.period_start is None or request.period_end is None:
+        raise BusinessException(message="周期报告缺少周期边界", code=40060)
+    zone = ZoneInfo(PERIODIC_REPORT_TIMEZONE)
+    snapshot = build_fresh_periodic_scope_snapshot(
+        db,
+        project_id=project_id,
+        period_start=_period_local_date(request.period_start, zone),
+        period_end=_period_local_date(request.period_end, zone),
+        timezone=PERIODIC_REPORT_TIMEZONE,
+        template_code=request.template_code,
+        prompt_ids=request.prompt_ids,
+    )
+    current_run_ids = tuple(snapshot.get("current", {}).get("run_ids") or ())
+    if not current_run_ids:
+        return None
+    if request.prompt_ids and not _has_valid_observations_for_prompts(
+        db, project_id, current_run_ids, request.prompt_ids
+    ):
+        return None
+    creation_snapshot = _build_creation_snapshot(db, project_id, request) or {}
+    if creation_snapshot.get("subscription"):
+        snapshot["subscription"] = creation_snapshot["subscription"]
+    return snapshot
+
+
+def _next_generation(source: GeoReport | None) -> int:
+    """保留的一期派生路径版本号：无前驱为 1，否则为前驱 generation_no + 1。
+
+    二期 fresh 路径不使用本函数：其版本号由 ``allocate_periodic_generation`` 在
+    项目行锁内分配后直接落库（单一真相来源）。
+    """
+    return 1 if source is None else int(source.generation_no or 1) + 1
+
+
+def _create_fresh_generation(
+    db: Session,
+    project_id: int,
+    request: PeriodicReportTriggerRequest,
+    source: GeoReport | None,
+    snapshot: dict,
+    *,
+    generation_no: int,
+) -> GeoReport:
+    """创建 fresh 新版本行：只写入本次请求冻结的范围，不复制来源任何字段。
+
+    ``generation_no`` 由 ``allocate_periodic_generation`` 在项目行锁内分配并在此
+    直接落库——不在此处重新推导版本号，避免出现第二处真相来源导致重试时与分配
+    结果不一致。``source`` 只提供审计指针（``supersedes_report_id`` 指向受理时的
+    最新版本）；新版本不继承来源的 ``data_scope_snapshot``、作品引用历史快照与
+    ``report_llm_*`` 审计，这些事实由本行首次生成时自行重新计算并冻结。
+    """
+    report = GeoReport(
+        project_id=project_id,
+        run_id=None,
+        status="pending",
+        format=preferred_periodic_format(request.template_code),
+        file_name=_fresh_file_name(
+            request,
+            brand_name=_resolve_target_brand_name(db, project_id),
+            generation_no=generation_no,
+        ),
+        relative_storage_path=None,
+        report_type=request.report_type,
+        template_code=request.template_code,
+        period_start=request.period_start,
+        period_end=request.period_end,
+        generation_no=generation_no,
+        supersedes_report_id=source.id if source is not None else None,
+        data_scope_snapshot=snapshot,
+        data_completeness=snapshot.get("data_completeness"),
+    )
+    stamp_tenant_fields(report)
+    db.add(report)
+    return report
+
+
+def _trigger_fresh_force_regenerated(
+    db: Session,
+    project_id: int,
+    request: PeriodicReportTriggerRequest,
+    *,
+    dispatch_report: Callable[[int], None],
+) -> PeriodicReportTriggerResult:
+    """二期 fresh 强制重生成：每次成功受理都重新取数并新建下一代版本。
+
+    顺序（设计 §2.4）：受理时解析并冻结 fresh 范围 → 项目行锁内分配
+    ``max(generation_no)+1`` → 写入 v4 快照与新报告行并提交 → 提交后再投递 Worker
+    （broker 调用绝不位于数据库事务内）。并发同号冲突只重试版本分配与插入：
+    重新读取最大版本并以新序号再次插入，绝不合并、绝不返回 reused，其它
+    完整性错误原样上抛。
+    """
+    snapshot = _fresh_scope_snapshot(db, project_id, request)
+    if snapshot is None:
+        # 请求周期无可用指标数据：不创建伪造的空报告
+        return PeriodicReportTriggerResult(project_id, "no_data", None)
+    for _attempt in range(_MAX_FRESH_GENERATION_RETRIES):
+        next_no, latest_id = allocate_periodic_generation(
+            db,
+            project_id=project_id,
+            report_type=request.report_type,
+            period_start=request.period_start,
+            period_end=request.period_end,
+            template_code=request.template_code,
+        )
+        source = db.get(GeoReport, latest_id) if latest_id is not None else None
+        logger.info(
+            "periodic fresh generation project_id=%s report_type=%s generation_no=%s "
+            "source_report_id=%s",
+            project_id,
+            request.report_type,
+            next_no,
+            latest_id,
+        )
+        report = _create_fresh_generation(
+            db, project_id, request, source, snapshot, generation_no=next_no
+        )
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            if not _is_periodic_generation_conflict(exc):
+                raise
+            # 并发请求已占用该 generation_no：重新读取最大版本并以新序号再次插入
+            continue
+        db.refresh(report)
+        enqueue_failed, error_message = _dispatch_if_requested(
+            db, report, request=request, dispatch_report=dispatch_report
+        )
+        return PeriodicReportTriggerResult(
+            project_id,
+            # 无历史版本时沿用首版创建语义（设计 §2.2：首版无历史仍返回 created）
+            "created" if latest_id is None else "regenerated",
+            report,
+            enqueue_failed=enqueue_failed,
+            error_message=error_message,
+            source_report_id=latest_id,
+        )
+    raise BusinessException(
+        message="强制再生并发冲突，请稍后重试",
+        code=_REGENERATION_SOURCE_ERROR_CODE,
+        status_code=_REGENERATION_SOURCE_ERROR_STATUS,
+    )
+
+
 def _dispatch_if_requested(
     db: Session,
     report: GeoReport,
@@ -651,6 +981,27 @@ def trigger_periodic_report_for_project(
             db, project_id, request, dispatch_report=dispatch_report
         )
     return _trigger_default_flow(
+        db, project_id, request, dispatch_report=dispatch_report
+    )
+
+
+def _trigger_force_regenerated(
+    db: Session,
+    project_id: int,
+    request: PeriodicReportTriggerRequest,
+    *,
+    dispatch_report: Callable[[int], None],
+) -> PeriodicReportTriggerResult:
+    """强制再生入口：二期 ``competitive_periodic_v2`` 走 fresh 新建路径。
+
+    一期 ``structured`` 保持既有“来源合格性校验 + 派生下一代”行为（设计 §1 的
+    改动范围仅限二期周报）。
+    """
+    if request.template_code == COMPETITIVE_PERIODIC_V2:
+        return _trigger_fresh_force_regenerated(
+            db, project_id, request, dispatch_report=dispatch_report
+        )
+    return _trigger_legacy_force_regenerated(
         db, project_id, request, dispatch_report=dispatch_report
     )
 
@@ -703,7 +1054,8 @@ def _trigger_default_flow(
         project_id=project_id,
         run_id=None,
         status="pending",
-        format="pdf",
+        # 新建报告按模板首选格式（二期 html / 一期 pdf）；历史 PDF 行不受影响
+        format=preferred_periodic_format(request.template_code),
         file_name=periodic_file_name(
             request.report_type,
             request.period_start,

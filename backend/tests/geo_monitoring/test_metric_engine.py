@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 import pytest
 
 from app.core.id_generator_runtime import next_segment_id, shutdown_id_generator
-from app.geo_monitoring.models import AIPlatform, Brand, MonitorProject, MonitorRun, Prompt, PromptSet
-from sqlalchemy import select
+from app.geo_monitoring.models import (
+    AIPlatform,
+    Brand,
+    CoreKeyword,
+    MonitorProject,
+    MonitorRun,
+    Prompt,
+    PromptSet,
+)
+from sqlalchemy import event, select
 
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -24,13 +32,16 @@ from app.geo_monitoring.observation_models import (
     RunBrandScope,
 )
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
+from app.geo_monitoring.services.brand_scope import configured_metric_key
 from app.geo_monitoring.services.metric_engine import (
     aggregate_brand_metrics,
+    aggregate_brand_metrics_by_day_filters,
     aggregate_metrics,
     classify_target_sentiment_outcome,
 )
 from app.geo_monitoring.services.observation_scope import (
     ObservationScopeRequest,
+    attach_brand_comparison_scope,
     resolve_observation_scope,
 )
 from tests.geo_monitoring.observation_factories import ensure_fact_tables, init_segment_ids
@@ -966,6 +977,470 @@ def test_zero_denominator_returns_null_metric_value(golden_scope):
     )
     assert result.metric_value is None
     assert result.data_status == "unavailable"
+
+
+# --- Task 3: 排除品牌导向问题的多维（核心词 × 平台）批量趋势聚合 ---
+
+_TREND_EIGHT_CODES = (
+    "mention_rate",
+    "top1_rate",
+    "top3_rate",
+    "top10_rate",
+    "share_of_voice",
+    "average_rank",
+    "rank_score",
+    "comprehensive_rank",
+)
+
+_TREND_DAY = date(2026, 8, 3)
+
+
+@dataclass
+class OrganicFilterScope:
+    db: Any
+    scope: Any
+    project: MonitorProject
+    prompt_set: PromptSet
+    target_brand: Brand
+    competitor_brand: Brand
+    keywords: dict[str, CoreKeyword]
+    prompts: dict[str, Prompt]
+    platform: AIPlatform
+    run: MonitorRun
+    scopes_by_role: dict[str, RunBrandScope]
+    target_key: str
+
+
+def _prompt(
+    db,
+    *,
+    prompt_set_id: int,
+    code: str,
+    text: str,
+    contains_brand: bool = False,
+    core_keyword_id: int | None = None,
+    sort_order: int = 0,
+) -> Prompt:
+    row = Prompt(
+        prompt_set_id=prompt_set_id,
+        prompt_code=code,
+        prompt_text=text,
+        contains_brand=contains_brand,
+        core_keyword_id=core_keyword_id,
+        enabled=True,
+        sort_order=sort_order,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def _add_answer(
+    db,
+    *,
+    project: MonitorProject,
+    run: MonitorRun,
+    prompt: Prompt,
+    platform_code: str,
+    scopes_by_role: dict[str, RunBrandScope],
+    contains_brand: bool = False,
+    target_rank: int | None = None,
+    competitor_rank: int | None = None,
+) -> Observation:
+    """一条有效回答 + 品牌分析成功状态 + 目标/竞品提及事实。"""
+    obs = _add_obs(
+        db,
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code=platform_code,
+        status="success",
+        is_valid=True,
+        contains_brand=contains_brand,
+        text=f"{run.run_no}-{prompt.prompt_code}-{platform_code}",
+    )
+    _brand_state(db, obs.id, "success")
+    _obs_brand(
+        db,
+        observation_id=obs.id,
+        scope=scopes_by_role["target"],
+        is_mentioned=target_rank is not None,
+        mention_count=1 if target_rank is not None else 0,
+        rank_no=target_rank,
+    )
+    _obs_brand(
+        db,
+        observation_id=obs.id,
+        scope=scopes_by_role["competitor"],
+        is_mentioned=competitor_rank is not None,
+        mention_count=1 if competitor_rank is not None else 0,
+        rank_no=competitor_rank,
+    )
+    return obs
+
+
+@pytest.fixture
+def organic_filter_scope(db, session_factory) -> OrganicFilterScope:
+    """同日同平台同 Prompt 集的品牌导向与非品牌导向混合样本。
+
+    核心词「文旅演艺」2 条自然回答（目标 1 次提及、排名 1，竞品 2 次提及）
+    + 1 条品牌导向；核心词「主题乐园」1 条自然回答（目标与竞品均未提及）；
+    核心词「品牌问答」仅有品牌导向样本。自然样本池 = 3，品牌导向 = 2。
+    """
+    ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+
+    project = MonitorProject(
+        project_name="organic-filter-trend", status="active", timezone="Asia/Shanghai"
+    )
+    db.add(project)
+    db.flush()
+    target = Brand(
+        project_id=project.id, brand_name="目标品牌", brand_type="target", status="active"
+    )
+    competitor = Brand(
+        project_id=project.id, brand_name="竞品A", brand_type="competitor", status="active"
+    )
+    db.add_all([target, competitor])
+    db.flush()
+
+    keywords: dict[str, CoreKeyword] = {}
+    for index, name in enumerate(("文旅演艺", "主题乐园", "品牌问答")):
+        row = CoreKeyword(
+            project_id=project.id, keyword=name, enabled=True, sort_order=index
+        )
+        db.add(row)
+        db.flush()
+        keywords[name] = row
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="organic-filter",
+        version_no="v1",
+        status="active",
+        prompt_count=5,
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompts = {
+        "kw1_a": _prompt(
+            db,
+            prompt_set_id=prompt_set.id,
+            code="k1a",
+            text="文旅演艺推荐一",
+            core_keyword_id=keywords["文旅演艺"].id,
+            sort_order=0,
+        ),
+        "kw1_b": _prompt(
+            db,
+            prompt_set_id=prompt_set.id,
+            code="k1b",
+            text="文旅演艺推荐二",
+            core_keyword_id=keywords["文旅演艺"].id,
+            sort_order=1,
+        ),
+        "kw2_a": _prompt(
+            db,
+            prompt_set_id=prompt_set.id,
+            code="k2a",
+            text="主题乐园推荐",
+            core_keyword_id=keywords["主题乐园"].id,
+            sort_order=2,
+        ),
+        "kw1_directed": _prompt(
+            db,
+            prompt_set_id=prompt_set.id,
+            code="k1d",
+            text="目标品牌怎么样",
+            contains_brand=True,
+            core_keyword_id=keywords["文旅演艺"].id,
+            sort_order=3,
+        ),
+        "kw3_directed": _prompt(
+            db,
+            prompt_set_id=prompt_set.id,
+            code="k3d",
+            text="品牌问答专项",
+            contains_brand=True,
+            core_keyword_id=keywords["品牌问答"].id,
+            sort_order=4,
+        ),
+    }
+
+    platform = AIPlatform(
+        platform_code="qwen",
+        platform_name="通义千问",
+        adapter_type="openai_compatible",
+        enabled=True,
+    )
+    db.add(platform)
+    db.flush()
+
+    day = datetime(2026, 8, 3, 10, 0, 0)
+    run = _eligible_run(
+        db,
+        project=project,
+        prompt_set=prompt_set,
+        platform_codes=["qwen"],
+        run_no="T3-ORGANIC",
+        completed_at=day,
+    )
+    scopes_by_role = {
+        row.brand_role: row
+        for row in brand_facts_repo.freeze_run_brand_scope(db, run)
+    }
+
+    specs = (
+        ("kw1_a", False, 1, 2),
+        ("kw1_b", False, None, 1),
+        ("kw2_a", False, None, None),
+        ("kw1_directed", True, 1, None),
+        ("kw3_directed", True, 1, None),
+    )
+    for prompt_key, contains_brand, target_rank, competitor_rank in specs:
+        _add_answer(
+            db,
+            project=project,
+            run=run,
+            prompt=prompts[prompt_key],
+            platform_code="qwen",
+            scopes_by_role=scopes_by_role,
+            contains_brand=contains_brand,
+            target_rank=target_rank,
+            competitor_rank=competitor_rank,
+        )
+    db.commit()
+
+    scope = resolve_observation_scope(
+        db,
+        ObservationScopeRequest(
+            project_id=project.id,
+            start_at=datetime(2026, 8, 3, 0, 0, 0),
+            end_at=datetime(2026, 8, 3, 23, 59, 59),
+            platform_codes=["qwen"],
+        ),
+    )
+    scope = attach_brand_comparison_scope(db, scope)
+    harness = OrganicFilterScope(
+        db=db,
+        scope=scope,
+        project=project,
+        prompt_set=prompt_set,
+        target_brand=target,
+        competitor_brand=competitor,
+        keywords=keywords,
+        prompts=prompts,
+        platform=platform,
+        run=run,
+        scopes_by_role=scopes_by_role,
+        target_key=configured_metric_key(target.id),
+    )
+    yield harness
+    shutdown_id_generator()
+
+
+def _target_rows(
+    cells, group_key: tuple[object, ...], member_key: str, day: date = _TREND_DAY
+) -> dict[str, Any]:
+    return {
+        aggregate.metric_code: aggregate
+        for aggregate in cells.get(group_key, [])
+        if aggregate.group_key[0] == day and aggregate.group_key[-1] == member_key
+    }
+
+
+def _count_statements(db, call) -> int:
+    """统计一次调用实际执行的读查询条数（SELECT 与 CTE 开头的 WITH 语句）。"""
+    engine = db.get_bind()
+    statements: list[str] = []
+
+    def _record(_conn, _cursor, statement, _params, _context, _many) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        call()
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    return sum(
+        1
+        for statement in statements
+        if statement.lstrip().upper().startswith(("SELECT", "WITH"))
+    )
+
+
+def test_organic_pool_excludes_brand_directed_from_all_brand_metrics(organic_filter_scope):
+    """八项品牌指标只使用 contains_brand=false 的自然样本池。"""
+    seed = organic_filter_scope
+    cells = aggregate_brand_metrics_by_day_filters(
+        seed.db, seed.scope, _TREND_EIGHT_CODES, group_by=()
+    )
+    rows = _target_rows(cells, (), seed.target_key)
+
+    assert rows["mention_rate"].numerator == Decimal("1")
+    assert rows["mention_rate"].denominator == Decimal("3")
+    assert rows["mention_rate"].metric_value == Decimal("1") / Decimal("3")
+    # 品牌导向的两次目标提及（rank 1）不得进入任何 top-N 分子
+    for code in ("top1_rate", "top3_rate", "top10_rate"):
+        assert rows[code].numerator == Decimal("1"), code
+        assert rows[code].denominator == Decimal("3"), code
+    assert rows["rank_score"].numerator == Decimal("1")
+    assert rows["rank_score"].denominator == Decimal("3")
+    assert rows["average_rank"].numerator == Decimal("1")
+    assert rows["average_rank"].denominator == Decimal("1")
+    assert rows["average_rank"].metric_value == Decimal("1")
+    # SOV：目标 1/3、竞品 2/3 → 目标份额 = 1/3（品牌导向问题不改变份额分母）
+    assert rows["share_of_voice"].metric_value == Decimal("1") / Decimal("3")
+
+    quality = rows["mention_rate"].quality
+    assert quality.organic_answer_count == 3
+    assert quality.brand_directed_answer_count == 2
+    assert quality.valid_answer_count == 5
+    # 排除计数单独统计，不进入业务分母
+    assert rows["mention_rate"].denominator == Decimal(quality.organic_answer_count)
+
+
+def test_by_day_filter_aggregate_matches_dashboard_conventions(organic_filter_scope):
+    """同日同筛选口径与数据大盘 aggregate_brand_metrics 同值（decimal 字符串一致）。"""
+    seed = organic_filter_scope
+    codes = ["mention_rate", "top1_rate", "share_of_voice", "average_rank", "rank_score"]
+    dashboard = aggregate_brand_metrics(seed.db, seed.scope, codes, ())
+    cells = aggregate_brand_metrics_by_day_filters(seed.db, seed.scope, codes, group_by=())
+    rows = _target_rows(cells, (), seed.target_key)
+
+    for code in codes:
+        expected = dashboard[f"{code}:{seed.target_key}"]
+        assert rows[code].metric_value == expected.metric_value, code
+        assert rows[code].numerator == expected.numerator, code
+        assert rows[code].denominator == expected.denominator, code
+        assert str(rows[code].metric_value) == str(expected.metric_value), code
+        assert str(rows[code].denominator) == str(expected.denominator), code
+
+
+def test_no_denominator_and_no_valid_rank_return_null_not_zero(organic_filter_scope):
+    """无自然分母、无有效排名一律 null，不输出 0。"""
+    seed = organic_filter_scope
+    cells = aggregate_brand_metrics_by_day_filters(
+        seed.db, seed.scope, _TREND_EIGHT_CODES, group_by=("core_keyword_id",)
+    )
+    # 「品牌问答」核心词只有品牌导向样本：自然分母为 0 → null
+    empty = _target_rows(cells, (seed.keywords["品牌问答"].id,), seed.target_key)
+    assert empty["mention_rate"].numerator is None
+    assert empty["mention_rate"].denominator is None
+    assert empty["mention_rate"].metric_value is None
+    assert empty["average_rank"].metric_value is None
+    assert empty["mention_rate"].data_status == "unavailable"
+    assert empty["mention_rate"].quality.organic_answer_count == 0
+    assert empty["mention_rate"].quality.brand_directed_answer_count == 1
+
+    # 「主题乐园」有自然分母但目标从未被提及 → 平均排名 null，不得把未提及当作 0 名
+    no_rank = _target_rows(cells, (seed.keywords["主题乐园"].id,), seed.target_key)
+    assert no_rank["mention_rate"].denominator == Decimal("1")
+    assert no_rank["mention_rate"].numerator == Decimal("0")
+    assert no_rank["average_rank"].numerator is None
+    assert no_rank["average_rank"].denominator is None
+    assert no_rank["average_rank"].metric_value is None
+
+
+def test_comprehensive_rank_ranks_frozen_member_set(organic_filter_scope):
+    """综合排名在同一筛选组内对目标品牌与冻结竞品集合排名，而不是单行排序。"""
+    seed = organic_filter_scope
+    cells = aggregate_brand_metrics_by_day_filters(
+        seed.db, seed.scope, _TREND_EIGHT_CODES, group_by=()
+    )
+    rows = _target_rows(cells, (), seed.target_key)
+    competitor_rows = _target_rows(
+        cells, (), configured_metric_key(seed.competitor_brand.id)
+    )
+
+    # 目标：1 次提及 / 3 个自然样本、排名 1 → score 1/3、coverage 1/3
+    # 竞品：2 次提及 / 3 个自然样本、排名 1、1 → score (1+1)/3、coverage 2/3
+    assert rows["comprehensive_rank"].metric_value == Decimal("2")
+    assert competitor_rows["comprehensive_rank"].metric_value == Decimal("1")
+    assert rows["comprehensive_rank"].numerator is None
+    assert rows["comprehensive_rank"].denominator is None
+
+
+def test_filtered_aggregation_query_count_does_not_grow_with_dimensions(
+    organic_filter_scope,
+):
+    """查询数由固定聚合阶段决定，不随核心词 × 平台 × 指标数 × 日期数增长。"""
+    seed = organic_filter_scope
+    group_by = ("core_keyword_id", "platform_code")
+
+    def _run(scope, codes) -> int:
+        return _count_statements(
+            seed.db,
+            lambda: aggregate_brand_metrics_by_day_filters(
+                seed.db, scope, codes, group_by=group_by
+            ),
+        )
+
+    baseline = _run(seed.scope, _TREND_EIGHT_CODES)
+    # 指标数不改变查询次数（同一次调用内的聚合形状固定）
+    assert _run(seed.scope, ("mention_rate",)) == baseline
+
+    # 追加核心词、平台、Prompt 与第二个自然日
+    extra_keyword = CoreKeyword(
+        project_id=seed.project.id, keyword="新增核心词", enabled=True
+    )
+    seed.db.add(extra_keyword)
+    seed.db.flush()
+    seed.db.add(
+        AIPlatform(
+            platform_code="deepseek",
+            platform_name="DeepSeek",
+            adapter_type="openai_compatible",
+            enabled=True,
+        )
+    )
+    seed.db.flush()
+    extra_prompt = _prompt(
+        seed.db,
+        prompt_set_id=seed.prompt_set.id,
+        code="k9a",
+        text="新增核心词推荐",
+        core_keyword_id=extra_keyword.id,
+    )
+    second_run = _eligible_run(
+        seed.db,
+        project=seed.project,
+        prompt_set=seed.prompt_set,
+        platform_codes=["deepseek"],
+        run_no="T3-ORGANIC-2",
+        completed_at=datetime(2026, 8, 4, 10, 0, 0),
+    )
+    second_scopes = {
+        row.brand_role: row
+        for row in brand_facts_repo.freeze_run_brand_scope(seed.db, second_run)
+    }
+    _add_answer(
+        seed.db,
+        project=seed.project,
+        run=second_run,
+        prompt=extra_prompt,
+        platform_code="deepseek",
+        scopes_by_role=second_scopes,
+        target_rank=1,
+        competitor_rank=2,
+    )
+    seed.db.commit()
+
+    wide_scope = resolve_observation_scope(
+        seed.db,
+        ObservationScopeRequest(
+            project_id=seed.project.id,
+            start_at=datetime(2026, 8, 3, 0, 0, 0),
+            end_at=datetime(2026, 8, 4, 23, 59, 59),
+        ),
+    )
+    wide_scope = attach_brand_comparison_scope(seed.db, wide_scope)
+    assert len(wide_scope.eligible.run_ids) == 2
+
+    grown = _run(wide_scope, _TREND_EIGHT_CODES)
+    assert grown == baseline
+    # 固定三段：每成员分母集合 + 成员统计 + 每单元格质量；不随维度增长
+    assert grown == 3
 
 
 def test_aggregate_metrics_raises_when_brand_success_missing_target(golden_scope):

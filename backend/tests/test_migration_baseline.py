@@ -169,6 +169,7 @@ GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME = (
 DOMAIN_CANONICAL_SITE_NAME_NAME = (
     "20260917_0063_geo_monitoring_domain_canonical_site_name.py"
 )
+PERIODIC_HTML_NAME = "20260917_0064_geo_monitoring_periodic_html.py"
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -249,6 +250,9 @@ EXPECTED_MIGRATIONS = [
     "20260914_0062_geo_monitoring_report_work_citation_history_snapshot.py",
     # 域名规范站点名：跨 provider siteName 统一信源展示名的三列与一致性约束
     DOMAIN_CANONICAL_SITE_NAME_NAME,
+    # 周期报告跨格式逻辑版本唯一键 + 周期报告允许 html（二期周报新建首选 html）
+    # 同步 origin/test 时原 0063 与「域名规范站点名」撞号，顺延为 0064
+    PERIODIC_HTML_NAME,
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -264,7 +268,20 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0063"]
+    assert script_directory.get_heads() == ["geo_monitoring_0064"]
+
+
+def test_periodic_html_migration_extends_current_head():
+    """0064 位于 0063 之后的单一 head 链上，且不改写历史报告数据。"""
+    migration = (VERSIONS_DIR / PERIODIC_HTML_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0064"' in migration
+    assert 'down_revision = "geo_monitoring_0063"' in migration
+    # 只重建周期约束：不删除/改名任何表或列，不批量改写历史报告
+    assert "op.drop_table" not in migration
+    assert "op.drop_column" not in migration
+    assert "DELETE" not in migration
+    assert "UPDATE geo_report" not in migration
 
 
 def test_molizhishu_keyword_evaluations_migration_extends_current_head():

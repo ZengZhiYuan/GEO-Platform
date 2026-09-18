@@ -357,3 +357,88 @@ def test_report_payload_omits_llm_audit_fields(
         "report_llm_generated_at",
     ):
         assert key not in item
+
+
+# ---------- 跨格式版本链：历史 PDF + 新 HTML ----------
+
+_PDF_FILE_NAME = "目标品牌 2026 年第 30 周品牌竞争分析报告（第 1 版）.pdf"
+_HTML_FILE_NAME = "目标品牌 2026 年第 30 周品牌竞争分析报告(2).html"
+
+
+def _seed_pdf_then_html_chain(session_factory, project_id):
+    """同一逻辑周期（template_code + 周期）：gen1 历史 PDF → gen2 新 HTML，均为 completed。"""
+    with session_factory() as db:
+        _insert_report(
+            db, project_id=project_id, run_id=None, report_id=401, fmt="pdf",
+            status="completed", report_type="weekly",
+            template_code="competitive_periodic_v2",
+            period_start=WEEKLY_START, period_end=WEEKLY_END,
+            oss_id="OSS-G1", generation_no=1,
+        )
+        db.get(GeoReport, 401).file_name = _PDF_FILE_NAME
+        _insert_report(
+            db, project_id=project_id, run_id=None, report_id=402, fmt="html",
+            status="completed", report_type="weekly",
+            template_code="competitive_periodic_v2",
+            period_start=WEEKLY_START, period_end=WEEKLY_END,
+            oss_id="OSS-G2", generation_no=2, supersedes_report_id=401,
+        )
+        db.get(GeoReport, 402).file_name = _HTML_FILE_NAME
+        db.commit()
+
+
+def test_version_scope_latest_returns_cross_format_highest_generation(
+    client, session_factory, project_id
+):
+    """latest 只返回跨格式版本链上 generation_no 最大的未删除版本（新 HTML，而非历史 PDF）。"""
+    _seed_pdf_then_html_chain(session_factory, project_id)
+
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "latest", "template_code": "competitive_periodic_v2"},
+    )
+    data = resp.json()["data"]
+
+    assert data["total"] == 1
+    [item] = data["items"]
+    assert item["id"] == 402
+    assert item["generation_no"] == 2
+    assert item["format"] == "html"
+    assert item["file_name"] == _HTML_FILE_NAME
+    assert item["is_latest"] is True
+
+
+def test_version_scope_all_returns_full_pdf_and_html_history_with_real_fields(
+    client, session_factory, project_id
+):
+    """all 返回 PDF + HTML 全历史，每行保留自身真实格式/名称/状态/生成序号。"""
+    _seed_pdf_then_html_chain(session_factory, project_id)
+
+    resp = client.get(
+        f"/api/geo-monitoring/projects/{project_id}/reports",
+        params={"version_scope": "all", "template_code": "competitive_periodic_v2"},
+    )
+    data = resp.json()["data"]
+
+    assert data["total"] == 2
+    # 按 generation 降序返回（新版本在前）
+    assert [item["generation_no"] for item in data["items"]] == [2, 1]
+    by_id = {item["id"]: item for item in data["items"]}
+    assert set(by_id) == {401, 402}
+
+    pdf = by_id[401]
+    assert pdf["format"] == "pdf"
+    assert pdf["file_name"] == _PDF_FILE_NAME
+    assert pdf["status"] == "completed"
+    assert pdf["generation_no"] == 1
+    assert pdf["is_latest"] is False
+
+    html = by_id[402]
+    assert html["format"] == "html"
+    assert html["file_name"] == _HTML_FILE_NAME
+    assert html["status"] == "completed"
+    assert html["generation_no"] == 2
+    assert html["is_latest"] is True
+    # HTML 行保留可预览/可下载所需标识：真实 id 与 format 决定下载媒体类型
+    assert html["id"] == 402
+    assert html["oss_id"] == "OSS-G2"
