@@ -503,6 +503,143 @@ def test_dataset_covers_every_filter_combination(session_factory):
         shutdown_id_generator()
 
 
+def _point_sum(points: Sequence[dict[str, Any]], field: str) -> int | None:
+    """点集合的分子/分母求和；全部为 null 时返回 None（缺日不参与求和）。"""
+    values = [point[field] for point in points if point[field] is not None]
+    return sum(int(value) for value in values) if values else None
+
+
+def test_overall_by_filter_covers_every_combination_per_period(golden_dataset):
+    """总体对比覆盖全部筛选组合：每组合给出本期与对比期两条聚合，与点集合同源。"""
+    dataset = _build(golden_dataset)
+    overall = dataset["overall_by_filter"]
+
+    assert set(overall) == set(dataset["series_by_filter"])
+    assert overall["mention_rate|*|*"]["metric_code"] == "mention_rate"
+    assert overall["top3_rate|*|*"]["metric_code"] == "top3_rate"
+
+    for key in sorted(overall):
+        entry = overall[key]
+        points = _points(dataset, key)
+        for period in ("current", "comparison"):
+            expected_points = [p for p in points if p["period"] == period]
+            assert expected_points, (key, period)
+            value = entry[period]
+            # 比率类指标：分子分母各自求和后重算（不是每日指标值的平均）
+            if entry["metric_code"] in {
+                "mention_rate",
+                "top1_rate",
+                "top3_rate",
+                "top10_rate",
+                "average_rank",
+            }:
+                numerator = _point_sum(expected_points, "numerator")
+                denominator = _point_sum(expected_points, "denominator")
+                assert value["numerator"] == (
+                    None if numerator is None else str(numerator)
+                ), (key, period)
+                assert value["denominator"] == (
+                    None if denominator is None else str(denominator)
+                ), (key, period)
+                expected = (
+                    None
+                    if not denominator
+                    else str(Decimal(numerator) / Decimal(denominator))
+                )
+                assert value["value"] == expected, (key, period)
+            # 自然样本与排除计数同样按周期求和
+            assert value["organic_answer_count"] == sum(
+                p["organic_answer_count"] for p in expected_points
+            ), (key, period)
+            assert value["excluded_brand_directed_count"] == sum(
+                p["excluded_brand_directed_count"] for p in expected_points
+            ), (key, period)
+
+
+def test_overall_by_filter_recomputes_rank_inside_each_period(golden_dataset):
+    """综合排名在各自周期内重算：单日周期必须与当日值一致，不做跨期合并。"""
+    dataset = _build(golden_dataset)
+    entry = dataset["overall_by_filter"]["comprehensive_rank|*|*"]
+
+    for period in ("current", "comparison"):
+        points = [
+            point
+            for point in _points(dataset, "comprehensive_rank|*|*")
+            if point["period"] == period
+        ]
+        day_values = [point["value"] for point in points if point["value"] is not None]
+        # 每期只有一个自然日：周期名次必须等于该日的名次
+        assert day_values, period
+        assert entry[period]["value"] == day_values[0], period
+        assert entry[period]["numerator"] is None
+        assert entry[period]["denominator"] is None
+
+
+def test_overall_by_filter_pools_questions_not_daily_rates(session_factory):
+    """本期跨两个自然日且自然分母不等：池化 1/4，按日均值会得到 0.5。"""
+    specs = (("k1", "文旅演艺"), ("k2", "文旅演艺"), ("k3", "文旅演艺"))
+    seed = _seed_project(
+        session_factory,
+        prompt_specs=specs,
+        platform_codes=("qwen",),
+        days=(date(2026, 9, 1), date(2026, 9, 8), date(2026, 9, 9)),
+        answers=(
+            # 对比期：2 条自然回答，目标被提及 1 次
+            {"prompt": "k1", "platform": "qwen", "day": 0, "target_rank": 1},
+            {"prompt": "k2", "platform": "qwen", "day": 0},
+            # 本期 8 日：1 条自然回答且被提及（当日 1/1）
+            {"prompt": "k1", "platform": "qwen", "day": 1, "target_rank": 1},
+            # 本期 9 日：3 条自然回答均未被提及（当日 0/3）
+            {"prompt": "k1", "platform": "qwen", "day": 2},
+            {"prompt": "k2", "platform": "qwen", "day": 2},
+            {"prompt": "k3", "platform": "qwen", "day": 2},
+        ),
+    )
+    try:
+        groups = _groups(
+            seed,
+            ((str(seed["keyword_ids"]["文旅演艺"]), "文旅演艺", ("k1", "k2", "k3")),),
+        )
+        dataset = _build(seed, groups, current_period_start=date(2026, 9, 8))
+        points = [
+            point
+            for point in _points(dataset, "mention_rate|*|*")
+            if point["period"] == "current" and point["value"] is not None
+        ]
+        daily_values = [Decimal(point["value"]) for point in points]
+        assert daily_values == [Decimal("1"), Decimal("0")]
+
+        entry = dataset["overall_by_filter"]["mention_rate|*|*"]
+        assert entry["current"]["numerator"] == "1"
+        assert entry["current"]["denominator"] == "4"
+        assert entry["current"]["value"] == "0.25"
+        assert entry["comparison"]["value"] == "0.5"
+        # 池化值与「每日比率的平均」必须可区分，否则本用例不足以证明口径
+        assert sum(daily_values) / len(daily_values) == Decimal("0.5")
+    finally:
+        shutdown_id_generator()
+
+
+def test_overall_by_filter_absent_without_period_split(golden_dataset):
+    """未传入本期起点时没有可比窗口：不产出总体对比，也不臆测对比期。"""
+    assert _build(golden_dataset, current_period_start=None)["overall_by_filter"] == {}
+
+
+def test_overall_by_filter_comparison_nulls_when_no_comparison_runs(golden_dataset):
+    """对比窗口没有 Run 时本期仍有值，对比期为全 null 点（不是 0 行）。"""
+    dataset = _build(golden_dataset, current_period_start=date(2026, 9, 1))
+    entry = dataset["overall_by_filter"]["mention_rate|*|*"]
+    assert entry["current"]["value"] is not None
+    assert entry["comparison"] == {
+        "value": None,
+        "numerator": None,
+        "denominator": None,
+        "organic_answer_count": 0,
+        "excluded_brand_directed_count": 0,
+        "data_status": "unavailable",
+    }
+
+
 def test_metric_metadata_and_default_selection(golden_dataset):
     seed = golden_dataset
     dataset = _build(seed)
@@ -848,14 +985,14 @@ def test_dataset_query_count_is_fixed_across_dimensions(session_factory):
             ),
         )
 
-    def _builder(groups_factory, platforms, metric_codes):
+    def _builder(groups_factory, platforms, metric_codes, current_period_start=None):
         def _build_one(seed: dict[str, Any]):
             return _build(
                 seed,
                 groups_factory(seed),
                 metric_codes=metric_codes,
                 platform_codes=platforms,
-                current_period_start=None,
+                current_period_start=current_period_start,
             )
 
         return _build_one
@@ -922,6 +1059,18 @@ def test_dataset_query_count_is_fixed_across_dimensions(session_factory):
         # 固定 14 条：四个分组形状各 3 条（分母集合 + 成员统计 + 每单元格质量）
         # + 1 条平台展示名 + 1 条核心词 Prompt 归属；不随筛选组合增长
         assert baseline == 14
+
+        # 需要本期/对比期总体对比时再按同一四形状聚合一遍（+12），仍然固定
+        split_count = _count_selects(
+            wide,
+            _builder(
+                _narrow_groups,
+                ("qwen", "deepseek"),
+                REPORT_TREND_METRIC_CODES,
+                current_period_start=date(2026, 9, 1),
+            ),
+        )
+        assert split_count == baseline + 12
     finally:
         shutdown_id_generator()
 

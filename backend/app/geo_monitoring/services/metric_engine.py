@@ -356,10 +356,7 @@ def aggregate_brand_metrics_by_day_filters(
     ``scope`` 必须已附加冻结品牌比较范围（``attach_brand_comparison_scope``）；
     ``comprehensive_rank`` 在同一分组内对目标品牌与冻结竞品集合排名。
     """
-    dimensions = tuple(dict.fromkeys(str(dimension) for dimension in group_by))
-    for dimension in dimensions:
-        if dimension not in _SUPPORTED_GROUP_DIMENSIONS:
-            raise ValueError(f"unsupported group_by field: {dimension}")
+    dimensions = _validated_group_dimensions(group_by)
     if not metric_codes:
         return {}
 
@@ -367,6 +364,82 @@ def aggregate_brand_metrics_by_day_filters(
     if not partitions:
         return {}
 
+    return _aggregate_brand_metrics_by_cells(
+        db,
+        scope,
+        metric_codes,
+        dimensions=dimensions,
+        run_key=_run_day_map(scope),
+        empty_cells=[(day,) for day, _run_ids in partitions],
+    )
+
+
+def aggregate_brand_metrics_by_period_filters(
+    db: Session,
+    scope: ObservationScope,
+    metric_codes: Sequence[str],
+    *,
+    group_by: Sequence[MetricGroupDimension],
+    period_of_run: Mapping[int, str],
+) -> dict[tuple[object, ...], list[MetricAggregate]]:
+    """按业务周期（本期 / 对比期）批量聚合，口径与日聚合完全一致。
+
+    与 ``aggregate_brand_metrics_by_day_filters`` 的唯一区别是单元格首键：本函数
+    按 ``period_of_run`` 给出的周期归属跨自然日池化，先对分子分母（以及排名类
+    指标的输入统计）求和再重算指标值，绝不做「每日指标值的平均」。
+
+    返回 ``{分组维度值元组: [MetricAggregate, ...]}``（与日口径同一形状，首键
+    不进入外层键）；每个聚合的 ``group_key`` 为
+    ``(周期标签, *分组维度值, member_key)``。本期与对比期来自同一份 Run 集的两组
+    单元格，``share_of_voice`` 与 ``comprehensive_rank`` 都在各自周期内重算，
+    不跨期混合。
+
+    ``period_of_run`` 必须覆盖 scope 内全部 Run（缺失即调用方 bug，显式失败，
+    避免周期单元格静默少算）；键值一律为非空字符串周期标签。
+    """
+    dimensions = _validated_group_dimensions(group_by)
+    if not metric_codes:
+        return {}
+    covered = {int(run_id) for run_id in scope.eligible.run_ids}
+    missing = sorted(covered - {int(run_id) for run_id in period_of_run})
+    if missing:
+        raise ValueError(f"period_of_run missing run ids: {missing}")
+    return _aggregate_brand_metrics_by_cells(
+        db,
+        scope,
+        metric_codes,
+        dimensions=dimensions,
+        run_key=period_of_run,
+        empty_cells=[
+            (period,) for period in sorted(set(period_of_run.values()), key=str)
+        ],
+    )
+
+
+def _validated_group_dimensions(
+    group_by: Sequence[MetricGroupDimension],
+) -> tuple[str, ...]:
+    dimensions = tuple(dict.fromkeys(str(dimension) for dimension in group_by))
+    for dimension in dimensions:
+        if dimension not in _SUPPORTED_GROUP_DIMENSIONS:
+            raise ValueError(f"unsupported group_by field: {dimension}")
+    return dimensions
+
+
+def _aggregate_brand_metrics_by_cells(
+    db: Session,
+    scope: ObservationScope,
+    metric_codes: Sequence[str],
+    *,
+    dimensions: tuple[str, ...],
+    run_key: Mapping[int, object],
+    empty_cells: Sequence[tuple[object, ...]],
+) -> dict[tuple[object, ...], list[MetricAggregate]]:
+    """按 ``run_key`` 归并单元格的品牌指标聚合（日口径与周期口径共用实现）。
+
+    ``run_key`` 为 Run → 单元格首键（自然日或周期标签）；``empty_cells`` 在无
+    分组维度时保留没有观测的空单元格，使单期空窗口仍能产出显式 null 行。
+    """
     definitions = [_require_definition(code) for code in metric_codes]
     for definition in definitions:
         if not definition.requires_brand:
@@ -374,7 +447,7 @@ def aggregate_brand_metrics_by_day_filters(
     members = _brand_stat_members(scope)
     if members is None:
         raise ValueError(
-            "aggregate_brand_metrics_by_day_filters requires brand_comparison_scope"
+            "filtered brand metric aggregation requires brand_comparison_scope"
         )
 
     requested_codes = {definition.metric_code for definition in definitions}
@@ -404,8 +477,9 @@ def aggregate_brand_metrics_by_day_filters(
             sample_scope,
             scoped_definitions,
             group_dimensions=dimensions,
+            run_key=run_key,
         )
-    quality_by_cell = _sql_quality_by_day(db, scope, dimensions)
+    quality_by_cell = _sql_quality_by_day(db, scope, dimensions, run_key=run_key)
 
     if dimensions:
         cells = sorted(
@@ -420,7 +494,7 @@ def aggregate_brand_metrics_by_day_filters(
             key=_cell_order_key,
         )
     else:
-        cells = [(day,) for day, _run_ids in partitions]
+        cells = list(empty_cells)
 
     out: dict[tuple[object, ...], list[MetricAggregate]] = {}
     for cell in cells:
@@ -724,15 +798,18 @@ def _sql_quality_by_day(
     db: Session,
     scope: ObservationScope,
     group_dimensions: tuple[str, ...] = (),
+    *,
+    run_key: Mapping[int, object] | None = None,
 ) -> dict[tuple[object, ...], MetricQuality]:
     """Quality per calendar day via run_id aggregation + Python day merge.
 
     返回键为 ``(day, *分组维度值)``；``group_dimensions`` 为空时即 ``(day,)``，
-    兼容既有按日调用。
+    兼容既有按日调用。``run_key`` 覆盖默认的自然日映射（Run → 周期标签），
+    归并键随之变为周期；Run 集与计数口径不变，SQL 仍按 ``run_id`` 聚合。
     """
     if not scope.eligible.run_ids:
         return {}
-    run_day = _run_day_map(scope)
+    cell_key_by_run = _run_day_map(scope) if run_key is None else run_key
     group_cols = _group_columns(group_dimensions)
     BrandState = aliased(ObservationAnalysisState)
     brand_success = and_(
@@ -818,10 +895,10 @@ def _sql_quality_by_day(
     )
     acc: dict[tuple[object, ...], dict[str, int]] = {}
     for row in db.execute(stmt).all():
-        day = run_day.get(int(row.run_id))
-        if day is None:
+        key = cell_key_by_run.get(int(row.run_id))
+        if key is None:
             continue
-        cell = (day, *(row[index] for index in range(1, len(group_cols) + 1)))
+        cell = (key, *(row[index] for index in range(1, len(group_cols) + 1)))
         bucket = acc.setdefault(
             cell,
             {
@@ -1778,15 +1855,20 @@ def _sql_member_day_stats_for_scope(
     sample_scope: str,
     definitions: Sequence[MetricDefinition],
     group_dimensions: tuple[str, ...] = (),
+    *,
+    run_key: Mapping[int, object] | None = None,
 ) -> dict[tuple[object, ...], dict[str, _BrandStat]]:
     """每成员 × 每自然日（× 分组维度）：SQL 按 run_id 聚合，Python 按日合并。
 
     返回键为 ``(day, *分组维度值)``；``group_dimensions`` 为空时即 ``(day,)``。
-    分母逐单元格重算，成员 Run 集与观察行均按同一维度切片。
+    分母逐单元格重算，成员 Run 集与观察行均按同一维度切片。``run_key`` 覆盖
+    默认的自然日映射（Run → 周期标签），归并键随之变为周期：同周期内各 Run 的
+    可加统计（提及数 / 排名和 / 得分和 / 自然分母）直接求和，比率仍在指标层
+    由求和后的分子分母重算，与整段 scope 一次聚合同值。
     """
     if not scope.eligible.run_ids:
         return {}
-    run_day = _run_day_map(scope)
+    cell_key_by_run = _run_day_map(scope) if run_key is None else run_key
     cohort_ids = tuple(int(run_id) for run_id in scope.eligible.run_ids)
     sample_pred = _sample_predicate(sample_scope)
     n_values = _top_n_values(definitions)
@@ -1796,11 +1878,11 @@ def _sql_member_day_stats_for_scope(
 
     # 两个语句的列前缀固定为 (run_id, member_key, *分组维度)：维度从索引 2 起。
     def _cell(row) -> tuple[object, ...] | None:
-        day = run_day.get(int(row.run_id))
-        if day is None:
+        key = cell_key_by_run.get(int(row.run_id))
+        if key is None:
             return None
         return (
-            day,
+            key,
             *(row[index] for index in range(2, 2 + len(group_dimensions))),
         )
 
