@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -68,6 +68,8 @@ from app.geo_monitoring.services.observation_scope import (
 
 _RATE_QUANT = Decimal("0.0001")
 _PERCENT_QUANT = Decimal("0.01")
+_TREND_PERCENT_QUANT = Decimal("0.01")
+_TREND_RANK_QUANT = Decimal("0.01")
 
 # 首屏四 KPI：提及率 / 首位提及率 / Top3 / Top10（均为确定性指标）
 _OVERVIEW_KPI_KEYS = (
@@ -127,6 +129,38 @@ def _fmt_rank(value: Decimal | None, *, precision: int = 2) -> str | None:
         return None
     quant = Decimal("1").scaleb(-precision)
     return str(value.quantize(quant).normalize())
+
+
+def _trend_value_filter(value: Any, unit: str) -> str:
+    """趋势点展示格式：由后端 unit 元数据决定精度，口径与前端 JS 一致。
+
+    percent 两位小数百分比、rank / score 两位小数、rank_int 整数；``null``
+    （空分母或缺日）显示「—」，绝不补 0。固定两位小数（不做 ``normalize``），
+    并且统一按 **ROUND_HALF_UP** 处理末位进位，与前端 ``toFixed(2)`` /
+    ``Math.round`` 的「远离零进位」一致（等价：0.03125 → 3.13%）。
+
+    第 1.2 节所有展示值（趋势数据表、总体对比）都经本函数格式化；渲染层把它
+    注册为 Jinja ``trend_value`` filter，避免服务端与前端两套口径。
+
+    已知边界：前端把 JSON 里的十进制字符串转成 IEEE-754 双精度再格式化，
+    因此当末位进位发生在**非二进制精确**的十进制 tie 上时仍可能相差 1 个末位
+    （例：``0.28495`` → 服务端 28.50%、前端 28.49%）。带 4 位小数量化
+    （``_RATE_QUANT``）的常规比率取值不会命中这一类 tie。
+    """
+    if value is None or value == "":
+        return "—"
+    try:
+        decimal = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return "—"
+    if unit == "percent":
+        percent = (decimal * 100).quantize(
+            _TREND_PERCENT_QUANT, rounding=ROUND_HALF_UP
+        )
+        return f"{format(percent, 'f')}%"
+    if unit == "rank_int":
+        return str(int(decimal.quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+    return format(decimal.quantize(_TREND_RANK_QUANT, rounding=ROUND_HALF_UP), "f")
 
 
 def _change_text(
@@ -437,11 +471,128 @@ def _empty_trend_interactive() -> dict[str, Any]:
         "core_keywords": [],
         "platforms": [],
         "series_by_filter": {},
+        "overall_by_filter": {},
         "default_selection": {
             "metric_code": None,
             "core_keyword_id": None,
             "platform_code": None,
         },
+    }
+
+
+# 第 1.2 节总体对比的周期标签：与趋势点 period 标签（current / comparison）对应
+_OVERALL_PERIOD_LABELS: dict[str, dict[str, str]] = {
+    "weekly": {"current": "本周", "comparison": "上周"},
+    "monthly": {"current": "本月", "comparison": "上月"},
+    "quarterly": {"current": "本季", "comparison": "上季"},
+}
+_OVERALL_PERIOD_LABELS_DEFAULT = {"current": "本期", "comparison": "上期"}
+
+
+def _overall_periods(
+    snapshot: CompetitiveScopeSnapshot, report_type: str, timezone: str
+) -> dict[str, dict[str, str]]:
+    """两列表头：『（2026.09.07 ~ 2026.09.13）上周』（左闭右开转显示末日）。"""
+    zone = ZoneInfo(timezone)
+    labels = _OVERALL_PERIOD_LABELS.get(report_type, _OVERALL_PERIOD_LABELS_DEFAULT)
+
+    def _header(start: datetime, end_exclusive: datetime, label: str) -> str:
+        local_start = start.astimezone(zone) if start.tzinfo else start
+        local_end = (
+            end_exclusive.astimezone(zone)
+            if end_exclusive.tzinfo
+            else end_exclusive
+        )
+        last_day = (local_end - timedelta(seconds=1)).date()
+        return f"（{local_start:%Y.%m.%d} ~ {last_day:%Y.%m.%d}）{label}"
+
+    return {
+        key: {
+            "label": labels[key],
+            "header": _header(start, end, labels[key]),
+        }
+        for key, (start, end) in (
+            ("comparison", (snapshot.previous_start, snapshot.previous_end)),
+            ("current", (snapshot.period_start, snapshot.period_end)),
+        )
+    }
+
+
+def _overall_change(
+    metric: dict[str, Any], current: Any, comparison: Any
+) -> dict[str, Any]:
+    """两期变化文案与方向：由指标单位与好坏方向决定，任一期缺值即不可比。
+
+    - 比率与分值给「上升 / 下降 绝对值」（按该指标的展示精度）；
+    - 名次位置类（名次越小越好）给「提升 / 下降 N 位」，数值变小是提升；
+    - 两期相等（按展示精度量化后）为「持平」。
+    """
+    current_value = _parse_decimal(current)
+    comparison_value = _parse_decimal(comparison)
+    if current_value is None or comparison_value is None:
+        return {"text": "—", "change_class": "", "comparable": False}
+    unit = metric["unit"]
+    delta = current_value - comparison_value
+    quantum = Decimal("1") if unit == "rank_int" else Decimal("0.01")
+    if delta.quantize(quantum) == 0:
+        return {"text": "持平", "change_class": "v-flat", "comparable": True}
+    improved = delta < 0 if metric["direction"] == "lower" else delta > 0
+    magnitude = _trend_value_filter(abs(delta), unit)
+    if unit in {"rank", "rank_int"}:
+        text = f"{'提升' if improved else '下降'} {magnitude} 位"
+    else:
+        text = f"{'上升' if improved else '下降'} {magnitude}"
+    return {
+        "text": text,
+        "change_class": "v-up" if improved else "v-down",
+        "comparable": True,
+    }
+
+
+def _trend_overall_section(
+    dataset: dict[str, Any],
+    snapshot: CompetitiveScopeSnapshot,
+    *,
+    report_type: str,
+    timezone: str,
+) -> dict[str, Any]:
+    """第 1.2 节总体对比：把数据集的两期周期聚合格式化为可直接渲染的文本行。
+
+    行内容按筛选键与趋势图完全对齐（``metric|keyword|platform``），值由
+    ``_trend_value_filter`` 统一格式化，因此服务端渲染的默认行、打印版与前端
+    切换后的行三者口径一致。数据集没有周期切分（``overall_by_filter`` 为空）时
+    整块不可用，模板不渲染该表。
+    """
+    raw = dataset.get("overall_by_filter") or {}
+    if not raw:
+        return {"available": False, "periods": {}, "rows_by_filter": {}}
+    metrics = {str(item["code"]): item for item in dataset.get("metrics") or []}
+    rows: dict[str, dict[str, Any]] = {}
+    for key, entry in raw.items():
+        metric = metrics.get(str(entry.get("metric_code")))
+        if metric is None:
+            continue
+        change = _overall_change(
+            metric,
+            entry["current"].get("value"),
+            entry["comparison"].get("value"),
+        )
+        rows[key] = {
+            "metric_label": metric["label"],
+            "current": _trend_value_filter(
+                entry["current"].get("value"), metric["unit"]
+            ),
+            "comparison": _trend_value_filter(
+                entry["comparison"].get("value"), metric["unit"]
+            ),
+            "change": change["text"],
+            "change_class": change["change_class"],
+            "comparable": change["comparable"],
+        }
+    return {
+        "available": bool(rows),
+        "periods": _overall_periods(snapshot, report_type, timezone),
+        "rows_by_filter": rows,
     }
 
 
@@ -1180,6 +1331,15 @@ def build_competitive_periodic_context(
         timezone,
         options=options,
     )
+    trend_interactive = _trend_interactive_section(
+        db,
+        snapshot,
+        project_id=project_id,
+        timezone=timezone,
+        prompt_ids=prompt_ids,
+        frozen_scope_snapshot=frozen_scope_snapshot,
+        combined_scope=combined_scope,
+    )
 
     context: dict[str, Any] = {
         "report_meta": report_meta,
@@ -1208,14 +1368,13 @@ def build_competitive_periodic_context(
             combined_scope=combined_scope,
         ),
         # 1.2：交互式趋势图数据集（八指标 × 核心词 × 平台，全部后端预计算）
-        "trend_interactive": _trend_interactive_section(
-            db,
+        "trend_interactive": trend_interactive,
+        # 1.2：总体对比展示行（两期周期聚合的格式化文本，与筛选键一一对应）
+        "trend_overall": _trend_overall_section(
+            trend_interactive,
             snapshot,
-            project_id=project_id,
+            report_type=report_type,
             timezone=timezone,
-            prompt_ids=prompt_ids,
-            frozen_scope_snapshot=frozen_scope_snapshot,
-            combined_scope=combined_scope,
         ),
         "platform_snapshots": _platform_section(current_platforms),
         "competitor_board": _competitor_section(db, snapshot, project_id),

@@ -1145,6 +1145,139 @@ def test_trend_interactive_has_current_and_comparison_points(session_factory):
     assert any(point["value"] is not None for point in comparison)
 
 
+# ---------- 第 1.2 节总体对比（trend_overall） ----------
+
+
+def _patch_overall_values(monkeypatch, **overrides: dict[str, Any]) -> None:
+    """把构造好的原始周期聚合值注入数据集，只测展示层的口径与文案。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    real_builder = context_module.build_report_trend_dataset
+
+    def _spy(db, scope, **kwargs):
+        dataset = real_builder(db, scope, **kwargs)
+        for key, periods in overrides.items():
+            for period, value in periods.items():
+                dataset["overall_by_filter"][key][period]["value"] = value
+        return dataset
+
+    monkeypatch.setattr(context_module, "build_report_trend_dataset", _spy)
+
+
+def test_trend_overall_covers_filters_with_two_period_headers(session_factory):
+    """总体对比覆盖全部筛选组合；表头带两期真实日期区间（左闭右开转显示末日）。"""
+    _seed, context = _trend_context(session_factory)
+    overall = context["trend_overall"]
+
+    assert overall["available"] is True
+    assert overall["periods"] == {
+        "comparison": {"label": "上周", "header": "（2026.08.03 ~ 2026.08.09）上周"},
+        "current": {"label": "本周", "header": "（2026.08.10 ~ 2026.08.16）本周"},
+    }
+    assert set(overall["rows_by_filter"]) == set(
+        context["trend_interactive"]["series_by_filter"]
+    )
+    row = overall["rows_by_filter"]["mention_rate|*|*"]
+    assert set(row) == {
+        "metric_label",
+        "current",
+        "comparison",
+        "change",
+        "change_class",
+        "comparable",
+    }
+    assert row["metric_label"] == "提及率"
+    # 默认种子两期目标品牌全部被提及：100.00% → 100.00% 持平
+    assert row["current"] == "100.00%"
+    assert row["comparison"] == "100.00%"
+    assert row["change"] == "持平"
+    assert row["change_class"] == "v-flat"
+    assert row["comparable"] is True
+
+
+def test_trend_overall_wording_follows_metric_unit_and_direction(
+    session_factory, monkeypatch
+):
+    """变化文案由指标单位与好坏方向决定，不由数值增减决定。"""
+    _patch_overall_values(
+        monkeypatch,
+        **{
+            "mention_rate|*|*": {"current": "0.603", "comparison": "0.556"},
+            "comprehensive_rank|*|*": {"current": "1", "comparison": "3"},
+            "average_rank|*|*": {"current": "2.5", "comparison": "3.46"},
+            "rank_score|*|*": {"current": "0.42", "comparison": "0.55"},
+            "top1_rate|*|*": {"current": "0.2", "comparison": None},
+        },
+    )
+    _seed, context = _trend_context(session_factory)
+    rows = context["trend_overall"]["rows_by_filter"]
+
+    # 比率：按百分点差值给出两位小数文案
+    rate = rows["mention_rate|*|*"]
+    assert rate["current"] == "60.30%"
+    assert rate["comparison"] == "55.60%"
+    assert rate["change"] == "上升 4.70%"
+    assert rate["change_class"] == "v-up"
+    # 名次位置越小越好：3 → 1 是提升 2 位，不是数值上升
+    rank = rows["comprehensive_rank|*|*"]
+    assert rank["current"] == "1"
+    assert rank["change"] == "提升 2 位"
+    assert rank["change_class"] == "v-up"
+    # 平均排名是小数名次，按两位小数给出位次差
+    average = rows["average_rank|*|*"]
+    assert average["current"] == "2.50"
+    assert average["change"] == "提升 0.96 位"
+    assert average["change_class"] == "v-up"
+    # 分值越高越好：0.55 → 0.42 是下降
+    score = rows["rank_score|*|*"]
+    assert score["change"] == "下降 0.13"
+    assert score["change_class"] == "v-down"
+    # 任一期缺值即不可比：变化列「—」，不给方向
+    missing = rows["top1_rate|*|*"]
+    assert missing["current"] == "20.00%"
+    assert missing["comparison"] == "—"
+    assert missing["change"] == "—"
+    assert missing["change_class"] == ""
+    assert missing["comparable"] is False
+
+
+def test_trend_overall_unavailable_without_period_split(session_factory, monkeypatch):
+    """没有对比窗口（数据集为空）时整块不可用，模板据此不渲染该表。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+
+    real_builder = context_module.build_report_trend_dataset
+
+    def _spy(db, scope, **kwargs):
+        dataset = real_builder(db, scope, **kwargs)
+        dataset["overall_by_filter"] = {}
+        return dataset
+
+    monkeypatch.setattr(context_module, "build_report_trend_dataset", _spy)
+    _seed, context = _trend_context(session_factory)
+    overall = context["trend_overall"]
+    assert overall["available"] is False
+    assert overall["rows_by_filter"] == {}
+    assert overall["periods"] == {}
+
+
+def test_trend_overall_unavailable_without_metrics(session_factory, monkeypatch):
+    """无可用趋势 Run（数据集空态）时总体对比同样不可用，且不报错。"""
+    import app.geo_monitoring.reports.competitive_periodic_context as context_module
+    from app.geo_monitoring.reports.competitive_periodic_context import (
+        _empty_trend_interactive,
+    )
+
+    monkeypatch.setattr(
+        context_module,
+        "build_report_trend_dataset",
+        lambda *args, **kwargs: _empty_trend_interactive(),
+    )
+    _seed, context = _trend_context(session_factory)
+    assert context["trend_interactive"]["overall_by_filter"] == {}
+    assert context["trend_overall"]["available"] is False
+    assert context["trend_overall"]["periods"] == {}
+
+
 def test_trend_interactive_core_keywords_cover_observed_prompts(session_factory):
     """核心词分组并集精确覆盖有观测 Prompt（含未归类），否则全部序列静默少算。"""
     from app.geo_monitoring.models import CoreKeyword

@@ -460,7 +460,7 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 
 ### 周期报告与报告中心
 
-竞争订阅周批次由统一调度表 `geo_schedule` 平台行 `competitive_subscription.weekly` 表控（cron `0 7 * * mon`、时区 `Asia/Shanghai`，二期模板仅支持 weekly）。触发时按**计划触发时刻**（而非实际 Handler 开始时间）计算上一个自然周（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（逻辑版本键 `project_id+report_type+period_start+period_end+template_code+generation_no`，`format` 不参与，版本序号跨格式连续）并投递 **单报告 Actor** 渲染产物并走 OSS-only 上链。周期报告 `run_id=NULL`：新生成的 `competitive_periodic_v2` 周报 `format=html`（自包含 HTML，第 1.2 节交互图由报告内脚本提供，不引用外部资源），历史 `format=pdf` 报告保持合法、可查询、可下载、可重试，不重命名也不批量转换；确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
+竞争订阅周批次由统一调度表 `geo_schedule` 平台行 `competitive_subscription.weekly` 表控（cron `0 7 * * mon`、时区 `Asia/Shanghai`，二期模板仅支持 weekly）。触发时按**计划触发时刻**（而非实际 Handler 开始时间）计算上一个自然周（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（逻辑版本键 `project_id+report_type+period_start+period_end+template_code+generation_no`，`format` 不参与，版本序号跨格式连续）并投递 **单报告 Actor** 渲染产物并走 OSS-only 上链。周期报告 `run_id=NULL`：新生成的 `competitive_periodic_v2` 周报 `format=html`（自包含 HTML，第 1.2 节交互趋势图与筛选联动的总体对比由报告内脚本切换后端预计算数据，不引用外部资源），历史 `format=pdf` 报告保持合法、可查询、可下载、可重试，不重命名也不批量转换；确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
 
 > **报告 LLM 信源优化分析：** `competitive_periodic_v2` 报告第 3 章「指标分析（优化哪个信源）」
 > 由 `worker-report` 在报告生成阶段同步等待一次 Agent LLM 调用（API 与 Scheduler 不等待）。

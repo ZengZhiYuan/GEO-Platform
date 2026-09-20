@@ -98,6 +98,12 @@
   .trend-tooltip.is-empty { border: 0; padding: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .trend-static-title { font-size: 12px; color: var(--muted); margin: 6px 0 4px; }
   .trend-print-note { display: none; font-size: 12px; color: var(--muted); margin: 6px 0; }
+  /* 1.2 总体对比：屏幕显示随筛选变化的活动行、打印固定默认组合行，两者互斥 */
+  .trend-overall { margin: 10px 0 4px; }
+  .trend-overall-title { font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+  .trend-overall table { margin: 0; }
+  @media screen { .trend-overall-print { display: none; } }
+  @media print { .trend-overall-screen { display: none; } }
 
   /* 策略卡 */
   .card { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 12px 0; background: #fff; }
@@ -136,6 +142,31 @@
 </style>
 </head>
 <body>
+{# 第 1.2 节总体对比表：指标 / 两期展示值 / 变化，全部值由后端按筛选组合预计算。
+   渲染两处（互斥显示）：活动副本随筛选切换（浏览器），打印副本固定默认组合。 #}
+{% macro overall_table(row, periods, filters_text, interactive) %}
+<div class="trend-overall {{ 'trend-overall-screen' if interactive else 'trend-overall-print' }}"{% if interactive %} id="trend-overall"{% endif %}>
+  <p class="trend-overall-title">总体对比 · 筛选条件：<span{% if interactive %} id="trend-overall-filters"{% endif %}>{{ filters_text }}</span></p>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:24%">指标</th>
+        <th class="num">{{ periods.comparison.header }}</th>
+        <th class="num">{{ periods.current.header }}</th>
+        <th class="num">变化</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td{% if interactive %} id="trend-overall-metric"{% endif %}>{{ row.metric_label }}</td>
+        <td class="num"{% if interactive %} id="trend-overall-comparison"{% endif %}>{{ row.comparison }}</td>
+        <td class="num"{% if interactive %} id="trend-overall-current"{% endif %}>{{ row.current }}</td>
+        <td class="num"><span class="{{ row.change_class }}"{% if interactive %} id="trend-overall-change"{% endif %}>{{ row.change }}</span></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+{% endmacro %}
 <article class="paper">
   <!-- 封面 -->
   <header class="cover">
@@ -214,6 +245,8 @@
   {% set trend_default_unit = trend_default_metric.unit if trend_default_metric else 'percent' %}
   {% set trend_default_key = (trend_default_code or '') ~ '|*|*' %}
   {% set trend_default_points = trend_interactive.series_by_filter.get(trend_default_key) %}
+  {% set overall_default_row = trend_overall.rows_by_filter.get(trend_default_key) %}
+  {% set trend_overall_ready = trend_overall.available and overall_default_row and trend_interactive.metrics %}
   <div class="chart trend-chart">
     {# 无指标数据集（本行无可用趋势 Run）时不渲染筛选控件：只留一条空态文案 #}
     {% if trend_interactive.metrics %}
@@ -233,6 +266,11 @@
     {# 无障碍实时区：不用 hidden（display:none 会移出无障碍树，aria-live 不会播报），
        改用 .is-empty 视觉收起；有内容时移除该类即触发一次播报 #}
     <div id="trend-tooltip" class="trend-tooltip is-empty" role="status"></div>
+    {# 趋势图下方的总体对比：活动副本随筛选切换，固定副本只在打印时可见 #}
+    {% if trend_overall_ready %}
+    {{ overall_table(overall_default_row, trend_overall.periods, trend_default_label ~ ' · 全部核心词 · 全部平台', true) }}
+    {{ overall_table(overall_default_row, trend_overall.periods, trend_default_label ~ ' · 全部核心词 · 全部平台', false) }}
+    {% endif %}
     <div class="trend-static" id="trend-static">
       <p class="trend-static-title">默认筛选组合数据表：{{ trend_default_label }} · 全部核心词 · 全部平台（无脚本环境同样可读）</p>
       {% if trend_default_points %}
@@ -257,19 +295,27 @@
       {% endif %}
     </div>
     <script type="application/json" id="trend-data">{{ trend_interactive | tojson }}</script>
+    <script type="application/json" id="trend-overall-data">{{ trend_overall | tojson }}</script>
     <script>
-      /* 第 1.2 节交互趋势图：只切换后端预计算序列，不聚合原始回答、不发网络请求。
-         数据经 Jinja tojson 写入上方 JSON 节点；tooltip 一律用 textContent 组装。 */
+      /* 第 1.2 节交互趋势图与总体对比：只切换后端预计算数据，不聚合原始回答、
+         不发网络请求。数据经 Jinja tojson 写入上方 JSON 节点；tooltip 与总体对比
+         文案一律用 textContent 组装（总体对比两期值与变化文案由后端预格式化）。 */
       (() => {
         "use strict";
         const chart = document.getElementById("trend-chart");
         const dataNode = document.getElementById("trend-data");
+        const overallDataNode = document.getElementById("trend-overall-data");
         const tooltip = document.getElementById("trend-tooltip");
         const metricSelect = document.getElementById("trend-metric");
         const keywordSelect = document.getElementById("trend-core-keyword");
         const platformSelect = document.getElementById("trend-platform");
         const caption = document.getElementById("trend-active-filters");
         const staticBlock = document.getElementById("trend-static");
+        const overallFilters = document.getElementById("trend-overall-filters");
+        const overallMetric = document.getElementById("trend-overall-metric");
+        const overallComparison = document.getElementById("trend-overall-comparison");
+        const overallCurrent = document.getElementById("trend-overall-current");
+        const overallChange = document.getElementById("trend-overall-change");
         // 只有画布/数据/浮层是必须的：无指标数据集时服务端不渲染筛选控件，
         // 此时仍需展示唯一一条空态文案
         if (!chart || !dataNode || !tooltip) {
@@ -360,6 +406,25 @@
           tooltip.style.left = Math.round(Math.max(0, Math.min(rawLeft, maxLeft))) + "px";
           tooltip.style.top = Math.round(Math.max(0, dotBox.top - chartBox.top - 8)) + "px";
         };
+        const updateOverall = (key, metric, keywordLabel, platformLabel) => {
+          if (!overallMetric) {
+            return;
+          }
+          if (overallFilters) {
+            overallFilters.textContent = metric.label + " · " + keywordLabel
+              + " · " + platformLabel;
+          }
+          const row = ((overall || {}).rows_by_filter || {})[key];
+          if (!row) {
+            // 服务端已渲染默认组合行：缺行时保留原值而不是清空
+            return;
+          }
+          overallMetric.textContent = row.metric_label;
+          overallComparison.textContent = row.comparison;
+          overallCurrent.textContent = row.current;
+          overallChange.textContent = row.change;
+          overallChange.className = row.change_class || "";
+        };
         const render = () => {
           hideTooltip();
           const metric = data.metrics.filter((item) => item.code === metricSelect.value)[0];
@@ -370,6 +435,9 @@
           }
           const key = seriesKey(metric.code, keywordSelect.value, platformSelect.value);
           chart.setAttribute("data-series-key", key);
+          updateOverall(
+            key, metric, selectedLabel(keywordSelect), selectedLabel(platformSelect)
+          );
           if (caption) {
             caption.textContent = metric.label + "（" + (UNIT_LABELS[metric.unit] || metric.unit)
               + "）· " + selectedLabel(keywordSelect) + " · " + selectedLabel(platformSelect);
@@ -486,6 +554,12 @@
           data = JSON.parse(dataNode.textContent || "{}");
         } catch (error) {
           data = null;
+        }
+        let overall = null;
+        try {
+          overall = JSON.parse((overallDataNode || {}).textContent || "{}");
+        } catch (error) {
+          overall = null;
         }
         if (
           !data

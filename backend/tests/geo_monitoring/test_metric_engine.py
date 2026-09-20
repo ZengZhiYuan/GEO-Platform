@@ -34,6 +34,7 @@ from app.geo_monitoring.observation_models import (
 from app.geo_monitoring.repositories import brand_facts as brand_facts_repo
 from app.geo_monitoring.services.brand_scope import configured_metric_key
 from app.geo_monitoring.services.metric_engine import (
+    aggregate_brand_metrics_by_period_filters,
     aggregate_brand_metrics,
     aggregate_brand_metrics_by_day_filters,
     aggregate_metrics,
@@ -1340,6 +1341,253 @@ def test_no_denominator_and_no_valid_rank_return_null_not_zero(organic_filter_sc
     assert no_rank["average_rank"].numerator is None
     assert no_rank["average_rank"].denominator is None
     assert no_rank["average_rank"].metric_value is None
+
+
+def _period_run(
+    seed: OrganicFilterScope,
+    *,
+    run_no: str,
+    completed_at: datetime,
+    answers: tuple[tuple[str, int | None, int | None], ...],
+) -> MonitorRun:
+    """新增一个 Run 及其回答（Prompt 键、目标名次、竞品名次）；None 表示未被提及。"""
+    run = _eligible_run(
+        seed.db,
+        project=seed.project,
+        prompt_set=seed.prompt_set,
+        platform_codes=["qwen"],
+        run_no=run_no,
+        completed_at=completed_at,
+    )
+    scopes_by_role = {
+        row.brand_role: row
+        for row in brand_facts_repo.freeze_run_brand_scope(seed.db, run)
+    }
+    for prompt_key, target_rank, competitor_rank in answers:
+        _add_answer(
+            seed.db,
+            project=seed.project,
+            run=run,
+            prompt=seed.prompts[prompt_key],
+            platform_code="qwen",
+            scopes_by_role=scopes_by_role,
+            target_rank=target_rank,
+            competitor_rank=competitor_rank,
+        )
+    seed.db.commit()
+    return run
+
+
+def _period_scope(seed: OrganicFilterScope, *, end_day: date) -> Any:
+    """覆盖 fixture 自然日到 ``end_day`` 的合并窗口 scope（已附加品牌比较范围）。"""
+    return attach_brand_comparison_scope(
+        seed.db,
+        resolve_observation_scope(
+            seed.db,
+            ObservationScopeRequest(
+                project_id=seed.project.id,
+                start_at=datetime.combine(_TREND_DAY, datetime.min.time()),
+                end_at=datetime.combine(end_day, datetime.max.time()),
+            ),
+        ),
+    )
+
+
+def _period_rows(cells, member_key: str, *, period: str) -> dict[str, Any]:
+    """周期单元格行：外层键与日口径一致（分组维度），周期在 ``group_key[0]``。"""
+    return {
+        aggregate.metric_code: aggregate
+        for aggregate in cells.get((), [])
+        if aggregate.group_key[0] == period and aggregate.group_key[-1] == member_key
+    }
+
+
+def _seed_two_period_runs(seed: OrganicFilterScope) -> tuple[MonitorRun, MonitorRun]:
+    """当前期两个自然日：8-10 只有 1 条自然回答且被提及，8-11 有 3 条均未被提及。
+
+    自然分母不等（1 与 3），池化提及率 1/4 与「每日比率的平均」0.5 必然不同值。
+    """
+    day_a = _period_run(
+        seed,
+        run_no="T3-PERIOD-A",
+        completed_at=datetime(2026, 8, 10, 10, 0, 0),
+        answers=(("kw1_a", 1, 2),),
+    )
+    day_b = _period_run(
+        seed,
+        run_no="T3-PERIOD-B",
+        completed_at=datetime(2026, 8, 11, 10, 0, 0),
+        answers=(("kw1_a", None, None), ("kw1_b", None, None), ("kw2_a", None, None)),
+    )
+    return day_a, day_b
+
+
+def test_period_filter_aggregate_matches_dashboard_for_same_window(organic_filter_scope):
+    """同一窗口全部 Run 归入一个周期桶时，与数据大盘整段聚合逐字段同值。
+
+    周期聚合必须是「跨日分子分母求和后重算」：三个自然日的自然分母分别为
+    3 / 1 / 3，池化提及率为 2/7；按「每日比率的平均」则是
+    (1/3 + 1/1 + 0/3) / 3 ≈ 0.444，两者不可互换。
+    """
+    seed = organic_filter_scope
+    day_a, day_b = _seed_two_period_runs(seed)
+    scope = _period_scope(seed, end_day=date(2026, 8, 11))
+    codes = [code for code in _TREND_EIGHT_CODES if code != "comprehensive_rank"]
+
+    dashboard = aggregate_brand_metrics(seed.db, scope, codes, ())
+    cells = aggregate_brand_metrics_by_period_filters(
+        seed.db,
+        scope,
+        _TREND_EIGHT_CODES,
+        group_by=(),
+        period_of_run={
+            seed.run.id: "current",
+            day_a.id: "current",
+            day_b.id: "current",
+        },
+    )
+    rows = _period_rows(cells, seed.target_key, period="current")
+
+    for code in codes:
+        expected = dashboard[f"{code}:{seed.target_key}"]
+        assert rows[code].metric_value == expected.metric_value, code
+        assert rows[code].numerator == expected.numerator, code
+        assert rows[code].denominator == expected.denominator, code
+    # 池化 2/7（8-03 提及 1 条 + 8-10 提及 1 条），而不是 0.444（按日均值）
+    assert rows["mention_rate"].numerator == Decimal("2")
+    assert rows["mention_rate"].denominator == Decimal("7")
+    assert rows["mention_rate"].metric_value == Decimal("2") / Decimal("7")
+    # 质量计数同样按周期求和：7 条自然 + 2 条品牌导向
+    assert rows["mention_rate"].quality.organic_answer_count == 7
+    assert rows["mention_rate"].quality.brand_directed_answer_count == 2
+    assert rows["mention_rate"].quality.valid_answer_count == 9
+
+
+def test_period_filter_aggregate_splits_periods_and_recomputes_rank(organic_filter_scope):
+    """本期与对比期各自成桶：值、综合排名与 SOV 都按各自周期重算，不做跨期合并。"""
+    seed = organic_filter_scope
+    day_a, day_b = _seed_two_period_runs(seed)
+    scope = _period_scope(seed, end_day=date(2026, 8, 11))
+
+    cells = aggregate_brand_metrics_by_period_filters(
+        seed.db,
+        scope,
+        _TREND_EIGHT_CODES,
+        group_by=(),
+        period_of_run={
+            seed.run.id: "previous",
+            day_a.id: "current",
+            day_b.id: "current",
+        },
+    )
+    current = _period_rows(cells, seed.target_key, period="current")
+    previous = _period_rows(cells, seed.target_key, period="previous")
+    competitor_now = _period_rows(
+        cells, configured_metric_key(seed.competitor_brand.id), period="current"
+    )
+    periods = {
+        aggregate.group_key[0]
+        for aggregates in cells.values()
+        for aggregate in aggregates
+    }
+    assert periods == {"previous", "current"}
+    # 对比期（fixture 自然日）目标 1/3、竞品 2/3；当前期两者都只有 1/4
+    assert previous["mention_rate"].metric_value == Decimal("1") / Decimal("3")
+    assert current["mention_rate"].metric_value == Decimal("1") / Decimal("4")
+    assert current["share_of_voice"].metric_value == Decimal("1") / Decimal("2")
+    # 综合排名：对比期目标综合排名第 2，当前期两者同分同位次时目标按平均排名居首
+    assert previous["comprehensive_rank"].metric_value == Decimal("2")
+    assert current["comprehensive_rank"].metric_value == Decimal("1")
+    assert competitor_now["comprehensive_rank"].metric_value == Decimal("2")
+
+
+def test_period_filter_aggregate_groups_by_dimensions(organic_filter_scope):
+    """周期桶与分组维度叠加：外层键为维度值，周期在 ``group_key[0]``。"""
+    seed = organic_filter_scope
+    day_a, day_b = _seed_two_period_runs(seed)
+    scope = _period_scope(seed, end_day=date(2026, 8, 11))
+
+    cells = aggregate_brand_metrics_by_period_filters(
+        seed.db,
+        scope,
+        ("mention_rate",),
+        group_by=("core_keyword_id",),
+        period_of_run={
+            seed.run.id: "previous",
+            day_a.id: "current",
+            day_b.id: "current",
+        },
+    )
+
+    def _rows(keyword_id: int, period: str) -> dict[str, Any]:
+        return {
+            aggregate.metric_code: aggregate
+            for aggregate in cells.get((keyword_id,), [])
+            if aggregate.group_key[0] == period
+            and aggregate.group_key[-1] == seed.target_key
+        }
+
+    kw1 = seed.keywords["文旅演艺"].id
+    kw2 = seed.keywords["主题乐园"].id
+    kw3 = seed.keywords["品牌问答"].id
+
+    # 当前期「文旅演艺」：8-10 一条被提及 + 8-11 两条未被提及 → 1/3
+    assert _rows(kw1, "current")["mention_rate"].denominator == Decimal("3")
+    assert _rows(kw1, "current")["mention_rate"].numerator == Decimal("1")
+    assert _rows(kw1, "current")["mention_rate"].metric_value == (
+        Decimal("1") / Decimal("3")
+    )
+    # 对比期「文旅演艺」：k1a 提及、k1b 未提及 → 1/2；两期各自成桶不互相污染
+    assert _rows(kw1, "previous")["mention_rate"].metric_value == (
+        Decimal("1") / Decimal("2")
+    )
+    assert _rows(kw1, "previous")["mention_rate"].denominator == Decimal("2")
+    # 当前期「主题乐园」：8-11 的 1 条未提及 → 0/1，不是 null
+    assert _rows(kw2, "current")["mention_rate"].denominator == Decimal("1")
+    assert _rows(kw2, "current")["mention_rate"].numerator == Decimal("0")
+    # 「品牌问答」只有品牌导向样本：对比期仍有单元格但自然分母 0 → null（不补 0）
+    assert _rows(kw3, "previous")["mention_rate"].metric_value is None
+    assert _rows(kw3, "previous")["mention_rate"].denominator is None
+    # 当前期两个 Run 完全没有该核心词的观测：不产出本期单元格，也不补 0 行
+    assert not [
+        aggregate
+        for aggregate in cells.get((kw3,), [])
+        if aggregate.group_key[0] == "current"
+    ]
+
+
+def test_period_filter_aggregate_query_count_and_fail_fast(organic_filter_scope):
+    """固定三段查询；scope 内的 Run 未给出周期归属时显式失败，不静默少算。"""
+    seed = organic_filter_scope
+    day_a, day_b = _seed_two_period_runs(seed)
+    scope = _period_scope(seed, end_day=date(2026, 8, 11))
+    period_of_run = {
+        seed.run.id: "previous",
+        day_a.id: "current",
+        day_b.id: "current",
+    }
+
+    statements = _count_statements(
+        seed.db,
+        lambda: aggregate_brand_metrics_by_period_filters(
+            seed.db,
+            scope,
+            _TREND_EIGHT_CODES,
+            group_by=("core_keyword_id", "platform_code"),
+            period_of_run=period_of_run,
+        ),
+    )
+    # 每成员分母集合 + 成员统计 + 每单元格质量；不随维度与周期数增长
+    assert statements == 3
+
+    with pytest.raises(ValueError, match="missing run ids"):
+        aggregate_brand_metrics_by_period_filters(
+            seed.db,
+            scope,
+            _TREND_EIGHT_CODES,
+            group_by=(),
+            period_of_run={seed.run.id: "previous"},
+        )
 
 
 def test_comprehensive_rank_ranks_frozen_member_set(organic_filter_scope):

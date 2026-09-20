@@ -466,6 +466,58 @@ def test_print_media_pins_default_combination(trend_context):
         assert "提及率" in static_text and "Top10" not in static_text
 
 
+def test_overall_comparison_follows_filters_and_stays_pinned_in_print(trend_context):
+    """趋势图下方的总体对比随筛选切换；打印版固定为默认组合，与明细表口径一致。"""
+    html = render_competitive_html(trend_context)
+    trend = trend_context["trend_interactive"]
+    overall = trend_context["trend_overall"]
+    keyword = trend["core_keywords"][0]["value"]
+
+    def _displayed_row(page) -> tuple:
+        return (
+            page.text_content("#trend-overall-metric"),
+            page.text_content("#trend-overall-comparison"),
+            page.text_content("#trend-overall-current"),
+            page.text_content("#trend-overall-change"),
+            page.get_attribute("#trend-overall-change", "class"),
+        )
+
+    def _expected_row(key: str) -> tuple:
+        row = overall["rows_by_filter"][key]
+        return (
+            row["metric_label"],
+            row["comparison"],
+            row["current"],
+            row["change"],
+            row["change_class"],
+        )
+
+    with _browser_page(html) as page:
+        assert page.locator("#trend-overall").is_visible()
+        assert _displayed_row(page) == _expected_row("mention_rate|*|*")
+        caption = page.text_content("#trend-overall-filters")
+        assert "提及率" in caption
+        assert "全部核心词" in caption and "全部平台" in caption
+
+        page.select_option("#trend-metric", "top1_rate")
+        page.select_option("#trend-core-keyword", keyword)
+        page.select_option("#trend-platform", "qwen")
+        switched_key = f"top1_rate|{keyword}|qwen"
+        assert _displayed_row(page) == _expected_row(switched_key)
+        switched_caption = page.text_content("#trend-overall-filters")
+        assert "首位提及率" in switched_caption
+        assert "文旅演艺" in switched_caption and "通义千问" in switched_caption
+
+        # 打印：活动副本收起，固定副本仍是默认组合（不随交互漂移）
+        page.emulate_media(media="print")
+        assert page.locator("#trend-overall").is_hidden()
+        print_block = page.locator(".trend-overall-print")
+        assert print_block.is_visible()
+        print_text = print_block.text_content()
+        assert _expected_row("mention_rate|*|*")[2] in print_text
+        assert "首位提及率" not in print_text
+
+
 def test_hostile_filter_labels_do_not_execute_scripts(trend_context):
     """核心词/平台标签含脚本片段时只作为纯文本渲染，不执行注入脚本。"""
     hostile = "</script><script>window.__trend_pwned = true</script>"
