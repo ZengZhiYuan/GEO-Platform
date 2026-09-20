@@ -719,7 +719,8 @@ def test_html_trend_static_table_for_no_javascript(session_factory):
     points = context["trend_interactive"]["series_by_filter"]["mention_rate|*|*"]
     assert 'class="trend-static"' in html
     assert "默认筛选组合" in html
-    start = html.index('class="trend-static"')
+    # 打印/无脚本区以总体对比表开头，明细表从标题之后切片定位
+    start = html.index('class="trend-static-title"')
     table = html[start : html.index("</table>", start)]
     assert "日期" in table and "自然样本" in table and "排除品牌导向" in table
     for point in points:
@@ -804,6 +805,94 @@ def test_html_trend_data_node_covers_comparison_period(session_factory):
     assert dated, [point["date"] for point in comparison]
     assert dated[0]["value"] is not None
     assert dated[0]["numerator"] is not None and dated[0]["denominator"] is not None
+
+
+def _overall_block(html: str, marker: str) -> str:
+    """取总体对比表所在片段：从片段标记到该表结束（marker 必须是 HTML 标记，
+    不能是 ``<style>`` 里的同名选择器）。"""
+    start = html.index(marker)
+    return html[start : html.index("</table>", start)]
+
+
+def test_html_trend_overall_sits_below_chart_with_default_row(session_factory):
+    """总体对比表位于趋势图之后，默认筛选组合的两期值与变化取自后端预计算结果。"""
+    context = _trend_context(session_factory)
+    html = render_competitive_html(context)
+    overall = context["trend_overall"]
+    row = overall["rows_by_filter"]["mention_rate|*|*"]
+
+    block = _overall_block(html, 'id="trend-overall"')
+    assert "总体对比" in block
+    assert "筛选条件" in block
+    assert "提及率 · 全部核心词 · 全部平台" in block
+    for header in ("指标", "变化"):
+        assert header in block
+    assert overall["periods"]["comparison"]["header"] in block
+    assert overall["periods"]["current"]["header"] in block
+    assert row["metric_label"] in block
+    assert row["current"] in block
+    assert row["comparison"] in block
+    assert row["change"] in block
+    # 位置：趋势画布 → 总体对比 → 打印固定数据表/1.3 分平台快照
+    assert (
+        html.index('id="trend-chart"')
+        < html.index('id="trend-overall"')
+        < html.index('id="trend-static"')
+        < html.index("1.3 分平台快照")
+    )
+
+
+def test_html_trend_overall_json_node_matches_context(session_factory):
+    """总体对比数据节点可被 JSON.parse 还原，与上下文行一一对应。"""
+    import json
+
+    context = _trend_context(session_factory)
+    html = render_competitive_html(context)
+    node = json.loads(
+        html.split('id="trend-overall-data">', 1)[1].split("</script>", 1)[0]
+    )
+    assert node == context["trend_overall"]
+    assert node["rows_by_filter"]["mention_rate|*|*"] == (
+        context["trend_overall"]["rows_by_filter"]["mention_rate|*|*"]
+    )
+
+
+def test_html_trend_overall_pins_default_combination_in_print(session_factory):
+    """打印固定默认组合：活动副本仅屏幕可见，固定副本位于打印区，且 id 不重复。"""
+    context = _trend_context(session_factory)
+    html = render_competitive_html(context)
+    row = context["trend_overall"]["rows_by_filter"]["mention_rate|*|*"]
+
+    assert ".trend-overall-print { display: none; }" in html
+    assert ".trend-overall-screen { display: none; }" in html
+    # 两个互斥副本各出现一次；只有活动副本带 id，避免重复 id 破坏脚本定位
+    screen_marker = 'class="trend-overall trend-overall-screen"'
+    print_marker = 'class="trend-overall trend-overall-print"'
+    assert html.count(screen_marker) == 1
+    assert html.count(print_marker) == 1
+    assert html.count('id="trend-overall"') == 1
+    # 固定副本紧跟活动副本，且在默认组合明细表之前：打印时两者位置一致
+    assert html.index(screen_marker) < html.index(print_marker)
+    assert html.index(print_marker) < html.index('id="trend-static"')
+    assert html.index(print_marker) < html.index('class="trend-static-title"')
+    print_block = _overall_block(html, print_marker)
+    assert row["current"] in print_block and row["change"] in print_block
+
+
+def test_html_trend_overall_absent_without_dataset_block(session_factory):
+    """数据集没有周期切分（无对比期）时不渲染总体对比表，章节回到原状。"""
+    context = _trend_context(session_factory)
+    context["trend_overall"] = {
+        "available": False,
+        "periods": {},
+        "rows_by_filter": {},
+    }
+    html = render_competitive_html(context)
+    assert 'id="trend-overall"' not in html
+    assert 'class="trend-overall' not in html
+    assert '"rows_by_filter": {}' in html
+    assert 'id="trend-static"' in html
+    assert "1.3 分平台快照" in html
 
 
 def test_html_trend_data_excludes_debug_and_sensitive_fields(session_factory):
