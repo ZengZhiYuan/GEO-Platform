@@ -287,7 +287,9 @@ def validate_report_source_optimization_issue(
         # 只允许严格子集：混合数组、名称、简称与别名一律拒绝，不做交集过滤
         raise _PlatformSubsetError()
 
-    # 先以已接受问题的归一化文案初始化重复判定集合（不同问题之间不得重复）
+    # 已接受问题的归一化文案是跨问题重复判定的唯一基线。
+    # 同一 issue 的问题、优化方式和建议可围绕同一主题呼应，不互相参与去重；
+    # 文章方向仍保持自身不重复，并同样不能复用已接受问题的文案。
     seen_full: set[str] = set()
     seen_clauses: set[str] = set()
     for accepted in accepted_issues:
@@ -302,25 +304,26 @@ def validate_report_source_optimization_issue(
                 seen_full.add(normalized)
                 seen_clauses |= _advice_clauses(str(item))
 
+    article_seen_full = set(seen_full)
+    article_seen_clauses = set(seen_clauses)
     for index, item in enumerate(output.article_plan):
         _check_content_field(
-            item, f"article_plan[{index}]", seen_full=seen_full, seen_clauses=seen_clauses
+            item,
+            f"article_plan[{index}]",
+            seen_full=article_seen_full,
+            seen_clauses=article_seen_clauses,
         )
-    _check_content_field(
-        output.problem, "problem", seen_full=seen_full, seen_clauses=seen_clauses
-    )
-    _check_content_field(
-        output.how_to_optimize,
-        "how_to_optimize",
-        seen_full=seen_full,
-        seen_clauses=seen_clauses,
-    )
-    _check_content_field(
-        output.recommendation,
-        "recommendation",
-        seen_full=seen_full,
-        seen_clauses=seen_clauses,
-    )
+    for field, value in (
+        ("problem", output.problem),
+        ("how_to_optimize", output.how_to_optimize),
+        ("recommendation", output.recommendation),
+    ):
+        _check_content_field(
+            value,
+            field,
+            seen_full=set(seen_full),
+            seen_clauses=set(seen_clauses),
+        )
     article_norm = {_normalize_advice_text(item) for item in output.article_plan}
     if len(article_norm) != len(output.article_plan):
         raise _validation_error("article_plan 内文章方向重复", "article_plan")
