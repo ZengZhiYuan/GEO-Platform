@@ -142,7 +142,8 @@ force 新建版本写入 `scope_schema_version=4`、`scope_origin=fresh_period_r
   分子、分母、比率、平均排名、得分与综合排名**共用同一自然样本池**；
 - 品牌导向问题只进入 `MetricQuality` 的「排除品牌导向」计数，不进入任何业务指标分母；
 - 与数据大盘复用同一套指标注册表与计算引擎（含综合排名的 competition ranking 并列规则）；
-- 分母缺失或无有效名次返回 `null`，**绝不补 0**；`null` 点在折线中**断开**且不绘制数据点；
+- 分母缺失或无有效名次返回 `null`，**绝不补 0**；`null` 点不绘制数据点、不参与缩放，
+  但曲线跨缺口**平滑连接**（2026-09-21 修订，见 `2026-09-21-periodic-trend-gap-connection.md`）；
 - 名次位置类指标（`average_rank`、`comprehensive_rank`）Y 轴反向（名次 1 显示在最上方）；
   `rank_score` 是排名竞争力**得分**（越高越好），Y 轴**不反向**。
 
