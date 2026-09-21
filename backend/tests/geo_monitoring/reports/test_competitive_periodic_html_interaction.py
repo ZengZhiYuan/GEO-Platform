@@ -1,8 +1,8 @@
 """Task 4：第 1.2 节交互趋势图浏览器冒烟（Playwright + 本机 Chromium 引擎）。
 
 静态 HTML 契约测试始终执行（见 ``test_competitive_periodic_html.py``）；本文件只做
-真实浏览器验证：切换筛选、鼠标与键盘 tooltip、null 断线、排名轴反向、空态、
-无脚本回退与打印规则。浏览器不可用时仅跳过本文件。
+真实浏览器验证：切换筛选、鼠标与键盘 tooltip、null 缺口平滑连线与不越界、
+排名轴反向、空态、无脚本回退与打印规则。浏览器不可用时仅跳过本文件。
 
 环境说明：本机 Playwright 自带 Chromium 修订版可能缺失，优先使用系统 Edge 通道
 （``channel="msedge"``，真实 Chromium 引擎），再退回默认 Chromium。
@@ -124,6 +124,26 @@ def _set_series(context: dict, key: str, points: list[dict[str, Any]]) -> None:
     context["trend_interactive"]["series_by_filter"][key] = points
 
 
+def _curve_anchor_points(path: str) -> list[tuple[float, float]]:
+    """路径锚点：``M`` 起点 + 每个三次段 ``C`` 的终点，即曲线穿过的观测点。"""
+    chunks = path.split("C")
+    first = chunks[0].replace("M", "").strip().split(",")
+    anchors: list[tuple[float, float]] = [(float(first[0]), float(first[1]))]
+    for chunk in chunks[1:]:
+        end = chunk.strip().split()[-1].split(",")
+        anchors.append((float(end[0]), float(end[1])))
+    return anchors
+
+
+def _circle_anchor_points(page: Any) -> list[tuple[float, float]]:
+    pairs = page.eval_on_selector_all(
+        "#trend-chart circle",
+        "nodes => nodes.map(n => [Number(n.getAttribute('cx')),"
+        " Number(n.getAttribute('cy'))])",
+    )
+    return [(float(x), float(y)) for x, y in pairs]
+
+
 def test_filters_switch_precomputed_series(trend_context):
     """三个控件只切换后端预计算组合：一次一条曲线，标题与单位同步更新。"""
     html = render_competitive_html(trend_context)
@@ -225,8 +245,8 @@ def test_comprehensive_rank_tooltip_uses_integer_and_dash(trend_context):
         assert "分子 —" in tooltip and "分母 —" in tooltip
 
 
-def test_null_points_break_line_and_have_no_dot(trend_context):
-    """缺日不补 0：null 点不生成圆点，折线在缺口处断开。"""
+def test_null_points_keep_smooth_line_continuous_and_have_no_dot(trend_context):
+    """缺日不补 0：null 点不生成圆点，但平滑曲线跨缺口连续，横轴不压缩缺口。"""
     _set_series(
         trend_context,
         "top10_rate|*|*",
@@ -251,13 +271,70 @@ def test_null_points_break_line_and_have_no_dot(trend_context):
         assert page.locator("#trend-chart circle").count() == 3
         path = page.get_attribute("#trend-chart path", "d")
         assert path is not None
-        assert path.count("M") == 2, path  # 缺口两侧各一条子路径
-        assert path.count("L") == 1, path
+        assert path.count("M") == 1, path  # 单条连续曲线，缺口不抬笔
+        assert path.count("C") == 2, path  # 三个观测点两段三次曲线
+        assert "L" not in path, path  # 全程平滑，不退化成直线段
+        # 曲线逐点穿过观测点（圆点即观测点坐标）
+        dots = _circle_anchor_points(page)
+        anchors = _curve_anchor_points(path)
+        assert len(anchors) == len(dots) == 3
+        for anchor, dot in zip(anchors, dots):
+            assert anchor == pytest.approx(dot, abs=0.1)
+        # 缺日的横轴位置仍然保留：跨缺口那段是常规日距的 2 倍，两侧点不被挤到一起
+        xs = [x for x, _y in dots]
+        assert (xs[1] - xs[0]) == pytest.approx(2 * (xs[2] - xs[1]), rel=1e-3)
         # null 日期不参与绘制：无圆点落在该 x 位置（索引 1）
         indices = page.eval_on_selector_all(
             "#trend-chart circle", "nodes => nodes.map(n => n.dataset.index)"
         )
         assert "1" not in indices
+
+
+def test_smooth_curve_stays_within_observed_points(trend_context):
+    """平滑不越界：曲线采样始终落在观测点值域内，不造出未监测到的峰谷。"""
+    _set_series(
+        trend_context,
+        "top10_rate|*|*",
+        [
+            _crafted_point(date="2026-08-10", value="0.100000"),
+            _crafted_point(date="2026-08-11", value="0.300000"),
+            _crafted_point(
+                date="2026-08-12",
+                value=None,
+                numerator=None,
+                denominator=None,
+                data_status="unavailable",
+            ),
+            _crafted_point(date="2026-08-13", value="0.900000"),
+            _crafted_point(date="2026-08-14", value="0.920000"),
+            _crafted_point(date="2026-08-15", value="0.100000"),
+        ],
+    )
+    html = render_competitive_html(trend_context)
+    with _browser_page(html) as page:
+        page.select_option("#trend-metric", "top10_rate")
+        sampled = page.evaluate(
+            """() => {
+                const path = document.querySelector("#trend-chart path");
+                const total = path.getTotalLength();
+                const ys = [];
+                for (let step = 0; step <= 400; step += 1) {
+                    ys.push(path.getPointAtLength((total * step) / 400).y);
+                }
+                const dots = Array.from(
+                    document.querySelectorAll("#trend-chart circle")
+                ).map((node) => Number(node.getAttribute("cy")));
+                return {
+                    curveLow: Math.min.apply(null, ys),
+                    curveHigh: Math.max.apply(null, ys),
+                    dotLow: Math.min.apply(null, dots),
+                    dotHigh: Math.max.apply(null, dots),
+                };
+            }"""
+        )
+        # 尖峰 / 深谷两侧的切线被限制为零，曲线只能贴近不能越过观测值
+        assert sampled["curveLow"] >= sampled["dotLow"] - 0.5
+        assert sampled["curveHigh"] <= sampled["dotHigh"] + 0.5
 
 
 def test_rank_metric_axis_reversed_puts_rank_one_above(trend_context):
