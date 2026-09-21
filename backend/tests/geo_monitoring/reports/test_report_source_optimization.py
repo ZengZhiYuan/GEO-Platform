@@ -407,18 +407,44 @@ def test_issue_validation_rejects_duplicate_article_directions():
         )
 
 
-@pytest.mark.parametrize("field", ["problem", "how_to_optimize", "recommendation"])
-def test_issue_validation_rejects_duplicate_normalized_text(field):
+@pytest.mark.parametrize("field", ["problem", "how_to_optimize"])
+def test_issue_validation_allows_duplicate_clause_across_current_fields(field):
     issue = _valid_issue_output()
-    issue[field] = "  travel.example 优化内容覆盖！  "
+    issue[field] = "travel.example 优化内容覆盖；补齐差异化信息"
     issue["article_plan"] = ["travel.example 优化内容覆盖"]
-    with pytest.raises(ReportSourceOptimizationValidationError, match="重复"):
-        validate_report_source_optimization_issue(
-            issue_json=issue,
-            fact_snapshot=_valid_v2_facts(),
-            plan_item={"source_key": "travel.example", "priority": "P0"},
-            accepted_issues=[],
-        )
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
+    )
+    assert validated[field] == issue[field]
+
+
+def test_issue_validation_allows_duplicate_text_across_current_non_article_fields():
+    issue = _valid_issue_output()
+    issue["how_to_optimize"] = "建议 travel.example 优化内容覆盖"
+    issue["recommendation"] = "建议 travel.example 优化内容覆盖"
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
+    )
+    assert validated["recommendation"] == issue["recommendation"]
+
+
+def test_issue_validation_allows_recommendation_duplicate_current_article_plan():
+    issue = _valid_issue_output()
+    issue["article_plan"] = ["建议 travel.example 优化内容覆盖"]
+    issue["recommendation"] = "建议 travel.example 优化内容覆盖"
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
+    )
+    assert validated["recommendation"] == issue["recommendation"]
 
 
 def test_issue_validation_rejects_duplicate_across_accepted_issues():
