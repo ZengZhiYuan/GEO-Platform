@@ -425,6 +425,57 @@
           overallChange.textContent = row.change;
           overallChange.className = row.change_class || "";
         };
+        // 单调三次曲线（Fritsch–Carlson）路径：曲线逐点穿过观测点且处处平滑，但任一区间
+        // 都不越出两端点围成的值域（拐点处切线取 0、相邻区间切线受限），因此不会凭空
+        // 画出未监测到的峰谷；横轴按各点实际 x 计算，两日一采的缺口即一段更长的平滑连线。
+        const smoothPath = (coords) => {
+          if (coords.length < 2) {
+            return "";
+          }
+          const count = coords.length - 1;
+          const spanX = [];
+          const slope = [];
+          for (let index = 0; index < count; index += 1) {
+            spanX.push(coords[index + 1].x - coords[index].x);
+            slope.push((coords[index + 1].y - coords[index].y) / spanX[index]);
+          }
+          const tangent = [];
+          tangent[0] = slope[0];
+          tangent[count] = slope[count - 1];
+          for (let index = 1; index < count; index += 1) {
+            // 相邻区间异号 = 局部极值：切线取 0，曲线在此处平滑转向而不冲出观测值
+            tangent[index] = slope[index - 1] * slope[index] <= 0
+              ? 0
+              : (slope[index - 1] + slope[index]) / 2;
+          }
+          for (let index = 0; index < count; index += 1) {
+            if (slope[index] === 0) {
+              tangent[index] = 0;
+              tangent[index + 1] = 0;
+              continue;
+            }
+            const start = tangent[index] / slope[index];
+            const end = tangent[index + 1] / slope[index];
+            const norm = start * start + end * end;
+            if (norm > 9) {
+              const scale = 3 / Math.sqrt(norm);
+              tangent[index] = scale * start * slope[index];
+              tangent[index + 1] = scale * end * slope[index];
+            }
+          }
+          let path = "M " + coords[0].x.toFixed(1) + "," + coords[0].y.toFixed(1);
+          for (let index = 0; index < count; index += 1) {
+            const thirdX = spanX[index] / 3;
+            path += " C "
+              + (coords[index].x + thirdX).toFixed(1) + ","
+              + (coords[index].y + tangent[index] * thirdX).toFixed(1) + " "
+              + (coords[index + 1].x - thirdX).toFixed(1) + ","
+              + (coords[index + 1].y - tangent[index + 1] * thirdX).toFixed(1) + " "
+              + coords[index + 1].x.toFixed(1) + ","
+              + coords[index + 1].y.toFixed(1);
+          }
+          return path;
+        };
         const render = () => {
           hideTooltip();
           const metric = data.metrics.filter((item) => item.code === metricSelect.value)[0];
@@ -483,18 +534,16 @@
               stroke: "#CFD8D3", "stroke-dasharray": "4 4",
             }));
           }
-          let pathData = "";
-          let penUp = true;
+          // 缺监测日是常态（可能两日一采）：空点不画圆点、不参与缩放，也不打断曲线，
+          // 只作为横轴的自然日位置保留，缺口在图上即一段更长的平滑连线。
+          const coords = [];
           points.forEach((point, index) => {
             if (isMissing(point.value)) {
-              penUp = true;
               return;
             }
-            const x = xOf(index);
-            const y = yOf(point.value);
-            pathData += (penUp ? "M" : "L") + " " + x.toFixed(1) + "," + y.toFixed(1) + " ";
-            penUp = false;
+            coords.push({ x: xOf(index), y: yOf(point.value) });
           });
+          const pathData = smoothPath(coords);
           if (pathData) {
             chart.append(svgNode("path", {
               d: pathData.trim(),

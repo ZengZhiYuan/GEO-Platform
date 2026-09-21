@@ -783,7 +783,7 @@ def test_missing_dates_stay_null_points(golden_dataset):
     assert gap["period"] == "comparison"
     assert gap["data_status"] == "unavailable"
 
-    # 缺口保留为点，折线在该处断开而不是跨日直连
+    # 缺口保留为点以占住横轴位置（渲染层跳过空点并以单调三次曲线平滑连接）
     assert sum(1 for point in points if point["value"] is None) == 6
 
 

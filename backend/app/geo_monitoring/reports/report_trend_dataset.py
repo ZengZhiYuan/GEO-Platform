@@ -436,8 +436,9 @@ def _series_key(
 def _date_axis(scope: ObservationScope) -> list[date]:
     """自然日横轴：冻结 scope 内最早到最晚 Run 日的连续日历日。
 
-    中间没有 Run 的自然日保留为 ``None`` 点，使折线在缺口处断开，不跳过空点
-    后跨缺口连接。
+    中间没有 Run 的自然日保留为 ``None`` 点：既不补 0 也不插值，只用于占住横轴
+    位置，使监测间隔（例如两日一采）在图上可见为一段更长的连线；渲染层跳过空点
+    并以单调三次曲线平滑连接，不抬笔断开。
     """
     days = sorted({day for _run_id, day in scope.eligible.run_dates})
     if not days:

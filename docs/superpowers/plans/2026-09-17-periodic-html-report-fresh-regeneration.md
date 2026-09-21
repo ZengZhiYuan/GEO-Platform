@@ -22,7 +22,7 @@
 - 版本序号跨格式连续。同一逻辑周报的身份为 `project_id + report_type + period_start + period_end + template_code`，不再把 `format` 作为版本分组维度。
 - 文件名第一版无数字后缀；第 N 版使用 ASCII 后缀 `(N)`，例如 `品牌 2026 年第 38 周品牌竞争分析报告(2).html`。
 - 第 1 章品牌、竞品和排名类指标统一使用 Metric Registry 的 `organic_brand` 样本池，即先排除 `Observation.contains_brand = true` 的品牌导向问题；引用、信源和情感等非品牌指标继续遵循各自在 Registry 中的样本池，不做一刀切改写。
-- 空分母输出 `null`，前端显示 `—`；缺日不补 `0`、不插值，折线在缺口处断开。
+- 空分母输出 `null`，前端显示 `—`；缺日不补 `0`、不插值，曲线跨缺口平滑连接（2026-09-21 修订，见 `docs/change-notes/2026-09-21-periodic-trend-gap-connection.md`）。
 - HTML 必须完全自包含，不引用 CDN、外部字体、外部脚本或运行时 API；所有项目文本经 Jinja autoescape，趋势 JSON 经 `tojson` 安全序列化。
 - 外部调用（报告 LLM、OSS）不进入数据库长事务；数值指标只能由 SQL/Python 确定性计算，JavaScript 只负责选择和绘制。
 - 采用 Red-Green TDD；后端命令必须使用 `backend\.venv\Scripts\python.exe` / `alembic.exe`。
@@ -241,7 +241,10 @@ Worker 只消费这份已物化快照并重新计算指标、作品引用事实�
 - 鼠标移动或键盘聚焦数据点时显示：本地日期、指标名、格式化值、分子/分母、自然样本数、排除的品牌导向样本数、当前期/上期。
 - 百分比最多两位小数；排名最多两位小数；综合排名为整数；`null` 显示 `—`。
 - 名次类 Y 轴方向反转（1 在上）；其它指标正常方向。
-- 数据缺口保留 `null` 并断线；不能跳过空点后跨缺口连接。
+- 数据缺口保留 `null` 且不绘制数据点、不参与缩放；曲线跳过空点但**跨缺口平滑连接**
+  （单调三次曲线，不越出观测值域），横轴保留缺日的自然日位置（2026-09-21 修订：
+  原「不能跳过空点后跨缺口连接」已按用户要求撤销，见
+  `docs/change-notes/2026-09-21-periodic-trend-gap-connection.md`）。
 - 切换筛选后更新标题、Y 轴单位、曲线、点和空态，不刷新页面、不发网络请求。
 - 打印时保留用户当前选择；禁用交互控件外观但不隐藏当前筛选说明。
 
