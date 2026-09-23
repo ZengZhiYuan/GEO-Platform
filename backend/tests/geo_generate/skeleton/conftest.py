@@ -423,6 +423,8 @@ def _seed_citations(
         fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
+        # Stage A 只读候选 Run 要求完整性校验通过，缺省为 NULL 会被判非候选。
+        fact_integrity_status="passed",
     )
     db.add(monitor_run)
     db.flush()

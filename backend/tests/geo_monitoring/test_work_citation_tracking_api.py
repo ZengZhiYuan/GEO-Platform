@@ -1450,9 +1450,10 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
             ]
         },
     )
-    assert duplicate.status_code == 409
-    assert duplicate.json()["code"] == 40944
-    assert duplicate.json()["data"]["errors"][0]["reason"] == "duplicate_in_project"
+    assert duplicate.status_code == 200
+    duplicate_data = duplicate.json()["data"]
+    assert duplicate_data["created_count"] == 0
+    assert [item["work_id"] for item in duplicate_data["items"]] == [created["id"]]
 
 
 def test_batch_create_accepts_title_longer_than_255_characters(
@@ -2704,15 +2705,177 @@ def test_import_empty_title_message_prefixes_physical_row(client, project_id) ->
     assert error["message"] == "第 2 行：文章标题不能为空"
 
 
-def test_batch_duplicate_in_project_message_prefixes_row_no(client, project_id) -> None:
-    _create_work(client, project_id, url="https://example.com/already")
+def test_batch_create_reuses_tracked_url_without_inserting(
+    client, project_id, session_factory
+) -> None:
+    """表中已存在的 URL 不再整批失败，也不重复写入，按正常出参返回已有作品。"""
+    existing = _create_work(
+        client, project_id, url="https://example.com/already", title="已有作品"
+    )
 
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
         json={
             "items": [
+                {"title": "重复提交", "url": "https://example.com/already"},
                 {"title": "新作品", "url": "https://example.com/fresh"},
-                {"title": "重复", "url": "https://example.com/already"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    # created_count 只计实际新建行；items 仍按请求行号返回全部行
+    assert data["created_count"] == 1
+    reused, created = data["items"]
+    assert [item["row_no"] for item in data["items"]] == [1, 2]
+    assert reused["row_no"] == 1
+    assert reused["work_id"] == existing["id"]
+    # 返回库内记录，不用提交内容覆盖已有作品
+    assert reused["title"] == "已有作品"
+    assert reused["source_url"] == "https://example.com/already"
+    assert reused["projection"] is None
+    assert created["work_id"] != existing["id"]
+    assert created["title"] == "新作品"
+
+    with session_factory() as db:
+        works = (
+            db.execute(
+                select(TrackedWork).where(
+                    TrackedWork.project_id == project_id,
+                    TrackedWork.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(work.id for work in works) == sorted(
+            [existing["id"], created["work_id"]]
+        )
+        aliases = (
+            db.execute(
+                select(TrackedWorkUrlAlias).where(
+                    TrackedWorkUrlAlias.project_id == project_id,
+                    TrackedWorkUrlAlias.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(aliases) == 2
+
+
+def test_batch_create_all_tracked_urls_writes_nothing(
+    client, project_id, session_factory
+) -> None:
+    """整批都已追踪时响应仍为成功，且不产生任何写入。"""
+    first = _create_work(client, project_id, url="https://example.com/exists-a")
+    second = _create_work(client, project_id, url="https://example.com/exists-b")
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "重复甲", "url": "https://example.com/exists-a"},
+                {"title": "重复乙", "url": "https://example.com/exists-b"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["created_count"] == 0
+    assert [item["work_id"] for item in data["items"]] == [first["id"], second["id"]]
+    assert data["projection_pending_count"] == 0
+    assert data["link_check_queued"] is False
+
+    with session_factory() as db:
+        works = (
+            db.execute(
+                select(TrackedWork).where(
+                    TrackedWork.project_id == project_id,
+                    TrackedWork.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(work.id for work in works) == sorted([first["id"], second["id"]])
+
+
+def test_batch_create_reuses_work_inserted_by_concurrent_request(
+    client, project_id, session_factory, monkeypatch
+) -> None:
+    """唯一索引冲突时回滚并复用并发写入的作品，其余行继续创建。"""
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    original_lookup = work_citation_tracking._existing_work_ids_by_url_key
+    lookups: list[int] = []
+
+    def lookup_with_competitor(database, target_project_id, keys):
+        lookups.append(1)
+        if len(lookups) == 1:
+            # 预检查窗口内竞争请求提交同一 URL，本次预检查看不到它
+            with session_factory() as competitor_db:
+                work_citation_tracking.create_works(
+                    competitor_db,
+                    target_project_id,
+                    [
+                        TrackedWorkCreateInput(
+                            title="竞争写入",
+                            url="https://example.com/race-existing",
+                        )
+                    ],
+                )
+            return {}
+        return original_lookup(database, target_project_id, keys)
+
+    monkeypatch.setattr(
+        work_citation_tracking, "_existing_work_ids_by_url_key", lookup_with_competitor
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "竞态行", "url": "https://example.com/race-existing"},
+                {"title": "独立行", "url": "https://example.com/race-fresh"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    # 预检查看不到竞争行，因此成功响应只能来自「回滚后重新查询并复用」的重试
+    assert len(lookups) >= 2
+    assert data["created_count"] == 1
+    assert data["items"][0]["title"] == "竞争写入"
+    assert data["items"][1]["title"] == "独立行"
+
+    with session_factory() as db:
+        works = (
+            db.execute(
+                select(TrackedWork).where(
+                    TrackedWork.project_id == project_id,
+                    TrackedWork.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(works) == 2
+
+
+def test_batch_duplicate_in_batch_message_prefixes_row_no(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "新作品", "url": "https://example.com/fresh"},
+                {"title": "重复", "url": "https://example.com/fresh"},
             ]
         },
     )
@@ -2721,8 +2884,8 @@ def test_batch_duplicate_in_project_message_prefixes_row_no(client, project_id) 
     assert body["code"] == 40944, body
     error = body["data"]["errors"][0]
     assert error["row_no"] == 2
-    assert error["reason"] == "duplicate_in_project"
-    assert error["message"] == "第 2 行：作品链接已在当前项目追踪"
+    assert error["reason"] == "duplicate_in_batch"
+    assert error["message"] == "第 2 行：作品链接在本批次内重复"
 
 
 def test_citation_tracking_openapi_exposes_import_dedup_fields(client) -> None:

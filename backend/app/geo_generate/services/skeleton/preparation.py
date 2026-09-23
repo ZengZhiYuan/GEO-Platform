@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
-from app.core.timezone import now_store
+from app.core.timezone import now_store, store_to_utc
 from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories.skeleton_tasks import create_classification_tasks
@@ -202,8 +202,10 @@ def prepare_skeleton_run(
         claimed_run = _ClaimedRun(
             project_id=int(claimed.project_id),
             tenant_id=claimed.tenant_id,
-            window_start=claimed.window_start,
-            window_end=claimed.window_end,
+            # Run 行上记录的是存储时区时间；读取后先归一化为 aware UTC，
+            # 否则下游窗口解析会把 naive 值当成项目本地时间而整体偏移。
+            window_start=store_to_utc(claimed.window_start),
+            window_end=store_to_utc(claimed.window_end),
             top_n=int(claimed.top_n),
             params=dict(claimed.params or {}),
         )

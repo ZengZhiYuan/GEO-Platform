@@ -14,10 +14,16 @@ import pytest
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.reports.competitive_periodic_scope import (
+    FRESH_SCOPE_ORIGIN,
+    FRESH_SCOPE_SCHEMA_VERSION,
     build_competitive_scope_snapshot,
     build_competitive_scope_snapshot_from_frozen,
+    build_fresh_periodic_scope_snapshot,
     evaluate_scope_comparability,
+    is_fresh_scope_snapshot,
+    validate_frozen_scope_snapshot,
 )
+from app.geo_monitoring.reports.template_registry import COMPETITIVE_PERIODIC_V2
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
     append_competitive_periodic_run,
     build_v2_scope_snapshot,
@@ -302,6 +308,29 @@ def test_frozen_builder_empty_previous_run_ids_explicit_no_comparison(session_fa
     assert snapshot.comparison.reason_code == "no_previous_data"
 
 
+def test_frozen_builder_accepts_fresh_v4_snapshot(session_factory):
+    """v4 fresh 快照同样可由冻结路径重建（新版本 Worker 只读本行冻结范围）。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    with session_factory() as db:
+        fresh = build_fresh_periodic_scope_snapshot(
+            db,
+            project_id=seed["project_id"],
+            period_start=seed["current_start"].date(),
+            period_end=seed["period_end"].date(),
+            timezone="Asia/Shanghai",
+            template_code=COMPETITIVE_PERIODIC_V2,
+        )
+    with session_factory() as db:
+        snapshot = build_competitive_scope_snapshot_from_frozen(
+            db, project_id=seed["project_id"], data_scope_snapshot=fresh
+        )
+    assert tuple(snapshot.current.run_ids) == tuple(seed["current_run_ids"])
+    assert tuple(snapshot.previous.run_ids) == tuple(seed["previous_run_ids"])
+    assert snapshot.comparison.comparable is True
+    assert snapshot.current_scope is not None
+    assert snapshot.combined_scope is not None
+
+
 def test_frozen_builder_rejects_invalid_snapshots(session_factory):
     """schema v1、current/previous 缺字段、Run ID 类型错误均 40923。"""
     seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
@@ -322,3 +351,153 @@ def test_frozen_builder_rejects_invalid_snapshots(session_factory):
                     db, project_id=seed["project_id"], data_scope_snapshot=snapshot
                 )
         assert exc.value.code == 40923, snapshot
+
+
+# ---------- fresh 范围快照 schema v4（force 请求受理时冻结） ----------
+
+
+def _fresh_snapshot(session_factory, seed, **overrides):
+    kwargs = dict(
+        project_id=seed["project_id"],
+        period_start=seed["current_start"].date(),
+        period_end=seed["period_end"].date(),
+        timezone="Asia/Shanghai",
+        template_code=COMPETITIVE_PERIODIC_V2,
+    )
+    kwargs.update(overrides)
+    with session_factory() as db:
+        return build_fresh_periodic_scope_snapshot(db, **kwargs)
+
+
+def test_fresh_snapshot_freezes_request_period_scope(session_factory):
+    """v4 快照冻结请求周期范围：Run、Prompt、平台、指标指纹、品牌范围与筛选维度。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    snapshot = _fresh_snapshot(session_factory, seed, prompt_ids=tuple(seed["prompt_ids"]))
+    assert snapshot["scope_schema_version"] == FRESH_SCOPE_SCHEMA_VERSION == 4
+    assert snapshot["scope_origin"] == FRESH_SCOPE_ORIGIN == "fresh_period_request"
+    assert snapshot["scope_materialized"] is True
+    assert snapshot["template_code"] == COMPETITIVE_PERIODIC_V2
+    assert snapshot["report_type"] == "weekly"
+    assert snapshot["current"]["run_ids"] == list(seed["current_run_ids"])
+    assert snapshot["previous"]["run_ids"] == list(seed["previous_run_ids"])
+    assert snapshot["prompt_ids"] == sorted(seed["prompt_ids"])
+    assert snapshot["prompt_set_version"] == "v1"
+    assert snapshot["platform_codes"] == ["deepseek", "qwen"]
+    assert snapshot["comparison"] == {
+        "comparable": True,
+        "reason_code": None,
+        "reason_text": None,
+    }
+    assert snapshot["metric_definition_fingerprint"]
+    assert snapshot["brand_comparison_scope"]["fingerprint"]
+    assert snapshot["trend_filter_scope"]["platforms"] == [
+        {"code": "deepseek", "label": "DeepSeek"},
+        {"code": "qwen", "label": "通义千问"},
+    ]
+    # 校验：v4 必须可被既有冻结范围校验接受
+    validate_frozen_scope_snapshot(
+        snapshot,
+        report_type="weekly",
+        period_start=seed["current_start"],
+        period_end=seed["period_end"],
+    )
+    assert is_fresh_scope_snapshot(snapshot) is True
+
+
+def test_fresh_snapshot_serialization_is_stable_and_deduplicated(session_factory):
+    """同一请求重复构建得到完全一致的快照（有序去重，便于 hash 与重试复现）。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    first = _fresh_snapshot(session_factory, seed, prompt_ids=tuple(seed["prompt_ids"]))
+    with session_factory() as db:
+        second = build_fresh_periodic_scope_snapshot(
+            db,
+            project_id=seed["project_id"],
+            period_start=seed["current_start"].date(),
+            period_end=seed["period_end"].date(),
+            timezone="Asia/Shanghai",
+            template_code=COMPETITIVE_PERIODIC_V2,
+            # 逆序 + 重复的请求参数：快照必须稳定为有序去重结果
+            prompt_ids=tuple(reversed([*seed["prompt_ids"], *seed["prompt_ids"]])),
+        )
+    assert first == second
+
+
+def test_fresh_snapshot_records_trend_filter_scope_for_core_keywords(session_factory):
+    """核心词按当前周期实际有观测的 Prompt 归类，冻结 id/label/prompt_ids。"""
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["文旅演艺"],
+        prompt_specs=[
+            {"code": "p1", "text": "哪个文旅品牌更值得推荐？", "core_keyword": "文旅演艺"},
+            {"code": "p2", "text": "夏季亲子游怎么选？", "core_keyword": None},
+        ],
+    )
+    snapshot = _fresh_snapshot(session_factory, seed)
+    from sqlalchemy import select
+
+    from app.geo_monitoring.models import CoreKeyword
+
+    with session_factory() as db:
+        keyword = db.execute(
+            select(CoreKeyword).where(CoreKeyword.project_id == seed["project_id"])
+        ).scalars().one()
+    keywords = snapshot["trend_filter_scope"]["core_keywords"]
+    assert [item["label"] for item in keywords] == ["文旅演艺"]
+    assert keywords[0]["id"] == keyword.id
+    assert keywords[0]["prompt_ids"] == [seed["prompt_ids"][0]]
+    # 无核心词的问题不进入核心词维度（归入“未归类”，由前端呈现）
+    assert all(
+        seed["prompt_ids"][1] not in item["prompt_ids"] for item in keywords
+    )
+
+
+def test_validate_frozen_scope_snapshot_rejects_incomplete_fresh_scope(session_factory):
+    """v4 校验必须带 scope_origin / scope_materialized / 完整 current、previous 范围。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    base = _fresh_snapshot(session_factory, seed)
+    cases: list[dict] = [
+        {k: v for k, v in base.items() if k != "scope_origin"},
+        {**base, "scope_origin": "legacy_copy"},
+        {**base, "scope_materialized": False},
+        {**base, "scope_materialized": None},
+        {k: v for k, v in base.items() if k != "current"},
+        {**base, "current": {"run_ids": [], "data_completeness": "complete"}},
+        {k: v for k, v in base.items() if k != "previous"},
+        {**base, "previous": {"run_ids": "not-a-list"}},
+    ]
+    for snapshot in cases:
+        with pytest.raises(BusinessException) as exc:
+            validate_frozen_scope_snapshot(
+                snapshot,
+                report_type="weekly",
+                period_start=seed["current_start"],
+                period_end=seed["period_end"],
+            )
+        assert exc.value.code == 40923, snapshot
+        assert exc.value.status_code == 409
+
+
+def test_validate_frozen_scope_snapshot_still_accepts_historical_v2_and_v3(
+    session_factory,
+):
+    """历史 v2 / v3 冻结快照继续通过校验，保证旧 PDF 行仍可重试。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    v2 = build_v2_scope_snapshot(seed)
+    v3 = {**v2, "scope_schema_version": 3}
+    validate_frozen_scope_snapshot(
+        v2,
+        report_type="weekly",
+        period_start=seed["current_start"],
+        period_end=seed["period_end"],
+    )
+    validate_frozen_scope_snapshot(
+        v3,
+        report_type="weekly",
+        period_start=seed["current_start"],
+        period_end=seed["period_end"],
+    )
+    assert is_fresh_scope_snapshot(v2) is False
+    assert is_fresh_scope_snapshot(v3) is False
+    assert is_fresh_scope_snapshot(None) is False
+    assert is_fresh_scope_snapshot({"scope_schema_version": 4}) is False

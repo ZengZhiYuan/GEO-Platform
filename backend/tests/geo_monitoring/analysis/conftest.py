@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from app.geo_monitoring.analysis.dto import (
     AnswerInput,
     BrandMentionInput,
@@ -13,16 +11,6 @@ from app.geo_monitoring.analysis.dto import (
 TARGET_BRAND_ID = 1
 COMPETITOR_A_ID = 2
 COMPETITOR_B_ID = 3
-
-
-@pytest.fixture
-def target_brand_id() -> int:
-    return TARGET_BRAND_ID
-
-
-@pytest.fixture
-def competitor_ids() -> tuple[int, int]:
-    return COMPETITOR_A_ID, COMPETITOR_B_ID
 
 
 def make_answer(
