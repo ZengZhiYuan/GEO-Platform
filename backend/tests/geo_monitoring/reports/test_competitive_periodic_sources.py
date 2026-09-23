@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import json
+
 from app.geo_monitoring.reports.competitive_periodic_context import (
     build_competitive_periodic_context,
 )
@@ -14,7 +16,9 @@ from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_html,
 )
 from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    HISTORY_PROMPT_SPECS,
     seed_competitive_periodic_project,
+    seed_history_cited_works,
 )
 def test_context_accepts_validated_section_via_options(session_factory):
     """Worker 注入已校验的第 3 章 section（v2 issues）：确定性列与 LLM 分析原样进入 context。"""
@@ -95,3 +99,49 @@ def test_context_build_never_calls_report_llm(session_factory, monkeypatch):
             db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
         )
     assert context["source_optimization"]["status"]["reason_code"] == "report_llm_not_run"
+
+
+def test_fact_snapshot_excludes_work_citation_history_section(session_factory):
+    """2.6 章节、完整文章 URL 与完整历史问题一律不进入报告 LLM 事实包。"""
+    from datetime import datetime
+
+    from app.geo_monitoring.reports.report_source_optimization import (
+        build_report_source_optimization_fact_snapshot,
+    )
+    from app.geo_monitoring.reports.storage import GeoReport
+
+    seed = seed_competitive_periodic_project(
+        session_factory, report_type="weekly", prompt_specs=HISTORY_PROMPT_SPECS
+    )
+    seed_history_cited_works(session_factory, seed, count=2)
+    with session_factory() as db:
+        context = build_competitive_periodic_context(
+            db, seed["project_id"], "weekly", seed["current_start"], seed["period_end"]
+        )
+        report = GeoReport(
+            project_id=seed["project_id"],
+            run_id=None,
+            status="generating",
+            format="pdf",
+            file_name="fact-snapshot.pdf",
+            relative_storage_path=None,
+            report_type="weekly",
+            template_code="competitive_periodic_v2",
+            period_start=datetime(2026, 8, 10, 0, 0, 0),
+            period_end=datetime(2026, 8, 17, 0, 0, 0),
+        )
+        db.add(report)
+        db.commit()
+        # 2.6 章节确实已进入渲染 context（并非因为缺数据而缺席）
+        assert context["work_citation_history"]["historically_cited_work_count"] == 2
+        fact_snapshot = build_report_source_optimization_fact_snapshot(
+            report=report, context=context
+        )
+    serialized = json.dumps(fact_snapshot, ensure_ascii=False)
+    assert "work_citation_history" not in fact_snapshot
+    assert "work_citation_history" not in serialized
+    assert "完整历史问题" not in serialized
+    # 长中文历史问题、完整 URL 与历史文章标题不得作为 LLM 输入出现
+    assert "请比较各文旅品牌在夏季亲子游场景下的服务体验" not in serialized
+    assert "https://example.com/very/long/path" not in serialized
+    assert "历史被引文章1" not in serialized

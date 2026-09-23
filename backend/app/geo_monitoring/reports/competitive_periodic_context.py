@@ -14,31 +14,44 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.geo_monitoring.models import MonitorProject
+from app.geo_monitoring.models import MonitorProject, Prompt
 from app.geo_monitoring.reports.competitive_periodic_model import (
     NO_DATA_STATUS,
     NOT_CONFIGURED_STATUS,
     SECTION_STATUS_COMPLETE,
+    SECTION_STATUS_NOT_APPLICABLE,
     SECTION_STATUS_NOT_CONFIGURED,
     SECTION_STATUS_PARTIAL,
     SectionStatus,
     section_status,
 )
+from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+    build_work_citation_history_snapshot,
+    validate_work_citation_history_snapshot,
+    work_citation_history_section,
+)
 from app.geo_monitoring.reports.competitive_periodic_scope import (
     SCOPE_SCHEMA_VERSION,
     CompetitiveScopeSnapshot,
+    _fresh_scope_core_keywords,
+    _fresh_scope_observation_prompt_ids,
     build_competitive_scope_snapshot,
     build_competitive_scope_snapshot_from_frozen,
     validate_frozen_scope_snapshot,
 )
 from app.geo_monitoring.reports.period import PERIODIC_REPORT_TIMEZONE
+from app.geo_monitoring.reports.report_trend_dataset import (
+    REPORT_TREND_METRIC_CODES,
+    ReportTrendFilterGroup,
+    build_report_trend_dataset,
+)
 from app.geo_monitoring.services.competitor_analysis import get_competitor_analysis
 from app.geo_monitoring.services.metric_engine import (
     MetricAggregate,
@@ -49,11 +62,14 @@ from app.geo_monitoring.services.observation_readers import (
 )
 from app.geo_monitoring.services.observation_scope import (
     ObservationScopeRequest,
+    attach_brand_comparison_scope,
     resolve_observation_scope,
 )
 
 _RATE_QUANT = Decimal("0.0001")
 _PERCENT_QUANT = Decimal("0.01")
+_TREND_PERCENT_QUANT = Decimal("0.01")
+_TREND_RANK_QUANT = Decimal("0.01")
 
 # 首屏四 KPI：提及率 / 首位提及率 / Top3 / Top10（均为确定性指标）
 _OVERVIEW_KPI_KEYS = (
@@ -113,6 +129,38 @@ def _fmt_rank(value: Decimal | None, *, precision: int = 2) -> str | None:
         return None
     quant = Decimal("1").scaleb(-precision)
     return str(value.quantize(quant).normalize())
+
+
+def _trend_value_filter(value: Any, unit: str) -> str:
+    """趋势点展示格式：由后端 unit 元数据决定精度，口径与前端 JS 一致。
+
+    percent 两位小数百分比、rank / score 两位小数、rank_int 整数；``null``
+    （空分母或缺日）显示「—」，绝不补 0。固定两位小数（不做 ``normalize``），
+    并且统一按 **ROUND_HALF_UP** 处理末位进位，与前端 ``toFixed(2)`` /
+    ``Math.round`` 的「远离零进位」一致（等价：0.03125 → 3.13%）。
+
+    第 1.2 节所有展示值（趋势数据表、总体对比）都经本函数格式化；渲染层把它
+    注册为 Jinja ``trend_value`` filter，避免服务端与前端两套口径。
+
+    已知边界：前端把 JSON 里的十进制字符串转成 IEEE-754 双精度再格式化，
+    因此当末位进位发生在**非二进制精确**的十进制 tie 上时仍可能相差 1 个末位
+    （例：``0.28495`` → 服务端 28.50%、前端 28.49%）。带 4 位小数量化
+    （``_RATE_QUANT``）的常规比率取值不会命中这一类 tie。
+    """
+    if value is None or value == "":
+        return "—"
+    try:
+        decimal = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return "—"
+    if unit == "percent":
+        percent = (decimal * 100).quantize(
+            _TREND_PERCENT_QUANT, rounding=ROUND_HALF_UP
+        )
+        return f"{format(percent, 'f')}%"
+    if unit == "rank_int":
+        return str(int(decimal.quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+    return format(decimal.quantize(_TREND_RANK_QUANT, rounding=ROUND_HALF_UP), "f")
 
 
 def _change_text(
@@ -271,7 +319,11 @@ def _reaggregate(aggs: list[MetricAggregate | None]) -> Decimal | None:
     return numerator / denominator
 
 
-_TREND_METRIC_CODES = ("mention_rate", "top1_rate", "share_of_voice")
+# 章节状态与缺口计数只需提及率序列：交互式第 1.2 节由 trend_interactive 承载，
+# 静态 SVG 已下线，不再为无人消费的 top1_rate / SOV 序列重复聚合。
+_TREND_GAP_METRIC_CODE = "mention_rate"
+# 目标品牌在指标层 cohort 中的固定成员键（单指标调用的内层 key）
+_TREND_TARGET_MEMBER_KEY = "target"
 
 
 def _trend_points(
@@ -279,12 +331,12 @@ def _trend_points(
     snapshot: CompetitiveScopeSnapshot,
     report_type: str,
     timezone: str,
-) -> dict[str, list[dict[str, Any]]]:
-    """生成三序列趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
+) -> list[dict[str, Any]]:
+    """生成提及率趋势点：覆盖完整窗口（周=14 日、月=两月周粒度、季=两季月粒度）。
 
     缺失时点保留为空点（gap），不补零；``by_day`` 的 key 为项目本地日期。
-    多指标调用下内层 key 为 ``{metric_code}:target``（目标品牌 cohort 固定
-    key "target"），各序列独立归并聚合。
+    只聚合单个指标，因此内层 key 为目标品牌成员键（``target``）；多指标调用会
+    加 ``{metric_code}:`` 前缀，本函数已不再使用该形态。
     """
     zone = ZoneInfo(timezone)
     start_date = snapshot.previous_start.astimezone(zone).date()
@@ -306,153 +358,53 @@ def _trend_points(
         bucket_days.setdefault(key, d)
         bucket_labels[key] = label
 
-    series: dict[str, list[dict[str, Any]]] = {}
-    for code in _TREND_METRIC_CODES:
-        points: list[dict[str, Any]] = []
-        for key in buckets:
-            aggs = [by_day.get(d, {}).get(f"{code}:target") for d in buckets[key]]
-            value = _reaggregate(aggs)
-            anchor_day = bucket_days[key]
-            points.append(
-                {
-                    "label": bucket_labels[key],
-                    "value": value,
-                    "period": (
-                        "current" if anchor_day >= current_start_local else "previous"
-                    ),
-                    "gap": value is None,
-                }
-            )
-        points.sort(key=lambda p: p["label"])
-        series[code] = points
-    return series
+    points: list[dict[str, Any]] = []
+    for key in buckets:
+        aggs = [
+            by_day.get(d, {}).get(_TREND_TARGET_MEMBER_KEY) for d in buckets[key]
+        ]
+        value = _reaggregate(aggs)
+        anchor_day = bucket_days[key]
+        points.append(
+            {
+                "label": bucket_labels[key],
+                "value": value,
+                "period": (
+                    "current" if anchor_day >= current_start_local else "previous"
+                ),
+                "gap": value is None,
+            }
+        )
+    points.sort(key=lambda p: p["label"])
+    return points
+def _resolve_combined_scope(
+    db: Session,
+    snapshot: CompetitiveScopeSnapshot,
+    project_id: int,
+    prompt_ids: tuple[int, ...] | None,
+):
+    """当前周期 + 紧邻上期合并窗口 scope（趋势复用）。
 
-
-_SERIES_SPECS = [
-    ("mention_rate", "提及率", "#14508C", 3.0),
-    ("top1_rate", "首位提及率", "#4777E6", 2.0),
-    ("share_of_voice", "SOV", "#B7791F", 2.0),
-]
-
-
-def _axis_label(label: str, report_type: str) -> str:
-    """x 轴日期标签：周报 MM-DD、月报 Wnn、季报 YYYY-MM。"""
-    if report_type == "weekly":
-        return label[5:] if len(label) > 5 else label
-    if report_type == "monthly":
-        return f"W{label.rsplit('W', 1)[-1]}"
-    return label
-
-
-def _smooth_path(coords: list[tuple[float, float]]) -> str:
-    """Catmull-Rom 采样点 -> 三次贝塞尔路径（标准 1/6 控制点公式）。
-
-    端点按首/末点重复做边界处理，折线变为连续平滑曲线；无数据日跳过
-    （坐标只来自实际监测日），不插值、不补零。
+    冻结路径直接复用快照内的合并 Run 集（不触发实时 cohort 解析）；实时路径按
+    同一兼容 cohort 语义解析，勾选 Prompt 范围与报告其它章节一致。
     """
-    if len(coords) < 2:
-        return ""
-    parts = [f"M {coords[0][0]:.1f},{coords[0][1]:.1f}"]
-    for i in range(len(coords) - 1):
-        p0 = coords[i - 1] if i > 0 else coords[i]
-        p1 = coords[i]
-        p2 = coords[i + 1]
-        p3 = coords[i + 2] if i + 2 < len(coords) else p2
-        cp1 = (p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0)
-        cp2 = (p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0)
-        parts.append(
-            f"C {cp1[0]:.1f},{cp1[1]:.1f} {cp2[0]:.1f},{cp2[1]:.1f} "
-            f"{p2[0]:.1f},{p2[1]:.1f}"
-        )
-    return " ".join(parts)
-
-
-def _build_trend_svg(
-    series: dict[str, list[dict[str, Any]]], report_type: str = "weekly"
-) -> str | None:
-    """从已计算趋势点生成内联 SVG（纯函数）。序列色固定；上下期虚线分隔。
-
-    无数据日跳过点但不断线（跨缺口直连），折线改 Catmull-Rom 平滑曲线；
-    平坦序列（span==0）：曲线画在绘图区垂直中点，网格标签按该常数输出，
-    不再让同值线贴底边并与四条网格线混淆。底部周期词随报告类型输出
-    （周报上周/本周、月报上月/本月、季报上季/本季）。
-    """
-    width, height = 1000.0, 220.0
-    pad = 40.0  # 左 y 轴刻度与底 x 轴说明预留
-    drawable_any = [
-        (code, [(i, p) for i, p in enumerate(points) if not p["gap"]])
-        for code, points in series.items()
-    ]
-    if not any(len(d) >= 2 for _, d in drawable_any):
-        return None
-    all_values = [
-        float(p["value"])
-        for _, drawable in drawable_any
-        for _, p in drawable
-        if p["value"] is not None
-    ]
-    if not all_values:
-        return None
-    vmin, vmax = min(all_values), max(all_values)
-    flat = vmax == vmin
-    span = (vmax - vmin) or 1.0
-    if flat:
-        mid_y = height - pad - 0.5 * (height - 2 * pad)
-        def y_of(value: float) -> float:
-            return mid_y
-    else:
-        def y_of(value: float) -> float:
-            return height - pad - ((value - vmin) / span) * (height - 2 * pad)
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(width)} {int(height)}" '
-        f'role="img" aria-label="趋势图">',
-        f'<rect x="0" y="0" width="{int(width)}" height="{int(height)}" fill="#ffffff"/>',
-    ]
-    for frac in (0.25, 0.5, 0.75, 1.0):
-        gy = height - pad - frac * (height - 2 * pad)
-        label_val = vmax if flat else vmin + frac * span
-        parts.append(
-            f'<line x1="{pad}" y1="{gy:.1f}" x2="{width - pad}" y2="{gy:.1f}" stroke="#E4E9E6"/>'
-        )
-        parts.append(
-            f'<text x="{pad - 6.0}" y="{gy + 3.5:.1f}" font-size="11" text-anchor="end" '
-            f'fill="#5E6B7A">{label_val * 100:.0f}%</text>'
-        )
-    # 上下期分界线：取 mention_rate 序列首个 current 点索引（只输出一条）
-    mention_points = series.get("mention_rate") or []
-    for i, p in enumerate(mention_points):
-        if p["period"] == "current":
-            split_x = pad + i * (width - 2 * pad) / max(len(mention_points) - 1, 1)
-            parts.append(
-                f'<line x1="{split_x:.1f}" y1="{pad}" x2="{split_x:.1f}" '
-                f'y2="{height - pad}" stroke="#CFD8D3" stroke-dasharray="4 4"/>'
-            )
-            break
-    for code, label, color, sw in _SERIES_SPECS:
-        points = series.get(code) or []
-        drawable = [(i, p) for i, p in enumerate(points) if not p["gap"]]
-        if len(drawable) < 2:
-            continue
-        coords: list[tuple[float, float]] = []
-        for index, point in drawable:
-            x = pad + (index * (width - 2 * pad) / max(len(points) - 1, 1))
-            y = y_of(float(point["value"]))
-            coords.append((x, y))
-        # 连续平滑曲线：无数据日跳过点但不断线（跨缺口直连）
-        parts.append(
-            f'<path fill="none" stroke="{color}" stroke-width="{sw}" '
-            f'd="{_smooth_path(coords)}"/>'
-        )
-    # 底部 x 轴：逐点输出日期标签（周=日、月=周、季=月）
-    mention_points = series.get("mention_rate") or []
-    for i, p in enumerate(mention_points):
-        x = pad + (i * (width - 2 * pad) / max(len(mention_points) - 1, 1))
-        parts.append(
-            f'<text x="{x:.1f}" y="{height - 4.0}" font-size="10" '
-            f'text-anchor="middle" fill="#5E6B7A">{_axis_label(p["label"], report_type)}</text>'
-        )
-    parts.append("</svg>")
-    return "".join(parts)
+    combined_scope = snapshot.combined_scope
+    if combined_scope is not None:
+        return combined_scope
+    return resolve_observation_scope(
+        db,
+        ObservationScopeRequest(
+            project_id=project_id,
+            start_at=snapshot.previous_start,
+            end_at=snapshot.period_end,
+            end_exclusive=True,
+            prompt_ids=(
+                tuple(int(pid) for pid in prompt_ids)
+                if prompt_ids
+                else None
+            ),
+        ),
+    )
 
 
 def _trend_section(
@@ -461,48 +413,39 @@ def _trend_section(
     report_type: str,
     project_id: int,
     prompt_ids: tuple[int, ...] | None = None,
+    *,
+    combined_scope=None,
 ) -> dict[str, Any]:
+    """章节状态与缺口计数：只保留仍被消费的最小趋势计算。
+
+    第 1.2 节的图表已由 ``trend_interactive`` 承载，静态趋势 SVG 下线；本函数
+    不再渲染任何曲线，只产出：
+
+    - ``status``：模板的小字说明行按它取值；
+    - ``gaps``：报告 LLM 事实快照（``report_source_optimization``）读取的缺口数，
+      因此必须保留提及率的分桶序列；
+    - ``points``：上述缺口计数的来源（仅提及率一条），供审计与既有断言使用。
+    """
     # 趋势窗口 = 当前周期 + 紧邻上期；冻结路径直接使用快照内合并 Run 集，
-    # 实时路径保持原有解析（同一版本兼容 cohort）
-    combined_scope = snapshot.combined_scope
+    # 实时路径按同一兼容 cohort 解析（每份报告只解析一次，由调用方传入）
     if combined_scope is None:
-        combined_scope = resolve_observation_scope(
-            db,
-            ObservationScopeRequest(
-                project_id=project_id,
-                start_at=snapshot.previous_start,
-                end_at=snapshot.period_end,
-                end_exclusive=True,
-                prompt_ids=(
-                    tuple(int(pid) for pid in prompt_ids)
-                    if prompt_ids
-                    else None
-                ),
-            ),
-        )
-    if not combined_scope.eligible.run_ids:
+        combined_scope = _resolve_combined_scope(db, snapshot, project_id, prompt_ids)
+    if combined_scope is None or not combined_scope.eligible.run_ids:
         return {
             "status": NO_DATA_STATUS.to_dict(),
             "granularity": report_type,
-            "series": [
-                {"code": code, "label": label, "color": color}
-                for code, label, color, _sw in _SERIES_SPECS
-            ],
-            "points": {code: [] for code, _label, _color, _sw in _SERIES_SPECS},
-            "svg": None,
+            "points": {_TREND_GAP_METRIC_CODE: []},
             "gaps": 0,
         }
     by_day = aggregate_brand_metrics_by_day(
-        db, combined_scope, ["mention_rate", "top1_rate", "share_of_voice"]
+        db, combined_scope, [_TREND_GAP_METRIC_CODE]
     )
     timezone = _project_timezone(db, project_id)
-    points_by_code = _trend_points(by_day, snapshot, report_type, timezone)
-    primary = points_by_code["mention_rate"]
-    gaps = sum(1 for p in primary if p["gap"])
-    svg = _build_trend_svg(points_by_code, report_type)
+    points = _trend_points(by_day, snapshot, report_type, timezone)
+    gaps = sum(1 for point in points if point["gap"])
     status = (
         section_status(SECTION_STATUS_COMPLETE, "complete", "趋势数据完整")
-        if svg is not None
+        if gaps < len(points)
         else section_status(
             SECTION_STATUS_PARTIAL, "partial_gaps", "趋势数据不足，无法绘制曲线"
         )
@@ -510,14 +453,396 @@ def _trend_section(
     return {
         "status": status.to_dict(),
         "granularity": report_type,
-        "series": [
-            {"code": code, "label": label, "color": color}
-            for code, label, color, _sw in _SERIES_SPECS
-        ],
-        "points": points_by_code,
-        "svg": svg,
+        "points": {_TREND_GAP_METRIC_CODE: points},
         "gaps": gaps,
     }
+
+
+# 第 1.2 节「未归类」筛选值必须非空且稳定：前端 ``keyword || "*"`` 会把空串
+# 当成「全部核心词」，导致未归类问题静默混入全部序列。
+_UNCLASSIFIED_KEYWORD_VALUE = "unclassified"
+_UNCLASSIFIED_KEYWORD_LABEL = "未归类"
+
+
+def _empty_trend_interactive() -> dict[str, Any]:
+    """无可用趋势 Run：返回结构完整的空数据集（模板走空态分支，不渲染曲线）。"""
+    return {
+        "metrics": [],
+        "core_keywords": [],
+        "platforms": [],
+        "series_by_filter": {},
+        "overall_by_filter": {},
+        "default_selection": {
+            "metric_code": None,
+            "core_keyword_id": None,
+            "platform_code": None,
+        },
+    }
+
+
+# 第 1.2 节总体对比的周期标签：与趋势点 period 标签（current / comparison）对应
+_OVERALL_PERIOD_LABELS: dict[str, dict[str, str]] = {
+    "weekly": {"current": "本周", "comparison": "上周"},
+    "monthly": {"current": "本月", "comparison": "上月"},
+    "quarterly": {"current": "本季", "comparison": "上季"},
+}
+_OVERALL_PERIOD_LABELS_DEFAULT = {"current": "本期", "comparison": "上期"}
+
+
+def _overall_periods(
+    snapshot: CompetitiveScopeSnapshot, report_type: str, timezone: str
+) -> dict[str, dict[str, str]]:
+    """两列表头：『（2026.09.07 ~ 2026.09.13）上周』（左闭右开转显示末日）。"""
+    zone = ZoneInfo(timezone)
+    labels = _OVERALL_PERIOD_LABELS.get(report_type, _OVERALL_PERIOD_LABELS_DEFAULT)
+
+    def _header(start: datetime, end_exclusive: datetime, label: str) -> str:
+        local_start = start.astimezone(zone) if start.tzinfo else start
+        local_end = (
+            end_exclusive.astimezone(zone)
+            if end_exclusive.tzinfo
+            else end_exclusive
+        )
+        last_day = (local_end - timedelta(seconds=1)).date()
+        return f"（{local_start:%Y.%m.%d} ~ {last_day:%Y.%m.%d}）{label}"
+
+    return {
+        key: {
+            "label": labels[key],
+            "header": _header(start, end, labels[key]),
+        }
+        for key, (start, end) in (
+            ("comparison", (snapshot.previous_start, snapshot.previous_end)),
+            ("current", (snapshot.period_start, snapshot.period_end)),
+        )
+    }
+
+
+def _overall_change(
+    metric: dict[str, Any], current: Any, comparison: Any
+) -> dict[str, Any]:
+    """两期变化文案与方向：由指标单位与好坏方向决定，任一期缺值即不可比。
+
+    - 比率与分值给「上升 / 下降 绝对值」（按该指标的展示精度）；
+    - 名次位置类（名次越小越好）给「提升 / 下降 N 位」，数值变小是提升；
+    - 两期相等（按展示精度量化后）为「持平」。
+    """
+    current_value = _parse_decimal(current)
+    comparison_value = _parse_decimal(comparison)
+    if current_value is None or comparison_value is None:
+        return {"text": "—", "change_class": "", "comparable": False}
+    unit = metric["unit"]
+    delta = current_value - comparison_value
+    quantum = Decimal("1") if unit == "rank_int" else Decimal("0.01")
+    if delta.quantize(quantum) == 0:
+        return {"text": "持平", "change_class": "v-flat", "comparable": True}
+    improved = delta < 0 if metric["direction"] == "lower" else delta > 0
+    magnitude = _trend_value_filter(abs(delta), unit)
+    if unit in {"rank", "rank_int"}:
+        text = f"{'提升' if improved else '下降'} {magnitude} 位"
+    else:
+        text = f"{'上升' if improved else '下降'} {magnitude}"
+    return {
+        "text": text,
+        "change_class": "v-up" if improved else "v-down",
+        "comparable": True,
+    }
+
+
+def _trend_overall_section(
+    dataset: dict[str, Any],
+    snapshot: CompetitiveScopeSnapshot,
+    *,
+    report_type: str,
+    timezone: str,
+) -> dict[str, Any]:
+    """第 1.2 节总体对比：把数据集的两期周期聚合格式化为可直接渲染的文本行。
+
+    行内容按筛选键与趋势图完全对齐（``metric|keyword|platform``），值由
+    ``_trend_value_filter`` 统一格式化，因此服务端渲染的默认行、打印版与前端
+    切换后的行三者口径一致。数据集没有周期切分（``overall_by_filter`` 为空）时
+    整块不可用，模板不渲染该表。
+    """
+    raw = dataset.get("overall_by_filter") or {}
+    if not raw:
+        return {"available": False, "periods": {}, "rows_by_filter": {}}
+    metrics = {str(item["code"]): item for item in dataset.get("metrics") or []}
+    rows: dict[str, dict[str, Any]] = {}
+    for key, entry in raw.items():
+        metric = metrics.get(str(entry.get("metric_code")))
+        if metric is None:
+            continue
+        change = _overall_change(
+            metric,
+            entry["current"].get("value"),
+            entry["comparison"].get("value"),
+        )
+        rows[key] = {
+            "metric_label": metric["label"],
+            "current": _trend_value_filter(
+                entry["current"].get("value"), metric["unit"]
+            ),
+            "comparison": _trend_value_filter(
+                entry["comparison"].get("value"), metric["unit"]
+            ),
+            "change": change["text"],
+            "change_class": change["change_class"],
+            "comparable": change["comparable"],
+        }
+    return {
+        "available": bool(rows),
+        "periods": _overall_periods(snapshot, report_type, timezone),
+        "rows_by_filter": rows,
+    }
+
+
+def _unclassified_prompt_ids(
+    db: Session,
+    *,
+    candidates: tuple[int, ...],
+) -> tuple[int, ...]:
+    """候选中当前未关联核心词（``core_keyword_id IS NULL``）的 Prompt（去重升序）。
+
+    只做「无核心词」判定，不把候选整体当成未归类：候选里因软删除等其它原因被排除
+    的 Prompt 若被扫入，会让同一分组跨越多个 ``core_keyword_id``，触发数据集校验
+    并把报告生成打成失败（显式失败优于静默少算，但仍不应人为制造）。
+    ``candidates`` 为空时不查询。
+    """
+    if not candidates:
+        return ()
+    rows = db.execute(
+        select(Prompt.id).where(
+            Prompt.id.in_(candidates),
+            Prompt.is_deleted.is_(False),
+            Prompt.core_keyword_id.is_(None),
+        )
+    ).scalars().all()
+    return tuple(sorted({int(pid) for pid in rows}))
+
+
+def _unclassified_group(
+    db: Session,
+    *,
+    observed: tuple[int, ...],
+    covered: set[int],
+) -> ReportTrendFilterGroup | None:
+    """「未归类」分组（冻结路径与实时路径共用同一策略，避免两条路径漂移）。
+
+    value / label / 单元格（声明为 NULL）与筛选策略只有这一处定义；候选 = 本次观测
+    Prompt 集 − 已归类集，再按「当前无核心词」收窄（见 ``_unclassified_prompt_ids``）。
+    """
+    unclassified = _unclassified_prompt_ids(
+        db, candidates=tuple(pid for pid in observed if pid not in covered)
+    )
+    if not unclassified:
+        return None
+    return ReportTrendFilterGroup(
+        value=_UNCLASSIFIED_KEYWORD_VALUE,
+        label=_UNCLASSIFIED_KEYWORD_LABEL,
+        prompt_ids=unclassified,
+        core_keyword_id=None,
+        cell_declared=True,
+    )
+
+
+def _frozen_trend_dimension(
+    frozen_scope_snapshot: dict[str, Any] | None,
+) -> tuple[tuple[dict[str, Any], ...], tuple[int, ...], tuple[int, ...] | None] | None:
+    """本行冻结的趋势筛选维度（schema v4 快照）。
+
+    返回 ``(核心词条目, 本期冻结 Run 集, 冻结的请求 Prompt 范围)``；快照缺失或没有
+    ``trend_filter_scope``（schema v2 / v3 历史快照）时返回 None，由调用方按当前
+    归类重建。三个来源字段（均来自本行 ``data_scope_snapshot``）：
+
+    - ``trend_filter_scope.core_keywords``：核心词维度条目 ``{id, label, prompt_ids}``；
+    - ``current.run_ids``：本期冻结 Run 集 —— 冻结时 ``_fresh_scope_core_keywords``
+      的输入「有观测 Prompt 集」由这些 Run 的有效观测决定，快照未单独保存该 Prompt 集，
+      因此按同一 Run 集重放同一查询；
+    - ``prompt_ids``：请求受理时冻结的 Prompt 范围（None = 全量）。
+    """
+    if not isinstance(frozen_scope_snapshot, dict):
+        return None
+    trend_filter_scope = frozen_scope_snapshot.get("trend_filter_scope")
+    if not isinstance(trend_filter_scope, dict):
+        return None
+    entries = tuple(
+        entry
+        for entry in (trend_filter_scope.get("core_keywords") or [])
+        if isinstance(entry, dict) and "id" in entry and "label" in entry
+    )
+    current = frozen_scope_snapshot.get("current")
+    run_ids: tuple[int, ...] = ()
+    if isinstance(current, dict) and isinstance(current.get("run_ids"), list):
+        run_ids = tuple(int(run_id) for run_id in current["run_ids"])
+    requested = frozen_scope_snapshot.get("prompt_ids")
+    requested_prompt_ids = (
+        tuple(int(pid) for pid in requested) if isinstance(requested, list) else None
+    )
+    return entries, run_ids, requested_prompt_ids
+
+
+def _frozen_trend_filter_groups(
+    db: Session,
+    *,
+    project_id: int,
+    fallback_run_ids: tuple[int, ...],
+    dimension: tuple[tuple[dict[str, Any], ...], tuple[int, ...], tuple[int, ...] | None],
+) -> tuple[ReportTrendFilterGroup, ...]:
+    """冻结路径：分组完全由本行冻结筛选维度决定，不按当前归类重建。
+
+    ``value`` / ``label`` / ``prompt_ids`` 逐字取自 ``trend_filter_scope.core_keywords``，
+    并把条目 ``id`` 作为**已声明单元格**（``cell_declared=True``）交给数据集：冻结之后
+    重新归类核心词、软删除核心词或删除 Prompt 都不会改动本行分组，也不会触发数据集的
+    「同组跨越多个 core_keyword_id」校验，排队、失败重试与强制再生都从同一份冻结维度
+    重建（设计 §4 scope_materialized）。
+
+    「全部核心词」序列由分组并集定义，因此并集必须覆盖冻结时实际有观测的 Prompt：
+    未归类候选 = 冻结观测 Prompt 集 − 冻结核心词维度并集（观测集来源见
+    ``_frozen_trend_dimension``），再用「当前无核心词」判定收窄一次 —— 只做排除、
+    不新增成员，避免把因软删除等其它原因被排除的 Prompt 扫进来（那会让同一分组跨越
+    多个 ``core_keyword_id``，触发数据集校验）。
+
+    已知代价（保持冻结口径的取舍）：若某 Prompt 在冻结时为「无核心词」、冻结后被挂上
+    核心词，它会被这次收窄排除 —— 于是第 1.2 节「全部核心词」序列会**静默变小**，
+    并可能与第 1 章「样本规模」的样本数不一致（同一份报告出现两个「全部」口径），
+    该 Prompt 所属的「未归类」选项也可能消失。这是冻结维度优先于当前分类的直接结果；
+    若产品要求两处口径始终一致，需要在冻结时把未归类 Prompt 集一并写入快照。
+    """
+    entries, frozen_run_ids, frozen_prompt_ids = dimension
+    groups = tuple(
+        ReportTrendFilterGroup(
+            value=str(entry["id"]),
+            label=str(entry["label"]),
+            prompt_ids=tuple(int(pid) for pid in entry.get("prompt_ids") or ()),
+            core_keyword_id=int(entry["id"]),
+            cell_declared=True,
+        )
+        for entry in entries
+        if entry.get("prompt_ids")
+    )
+    observed = _fresh_scope_observation_prompt_ids(
+        db, project_id=project_id, run_ids=frozen_run_ids or fallback_run_ids
+    )
+    if frozen_prompt_ids:
+        requested = set(frozen_prompt_ids)
+        observed = tuple(pid for pid in observed if pid in requested)
+    covered = {pid for group in groups for pid in group.prompt_ids}
+    unclassified = _unclassified_group(db, observed=observed, covered=covered)
+    if unclassified is not None:
+        return (*groups, unclassified)
+    return groups
+
+
+def _live_trend_filter_groups(
+    db: Session,
+    *,
+    project_id: int,
+    run_ids: tuple[int, ...],
+    prompt_ids: tuple[int, ...] | None,
+) -> tuple[ReportTrendFilterGroup, ...]:
+    """未冻结路径（实时预览 / schema v2·v3 历史快照）：按当前归类重建分组。
+
+    分组并集即数据集内部的「全部核心词」序列口径，必须精确覆盖本期有观测的
+    Prompt：缺一个分组不会有任何报错，只会静默少算。归类规则复用冻结范围使用的
+    ``_fresh_scope_core_keywords``（同源、同排序）；「未归类」只收当前
+    ``core_keyword_id IS NULL`` 的 Prompt，不用补集。
+    """
+    observed = _fresh_scope_observation_prompt_ids(
+        db, project_id=project_id, run_ids=run_ids
+    )
+    if prompt_ids:
+        requested = {int(pid) for pid in prompt_ids}
+        observed = tuple(pid for pid in observed if pid in requested)
+    if not observed:
+        return ()
+    groups = [
+        ReportTrendFilterGroup(
+            value=str(entry["id"]),
+            label=str(entry["label"]),
+            prompt_ids=tuple(int(pid) for pid in entry["prompt_ids"]),
+            core_keyword_id=int(entry["id"]),
+            cell_declared=True,
+        )
+        for entry in _fresh_scope_core_keywords(db, prompt_ids=observed)
+    ]
+    covered = {pid for group in groups for pid in group.prompt_ids}
+    unclassified = _unclassified_group(db, observed=observed, covered=covered)
+    if unclassified is not None:
+        groups.append(unclassified)
+    return tuple(groups)
+
+
+def _trend_filter_groups(
+    db: Session,
+    *,
+    project_id: int,
+    run_ids: tuple[int, ...],
+    prompt_ids: tuple[int, ...] | None,
+    frozen_scope_snapshot: dict[str, Any] | None,
+) -> tuple[ReportTrendFilterGroup, ...]:
+    """核心词筛选组：冻结维度优先（``scope_materialized``），否则按当前归类重建。"""
+    dimension = _frozen_trend_dimension(frozen_scope_snapshot)
+    if dimension is not None:
+        return _frozen_trend_filter_groups(
+            db,
+            project_id=project_id,
+            fallback_run_ids=run_ids,
+            dimension=dimension,
+        )
+    return _live_trend_filter_groups(
+        db, project_id=project_id, run_ids=run_ids, prompt_ids=prompt_ids
+    )
+
+
+def _trend_interactive_section(
+    db: Session,
+    snapshot: CompetitiveScopeSnapshot,
+    *,
+    project_id: int,
+    timezone: str,
+    prompt_ids: tuple[int, ...] | None,
+    frozen_scope_snapshot: dict[str, Any] | None,
+    combined_scope=None,
+) -> dict[str, Any]:
+    """第 1.2 节交互趋势数据集：直通 ``build_report_trend_dataset`` 的输出。
+
+    合并两期 scope 保证同一张图里有本期与对比期两类点；``current_period_start``
+    为本期首个自然日（项目时区），缺失时全部点会被标记为本期 —— 对比期序列消失
+    且不会有任何报错，因此必须显式传入。
+    """
+    if combined_scope is None:
+        combined_scope = _resolve_combined_scope(db, snapshot, project_id, prompt_ids)
+    if combined_scope is None or not combined_scope.eligible.run_ids:
+        return _empty_trend_interactive()
+    if combined_scope.brand_comparison_scope is None:
+        # 实时路径：附加建档时冻结的品牌比较范围，保证样本池与第 1 章一致
+        combined_scope = attach_brand_comparison_scope(
+            db, combined_scope, frozen_scope=snapshot.brand_comparison_scope
+        )
+    groups = _trend_filter_groups(
+        db,
+        project_id=project_id,
+        run_ids=tuple(snapshot.current.run_ids) if snapshot.current else (),
+        prompt_ids=prompt_ids,
+        frozen_scope_snapshot=frozen_scope_snapshot,
+    )
+    period_start = snapshot.period_start
+    current_period_start = (
+        period_start.astimezone(ZoneInfo(timezone))
+        if period_start.tzinfo
+        else period_start
+    ).date()
+    return build_report_trend_dataset(
+        db,
+        combined_scope,
+        metric_codes=REPORT_TREND_METRIC_CODES,
+        core_keyword_groups=groups,
+        platform_codes=(
+            tuple(sorted(snapshot.current.platform_codes)) if snapshot.current else ()
+        ),
+        timezone=timezone,
+        current_period_start=current_period_start,
+    )
 
 
 def _platform_rank_extremes(
@@ -993,6 +1318,28 @@ def build_competitive_periodic_context(
     if subscription.get("display_subtitle"):
         report_meta["subtitle"] = subscription["display_subtitle"]
     section_statuses = _build_section_statuses()
+    # 合并两期窗口 scope 每份报告只解析一次：章节状态/缺口计数与交互数据集共用同一
+    # cohort（实时路径各自解析会多一次 cohort 查询，也让两条趋势口径可能漂移）
+    combined_scope = _resolve_combined_scope(db, snapshot, project_id, prompt_ids)
+    # 2.6 全部追踪文章历史引用数据：预览实时构建；正式生成由 Worker 注入已冻结
+    # 并校验的快照（只读快照，不再查询实时历史事实）。
+    work_citation_history = _work_citation_history_section(
+        db,
+        project_id,
+        report_type,
+        period_end,
+        timezone,
+        options=options,
+    )
+    trend_interactive = _trend_interactive_section(
+        db,
+        snapshot,
+        project_id=project_id,
+        timezone=timezone,
+        prompt_ids=prompt_ids,
+        frozen_scope_snapshot=frozen_scope_snapshot,
+        combined_scope=combined_scope,
+    )
 
     context: dict[str, Any] = {
         "report_meta": report_meta,
@@ -1012,7 +1359,23 @@ def build_competitive_periodic_context(
         "periodic_comparison": _comparison_section(
             current_payload, previous_payload, snapshot
         ),
-        "trend_series": _trend_section(db, snapshot, report_type, project_id, prompt_ids),
+        "trend_series": _trend_section(
+            db,
+            snapshot,
+            report_type,
+            project_id,
+            prompt_ids,
+            combined_scope=combined_scope,
+        ),
+        # 1.2：交互式趋势图数据集（八指标 × 核心词 × 平台，全部后端预计算）
+        "trend_interactive": trend_interactive,
+        # 1.2：总体对比展示行（两期周期聚合的格式化文本，与筛选键一一对应）
+        "trend_overall": _trend_overall_section(
+            trend_interactive,
+            snapshot,
+            report_type=report_type,
+            timezone=timezone,
+        ),
         "platform_snapshots": _platform_section(current_platforms),
         "competitor_board": _competitor_section(db, snapshot, project_id),
         "sample_coverage": _sample_section(
@@ -1045,6 +1408,9 @@ def build_competitive_periodic_context(
             timezone,
             run_ids=_report_citation_run_ids(snapshot),
         ),
+        # 2.6：跨周历史引用事实（逐作品 [created_at, period_end)），与 2.1～2.5
+        # 的发布窗口 / 本周引用窗口口径互相独立；不并入 data_scope。
+        "work_citation_history": work_citation_history,
         "section_statuses": section_statuses,
     }
     context["section_statuses"] = {
@@ -1057,6 +1423,7 @@ def build_competitive_periodic_context(
         "source_optimization": context["source_optimization"]["status"],
         "work_citation_tracking": context["work_citation_tracking"]["status"],
         "work_citation_summary": context["work_citation_summary"]["status"],
+        "work_citation_history": context["work_citation_history"]["status"],
     }
     return context
 
@@ -1114,6 +1481,45 @@ def _source_optimization_placeholder() -> dict[str, Any]:
         "issues": [],
         "note": "正式报告生成时形成信源优化分析",
     }
+
+
+def _work_citation_history_section(
+    db: Session,
+    project_id: int,
+    report_type: str,
+    period_end: datetime,
+    timezone: str,
+    *,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """2.6 章节：仅周报构建；收到冻结快照时先校验再取展示数据，不查实时历史。
+
+    设计范围仅 ``competitive_periodic_v2`` 的 ``weekly`` 报告；月报/季报保持
+    not_applicable，既不查询历史事实也不改变既有章节。
+    """
+    if report_type != "weekly":
+        return {
+            "status": section_status(
+                SECTION_STATUS_NOT_APPLICABLE,
+                "not_weekly_report",
+                "该章节仅适用于周报",
+            ).to_dict(),
+            "as_of": None,
+            "active_tracked_work_count": 0,
+            "historically_cited_work_count": 0,
+            "works": [],
+        }
+    snapshot = (options or {}).get("work_citation_history_snapshot")
+    if snapshot is None:
+        snapshot = build_work_citation_history_snapshot(
+            db, project_id, period_end, timezone
+        )
+    else:
+        # 冻结路径：身份 / Schema 不合格统一 40923，绝不回退实时历史事实
+        snapshot = validate_work_citation_history_snapshot(
+            snapshot, project_id=project_id, period_end=period_end
+        )
+    return work_citation_history_section(snapshot)
 
 
 def _work_citation_section(
@@ -1226,5 +1632,6 @@ def _build_section_statuses() -> dict[str, dict[str, str]]:
             "source_optimization",
             "work_citation_tracking",
             "work_citation_summary",
+            "work_citation_history",
         )
     }

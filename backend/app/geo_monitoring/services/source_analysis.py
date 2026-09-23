@@ -19,6 +19,7 @@ from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import MonitorRun
 from app.geo_monitoring.observation_models import Observation, ObservationCitation
 from app.geo_monitoring.services.dashboard import _select_latest_run
+from app.geo_monitoring.services.domain_source_types import load_canonical_site_names
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.metric_engine import aggregate_metrics
 from app.geo_monitoring.services.observation_readers import (
@@ -303,6 +304,7 @@ def _load_agg_rows_from_observation_citations(
     ).all()
 
     grouped: dict[tuple[str, str, str, str | None], int] = defaultdict(int)
+    resolved_rows: list[tuple[str, str, str | None, str | None]] = []
     for (
         platform_code,
         domain,
@@ -317,8 +319,23 @@ def _load_agg_rows_from_observation_citations(
         )
         if not resolved_domain:
             continue
-        source_name = (site_name or "").strip() or resolved_domain
-        key = (platform_code or "", resolved_domain, source_name, source_type)
+        resolved_rows.append(
+            (platform_code or "", resolved_domain, site_name, source_type)
+        )
+
+    # 一次批量加载本结果涉及的全部 domain 规范名（禁止 N+1）；读路径只读不写。
+    canonical_names = load_canonical_site_names(
+        db, {resolved_domain for _, resolved_domain, _, _ in resolved_rows}
+    )
+    for platform_code, resolved_domain, site_name, source_type in resolved_rows:
+        # 站点展示名优先级：canonical → provider 原始 site_name（trim）→ 规范化 domain。
+        # 同一 domain 的不同 provider siteName 由此归并为同一个聚合键，不再拆行。
+        source_name = (
+            canonical_names.get(resolved_domain)
+            or (site_name or "").strip()
+            or resolved_domain
+        )
+        key = (platform_code, resolved_domain, source_name, source_type)
         grouped[key] += 1
 
     return [

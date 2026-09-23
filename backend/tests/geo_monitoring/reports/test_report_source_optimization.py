@@ -21,6 +21,7 @@ from app.geo_monitoring.agents.llm import (
     AgentLLMFailure,
     AgentLLMResult,
 )
+from app.geo_monitoring.agents.prompts import render_prompt
 from app.geo_monitoring.agents.schemas import (
     OUTPUT_SCHEMAS,
     ReportSourceOptimizationIssueOutput,
@@ -406,18 +407,44 @@ def test_issue_validation_rejects_duplicate_article_directions():
         )
 
 
-@pytest.mark.parametrize("field", ["problem", "how_to_optimize", "recommendation"])
-def test_issue_validation_rejects_duplicate_normalized_text(field):
+@pytest.mark.parametrize("field", ["problem", "how_to_optimize"])
+def test_issue_validation_allows_duplicate_clause_across_current_fields(field):
     issue = _valid_issue_output()
-    issue[field] = "  travel.example 优化内容覆盖！  "
+    issue[field] = "travel.example 优化内容覆盖；补齐差异化信息"
     issue["article_plan"] = ["travel.example 优化内容覆盖"]
-    with pytest.raises(ReportSourceOptimizationValidationError, match="重复"):
-        validate_report_source_optimization_issue(
-            issue_json=issue,
-            fact_snapshot=_valid_v2_facts(),
-            plan_item={"source_key": "travel.example", "priority": "P0"},
-            accepted_issues=[],
-        )
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
+    )
+    assert validated[field] == issue[field]
+
+
+def test_issue_validation_allows_duplicate_text_across_current_non_article_fields():
+    issue = _valid_issue_output()
+    issue["how_to_optimize"] = "建议 travel.example 优化内容覆盖"
+    issue["recommendation"] = "建议 travel.example 优化内容覆盖"
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
+    )
+    assert validated["recommendation"] == issue["recommendation"]
+
+
+def test_issue_validation_allows_recommendation_duplicate_current_article_plan():
+    issue = _valid_issue_output()
+    issue["article_plan"] = ["建议 travel.example 优化内容覆盖"]
+    issue["recommendation"] = "建议 travel.example 优化内容覆盖"
+    validated = validate_report_source_optimization_issue(
+        issue_json=issue,
+        fact_snapshot=_valid_v2_facts(),
+        plan_item={"source_key": "travel.example", "priority": "P0"},
+        accepted_issues=[],
+    )
+    assert validated["recommendation"] == issue["recommendation"]
 
 
 def test_issue_validation_rejects_duplicate_across_accepted_issues():
@@ -571,6 +598,236 @@ def test_generate_issue_disabled_switch_raises_config_error(monkeypatch):
         assert client.requests == []  # 关闭时不发起任何 LLM 调用
     finally:
         get_settings.cache_clear()
+
+
+# ---------- 平台允许列表：请求变量、严格子集与一次定向修正 ----------
+# 回归：真实二期周报曾因 LLM 返回 platform_name（「DeepSeek移动端」）或简称（doubao）
+# 而不是完整 platform_code，触发 expected_platforms 子集校验失败、报告 failed。
+# 修复为「请求显式携带允许 code 列表 + 一次有界定向修正」：不删除、不替换、不放宽，
+# 两次都不合法仍 fail-closed。
+
+
+def _long_platform_facts() -> dict:
+    """平台 code 使用真实模力指数长码；候选 platform_codes 故意为空。
+
+    允许集合只来自 ``chapter1_metrics.platform_snapshots``；候选侧空列表既不是
+    失败原因，也不得被当作允许集合。
+    """
+    return {
+        "schema_version": "2.0",
+        "report": {"report_id": 1, "template_code": "competitive_periodic_v2"},
+        "chapter1_metrics": {
+            "platform_snapshots": [
+                {
+                    "platform_code": "molizhishu_doubao_mobile",
+                    "platform_name": "豆包移动端",
+                },
+                {
+                    "platform_code": "molizhishu_deepseek_mobile",
+                    "platform_name": "DeepSeek移动端",
+                },
+            ],
+        },
+        "chapter2_work_citations": {},
+        "source_candidates": [
+            {
+                "source_key": "hk.trip.com",
+                "source_name": "携程旅行网",
+                "source_type": "ota_travel",
+                "source_type_name": "OTA/旅行平台",
+                "work_count": 2,
+                "cited_work_count": 1,
+                "citation_count": 3,
+                "citation_rate": 0.5,
+                "citing_prompt_count": 2,
+                "platform_codes": [],
+            }
+        ],
+    }
+
+
+def _long_platform_issue_output() -> dict:
+    return {
+        "problem": "hk.trip.com 当前引用集中在单一移动端平台，覆盖不足需要补齐",
+        "how_to_optimize": "建议在 hk.trip.com 补充目的地专题与实用问答内容",
+        "article_plan": ["发布目的地选择方法文章", "发布高频问题实用问答"],
+        "expected_platforms": ["molizhishu_deepseek_mobile"],
+        "recommendation": "建议优先补齐高频问题对应内容以提升移动端引用覆盖",
+    }
+
+
+def _long_platform_plan_item() -> dict:
+    return {"source_key": "hk.trip.com", "priority": "P0"}
+
+
+class _SequenceIssueLLMClient:
+    """按调用次序返回预设单问题输出；超出后重复最后一项，并记录全部请求。"""
+
+    def __init__(self, outputs: list[dict]) -> None:
+        self._outputs = list(outputs)
+        self.requests = []
+
+    async def generate_structured(self, request):
+        self.requests.append(request)
+        index = min(len(self.requests) - 1, len(self._outputs) - 1)
+        output = self._outputs[index]
+        return _issue_result_model(
+            parsed=ReportSourceOptimizationIssueOutput.model_validate(output),
+            raw_text=json.dumps(output, ensure_ascii=False),
+        )
+
+
+def _run_long_platform_issue(client) -> tuple[dict, AgentLLMResult]:
+    return asyncio.run(
+        generate_report_source_optimization_issue(
+            report=_REPORT,
+            fact_snapshot=_long_platform_facts(),
+            plan_item=_long_platform_plan_item(),
+            accepted_issues=[],
+            llm_client=client,
+        )
+    )
+
+
+def _run_long_platform_issue_expecting_error(client) -> str:
+    with pytest.raises(ReportSourceOptimizationValidationError) as exc_info:
+        _run_long_platform_issue(client)
+    return str(exc_info.value)
+
+
+def test_generate_issue_request_carries_exact_allowed_platform_codes():
+    """detail 请求显式携带允许 code 列表；首次生成不带修正指令。"""
+    client = _SequenceIssueLLMClient([_long_platform_issue_output()])
+    _run_long_platform_issue(client)
+
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert request.template_key == "report_source_optimization_issue"
+    variables = request.variables
+    assert json.loads(variables["allowed_platform_codes_json"]) == [
+        "molizhishu_deepseek_mobile",
+        "molizhishu_doubao_mobile",
+    ]
+    assert variables["platform_retry_instruction"] == ""
+    # 渲染后的提示词逐字包含允许 code，并要求逐字复制、禁止名称与简称
+    _system_prompt, user_prompt, version = render_prompt(
+        "report_source_optimization_issue", variables
+    )
+    assert "molizhishu_doubao_mobile" in user_prompt
+    assert "molizhishu_deepseek_mobile" in user_prompt
+    assert "platform_name" in user_prompt
+    assert "不得输出允许列表之外" in user_prompt
+    assert version == "2.1.0"
+
+
+def test_issue_validation_accepts_long_platform_code_subset():
+    validated = validate_report_source_optimization_issue(
+        issue_json=_long_platform_issue_output(),
+        fact_snapshot=_long_platform_facts(),
+        plan_item=_long_platform_plan_item(),
+        accepted_issues=[],
+    )
+    assert validated["expected_platforms"] == ["molizhishu_deepseek_mobile"]
+
+
+def test_issue_validation_rejects_mixed_legal_and_illegal_platforms():
+    """合法 code + 非法平台混合数组不得直接通过（不放宽为交集）。"""
+    issue = _long_platform_issue_output()
+    issue["expected_platforms"] = ["molizhishu_deepseek_mobile", "deepseek"]
+    with pytest.raises(ReportSourceOptimizationValidationError, match="平台"):
+        validate_report_source_optimization_issue(
+            issue_json=issue,
+            fact_snapshot=_long_platform_facts(),
+            plan_item=_long_platform_plan_item(),
+            accepted_issues=[],
+        )
+
+
+@pytest.mark.parametrize(
+    "illegal_platforms",
+    [
+        ["DeepSeek移动端"],
+        ["deepseek"],
+        ["doubao"],
+        ["molizhishu-deepseek-mobile"],
+    ],
+)
+def test_generate_issue_platform_retry_recovers_with_verbatim_code(illegal_platforms):
+    """首次返回名称 / 简称 / 别名：一次定向修正后按完整 code 通过。"""
+    rejected = _long_platform_issue_output()
+    rejected["expected_platforms"] = illegal_platforms
+    client = _SequenceIssueLLMClient([rejected, _long_platform_issue_output()])
+
+    validated, result = _run_long_platform_issue(client)
+
+    assert validated["expected_platforms"] == ["molizhishu_deepseek_mobile"]
+    assert len(client.requests) == 2
+    first, retry = client.requests
+    assert retry.template_key == first.template_key
+    assert retry.request_id != first.request_id
+    assert "hk.trip.com" not in retry.request_id
+    # 修正请求携带同一允许列表与脱敏错误类别
+    assert json.loads(retry.variables["allowed_platform_codes_json"]) == json.loads(
+        first.variables["allowed_platform_codes_json"]
+    )
+    instruction = retry.variables["platform_retry_instruction"]
+    assert instruction
+    assert "平台" in instruction
+    # 不复述 LLM 原文，也不回填被拒绝的平台名
+    assert rejected["problem"] not in instruction
+    assert json.dumps(rejected, ensure_ascii=False) not in instruction
+    assert "DeepSeek移动端" not in instruction
+    assert "豆包移动端" not in instruction
+    # 返回修正后的结果（storage 据此记录模型）
+    assert json.loads(result.raw_text)["expected_platforms"] == [
+        "molizhishu_deepseek_mobile"
+    ]
+
+
+def test_generate_issue_platform_retry_is_bounded_and_fails_closed():
+    """两次都不合法：有界（首次 + 一次修正）后抛出脱敏校验错误。"""
+    rejected = _long_platform_issue_output()
+    rejected["expected_platforms"] = ["DeepSeek移动端"]
+    client = _SequenceIssueLLMClient([rejected])
+
+    message = _run_long_platform_issue_expecting_error(client)
+
+    assert len(client.requests) == 2  # 绝不无限重试
+    assert "平台" in message
+    for forbidden in ("DeepSeek移动端", "豆包移动端", "molizhishu", "hk.trip.com"):
+        assert forbidden not in message
+
+
+def test_generate_issue_platform_retry_does_not_silently_trim_illegal_values():
+    """混合数组既不放行也不静默删除非法项；修正仍非法即失败。"""
+    mixed = _long_platform_issue_output()
+    mixed["expected_platforms"] = ["molizhishu_deepseek_mobile", "deepseek"]
+    client = _SequenceIssueLLMClient([mixed])
+
+    message = _run_long_platform_issue_expecting_error(client)
+
+    assert len(client.requests) == 2
+    assert "平台" in message
+    assert "deepseek" not in message
+
+
+def test_generate_issue_does_not_retry_platform_when_allowlist_missing():
+    """事实包没有监测平台时不可修正：不发起修正调用，直接 fail-closed。"""
+    facts = _long_platform_facts()
+    facts["chapter1_metrics"]["platform_snapshots"] = []
+    client = _SequenceIssueLLMClient([_long_platform_issue_output()])
+
+    with pytest.raises(ReportSourceOptimizationValidationError, match="平台"):
+        asyncio.run(
+            generate_report_source_optimization_issue(
+                report=_REPORT,
+                fact_snapshot=facts,
+                plan_item=_long_platform_plan_item(),
+                accepted_issues=[],
+                llm_client=client,
+            )
+        )
+    assert len(client.requests) == 1
 
 
 # ---------- 展示 section 转换 ----------

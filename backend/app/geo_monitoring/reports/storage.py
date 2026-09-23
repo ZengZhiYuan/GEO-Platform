@@ -41,7 +41,17 @@ from app.geo_monitoring.reports.renderer import (
     render_markdown,
 )
 from app.geo_monitoring.reports.competitive_periodic_context import (
+    _project_timezone,
     build_competitive_periodic_context,
+)
+from app.geo_monitoring.reports.competitive_periodic_scope import (
+    is_fresh_scope_snapshot,
+    validate_frozen_scope_snapshot,
+)
+from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+    build_work_citation_history_snapshot,
+    validate_work_citation_history_snapshot,
+    work_citation_history_snapshot_error,
 )
 from app.geo_monitoring.reports.competitive_periodic_renderer import (
     render_competitive_html,
@@ -98,9 +108,10 @@ class GeoReport(BaseModel):
         ),
         # 强制再生版本链：generation_no 从 1 起，同逻辑周期内唯一
         CheckConstraint("generation_no >= 1", name="ck_geo_report_generation_no"),
-        # 报告类型组合契约（设计 §7.2）：
+        # 报告类型组合契约（设计 §7.2 / §8）：
         # single_run 必须 run_id 非空且周期字段为空；
-        # 周期报告必须 run_id 为空、周期字段非空、format='pdf'。
+        # 周期报告必须 run_id 为空、周期字段非空、format IN ('pdf','html')。
+        # html 用于二期周报新生成报告，pdf 保留给历史报告与历史重放。
         CheckConstraint(
             "("
             "(report_type = 'single_run' AND run_id IS NOT NULL "
@@ -108,21 +119,23 @@ class GeoReport(BaseModel):
             " OR "
             "(report_type IN ('weekly','monthly','quarterly','yearly') "
             " AND run_id IS NULL AND period_start IS NOT NULL "
-            " AND period_end IS NOT NULL AND format = 'pdf')"
+            " AND period_end IS NOT NULL AND format IN ('pdf', 'html'))"
             ")",
             name="ck_geo_report_type_combo",
         ),
-        # 周期唯一键：single_run 周期字段为 NULL，在 PG/SQLite 中均不参与唯一
-        # （NULL 不冲突），故该约束只对周期报告生效；软删除行仍占用此键（不排除 is_deleted）。
+        # 周期唯一键（逻辑版本键）：single_run 周期字段为 NULL，在 PG/SQLite 中均不
+        # 参与唯一（NULL 不冲突），故该约束只对周期报告生效；软删除行仍占用此键
+        # （不排除 is_deleted）。
         # template_code + generation_no 参与唯一：同一自然周期可并存一期 structured
         # 与二期 competitive_periodic_v2 报告，同模板同版本重复触发仍被拦截，
         # 强制再生可创建 generation_no 递增的新版本。
+        # format 不参与唯一键：版本序号跨格式连续，历史 generation_no=1/pdf 与
+        # 新的 generation_no=2/html 属于同一版本链。
         UniqueConstraint(
             "project_id",
             "report_type",
             "period_start",
             "period_end",
-            "format",
             "template_code",
             "generation_no",
             name="uq_geo_report_period",
@@ -222,6 +235,18 @@ class GeoReport(BaseModel):
     )
     report_llm_generated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # 周报 2.6（全部追踪文章历史引用数据）内部冻结快照：
+    # - report_work_citation_history_snapshot：逐作品 [created_at, period_end) 的
+    #   历史引用聚合（含完整文章 URL 与完整问题文本）；
+    # - report_work_citation_history_hash：规范 JSON SHA256（重试/强制再生复用判据）。
+    # 两者都不进入 data_scope_snapshot、report_llm_input_snapshot、普通报告 API、
+    # 日志或错误详情；历史报告保持 NULL，不回填。
+    report_work_citation_history_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_work_citation_history_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
     )
 
 
@@ -375,13 +400,32 @@ def create_run_reports(
     return reports
 
 
-# 报告内容 MIME 类型映射。
+# 报告内容 MIME 类型映射。自包含 HTML 必须显式带 charset（设计 §9）：
+# 下载后本地打开交互时避免浏览器按历史默认编码解析中文。
 def _content_type_for(fmt: str) -> str:
     return {
         "pdf": "application/pdf",
         "md": "text/markdown",
-        "html": "text/html",
+        "html": "text/html; charset=utf-8",
     }.get(fmt, "application/octet-stream")
+
+
+# 数据继承语义（与产物格式无关）：只有「带 supersedes 且本行不携带 fresh v4 快照」
+# 的历史继承行才是 legacy replay，沿用来源复制/深拷贝语义；fresh v4（含带
+# supersedes 审计指针的新版本）一律按自身冻结事实重新生成。
+def _is_legacy_replay(report: GeoReport) -> bool:
+    return report.supersedes_report_id is not None and not is_fresh_scope_snapshot(
+        report.data_scope_snapshot
+    )
+
+
+# 冻结范围消费判定（与数据继承语义分开）：fresh v4 与 legacy replay 都只从本行
+# 已存范围重建 context，不合格快照在冻结入口统一 40923，绝不回退实时范围；
+# 仅首次生成（无 supersedes 且非 fresh）才解析实时范围并回写本行快照。
+def _uses_frozen_scope(report: GeoReport) -> bool:
+    if is_fresh_scope_snapshot(report.data_scope_snapshot):
+        return True
+    return report.supersedes_report_id is not None
 
 
 # 解析报告 LLM 客户端：复用 AGENT_LLM_* 配置，仅用报告专用设置覆盖
@@ -415,7 +459,8 @@ def _resolve_report_llm_client(
 # 二期竞争周期报告：冻结 LLM 输入 → 事务外「一次规划 + 每问题一次 detail」→
 # JSON 检查点短事务持久化。
 # 幂等可重试：完整结果（v1 或 v2 status=complete）直接返回；in_progress 检查点
-# 复用 planner 与已完成问题，只调用缺失问题；输入缺失时用传入的 context
+# 复用 planner 与已完成问题，只调用缺失问题（missing issue 的平台子集失败会在
+# 单问题调用内先做一次有界定向修正，不改变检查点语义）；输入缺失时用传入的 context
 # （或自行构建）构造脱敏事实包并落库（input/hash/schema）；无候选信源时不调用
 # LLM（渲染 not_configured 完成语义）。调用方（渲染路径）传入已构建的 context，
 # 保证首次生成只构建一次第 1/2 章事实，不重复聚合。
@@ -426,9 +471,10 @@ def _ensure_competitive_report_llm_result(
     report: GeoReport,
     context: dict[str, Any] | None = None,
 ) -> None:
-    # 强制再生版本：LLM 输入与结果随来源完整复制，绝不再调用报告 LLM。
-    # 缺失结果（如来源无候选信源的合法场景）时渲染 not_configured 提示。
-    if report.supersedes_report_id is not None:
+    # legacy replay（历史继承行）：复用来源深拷贝的 LLM 审计，绝不再调用报告 LLM。
+    # fresh v4 即使带 supersedes 审计指针也必须使用自身事实：首次生成调用并持久化
+    # 自身结果，重试读回本行已保存的输入与检查点，绝不读取父报告 report_llm_*。
+    if _is_legacy_replay(report):
         return
     result_json = report.report_llm_result_json
     if result_json is not None:
@@ -452,6 +498,11 @@ def _ensure_competitive_report_llm_result(
                 report.period_start,
                 report.period_end,
                 options=options,
+                frozen_scope_snapshot=(
+                    report.data_scope_snapshot
+                    if _uses_frozen_scope(report)
+                    else None
+                ),
             )
         fact_snapshot = build_report_source_optimization_fact_snapshot(
             report=report, context=context
@@ -558,7 +609,61 @@ async def _ensure_competitive_report_llm_result_async(
     db.commit()
 
 
-# 二期模板专用渲染：确定性 context -> HTML -> Chromium-only PDF。
+# 周报 2.6 历史引用快照的冻结与复用：首次正式生成在 Chromium/OSS 之前构建、
+# 校验并短事务提交；同一报告重试只读已保存快照，绝不重新查询历史作品事实。
+# legacy replay（历史 supersedes 继承行，非 fresh v4）必须已由来源深拷贝快照，
+# 缺失即 40923；fresh v4 新版本不继承父报告事实，由本行首次生成时自行冻结。
+def _ensure_report_work_citation_history_snapshot(
+    db: Session, report: GeoReport
+) -> dict[str, Any]:
+    """返回已校验的 2.6 冻结快照；首次生成时构建、落库并立即提交短事务。"""
+    if report.period_start is None or report.period_end is None:
+        raise BusinessException(message="周期报告缺少周期边界", code=40060)
+    payload = report.report_work_citation_history_snapshot
+    if payload is None:
+        if _is_legacy_replay(report):
+            # legacy replay 缺失快照：绝不回退实时历史事实
+            raise work_citation_history_snapshot_error(
+                report_id=report.id,
+                fields=["report_work_citation_history_snapshot"],
+                reason="missing",
+            )
+        if is_fresh_scope_snapshot(report.data_scope_snapshot):
+            # fresh v4：先校验本行自身冻结范围（不合格 40923，不回退实时数据），
+            # 再按该范围的项目与周期右边界聚合，绝不重新解析实时范围。
+            validate_frozen_scope_snapshot(
+                report.data_scope_snapshot,
+                report_type=report.report_type,
+                period_start=report.period_start,
+                period_end=report.period_end,
+            )
+        payload = build_work_citation_history_snapshot(
+            db,
+            report.project_id,
+            report.period_end,
+            _project_timezone(db, report.project_id),
+        )
+        # 先持久化再渲染：Chromium / OSS 失败后重试读取同一份快照，不随实时数据漂移
+        report.report_work_citation_history_snapshot = payload
+        report.report_work_citation_history_hash = canonical_json_hash(payload)
+        db.commit()
+        return payload
+
+    payload = validate_work_citation_history_snapshot(
+        payload, project_id=report.project_id, period_end=report.period_end
+    )
+    if canonical_json_hash(payload) != report.report_work_citation_history_hash:
+        raise work_citation_history_snapshot_error(
+            report_id=report.id,
+            fields=["report_work_citation_history_hash"],
+            reason="hash_mismatch",
+        )
+    return payload
+
+
+# 二期模板专用渲染：确定性 context -> 自包含 HTML ->（按报告行 format）UTF-8 字节
+# 或 Chromium-only PDF。数据语义（fresh v4 冻结范围 / legacy replay 继承）与产物
+# 格式相互独立：前者由本行 scope 来源决定，后者由 ``report.format`` 决定。
 # 快照与完整度在渲染时落 ORM 字段，随 oss_id 同一短事务提交；
 # Chromium 失败异常上抛（进入既有失败/重试），绝不调用 ReportLab 兜底。
 def _render_competitive_periodic_content(db: Session, report: GeoReport) -> bytes:
@@ -572,9 +677,15 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
     # 封面配置来自建档时刻快照（不查可变订阅表），保证同一报告重跑结果稳定
     if snapshot.get("subscription"):
         options["subscription"] = snapshot["subscription"]
-    # 强制再生版本：context 只从复制的冻结快照重建双周期范围；不合格快照
-    # （如不可信任务意外进入 Worker）在此抛出 40923，绝不回退实时数据。
-    is_regenerated = report.supersedes_report_id is not None
+    # 2.6 历史引用快照：首次正式生成在构建 context 之前冻结并短事务提交（先于
+    # Chromium / OSS）；同一报告重试与强制再生只读已保存快照，不查询实时历史。
+    if report.report_type == "weekly":
+        options["work_citation_history_snapshot"] = (
+            _ensure_report_work_citation_history_snapshot(db, report)
+        )
+    # fresh v4 新版本与 legacy replay 都只从本行冻结快照重建双周期范围；
+    # 不合格快照（如不可信任务意外进入 Worker）在此抛出 40923，绝不回退实时数据。
+    uses_frozen_scope = _uses_frozen_scope(report)
     context = build_competitive_periodic_context(
         db,
         report.project_id,
@@ -582,10 +693,12 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
         report.period_start,
         report.period_end,
         options=options,
-        frozen_scope_snapshot=report.data_scope_snapshot if is_regenerated else None,
+        frozen_scope_snapshot=(
+            report.data_scope_snapshot if uses_frozen_scope else None
+        ),
     )
     # 报告 LLM 信源优化分析：冻结输入 → 事务外调用 → 校验结果；失败上抛进入 failed。
-    # 再生版本已有完整 LLM 审计复制，直接返回（绝不再次调用 LLM）。
+    # legacy replay 复用来源复制结果；fresh v4 首次生成并持久化自身结果（重试读回）。
     _ensure_competitive_report_llm_result(db, report, context=context)
     # 第 3 章由已保存的事实包与校验结果渲染（无候选时显示固定提示文案）
     if report.report_llm_input_snapshot is not None:
@@ -594,7 +707,7 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
             result_json=report.report_llm_result_json,
             schema_version=report.report_llm_schema_version,
         )
-    if not is_regenerated:
+    if not uses_frozen_scope:
         # 覆盖快照前保留建档时刻的封面配置：Chromium/OSS 失败后重试不丢订阅封面。
         # （prompt_ids 已由 build_data_scope_snapshot 保留；subscription 需在此合并）
         new_snapshot = dict(context["data_scope"])
@@ -603,7 +716,15 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
             new_snapshot["subscription"] = creation_subscription
         report.data_scope_snapshot = new_snapshot
         report.data_completeness = context["data_scope"].get("data_completeness")
+    # 产物字节由报告行自身 format 决定，与数据语义（scope 来源）完全独立：
+    # html → 自包含 HTML 直接 UTF-8 编码，绝不调用 WeasyPrint/Chromium；
+    # pdf → 历史报告与历史重放继续把同一 HTML 上下文交给既有 Chromium 渲染器。
+    fmt = report.format
+    if fmt not in ("html", "pdf"):
+        raise BusinessException(message=f"不支持的报告格式: {fmt}", code=40060)
     html = render_competitive_html(context)
+    if fmt == "html":
+        return html.encode("utf-8")
     return render_competitive_periodic_pdf(html, context)
 
 
@@ -872,14 +993,16 @@ def _escape_like_literal(value: str) -> str:
     )
 
 
-# 报告逻辑周期身份：与 uq_geo_report_period 唯一键的六元组一致，
-# 用于 version_scope=latest 的分区归并与 is_latest 标记。
+# 报告逻辑周期身份：与 uq_geo_report_period 唯一键一致的五列（project_id +
+# report_type + period_start + period_end + template_code），加上 generation_no
+# 才是完整版本键。format 不参与分区：历史 generation_no=1/pdf 与新的
+# generation_no=2/html 必须归入同一版本链，用于 version_scope=latest 的窗口
+# 归并与 is_latest 标记。
 _REPORT_LOGICAL_IDENTITY = (
     GeoReport.project_id,
     GeoReport.report_type,
     GeoReport.period_start,
     GeoReport.period_end,
-    GeoReport.format,
     GeoReport.template_code,
 )
 
@@ -902,8 +1025,8 @@ def list_project_reports(
 
     ``version_scope="latest"`` 时，先应用项目、删除状态与调用方筛选条件，
     再按逻辑周期身份（project_id + report_type + period_start + period_end +
-    format + template_code）分区、generation_no 逆序选择第一条；分页 total
-    与 items 同口径。默认 ``all`` 保持全量既有语义。
+    template_code）分区、generation_no 逆序选择第一条；分页 total 与 items 同口径。
+    默认 ``all`` 保持全量既有语义（含历史 PDF 与新 HTML，各自保留真实格式与下载信息）。
     返回的每行带 ``_is_latest`` 瞬时标记（该逻辑周期内 generation_no 最大）。
     """
     conditions = [

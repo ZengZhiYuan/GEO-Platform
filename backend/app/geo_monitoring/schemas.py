@@ -208,6 +208,7 @@ class ProjectOverviewItemRead(BaseModel):
     project_name: str
     industry: str
     status: str
+    sort_order: int
     monitoring_paused: bool = False
     target_brand_name: str | None = None
     brand_word_count: int = 0
@@ -234,6 +235,45 @@ class ProjectDeleteCheckRead(BaseModel):
     schedule_count: int = 0
     can_delete: bool = True
     blocking_reasons: list[str] = Field(default_factory=list)
+
+
+PROJECT_ORDER_BATCH_MAX = 100
+
+
+class ProjectOrderUpdateItem(BaseModel):
+    project_id: int = Field(ge=1)
+    # 序号从 1 开始且降序展示：置顶即下发比当前最大值更大的值，不需要 0 或负数
+    sort_order: int = Field(ge=1)
+
+
+class ProjectOrdersUpdate(BaseModel):
+    items: list[ProjectOrderUpdateItem] = Field(
+        min_length=1, max_length=PROJECT_ORDER_BATCH_MAX
+    )
+
+    @field_validator("items")
+    @classmethod
+    # 批次内项目 ID 不得重复：同一请求对同一项目给出两个序号语义不明确
+    def reject_duplicate_project_ids(
+        cls, value: list[ProjectOrderUpdateItem]
+    ) -> list[ProjectOrderUpdateItem]:
+        seen: set[int] = set()
+        for item in value:
+            if item.project_id in seen:
+                raise ValueError(f"批次内项目 ID 重复: {item.project_id}")
+            seen.add(item.project_id)
+        return value
+
+
+class ProjectOrderRead(BaseModel):
+    project_id: int
+    sort_order: int
+
+
+class ProjectOrdersUpdateRead(BaseModel):
+    updated_count: int
+    # 按展示顺序（序号降序）返回，与列表接口一致，前端可直接套用
+    items: list[ProjectOrderRead] = Field(default_factory=list)
 
 
 class BrandCreate(BaseModel):

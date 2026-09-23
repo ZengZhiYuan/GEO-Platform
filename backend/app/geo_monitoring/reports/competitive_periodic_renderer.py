@@ -21,6 +21,7 @@ from app.core.config import get_settings
 from app.geo_monitoring.reports.competitive_periodic_context import (
     _fmt_percent,
     _parse_decimal,
+    _trend_value_filter,
 )
 from app.geo_monitoring.reports.html_to_pdf import render_pdf_from_html
 from app.geo_monitoring.reports.report_source_optimization import (
@@ -44,6 +45,7 @@ def _pct_filter(value: Any) -> str | None:
 
 
 _COMPETITIVE_JINJA_ENV.filters["pct"] = _pct_filter
+_COMPETITIVE_JINJA_ENV.filters["trend_value"] = _trend_value_filter
 
 TEMPLATE_NAME = "competitive_periodic_v2.html.j2"
 

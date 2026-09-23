@@ -81,6 +81,7 @@ def create_tracked_works_batch(
     project_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
+    """1～100 条整批校验；项目内已追踪 URL 不重复写入，按行返回已有作品。"""
     return success(service.create_works_batch(db, project_id, payload))
 
 

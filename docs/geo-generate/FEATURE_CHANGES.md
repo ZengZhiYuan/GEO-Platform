@@ -1,5 +1,29 @@
 # GEO 生成与分析功能变更
 
+## 2026-09-14 骨架 Stage A 与作品引用投影失败用例修复（内部修复说明）
+
+### 变更摘要
+
+修复全量回归中的 11 个失败用例（`geo_generate/skeleton` 9 个 + `worker/test_work_citation_projection_actor.py` 2 个）。其中 9 个即 `docs/change-notes/unified-geo-schedule.md` 记录的「骨架日历漂移既有失败」，本次定位为三个独立根因，全部修复：
+
+- **Stage A 读不到引用（9 个用例）**：
+  1. `tests/geo_generate/skeleton/conftest.py::_seed_citations` 造数的 MonitorRun 未写 `fact_integrity_status`，而候选 Run 门禁要求该字段为 `"passed"`，引用虽在窗口内仍被判非候选；补齐为 `"passed"`（与 `observation_factories`、`test_skeleton_citations.py` 既有造数一致）。
+  2. `prepare_skeleton_run` 从 Run 行读出的 `window_start` / `window_end` 是存储时区时间，SQLite 读回为 naive 后被下游按「naive 即项目本地时区」解释，窗口整体前移 8 小时（Asia/Shanghai），把窗口末尾的 Run 排除；改为经 `store_to_utc` 归一化为 aware UTC 后再交给窗口解析（PostgreSQL timestamptz 读回本就 aware，该调用为恒等变换，生产行为不变）。
+- **断言值回归（1 个用例）**：`test_prepare_skeleton_run_creates_classification_manifest` 的 `source_count` 断言在「生成域测试精简治理」中被误改为 10，与同用例的 `domains=20`、`url_total == 60`、`len(tasks) == 20` 自相矛盾；恢复为 20（该用例最初版本即为 20）。
+- **作品投影窗口漂移（2 个用例）**：作品投影窗口自 `requested_at` 起回看 `WORK_CITATION_WORK_BACKFILL_DAYS`（30 天），两个用例的造数固定在 2026-08-10，真实时钟越过窗口后投影事件归零；`_request_and_dispatch` 新增 `requested_at` 参数，两用例显式传入 `REQUESTED_AT`（2026-08-11T00:00Z）冻结窗口起点。
+
+### 影响范围
+
+- 源码仅 `services/skeleton/preparation.py` 一处窗口归一化：生成域内部路径，无 API / Schema / 配置 / Alembic migration 变化；生产 PostgreSQL 路径行为不变。
+- 测试改动三个文件：`skeleton/conftest.py`（造数）、`test_skeleton_preparation.py`（断言值）、`worker/test_work_citation_projection_actor.py`（请求时刻）。
+- 骨架分类结果语义、Actor 队列、投影口径与既有文档契约不变。
+
+### 验证方式
+
+- `pytest -q backend/tests`：4714 passed / 277 skipped / 0 failed（修复前同一命令基线为 11 failed）。
+- 定向：`pytest -q backend/tests/geo_generate/skeleton`、`backend/tests/worker/test_work_citation_projection_actor.py` 全绿。
+- 注意：`tests/test_migrations.py` 两个 SQL 渲染用例在设置 `PYTHONIOENCODING=utf-8` 时，会因 subprocess 读取使用本地编码解码而失败，与本修复无关；不设置该变量时通过。
+
 ## 2026-08-26 优化分析 / 骨架日扫与调和迁入统一调度表控
 
 ### 变更摘要

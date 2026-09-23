@@ -2785,3 +2785,534 @@ def test_geo_report_0051_sqlite_upgrade_and_downgrade_schema():
             text("SELECT COUNT(*) FROM geo_report")
         ).scalar_one()
         assert count >= 1  # 历史行数据保留
+
+
+PROJECT_SORT_ORDER_NAME = "20260912_0060_geo_monitoring_project_sort_order.py"
+
+
+def _project_sort_order_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0060_project_sort_order",
+        VERSIONS_DIR / PROJECT_SORT_ORDER_NAME,
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_project_sort_order(engine, direction: str) -> None:
+    # 必须用 begin()：batch_alter_table 的 SQLite 重建路径在 connect() 未提交时会被回滚
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            getattr(_project_sort_order_module(), direction)()
+
+
+def _seed_projects_for_sort_order(engine, project_ids: list[int]) -> None:
+    """构造加列前的最小 schema：不含 sort_order。"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE geo_monitor_project (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_name VARCHAR(100) NOT NULL,
+                    is_deleted BOOLEAN NOT NULL DEFAULT 0
+                )
+                """
+            )
+        )
+        for project_id in project_ids:
+            conn.execute(
+                text(
+                    "INSERT INTO geo_monitor_project (id, project_name) "
+                    "VALUES (:pid, :name)"
+                ),
+                {"pid": project_id, "name": f"项目{project_id}"},
+            )
+
+
+def test_project_sort_order_upgrade_backfills_newest_project_first():
+    """回填后升序展示结果必须等于改动前的 ORDER BY id DESC，且列满足 NOT NULL。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+
+    _run_project_sort_order(engine, "upgrade")
+
+    columns = {
+        column["name"]: column for column in inspect(engine).get_columns("geo_monitor_project")
+    }
+    assert columns["sort_order"]["nullable"] is False
+    with engine.connect() as conn:
+        # 先断言列默认值：新增但与业务无关的行应落到 0
+        conn.execute(
+            text(
+                "INSERT INTO geo_monitor_project (id, project_name) "
+                "VALUES (99, '回填后新增')"
+            )
+        )
+        defaulted = conn.execute(
+            text("SELECT sort_order FROM geo_monitor_project WHERE id = 99")
+        ).scalar_one()
+        assert defaulted == 0
+        ordered = conn.execute(
+            text(
+                "SELECT id FROM geo_monitor_project "
+                "WHERE id <> 99 ORDER BY sort_order ASC, id DESC"
+            )
+        ).scalars().all()
+        assigned = dict(
+            conn.execute(
+                text(
+                    "SELECT id, sort_order FROM geo_monitor_project WHERE id <> 99"
+                )
+            ).all()
+        )
+    assert ordered == [20, 11, 3]
+    # 最新项目序号最小、排最前；步长 10 预留插入空隙
+    assert assigned == {20: 10, 11: 20, 3: 30}
+
+
+def test_project_sort_order_upgrade_skips_backfill_when_column_exists():
+    """列已存在（测试库按新 ORM 建表或重复执行）时不得重写既有排序。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE geo_monitor_project "
+                "ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+        conn.execute(
+            text("UPDATE geo_monitor_project SET sort_order = 99 WHERE id = 3")
+        )
+
+    _run_project_sort_order(engine, "upgrade")
+
+    with engine.connect() as conn:
+        assigned = dict(
+            conn.execute(
+                text("SELECT id, sort_order FROM geo_monitor_project")
+            ).all()
+        )
+    assert assigned == {3: 99, 11: 0, 20: 0}
+
+
+def test_project_sort_order_downgrade_drops_column_only():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11])
+    _run_project_sort_order(engine, "upgrade")
+
+    _run_project_sort_order(engine, "downgrade")
+
+    inspector = inspect(engine)
+    assert "sort_order" not in {
+        column["name"] for column in inspector.get_columns("geo_monitor_project")
+    }
+    with engine.connect() as conn:
+        remaining = conn.execute(
+            text("SELECT id FROM geo_monitor_project ORDER BY id")
+        ).scalars().all()
+    assert remaining == [3, 11]
+
+
+PROJECT_SORT_ORDER_RENUMBER_NAME = (
+    "20260914_0061_geo_monitoring_project_sort_order_renumber.py"
+)
+
+
+def _project_sort_order_renumber_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0061_project_sort_order_renumber",
+        VERSIONS_DIR / PROJECT_SORT_ORDER_RENUMBER_NAME,
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_project_sort_order_renumber(engine, direction: str) -> None:
+    with engine.begin() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            getattr(_project_sort_order_renumber_module(), direction)()
+
+
+def _apply_project_sort_order_column(engine, values: dict[int, int]) -> None:
+    """构造「0060 已执行」的状态：列已存在，序号为按 id DESC 编号的 10/20/30…"""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE geo_monitor_project "
+                "ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+            )
+        )
+        for project_id, sort_order in values.items():
+            conn.execute(
+                text(
+                    "UPDATE geo_monitor_project SET sort_order = :sort_order "
+                    "WHERE id = :pid"
+                ),
+                {"sort_order": sort_order, "pid": project_id},
+            )
+
+
+def _project_display_order(engine, *, scheme: str) -> list[int]:
+    """展示顺序：``desc`` 为改造后的降序方案，``asc`` 为改造前 0060 的升序方案。"""
+    order_by = {
+        "desc": "sort_order DESC, id DESC",
+        "asc": "sort_order ASC, id DESC",
+    }[scheme]
+    with engine.connect() as conn:
+        return list(
+            conn.execute(
+                text(f"SELECT id FROM geo_monitor_project ORDER BY {order_by}")
+            ).scalars().all()
+        )
+
+
+def _project_sort_order_values(engine) -> dict[int, int]:
+    with engine.connect() as conn:
+        return dict(
+            conn.execute(
+                text("SELECT id, sort_order FROM geo_monitor_project")
+            ).all()
+        )
+
+
+def test_project_sort_order_renumber_is_one_based_and_keeps_display_order():
+    """0061 重编号：最小值为 1，且降序展示等于重编号前的升序展示顺序。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+    before = _project_display_order(engine, scheme="asc")
+    assert before == [20, 11, 3]  # 0060 后：最新项目在最前
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_display_order(engine, scheme="desc") == before
+    assigned = _project_sort_order_values(engine)
+    assert assigned == {20: 3, 11: 2, 3: 1}
+    assert min(assigned.values()) == 1
+
+
+def test_project_sort_order_renumber_gives_newest_project_largest_number():
+    """降序下最大值即最前，因此最新项目必须拿到最大序号。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assigned = _project_sort_order_values(engine)
+    assert assigned[20] == max(assigned.values()) == 3
+
+
+def test_project_sort_order_renumber_preserves_manual_order():
+    """用户手动调整过的展示顺序必须保留，不能退化为按 id 重排。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {3: 5, 11: 99, 20: 50})
+    before = _project_display_order(engine, scheme="asc")
+    assert before == [3, 20, 11]  # 非 id 顺序：项目 3 被手动置顶
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_display_order(engine, scheme="desc") == before == [3, 20, 11]
+    # 展示最前的项目拿到最大序号
+    assert _project_sort_order_values(engine) == {11: 1, 20: 2, 3: 3}
+
+
+def test_project_sort_order_renumber_is_one_shot_and_rerun_inverts_order():
+    """一次性数据迁移：重跑会把展示顺序整体反转，因此每个库只应执行一次。
+
+    重编号依赖「当前序号仍是升序语义」，而该前提无法从数据自身判定，故重编号是
+    对合变换而非幂等变换。此用例把这一限制固化为已知行为，避免被误当作可重跑。
+    """
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+    first_pass_order = _project_display_order(engine, scheme="desc")
+    first_pass_values = _project_sort_order_values(engine)
+    assert first_pass_order == [20, 11, 3]
+    assert first_pass_values == {20: 3, 11: 2, 3: 1}
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_sort_order_values(engine) == {20: 1, 11: 2, 3: 3}
+    assert _project_display_order(engine, scheme="desc") == list(
+        reversed(first_pass_order)
+    )
+
+
+def test_project_sort_order_renumber_downgrade_restores_0060_numbering():
+    """downgrade 落回 0060 的编号口径（按 id 倒序 10/20/30…），迁移链可逆。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [3, 11, 20])
+    _apply_project_sort_order_column(engine, {20: 10, 11: 20, 3: 30})
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    _run_project_sort_order_renumber(engine, "downgrade")
+
+    assert _project_sort_order_values(engine) == {20: 10, 11: 20, 3: 30}
+    assert _project_display_order(engine, scheme="asc") == [20, 11, 3]
+
+
+def test_project_sort_order_renumber_handles_empty_table():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [])
+    _apply_project_sort_order_column(engine, {})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_sort_order_values(engine) == {}
+
+
+def test_project_sort_order_renumber_handles_single_project():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_projects_for_sort_order(engine, [42])
+    _apply_project_sort_order_column(engine, {42: 10})
+
+    _run_project_sort_order_renumber(engine, "upgrade")
+
+    assert _project_sort_order_values(engine) == {42: 1}
+
+
+# ---------- 周期报告跨格式逻辑版本键与 html：geo_monitoring_0064 ----------
+
+PERIODIC_HTML_NAME = "20260917_0064_geo_monitoring_periodic_html.py"
+
+_GEO_REPORT_0062_COLUMNS = """
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id BIGINT NOT NULL,
+    run_id BIGINT,
+    report_type VARCHAR(20) NOT NULL DEFAULT 'single_run',
+    template_code VARCHAR(64) NOT NULL DEFAULT 'structured',
+    period_start DATETIME,
+    period_end DATETIME,
+    generation_no INTEGER NOT NULL DEFAULT 1,
+    supersedes_report_id BIGINT,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    format VARCHAR(20) NOT NULL,
+    file_name VARCHAR(255) NOT NULL,
+    relative_storage_path VARCHAR(500)
+"""
+
+_LEGACY_PERIOD_UNIQUE_SQL = (
+    "(project_id, report_type, period_start, period_end, format, "
+    "template_code, generation_no)"
+)
+
+
+def _seed_geo_report_0062_sqlite(engine) -> None:
+    """建 0062 基线 geo_report（含 format 的七列唯一约束）与一行历史 PDF 周报。
+
+    注意：SQLAlchemy 2.0.51 的 SQLite 约束反射正则不支持 ``UNIQUE`` 与 ``(``
+    之间的换行，约束必须与左括号保持同一行。
+    """
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE geo_report (
+                    {_GEO_REPORT_0062_COLUMNS},
+                    CONSTRAINT uq_geo_report_period UNIQUE {_LEGACY_PERIOD_UNIQUE_SQL},
+                    CONSTRAINT ck_geo_report_type_combo CHECK (((report_type = 'single_run' AND run_id IS NOT NULL AND period_start IS NULL AND period_end IS NULL) OR (report_type IN ('weekly','monthly','quarterly','yearly') AND run_id IS NULL AND period_start IS NOT NULL AND period_end IS NOT NULL AND format = 'pdf'))),
+                    CONSTRAINT ck_geo_report_format CHECK (format IN ('md', 'html', 'pdf'))
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_report (
+                    project_id, report_type, template_code, status, format,
+                    file_name, period_start, period_end, generation_no
+                ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'completed',
+                          'pdf', '历史周报.pdf', '2026-08-10 00:00:00',
+                          '2026-08-17 00:00:00', 1)
+                """
+            )
+        )
+
+
+def _periodic_html_migration_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0064_periodic_html",
+        VERSIONS_DIR / PERIODIC_HTML_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_periodic_html_migration(engine, operation: str) -> None:
+    """执行 0064 的 upgrade/downgrade；SQLite 需 per-migration 真实事务提交。"""
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            with context.begin_transaction(_per_migration=True):
+                getattr(_periodic_html_migration_module(), operation)()
+
+
+def _insert_geo_report_row(
+    engine,
+    *,
+    period_start: str,
+    period_end: str,
+    fmt: str,
+    generation_no: int,
+    file_name: str,
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO geo_report (
+                    project_id, report_type, template_code, status, format,
+                    file_name, period_start, period_end, generation_no
+                ) VALUES (1, 'weekly', 'competitive_periodic_v2', 'pending',
+                          :fmt, :file_name, :period_start, :period_end, :generation_no)
+                """
+            ),
+            {
+                "fmt": fmt,
+                "file_name": file_name,
+                "period_start": period_start,
+                "period_end": period_end,
+                "generation_no": generation_no,
+            },
+        )
+
+
+def _assert_insert_rejected(engine, *, expect: str, **row) -> None:
+    with pytest.raises(Exception, match=expect):
+        _insert_geo_report_row(engine, **row)
+
+
+def test_periodic_html_migration_sqlite_upgrade_schema_and_data():
+    """0064 SQLite upgrade：跨格式逻辑版本键 + 周期 html 合法，历史行原样保留。"""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_geo_report_0062_sqlite(engine)
+
+    _run_periodic_html_migration(engine, "upgrade")
+
+    inspector = inspect(engine)
+    unique_by_name = {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints("geo_report")
+    }
+    assert unique_by_name["uq_geo_report_period"] == [
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "template_code",
+        "generation_no",
+    ]
+
+    # 历史 PDF 周报行不被改写
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT format, file_name, generation_no, status FROM geo_report "
+                "WHERE id = 1"
+            )
+        ).one()
+    assert tuple(row) == ("pdf", "历史周报.pdf", 1, "completed")
+
+    # 新周期：html 周期报告合法
+    _insert_geo_report_row(
+        engine,
+        period_start="2026-09-14 00:00:00",
+        period_end="2026-09-21 00:00:00",
+        fmt="html",
+        generation_no=1,
+        file_name="新周报.html",
+    )
+    # 同一逻辑周期：不同 format 不能复用同一 generation_no
+    _assert_insert_rejected(
+        engine,
+        expect="UNIQUE",
+        period_start="2026-08-10 00:00:00",
+        period_end="2026-08-17 00:00:00",
+        fmt="html",
+        generation_no=1,
+        file_name="历史周报(html).html",
+    )
+    # 跨格式版本序号连续：同一逻辑周期 generation_no=2 / html 合法
+    _insert_geo_report_row(
+        engine,
+        period_start="2026-08-10 00:00:00",
+        period_end="2026-08-17 00:00:00",
+        fmt="html",
+        generation_no=2,
+        file_name="历史周报(2).html",
+    )
+    # md 仍不是合法周期格式
+    _assert_insert_rejected(
+        engine,
+        expect="CHECK constraint failed: ck_geo_report_type_combo",
+        period_start="2026-09-21 00:00:00",
+        period_end="2026-09-28 00:00:00",
+        fmt="md",
+        generation_no=1,
+        file_name="非法周报.md",
+    )
+
+
+def test_periodic_html_migration_sqlite_downgrade_restores_legacy_constraints():
+    """0064 SQLite downgrade：恢复含 format 的七列唯一键与「周期仅 pdf」检查。
+
+    含 html 周期报告的数据无法通过重建，需先按业务处理这些行（生产回滚默认
+    不 downgrade 数据库）。
+    """
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    _seed_geo_report_0062_sqlite(engine)
+    _run_periodic_html_migration(engine, "upgrade")
+    _insert_geo_report_row(
+        engine,
+        period_start="2026-08-10 00:00:00",
+        period_end="2026-08-17 00:00:00",
+        fmt="html",
+        generation_no=2,
+        file_name="历史周报(2).html",
+    )
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM geo_report WHERE format = 'html'"))
+
+    _run_periodic_html_migration(engine, "downgrade")
+
+    inspector = inspect(engine)
+    unique_by_name = {
+        constraint["name"]: constraint["column_names"]
+        for constraint in inspector.get_unique_constraints("geo_report")
+    }
+    assert unique_by_name["uq_geo_report_period"] == [
+        "project_id",
+        "report_type",
+        "period_start",
+        "period_end",
+        "format",
+        "template_code",
+        "generation_no",
+    ]
+    with engine.connect() as conn:
+        count = conn.execute(text("SELECT COUNT(*) FROM geo_report")).scalar_one()
+    assert count == 1  # 历史 PDF 行保留
+    # 恢复后 html 周期报告重新被拒（周期仅 pdf）
+    _assert_insert_rejected(
+        engine,
+        expect="CHECK constraint failed: ck_geo_report_type_combo",
+        period_start="2026-09-14 00:00:00",
+        period_end="2026-09-21 00:00:00",
+        fmt="html",
+        generation_no=1,
+        file_name="回滚后周报.html",
+    )

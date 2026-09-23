@@ -422,6 +422,239 @@ def test_ensure_competitive_report_llm_result_issue_failure_keeps_checkpoint(
         ]
 
 
+class _PlatformRetryClient:
+    """缺失问题首次返回平台名称（非法），一次定向修正后才返回完整 code。"""
+
+    def __init__(self, closed: list[bool], *, source_keys: list[str]) -> None:
+        self.closed = closed
+        self.source_keys = source_keys
+        self.requests = []
+        self.attempts: dict[str, int] = {}
+
+    async def generate_structured(self, request):
+        from app.geo_monitoring.agents.schemas import (
+            ReportSourceOptimizationIssueOutput,
+            ReportSourceOptimizationPlanOutput,
+        )
+
+        self.requests.append(request)
+        if request.template_key == "report_source_optimization_plan":
+            parsed = ReportSourceOptimizationPlanOutput.model_validate(
+                _plan_output_for(self.source_keys)
+            )
+        else:
+            source_key = json.loads(request.variables["source_candidate_json"])[
+                "source_key"
+            ]
+            self.attempts[source_key] = self.attempts.get(source_key, 0) + 1
+            issue = _issue_output_for(source_key)
+            issue["expected_platforms"] = (
+                ["豆包移动端"]
+                if self.attempts[source_key] == 1
+                else ["molizhishu_doubao_mobile"]
+            )
+            parsed = ReportSourceOptimizationIssueOutput.model_validate(issue)
+        return AgentLLMResult(
+            parsed=parsed,
+            prompt_version="2.1.0",
+            input_metadata={},
+            model="fake-model",
+            prompt_tokens=None,
+            completion_tokens=None,
+            raw_text="{}",
+        )
+
+    async def aclose(self) -> None:
+        self.closed.append(True)
+
+
+def test_ensure_competitive_report_llm_result_platform_retry_resumes_missing_issue_only(
+    session_factory, monkeypatch
+):
+    """检查点已有前序 issue：只补缺失问题；首次平台名非法 → 一次修正后完成。"""
+    closed: list[bool] = []
+    client = _PlatformRetryClient(
+        closed, source_keys=["travel.example", "news.example"]
+    )
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        report.report_llm_input_snapshot = {
+            "schema_version": "2.0",
+            "report": {"report_id": 1},
+            "chapter1_metrics": {
+                "platform_snapshots": [
+                    {
+                        "platform_code": "molizhishu_doubao_mobile",
+                        "platform_name": "豆包移动端",
+                    },
+                    {
+                        "platform_code": "molizhishu_deepseek_mobile",
+                        "platform_name": "DeepSeek移动端",
+                    },
+                ],
+            },
+            "chapter2_work_citations": {},
+            "source_candidates": [
+                {
+                    "source_key": "travel.example",
+                    "source_name": "旅行站",
+                    "platform_codes": [],
+                },
+                {
+                    "source_key": "news.example",
+                    "source_name": "资讯站",
+                    "platform_codes": [],
+                },
+            ],
+        }
+        report.report_llm_input_hash = "a" * 64
+        report.report_llm_schema_version = "2.0"
+        saved_issue = {
+            "source_key": "travel.example",
+            "priority": "P0",
+            **_issue_output_for("travel.example"),
+            "expected_platforms": ["molizhishu_deepseek_mobile"],
+        }
+        report.report_llm_result_json = _v2_checkpoint(
+            status="in_progress",
+            source_keys=["travel.example", "news.example"],
+            issues=[saved_issue],
+        )
+        db.commit()
+        storage_module._ensure_competitive_report_llm_result(db, report)
+        result = report.report_llm_result_json
+        assert result["status"] == "complete"
+        assert [item["source_key"] for item in result["issues"]] == [
+            "travel.example",
+            "news.example",
+        ]
+        # 已保存问题原样复用（不重复调用），缺失问题修正后写入完整 code
+        assert result["issues"][0]["expected_platforms"] == [
+            "molizhishu_deepseek_mobile"
+        ]
+        assert result["issues"][1]["expected_platforms"] == [
+            "molizhishu_doubao_mobile"
+        ]
+    # planner 不重跑；已保存 issue 不重调；缺失 issue 首次 + 一次定向修正
+    assert [r.template_key for r in client.requests] == [
+        "report_source_optimization_issue",
+        "report_source_optimization_issue",
+    ]
+    assert client.attempts == {"news.example": 2}
+    assert closed == [True]
+
+
+def test_ensure_competitive_report_llm_result_platform_failure_keeps_prior_issue(
+    session_factory, monkeypatch
+):
+    """平台字段两次非法：有界修正后 fail-closed，失败 issue 不写入检查点。"""
+    closed: list[bool] = []
+
+    class _AlwaysIllegalPlatformClient:
+        def __init__(self) -> None:
+            self.requests = []
+
+        async def generate_structured(self, request):
+            from app.geo_monitoring.agents.schemas import (
+                ReportSourceOptimizationIssueOutput,
+                ReportSourceOptimizationPlanOutput,
+            )
+
+            self.requests.append(request)
+            if request.template_key == "report_source_optimization_plan":
+                parsed = ReportSourceOptimizationPlanOutput.model_validate(
+                    _plan_output_for(["travel.example", "news.example"])
+                )
+            else:
+                source_key = json.loads(request.variables["source_candidate_json"])[
+                    "source_key"
+                ]
+                issue = _issue_output_for(source_key)
+                issue["expected_platforms"] = ["DeepSeek移动端"]
+                parsed = ReportSourceOptimizationIssueOutput.model_validate(issue)
+            return AgentLLMResult(
+                parsed=parsed,
+                prompt_version="2.1.0",
+                input_metadata={},
+                model="fake-model",
+                prompt_tokens=None,
+                completion_tokens=None,
+                raw_text="{}",
+            )
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    client = _AlwaysIllegalPlatformClient()
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db,
+            project_id=1,
+            report_type="weekly",
+            fmt="pdf",
+            period_start=datetime(2026, 8, 1),
+            period_end=datetime(2026, 8, 31),
+        )
+        report.report_llm_input_snapshot = {
+            "schema_version": "2.0",
+            "report": {"report_id": 1},
+            "chapter1_metrics": {
+                "platform_snapshots": [
+                    {
+                        "platform_code": "molizhishu_deepseek_mobile",
+                        "platform_name": "DeepSeek移动端",
+                    },
+                ],
+            },
+            "chapter2_work_citations": {},
+            "source_candidates": [
+                {
+                    "source_key": "travel.example",
+                    "source_name": "旅行站",
+                    "platform_codes": [],
+                },
+                {
+                    "source_key": "news.example",
+                    "source_name": "资讯站",
+                    "platform_codes": [],
+                },
+            ],
+        }
+        report.report_llm_input_hash = "a" * 64
+        report.report_llm_schema_version = "2.0"
+        report.report_llm_result_json = _v2_checkpoint(
+            status="in_progress",
+            source_keys=["travel.example", "news.example"],
+            issues=[],
+        )
+        db.commit()
+        with pytest.raises(ReportSourceOptimizationValidationError) as exc_info:
+            storage_module._ensure_competitive_report_llm_result(db, report)
+        assert "平台" in str(exc_info.value)
+        assert "DeepSeek移动端" not in str(exc_info.value)
+        result = report.report_llm_result_json
+        assert result["status"] == "in_progress"
+        # 两次非法的 issue 不进入检查点；有界：首次 + 一次修正
+        assert result["issues"] == []
+    # 检查点已有规划：不重跑 planner；失败问题有界（首次 + 一次修正）
+    assert [r.template_key for r in client.requests] == [
+        "report_source_optimization_issue",
+        "report_source_optimization_issue",
+    ]
+    assert client.requests[0].variables["platform_retry_instruction"] == ""
+    assert "平台" in client.requests[1].variables["platform_retry_instruction"]
+    assert closed == [True]
+
+
 def test_ensure_competitive_report_llm_result_complete_skips_client(
     session_factory, monkeypatch
 ):
