@@ -18,6 +18,7 @@ from app.geo_monitoring.services.exports import csv_file_response
 from app.geo_monitoring.services.observation_readers import resolve_reader_scope
 from app.geo_monitoring.services.prompt_taxonomy_filter import (
     normalize_id_list,
+    normalize_string_list,
     taxonomy_cache_params,
 )
 
@@ -182,6 +183,54 @@ def get_source_type_trends(
         end_at=end_at,
         source_type=source_type,
         use_run_business_dates=use_run_business_dates,
+    )
+    return success(data)
+
+
+@router.get(
+    "/projects/{project_id}/source-analysis/media-trends",
+    summary="信源媒体分布趋势（按天占比）",
+)
+def get_source_media_trends(
+    project_id: int = Path(..., ge=1),
+    run_id: int | None = Query(
+        None, ge=1, description="指定运行 ID，默认取最近已分析或已终态 run"
+    ),
+    platform_codes: list[str] | None = Query(None),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    source_names: list[str] | None = Query(
+        None,
+        description=(
+            "信源媒体名称，可重复 query；精确匹配展示名（规范站点名 → site_name → 域名），"
+            "只收窄输出序列，不改变分母"
+        ),
+    ),
+    prompt_ids: list[int] | None = Query(
+        None, description="监测问题 Prompt ID，可重复 query"
+    ),
+    top_n: int = Query(
+        10, ge=1, le=100, description="每天返回引用次数前 N 的信源媒体"
+    ),
+    date_granularity: str = Query(
+        "day", pattern="^(day)$", description="日期粒度，当前仅支持 day"
+    ),
+    db: Session = Depends(get_db),
+) -> dict:
+    # date_granularity 仅 day 一种合法值，入参保留作前向兼容占位；出参不回声该字段。
+    # 显式 run_id → Observation.collected_at 分桶；未传 → Run 业务日分桶。
+    prompt_ids = normalize_id_list(prompt_ids)
+    source_names = normalize_string_list(source_names)
+    data = source_analysis_service.get_source_media_trends(
+        db,
+        project_id,
+        run_id=run_id,
+        platform_codes=platform_codes,
+        start_at=start_at,
+        end_at=end_at,
+        prompt_ids=prompt_ids,
+        source_names=source_names,
+        top_n=top_n,
     )
     return success(data)
 
