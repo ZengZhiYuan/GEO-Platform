@@ -33,6 +33,7 @@ from app.geo_monitoring.services.observation_scope import (
     resolve_observation_scope,
 )
 from app.geo_monitoring.services.projects import require_active_project
+from app.geo_monitoring.services.prompt_taxonomy_filter import normalize_string_list
 from app.geo_monitoring.services.runs import get_run
 
 _RATE_QUANT = Decimal("0.0001")
@@ -1175,6 +1176,278 @@ def get_source_type_trends(
             type_count=type_count,
             day_total=day_total,
             source_type=source_type,
+        ),
+        "data_scope": data_scope,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 信源媒体分布趋势：GET /projects/{project_id}/source-analysis/media-trends
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _MediaFactRow:
+    """单条引用事实行的分桶键与原始域名/站点列。
+
+    域名解析与站点展示名归并必须逐行进行（同 ``_load_agg_rows_from_observation_citations``），
+    因此只取原始列、在 Python 侧聚合。
+    """
+
+    date_key: str
+    run_id: int
+    domain: str | None
+    normalized_domain: str | None
+    site_name: str | None
+    url: str | None
+    normalized_url: str | None
+
+
+def _load_observation_citation_date_media_facts(
+    db: Session,
+    scope: ObservationScope,
+    *,
+    start_at: datetime | None,
+    end_at: datetime | None,
+) -> list[_MediaFactRow]:
+    """显式 run_id：按 ``date(Observation.collected_at)`` 分桶取引用事实行。"""
+    if not scope.eligible.run_ids:
+        return []
+    conditions = _observation_citation_base_conditions(scope)
+    if start_at is not None:
+        conditions.append(Observation.collected_at >= start_at)
+    if end_at is not None:
+        conditions.append(Observation.collected_at <= end_at)
+    date_expr = func.date(Observation.collected_at)
+    rows = db.execute(
+        select(
+            date_expr,
+            Observation.run_id,
+            ObservationCitation.domain,
+            ObservationCitation.normalized_domain,
+            ObservationCitation.site_name,
+            ObservationCitation.url,
+            ObservationCitation.normalized_url,
+        )
+        .select_from(Observation)
+        .join(
+            ObservationCitation,
+            ObservationCitation.observation_id == Observation.id,
+        )
+        .where(*conditions)
+    ).all()
+    facts: list[_MediaFactRow] = []
+    for (
+        date_value,
+        selected_run_id,
+        domain,
+        normalized_domain,
+        site_name,
+        url,
+        normalized_url,
+    ) in rows:
+        facts.append(
+            _MediaFactRow(
+                date_key=_date_key_from_value(date_value),
+                run_id=int(selected_run_id),
+                domain=domain,
+                normalized_domain=normalized_domain,
+                site_name=site_name,
+                url=url,
+                normalized_url=normalized_url,
+            )
+        )
+    return facts
+
+
+def _load_observation_citation_run_media_facts(
+    db: Session,
+    scope: ObservationScope,
+    *,
+    date_by_run: dict[int, str],
+) -> list[_MediaFactRow]:
+    """未传 run_id / history：按 Run 业务日分桶取引用事实行，无业务日的行丢弃。"""
+    if not scope.eligible.run_ids:
+        return []
+    conditions = _observation_citation_base_conditions(scope)
+    rows = db.execute(
+        select(
+            Observation.run_id,
+            ObservationCitation.domain,
+            ObservationCitation.normalized_domain,
+            ObservationCitation.site_name,
+            ObservationCitation.url,
+            ObservationCitation.normalized_url,
+        )
+        .select_from(Observation)
+        .join(
+            ObservationCitation,
+            ObservationCitation.observation_id == Observation.id,
+        )
+        .where(*conditions)
+    ).all()
+    facts: list[_MediaFactRow] = []
+    for (
+        selected_run_id,
+        domain,
+        normalized_domain,
+        site_name,
+        url,
+        normalized_url,
+    ) in rows:
+        date_key = date_by_run.get(int(selected_run_id))
+        if not date_key:
+            continue
+        facts.append(
+            _MediaFactRow(
+                date_key=date_key,
+                run_id=int(selected_run_id),
+                domain=domain,
+                normalized_domain=normalized_domain,
+                site_name=site_name,
+                url=url,
+                normalized_url=normalized_url,
+            )
+        )
+    return facts
+
+
+def _aggregate_media_trend_counts(
+    db: Session,
+    rows: list[_MediaFactRow],
+) -> tuple[dict[tuple[str, str, str], int], dict[tuple[str, str, str], int], dict[str, int]]:
+    """聚合 (日期, 域名, 站点展示名) 引用数、该点最新 Run 与当天全量分母。
+
+    - 站点展示名优先级与站点矩阵一致：规范站点名 → provider ``site_name`` → 规范化 domain。
+    - ``run_id`` 只标注数据归属、不参与分组；同一天同一媒体跨 Run 时取最新 Run（max）。
+    """
+    resolved_rows: list[tuple[str, int, str, str | None]] = []
+    for row in rows:
+        resolved_domain = _domain_from_citation_row(
+            row.normalized_domain or row.domain, row.normalized_url or row.url
+        )
+        if not resolved_domain:
+            continue
+        resolved_rows.append(
+            (row.date_key, row.run_id, resolved_domain, row.site_name)
+        )
+
+    # 一次批量加载本结果涉及的全部 domain 规范名（禁止 N+1）；读路径只读不写。
+    canonical_names = load_canonical_site_names(
+        db, {resolved_domain for _, _, resolved_domain, _ in resolved_rows}
+    )
+    media_count: dict[tuple[str, str, str], int] = defaultdict(int)
+    media_run: dict[tuple[str, str, str], int] = {}
+    day_total: dict[str, int] = defaultdict(int)
+    for date_key, selected_run_id, domain, site_name in resolved_rows:
+        source_name = (
+            canonical_names.get(domain) or (site_name or "").strip() or domain
+        )
+        key = (date_key, domain, source_name)
+        media_count[key] += 1
+        day_total[date_key] += 1
+        if media_run.get(key, -1) < selected_run_id:
+            media_run[key] = selected_run_id
+    return media_count, media_run, day_total
+
+
+def _build_media_trend_items(
+    *,
+    media_count: dict[tuple[str, str, str], int],
+    media_run: dict[tuple[str, str, str], int],
+    day_total: dict[str, int],
+    source_names: list[str] | None,
+    top_n: int,
+) -> list[dict[str, Any]]:
+    """按天生成媒体占比点：每天取引用次数前 ``top_n``，同日按次数降序、域名与名称升序。"""
+    wanted_names = set(source_names) if source_names is not None else None
+    points_by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for key, link_count in media_count.items():
+        date_key, domain, source_name = key
+        if wanted_names is not None and source_name not in wanted_names:
+            continue
+        points_by_day[date_key].append(
+            {
+                "date": date_key,
+                "run_id": media_run[key],
+                "domain": domain,
+                "source_name": source_name,
+                "link_count": link_count,
+                "citation_rate": _decimal_str(
+                    compute_rate(link_count, day_total[date_key])
+                ),
+            }
+        )
+    items: list[dict[str, Any]] = []
+    for date_key in sorted(points_by_day):
+        points = sorted(
+            points_by_day[date_key],
+            key=lambda item: (
+                -item["link_count"],
+                item["domain"],
+                item["source_name"],
+            ),
+        )
+        items.extend(points[:top_n])
+    return items
+
+
+def get_source_media_trends(
+    db: Session,
+    project_id: int,
+    *,
+    run_id: int | None = None,
+    platform_codes: list[str] | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    prompt_ids: Collection[int] | None = None,
+    source_names: list[str] | None = None,
+    top_n: int = 10,
+) -> dict[str, Any]:
+    """按天聚合各信源媒体在当天引用总量中的占比趋势。
+
+    - 分组键为 (日期, 域名, 站点展示名)；``items[].run_id`` 仅标注该点数据所属 Run。
+    - 分母为当天全部有效引用数（受 ``platform_codes`` / ``prompt_ids`` / 时间范围约束）；
+      ``source_names`` 只收窄输出序列，不改变分母；``top_n`` 只在每天内部截断。
+    - 显式 ``run_id``：按 ``Observation.collected_at`` 分桶；
+      未传 ``run_id``：按 eligible 业务日分桶，同一业务日多 Run 合并。
+    - 某天某媒体引用数为 0 时不返回该点（稀疏，与 ``type-trends`` 一致）。
+    """
+    platform_codes = _normalize_platform_codes(platform_codes)
+    wanted_names = normalize_string_list(source_names)
+    _project, scope, data_scope = _resolve_source_observation_scope(
+        db,
+        project_id,
+        run_id=run_id,
+        run_ids=None,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    if not scope.eligible.run_ids:
+        return {"items": [], "data_scope": data_scope}
+
+    if run_id is None:
+        date_by_run = {
+            int(run_key): data_date.isoformat()
+            for run_key, data_date in scope.eligible.run_dates
+        }
+        rows = _load_observation_citation_run_media_facts(
+            db, scope, date_by_run=date_by_run
+        )
+    else:
+        rows = _load_observation_citation_date_media_facts(
+            db, scope, start_at=start_at, end_at=end_at
+        )
+
+    media_count, media_run, day_total = _aggregate_media_trend_counts(db, rows)
+    return {
+        "items": _build_media_trend_items(
+            media_count=media_count,
+            media_run=media_run,
+            day_total=day_total,
+            source_names=wanted_names,
+            top_n=top_n,
         ),
         "data_scope": data_scope,
     }
