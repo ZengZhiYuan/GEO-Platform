@@ -422,6 +422,7 @@ class _FakeReportLLM:
         unknown_source=False,
         fail_last_issue=False,
         fail_issue_attempts=1,
+        fail_issue_field="problem",
         platform_fail_last_issue=False,
     ):
         self.call_count = 0
@@ -432,6 +433,7 @@ class _FakeReportLLM:
         self._unknown_source = unknown_source
         self._fail_last_issue = fail_last_issue
         self._fail_issue_left = fail_issue_attempts
+        self._fail_issue_field = fail_issue_field
         self._platform_fail_last_issue = platform_fail_last_issue
         self._planned_keys: list[str] = []
 
@@ -508,8 +510,8 @@ class _FakeReportLLM:
                 and self._fail_issue_left > 0
             ):
                 self._fail_issue_left -= 1
-                # 校验失败：问题不点名信源
-                issue["problem"] = "当前引用集中且覆盖不足，需要补齐内容"
+                # 校验失败：指定字段不点名信源
+                issue[self._fail_issue_field] = "建议补齐专题内容结构，提高引用覆盖"
             parsed = ReportSourceOptimizationIssueOutput.model_validate(issue)
         return AgentLLMResult(
             parsed=parsed,
@@ -618,7 +620,9 @@ def test_v2_issue_failure_keeps_first_issue_failed_no_upload(
         domains=["travel.example", "news.example"],
         run_id=seed["current_run_ids"][0],
     )
-    fake_llm = _FakeReportLLM(fail_last_issue=True)
+    fake_llm = _FakeReportLLM(
+        fail_last_issue=True, fail_issue_attempts=2, fail_issue_field="how_to_optimize"
+    )
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     monkeypatch.setattr(
         storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2"
@@ -635,6 +639,35 @@ def test_v2_issue_failure_keeps_first_issue_failed_no_upload(
     # 已校验问题保留；最后一个规划问题校验失败，不保存
     assert saved_keys == plan_keys[:1]
     assert fake.uploads == []
+    assert "how_to_optimize" in out.error_message
+    assert len(fake_llm.requests) == 4
+
+
+def test_v2_issue_source_reference_retry_completes_and_uploads(
+    db, session_factory, report_storage, monkeypatch
+):
+    """优化字段首次漏写信源，经一次修正通过后正常生成并上传完整报告。"""
+    import app.geo_monitoring.reports.storage as storage_mod
+
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    _seed_v2_works_with_events(
+        session_factory, seed["project_id"],
+        domains=["travel.example", "news.example"], run_id=seed["current_run_ids"][0],
+    )
+    fake_llm = _FakeReportLLM(fail_last_issue=True, fail_issue_field="how_to_optimize")
+    monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
+    monkeypatch.setattr(storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2")
+    report = _make_v2_report(db, seed)
+    fake = _FakeOSS()
+
+    out = process_report_generation(db, report.id, oss_client=fake, storage=report_storage)
+
+    assert out.status == "completed"
+    assert out.report_llm_result_json["status"] == "complete"
+    assert len(out.report_llm_result_json["issues"]) == 2
+    assert len(fake.uploads) == 1
+    assert len(fake_llm.requests) == 4
+    assert fake_llm.requests[-1].variables["source_retry_instruction"]
 
 
 def test_v2_issue_platform_retry_failure_marks_failed_no_upload(
@@ -699,7 +732,7 @@ def test_v2_retry_resumes_checkpoint_and_only_calls_missing_issue(
         domains=["travel.example", "news.example"],
         run_id=seed["current_run_ids"][0],
     )
-    fake_llm = _FakeReportLLM(fail_last_issue=True, fail_issue_attempts=1)
+    fake_llm = _FakeReportLLM(fail_last_issue=True, fail_issue_attempts=2)
     monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fake_llm)
     monkeypatch.setattr(
         storage_mod, "render_competitive_periodic_pdf", lambda html, ctx: b"%PDF-v2"
@@ -729,8 +762,8 @@ def test_v2_retry_resumes_checkpoint_and_only_calls_missing_issue(
         "travel.example",
     ]
     # 第二次只调用缺失问题，不重跑 planner、不重复已完成问题
-    # （第一次尝试 = plan + 成功 issue + 失败 issue，共 3 个请求）
-    second_keys = [r.template_key for r in fake_llm.requests[3:]]
+    # （第一次尝试 = plan + 成功 issue + 失败 issue 及一次修正，共 4 个请求）
+    second_keys = [r.template_key for r in fake_llm.requests[4:]]
     assert second_keys == ["report_source_optimization_issue"]
     missing = first_plan[1]
     second_candidate = json.loads(

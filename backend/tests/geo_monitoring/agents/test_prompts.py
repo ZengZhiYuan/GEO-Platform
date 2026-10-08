@@ -158,7 +158,28 @@ def test_report_source_optimization_prompts_are_itemized_and_business_facing():
     assert "platform_name" in issue_prompt
     assert "不得输出允许列表之外" in issue_prompt
     assert PROMPT_TEMPLATES["report_source_optimization_plan"].version == "2.0.0"
-    assert PROMPT_TEMPLATES["report_source_optimization_issue"].version == "2.1.0"
+    assert PROMPT_TEMPLATES["report_source_optimization_issue"].version == "2.2.0"
+
+
+def test_report_source_optimization_prompt_requires_both_source_references():
+    """实际渲染的 detail 指令与两个字段的信源校验保持一致。"""
+    _system, prompt, version = render_prompt(
+        "report_source_optimization_issue",
+        {
+            "global_facts_json": "{}",
+            "source_candidate_json": '{"source_key":"travel.example"}',
+            "issue_plan_json": '{"source_key":"travel.example","priority":"P0"}',
+            "used_texts_json": "[]",
+            "allowed_platform_codes_json": '["qwen"]',
+            "platform_retry_instruction": "",
+            "source_retry_instruction": "修正 how_to_optimize 的信源指向",
+        },
+    )
+    assert "problem 和 how_to_optimize 必须各自" in prompt
+    assert "逐字包含" in prompt
+    assert "source_key" in prompt
+    assert "修正 how_to_optimize 的信源指向" in prompt
+    assert version == "2.2.0"
 
 
 def test_classify_domain_source_types_prompt_enforces_items_root_object():
