@@ -19,22 +19,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import unicodedata
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import get_settings
-from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
+from app.core.llm_failure_log import (
+    LLMCallContext,
+    LLMCallFailureRecord,
+    LLMFailureSource,
+    build_llm_failure_sink,
+)
+from app.core.timezone import now_store
 from app.geo_monitoring.agents.llm import (
     DEFAULT_MAX_INPUT_CHARS,
     AgentLLMClient,
     AgentLLMError,
     AgentLLMFailure,
     AgentLLMRequest,
+    AgentLLMResult,
 )
+from app.geo_monitoring.agents.prompts import render_prompt
 from app.geo_monitoring.agents.schemas import (
     ReportSourceOptimizationCheckpoint,
     ReportSourceOptimizationIssueOutput,
@@ -49,6 +59,7 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
 REPORT_SOURCE_OPTIMIZATION_PLAN_TEMPLATE_KEY = "report_source_optimization_plan"
 REPORT_SOURCE_OPTIMIZATION_ISSUE_TEMPLATE_KEY = "report_source_optimization_issue"
 REPORT_SOURCE_OPTIMIZATION_SCHEMA_VERSION = "2.0"
+logger = logging.getLogger(__name__)
 
 # 无已发布作品引用事实时第 3 章固定提示文案（全局约束；此时不调用 LLM）
 NO_PUBLISHED_SOURCE_MESSAGE = "缺少已发布作品引用事实，无法形成信源优化分析"
@@ -173,6 +184,67 @@ class _PlatformSubsetError(ReportSourceOptimizationValidationError):
 def _platform_retry_instruction(category: str) -> str:
     """定向修正指令：只携带脱敏错误类别与硬约束，不复述 LLM 原文或被拒绝的值。"""
     return _PLATFORM_RETRY_INSTRUCTION_TEMPLATE.format(category=category)
+
+
+class _SourceReferenceError(ReportSourceOptimizationValidationError):
+    """字段没有点名当前信源：携带字段名供一次定向修正，不携带原文。"""
+
+    def __init__(self, field: str) -> None:
+        super().__init__(str(_validation_error("未指明对应信源", field)))
+        self.field = field
+
+
+def _source_retry_instruction(field: str) -> str:
+    return (
+        f"上一次输出的 {field} 未指明对应信源。"
+        "本次必须重新输出完整五项内容，problem 和 how_to_optimize 必须各自"
+        "逐字包含上方问题规划中的完整 source_key；不得用泛指或其它信源替代。"
+        "其它内容质量约束和允许的平台 code 列表仍须全部满足。"
+    )
+
+
+def _record_issue_validation_failure(
+    *,
+    request: AgentLLMRequest,
+    result: AgentLLMResult,
+    error: ReportSourceOptimizationValidationError,
+    started_at: datetime,
+) -> None:
+    """最终业务校验失败复用现有脱敏审计；审计故障不得遮蔽原始业务错误。"""
+    try:
+        sink = build_llm_failure_sink()
+        if sink is None or request.failure_context is None:
+            return
+        system_prompt, user_prompt, _version = render_prompt(
+            request.template_key, request.variables
+        )
+        sink(
+            LLMCallFailureRecord.from_context(
+                request.failure_context,
+                # 复用已有表约束：parse 阶段下的业务 validation，不新增枚举/迁移。
+                failure_stage="parse",
+                error_category="validation",
+                error_code="report_issue_validation_failed",
+                error_message=str(error),
+                rendered_prompt=f"{system_prompt}\n\n{user_prompt}",
+                # 保存实际参与业务校验的结构化内容，避免 JSON repair 前的原文掩盖原因。
+                raw_response=json.dumps(result.parsed.model_dump(mode="json"), ensure_ascii=False),
+                # 成功客户端结果未返回实际传输次数/repair 元数据，不虚构这些计数。
+                attempts=0,
+                provider=get_settings().AGENT_LLM_PROVIDER,
+                model=result.model,
+                template_key=request.template_key,
+                prompt_version=result.prompt_version,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                started_at=started_at,
+                finished_at=now_store(),
+            )
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "report issue validation audit failed request_id=%s", request.request_id
+        )
 
 
 def _validate_issue_output(
@@ -331,9 +403,9 @@ def validate_report_source_optimization_issue(
     # 职责要求：问题与优化必须点名对应信源；建议必须使用建议语气
     source_refs = [ref for ref in (source_key, str(candidate.get("source_name") or "")) if ref]
     if not any(ref in output.problem for ref in source_refs):
-        raise _validation_error("未指明对应信源", "problem")
+        raise _SourceReferenceError("problem")
     if not any(ref in output.how_to_optimize for ref in source_refs):
-        raise _validation_error("未指明对应信源", "how_to_optimize")
+        raise _SourceReferenceError("how_to_optimize")
     if not any(word in output.recommendation for word in _ADVISORY_WORDS):
         raise _validation_error("未使用建议语气", "recommendation")
 
@@ -658,9 +730,8 @@ async def generate_report_source_optimization_issue(
     允许平台 code 列表」；单次请求绝不包含其他候选信源数据。request ID 对
     source_key 取 SHA256 短摘要，日志不暴露原始域名。
 
-    ``expected_platforms`` 未通过允许列表子集校验时（结构化 repair 不覆盖的业务
-    语义错误），追加一次有界定向修正：仍以同一允许列表严格校验，不做删除、替换或
-    放宽；第二次仍不合法时 fail-closed 抛出脱敏校验错误。
+    平台子集非法或问题/优化未点名当前信源时，共用一次有界定向修正机会。
+    修正输出仍执行全部校验，不删除、替换或放宽；最终失败写脱敏审计并抛错。
     """
     _ensure_report_llm_enabled()
     source_key = str(plan_item.get("source_key") or "")
@@ -674,9 +745,11 @@ async def generate_report_source_optimization_issue(
     )
     input_hash = canonical_json_hash(fact_snapshot)
     source_digest = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:8]
+    request_id = f"report-{getattr(report, 'id', '')}-source-optimization-issue-{source_digest}"
     failure_context = LLMCallContext.new(
         source=LLMFailureSource.GEO_MONITORING_REPORT,
         operation="report_source_optimization_issue",
+        request_id=request_id,
         biz_type="geo_report",
         biz_id=str(getattr(report, "id", "")),
         project_id=getattr(report, "project_id", None),
@@ -720,58 +793,63 @@ async def generate_report_source_optimization_issue(
             "allowed_platform_codes_json": json.dumps(
                 _allowed_platform_codes(fact_snapshot), ensure_ascii=False
             ),
-            # 首次生成无修正指令；仅平台子集校验失败时由修正请求填充
+            # 平台与信源指向共用一次修正机会；首次生成无修正指令。
             "platform_retry_instruction": "",
+            "source_retry_instruction": "",
         },
         output_schema=ReportSourceOptimizationIssueOutput,
         agent_code="report_source_optimization",
-        request_id=f"report-{getattr(report, 'id', '')}-source-optimization-issue-{source_digest}",
+        request_id=request_id,
         failure_context=failure_context,
     )
+    started_at = now_store()
     result = await _generate_structured(request, llm_client)
     try:
-        validated = _validate_issue_output(
-            parsed=result.parsed,
-            fact_snapshot=fact_snapshot,
-            plan_item=plan_item,
-            accepted_issues=accepted_issues,
-        )
-    except _PlatformSubsetError as exc:
-        retry_result = await _generate_structured(
-            replace(
+        try:
+            validated = _validate_issue_output(
+                parsed=result.parsed,
+                fact_snapshot=fact_snapshot,
+                plan_item=plan_item,
+                accepted_issues=accepted_issues,
+            )
+        except (_PlatformSubsetError, _SourceReferenceError) as exc:
+            if isinstance(exc, _PlatformSubsetError):
+                variable = "platform_retry_instruction"
+                instruction = _platform_retry_instruction(exc.category)
+                suffix = "platform-retry"
+            else:
+                variable = "source_retry_instruction"
+                instruction = _source_retry_instruction(exc.field)
+                suffix = "source-retry"
+            retry_id = f"{request.request_id}-{suffix}"
+            request = replace(
                 request,
-                variables={
-                    **request.variables,
-                    "platform_retry_instruction": _platform_retry_instruction(
-                        exc.category
-                    ),
-                },
-                request_id=f"{request.request_id}-platform-retry",
+                variables={**request.variables, variable: instruction},
+                request_id=retry_id,
                 # 修正是一次独立调用：使用新的 call_id 供失败审计幂等落库
                 failure_context=LLMCallContext.new(
                     source=LLMFailureSource.GEO_MONITORING_REPORT,
                     operation="report_source_optimization_issue",
+                    request_id=retry_id,
                     biz_type="geo_report",
                     biz_id=str(getattr(report, "id", "")),
                     project_id=getattr(report, "project_id", None),
                     tenant_id=getattr(report, "tenant_id", None),
                 ),
-            ),
-            llm_client,
-        )
-        try:
+            )
+            started_at = now_store()
+            result = await _generate_structured(request, llm_client)
             validated = _validate_issue_output(
-                parsed=retry_result.parsed,
+                parsed=result.parsed,
                 fact_snapshot=fact_snapshot,
                 plan_item=plan_item,
                 accepted_issues=accepted_issues,
             )
-        except _PlatformSubsetError as retry_exc:
-            # 第二次仍含允许列表外平台：fail-closed，不再重试
-            raise _validation_error(
-                "引用报告监测平台外平台", "expected_platforms"
-            ) from retry_exc
-        return validated, retry_result
+    except ReportSourceOptimizationValidationError as exc:
+        _record_issue_validation_failure(
+            request=request, result=result, error=exc, started_at=started_at
+        )
+        raise
     return validated, result
 
 
