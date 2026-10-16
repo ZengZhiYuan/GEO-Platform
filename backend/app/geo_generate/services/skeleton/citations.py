@@ -1,13 +1,22 @@
-"""Stage A：监测引用聚合为 Top N 信源与 URL 明细。"""
+"""Stage A：监测引用按信源白名单聚合为 SourceGroup 与 URL 明细。
+
+选择口径：固定信源域名白名单全取（不做 Top N 截断），且每个信源的
+引用计数与 URL 明细只统计非目标导向问题（Observation.contains_brand=False
+冻结列）的引用——品牌导向问题的引用天然偏向品牌自有内容，不作为
+骨架归纳素材。
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Sequence
 
 from sqlalchemy.orm import Session
 
+from app.core.timezone import to_store
+from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.services.source_analysis import (
     SourceCitationUrlFact,
     iter_source_citation_url_facts,
@@ -15,7 +24,9 @@ from app.geo_monitoring.services.source_analysis import (
 )
 
 _QUOTED_TEXT_MAX_LEN = 300
-_QUOTED_TEXT_MAX_SAMPLES = 3
+_QUOTED_TEXT_MAX_SAMPLES = 5
+# 前缀判重长度：去掉首尾空白后，前 N 字相同视为同一片段的截断版本（保留完整文本最长一份）
+_QUOTED_TEXT_PREFIX_LEN = 10
 
 
 @dataclass(frozen=True)
@@ -36,17 +47,40 @@ class SourceGroup:
     urls: list[CitedUrl]
 
 
+def _normalize_whitelist(entries: Sequence[str] | None) -> list[str]:
+    """白名单条目统一 normalize_domain（小写/去 www./去尾点）并按序去重。
+
+    归一化非法条目（无点、带路径等）返回 None，直接丢弃，不阻断流程。
+    """
+    result: list[str] = []
+    for entry in entries or []:
+        domain = normalize_domain(str(entry))
+        if domain and domain not in result:
+            result.append(domain)
+    return result
+
+
 def load_top_source_groups(
     db: Session,
     *,
     project_id: int,
     window_start: datetime,
     window_end: datetime,
-    top_n: int,
+    source_domain_whitelist: Sequence[str] | None,
 ) -> list[SourceGroup]:
-    """按 source-urls 同口径聚合窗口内引用，并取 Top N 域名。"""
-    if top_n <= 0:
+    """按 source-urls 同口径聚合窗口内非目标导向引用，取白名单信源全量。
+
+    白名单为空（配置清空）= 本次 run 选不到信源，直接返回空列表；
+    窗口内没有引用的白名单域名自然缺席，不产生空组。
+    """
+    whitelist = _normalize_whitelist(source_domain_whitelist)
+    if not whitelist:
         return []
+
+    # 窗口来自 SkeletonAnalysisRun 行（UTC 存储）；SQLite 等驱动读回后丢失 tzinfo，
+    # 统一归为 UTC aware，避免下游 _normalize_bound 把 naive 当项目本地时间导致窗口偏移。
+    window_start = to_store(window_start)
+    window_end = to_store(window_end)
 
     _project, scope, _data_scope = resolve_source_url_observation_scope(
         db,
@@ -58,25 +92,29 @@ def load_top_source_groups(
         start_at=window_start,
         end_at=window_end,
     )
+
+    def _facts(*, include_evidence: bool):
+        # contains_brand=False：只统计非目标导向（自然问题）的引用，行级冻结口径。
+        return iter_source_citation_url_facts(
+            db,
+            scope,
+            requested_domains=whitelist,
+            include_evidence=include_evidence,
+            contains_brand=False,
+        )
+
+    # 第一遍不取证据列，仅计数命中域名；与旧全量口径的两遍结构一致，避免
+    # 为未入选域名加载 quoted_text 大字段。
     domain_counts: dict[str, int] = defaultdict(int)
-    for fact in iter_source_citation_url_facts(db, scope):
+    for fact in _facts(include_evidence=False):
         domain_counts[fact.normalized_domain] += 1
     if not domain_counts:
         return []
 
-    selected_domains = [
-        domain
-        for domain, _count in sorted(
-            domain_counts.items(), key=lambda item: (-item[1], item[0])
-        )[:top_n]
-    ]
+    # 输出保持白名单顺序（窗口内未命中的域名缺席）
+    selected_domains = [domain for domain in whitelist if domain in domain_counts]
     return _materialize_source_groups(
-        iter_source_citation_url_facts(
-            db,
-            scope,
-            requested_domains=selected_domains,
-            include_evidence=True,
-        ),
+        _facts(include_evidence=True),
         domain_counts=domain_counts,
         selected_domains=selected_domains,
     )
@@ -129,7 +167,8 @@ class _UrlAcc:
         "citation_count",
         "platform_counts",
         "quoted_texts",
-        "_seen_quotes",
+        "_by_prefix",
+        "_raw_lens",
     )
 
     def __init__(self, *, url_key: str) -> None:
@@ -139,7 +178,8 @@ class _UrlAcc:
         self.citation_count = 0
         self.platform_counts: dict[str, int] = {}
         self.quoted_texts: list[str] = []
-        self._seen_quotes: set[str] = set()
+        self._by_prefix: dict[str, int] = {}  # 前 N 字前缀 -> quoted_texts 下标
+        self._raw_lens: list[int] = []  # 与 quoted_texts 平行的完整文本长度（用于比长）
 
     def add(self, fact: SourceCitationUrlFact) -> None:
         self.citation_count += 1
@@ -151,13 +191,20 @@ class _UrlAcc:
         platform = fact.platform_code or ""
         self.platform_counts[platform] = self.platform_counts.get(platform, 0) + 1
         quote = (fact.quoted_text or "").strip()
-        if (
-            quote
-            and quote not in self._seen_quotes
-            and len(self.quoted_texts) < _QUOTED_TEXT_MAX_SAMPLES
-        ):
-            self._seen_quotes.add(quote)
-            self.quoted_texts.append(quote[:_QUOTED_TEXT_MAX_LEN])
+        if not quote:
+            return
+        # 同源判重：前 N 字相同视为同一片段的截断版本，保留完整文本最长的一份。
+        # 比长用未截断长度；存储仍截断到 _QUOTED_TEXT_MAX_LEN 以控制下游 prompt 成本。
+        key = quote[:_QUOTED_TEXT_PREFIX_LEN]
+        idx = self._by_prefix.get(key)
+        if idx is None:
+            if len(self.quoted_texts) < _QUOTED_TEXT_MAX_SAMPLES:
+                self._by_prefix[key] = len(self.quoted_texts)
+                self._raw_lens.append(len(quote))
+                self.quoted_texts.append(quote[:_QUOTED_TEXT_MAX_LEN])
+        elif len(quote) > self._raw_lens[idx]:
+            self._raw_lens[idx] = len(quote)
+            self.quoted_texts[idx] = quote[:_QUOTED_TEXT_MAX_LEN]
 
     def to_cited_url(self) -> CitedUrl:
         return CitedUrl(

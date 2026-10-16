@@ -88,6 +88,8 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
                     run,
                     guide["normalized_domain"],
                     guide["article_type_code"],
+                    article_type_name=guide.get("article_type_name"),
+                    article_subtype_code=guide.get("article_subtype_code", ""),
                     status="succeeded",
                 )
             ],
@@ -97,6 +99,8 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
                 skeleton_task_id=combo_tasks[0].id,
                 run_id=run.id,
                 tenant_id=tenant_id,
+                article_type_code=guide["article_type_code"],
+                article_subtype_code=guide.get("article_subtype_code", ""),
                 **{
                     key: value
                     for key, value in guide.items()
@@ -105,6 +109,7 @@ def _seed_skeleton_run_with_guides(db, *, project_id: int, tenant_id: int, guide
                         "normalized_domain",
                         "site_name",
                         "article_type_code",
+                        "article_subtype_code",
                         "article_type_name",
                     }
                 },
@@ -128,7 +133,12 @@ def _classification_task(run: SkeletonAnalysisRun, domain: str, **overrides) -> 
 
 
 def _combo_task(
-    run: SkeletonAnalysisRun, domain: str, article_type_code: str, **overrides
+    run: SkeletonAnalysisRun,
+    domain: str,
+    article_type_code: str,
+    *,
+    article_type_name: str | None = None,
+    **overrides,
 ) -> dict:
     row = {
         "run_id": run.id,
@@ -136,7 +146,7 @@ def _combo_task(
         "kind": "combo",
         "normalized_domain": domain,
         "article_type_code": article_type_code,
-        "article_type_name": article_type_code,
+        "article_type_name": article_type_name or article_type_code,
         "input_snapshot": {"urls": []},
         "status": "pending",
     }
@@ -187,6 +197,7 @@ def _seed_partial_success_run_via_tasks(
     assert skeleton_repo.atomic_increment_after_classification(
         db,
         run_id=run.id,
+        fetch_succeeded_delta=2,
         classified_delta=2,
         failed_delta=0,
         combo_delta=2,
@@ -603,3 +614,87 @@ def test_build_candidates_zero_source_success_returns_empty_not_error(
     assert skeleton_repo.list_succeeded_guides(
         db, project_id=target_brand.project_id, run_id=run.id
     ) == []
+
+
+def test_build_candidates_groups_by_leaf_type(db, target_brand):
+    """同一信源下两个二级各自产出最优候选；一级粒度组（''）正常出候选。"""
+    analysis, issue = _seed_analysis_with_issue(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        platforms=[
+            {
+                "platform_code": "deepseek",
+                "platform_name": "DeepSeek",
+                "needs_optimization": True,
+            }
+        ],
+    )
+    _seed_skeleton_run_with_guides(
+        db,
+        project_id=target_brand.project_id,
+        tenant_id=target_brand.tenant_id,
+        guides=[
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_subtype_code": "guide_single_day",
+                "article_type_name": "单日游攻略",
+                "status": "succeeded",
+                "citation_count": 8,
+                "ai_platform_counts": {"deepseek": 2},
+            },
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_howto",
+                "article_subtype_code": "guide_multi_day",
+                "article_type_name": "多日游攻略",
+                "status": "succeeded",
+                "citation_count": 6,
+                "ai_platform_counts": {"deepseek": 2},
+            },
+            {
+                "normalized_domain": "keep.example",
+                "site_name": "Keep",
+                "article_type_code": "form_faq",
+                "article_type_name": "景区与服务问答",
+                "status": "succeeded",
+                "citation_count": 4,
+                "ai_platform_counts": {"deepseek": 2},
+            },
+        ],
+    )
+    # guide 冗余叶子类型：二级 + 一级粒度组（''）
+    guides = skeleton_repo.list_succeeded_guides(
+        db, project_id=target_brand.project_id, run_id=_latest_run_id(db, target_brand)
+    )
+    by_name = {g.task.article_type_name: g for g in guides}
+    assert by_name["单日游攻略"].guide.article_subtype_code == "guide_single_day"
+    assert by_name["多日游攻略"].guide.article_subtype_code == "guide_multi_day"
+    assert by_name["景区与服务问答"].guide.article_subtype_code == ""
+
+    result = build_publication_config_candidates(
+        db,
+        project_id=target_brand.project_id,
+        payload=ArticleConfigCandidatesRequest(
+            optimization_analysis_id=analysis.id,
+            optimization_issue_ids=[issue.id],
+        ),
+    )
+    src = result.publication_sources[0]
+    # 叶子二元组各自产出候选：二级 code 更细，'' 归一级粒度组
+    assert [(t.article_type_code, t.article_type_name) for t in src.article_types] == [
+        ("guide_single_day", "单日游攻略"),
+        ("guide_multi_day", "多日游攻略"),
+        ("form_faq", "景区与服务问答"),
+    ]
+
+
+def _latest_run_id(db, target_brand) -> int:
+    run = skeleton_repo.get_latest_usable_run(
+        db, project_id=target_brand.project_id
+    )
+    assert run is not None
+    return run.id

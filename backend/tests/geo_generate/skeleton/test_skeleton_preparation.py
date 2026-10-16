@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from sqlalchemy import select
 
@@ -55,9 +56,19 @@ def test_prepare_skeleton_run_creates_classification_manifest(
         "app.geo_generate.services.skeleton.preparation.now_store",
         lambda: FIXED_NOW,
     )
+    # 白名单种子共 6 个域名；显式传 settings 固定其余快照，避免本地 .env 影响。
+    settings = SimpleNamespace(
+        GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=30,
+        GEO_GENERATE_LLM_MODEL="classify-model",
+        GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE=200,
+        GEO_GENERATE_SKELETON_SELECT_K=30,
+        GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS=20,
+        GEO_GENERATE_SKELETON_FETCH_MAX_BYTES=2_000_000,
+        GEO_GENERATE_SKELETON_FETCH_MAX_CHARS=8000,
+    )
     project = _create_project(db, tenant_id=100)
-    _seed_citations(db, project_id=project.id, domains=20, urls_per_domain=3)
-    run = create_skeleton_run(db, project_id=project.id)
+    _seed_citations(db, project_id=project.id, domains=6, urls_per_domain=3)
+    run = create_skeleton_run(db, project_id=project.id, settings=settings)
     db.commit()
     frozen_params = dict(run.params or {})
 
@@ -71,17 +82,17 @@ def test_prepare_skeleton_run_creates_classification_manifest(
     tasks = _tasks_for_run(db, run.id)
 
     assert result.status == "running"
-    assert result.source_count == 20
-    assert result.url_total == 60
+    assert result.source_count == 6
+    assert result.url_total == 18
     assert result.elapsed_ms >= 0
     assert result.run_id == run.id
     assert persisted.status == "running"
-    assert persisted.source_count == 20
-    assert persisted.url_total == 60
+    assert persisted.source_count == 6
+    assert persisted.url_total == 18
     assert persisted.params == frozen_params
     assert persisted.started_at == FIXED_NOW
     assert persisted.completed_at is None
-    assert len(tasks) == 20
+    assert len(tasks) == 6
     assert all(t.kind == "classification" for t in tasks)
     assert [t.normalized_domain for t in tasks] == sorted(
         t.normalized_domain for t in tasks
@@ -110,12 +121,12 @@ def test_classification_snapshot_survives_source_data_mutation(db, session_facto
     assert len(tasks) == 1
     snapshot = dict(tasks[0].input_snapshot)
     assert set(snapshot) == {"urls"}
-    assert tasks[0].normalized_domain == "src-00.example.com"
+    assert tasks[0].normalized_domain == "tw.trip.com"
     assert tasks[0].site_name == "站点00"
     urls = snapshot["urls"]
     assert {item["url"] for item in urls} == {
-        "https://src-00.example.com/p0",
-        "https://src-00.example.com/p1",
+        "https://tw.trip.com/p0",
+        "https://tw.trip.com/p1",
     }
     for item in urls:
         assert set(item) == {
@@ -262,6 +273,77 @@ def test_stage_a_read_uses_separate_session_without_writes(
     assert seen["new"] is False
     assert seen["dirty"] is False
     assert seen["deleted"] is False
+
+
+def test_prepare_passes_frozen_whitelist_to_stage_a(db, session_factory, monkeypatch):
+    """prepare 必须把 run.params 冻结的白名单原样传给 Stage A。"""
+    project = _create_project(db, name="skel-wl-frozen", tenant_id=100)
+    _seed_citations(db, project_id=project.id, domains=2, urls_per_domain=1)
+    run = create_skeleton_run(
+        db,
+        project_id=project.id,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST="tw.trip.com, m.toutiao.com",
+        ),
+    )
+    db.commit()
+
+    captured: dict[str, object] = {}
+    real_load = load_top_source_groups
+
+    def _spy(session, **kwargs):
+        captured.update(kwargs)
+        return real_load(session, **kwargs)
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.preparation.load_top_source_groups",
+        _spy,
+    )
+
+    result = _prepare(session_factory, run.id, dispatch=lambda _ids: None)
+    assert result.status == "running"
+    assert captured["source_domain_whitelist"] == ["tw.trip.com", "m.toutiao.com"]
+    assert "top_n" not in captured
+
+
+def test_prepare_missing_whitelist_snapshot_falls_back_to_settings(
+    db, session_factory, monkeypatch
+):
+    """改造前创建的存量 pending run（params 无白名单键）回退读当前配置。"""
+    project = _create_project(db, name="skel-wl-fallback", tenant_id=100)
+    _seed_citations(db, project_id=project.id, domains=1, urls_per_domain=1)
+    run = create_skeleton_run(db, project_id=project.id)
+    db.commit()
+    # 抹掉快照键，模拟旧版本创建的 run
+    run.params = {
+        key: value for key, value in (run.params or {}).items()
+        if key != "source_domain_whitelist"
+    }
+    db.commit()
+
+    captured: dict[str, object] = {}
+    real_load = load_top_source_groups
+
+    def _spy(session, **kwargs):
+        captured.update(kwargs)
+        return real_load(session, **kwargs)
+
+    monkeypatch.setattr(
+        "app.geo_generate.services.skeleton.preparation.load_top_source_groups",
+        _spy,
+    )
+    fallback_settings = SimpleNamespace(
+        GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST="tw.trip.com",
+    )
+
+    result = _prepare(
+        session_factory,
+        run.id,
+        dispatch=lambda _ids: None,
+        settings=fallback_settings,
+    )
+    assert result.status == "running"
+    assert captured["source_domain_whitelist"] == ["tw.trip.com"]
 
 
 def test_dispatch_runs_after_manifest_commit_and_survives_send_failure(

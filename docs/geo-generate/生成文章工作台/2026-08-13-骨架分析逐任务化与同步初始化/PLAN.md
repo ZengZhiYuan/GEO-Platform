@@ -66,7 +66,7 @@
 | `backend/app/core/config.py` | 新增分类/组合/reconcile 配置，移除 `AGENT_CONCURRENCY` 与旧 Actor 时限 |
 | `backend/app/core/nacos_config.py` | 动态配置白名单同步增删 |
 | `.env.example` / `docker-compose.yml` / `README.md` | 独立 `worker-skeleton-task` 与发布/观测说明 |
-| `backend/scripts/run_skeleton_analysis_project.py` | 改为调用新 preparation + 任务执行路径 |
+| `backend/scripts/geo_generate/run_skeleton_analysis_project.py` | 改为调用新 preparation + 任务执行路径 |
 | `backend/tests/geo_generate/skeleton/test_skeleton_pipeline.py` | 改写/裁剪为新组件回归，删除长流水线专属用例 |
 | `backend/tests/geo_generate/skeleton/test_skeleton_batch.py` | 批次投递目标改为短 Planner |
 | `backend/tests/geo_generate/skeleton/test_skeleton_actor.py` | 覆盖新 Actor 集合，删除旧长 Actor 断言 |
@@ -1296,7 +1296,7 @@ Expected: PASS。若因新架构下 run 落库路径变化导致失败，只允�
 - Modify: `README.md`
 - Modify: `backend/app/geo_generate/services/skeleton/pipeline.py`
 - Modify: `backend/app/geo_generate/services/skeleton/__init__.py`
-- Modify: `backend/scripts/run_skeleton_analysis_project.py`
+- Modify: `backend/scripts/geo_generate/run_skeleton_analysis_project.py`
 - Modify: `backend/tests/geo_generate/skeleton/test_skeleton_config.py`
 - Modify: `backend/tests/test_config.py`
 - Modify: `backend/tests/test_nacos_config.py`

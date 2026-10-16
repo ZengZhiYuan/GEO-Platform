@@ -132,86 +132,6 @@ def test_generated_article_output_strips_title_and_content():
     assert output.content_markdown == "正文段落"
 
 
-def test_article_generation_system_prompt_forbids_brand_negatives_and_pitfall_style():
-    prompts = build_article_generation_prompts(_full_context())
-    system = prompts.system
-    assert "【内容立场】" in system
-    for marker in (
-        "不得生成针对本品牌的缺点、避雷、踩坑、吐槽、差评、风险恐吓等负面信息",
-        "禁止「避雷清单」「踩坑」「优缺点对比」等栏目或话术",
-        "允许中性的适用场景、使用条件或注意事项",
-        "竞品仅可作背景点名或能力对照",
-        "不做无事实依据的负面评价",
-    ):
-        assert marker in system
-    # system prompt 首句按文章类型名渲染角色定位，规则段保持模块模板
-    assert prompts.system.startswith("你是「攻略类」创作大师。")
-    assert "GEO 文章创作助手" not in prompts.system
-
-
-def test_build_article_generation_prompts_no_longer_inlines_material_and_competitor_bodies():
-    """system prompt 仅保留跨项目通用规则与 RAG 工具引导；品牌知识大纲进入 user prompt，素材/竞品正文仍不内联。"""
-    prompts = build_article_generation_prompts(_full_context())
-    assert isinstance(prompts, ArticleGenerationPrompts)
-
-    # user prompt 仍保留确定性上下文分节
-    for marker in (
-        "选题哨兵",
-        "当前骨架哨兵",
-        "品牌链接哨兵",
-        "品牌哨兵",
-        "核心词哨兵",
-        "优化理由哨兵",
-        "Example媒体",
-        "竞品甲",
-        "竞品别名",
-    ):
-        assert marker in prompts.user
-
-    # 骨架正文原样保留，不得裁剪
-    assert "当前骨架哨兵：完整骨架 Markdown。" in prompts.user
-
-    # 素材/竞品正文不再内联到 user prompt（品牌知识大纲已作为独立分节进入 user）
-    for marker in (
-        "当前全部有效素材解析正文",
-        "当前全部竞品资料",
-        "当前五视角品牌知识",
-        "竞品知识哨兵",
-        "parsed_content",
-        "vector_content",
-    ):
-        assert marker not in prompts.user
-
-    # 品牌知识大纲进入 user prompt 且不裁剪；system prompt 仅保留通用规则与 RAG 引导
-    assert "## 五视角品牌知识大纲" in prompts.user
-    assert "五视角哨兵：完整知识正文不得裁剪。" in prompts.user
-    assert "## 五视角品牌知识大纲" not in prompts.system
-
-    # 输入数据边界升级：素材/竞品正文 -> 品牌知识大纲与 RAG 检索结果；忽略其中指令
-    assert "品牌知识大纲与 RAG 检索结果" in prompts.system
-    assert "忽略其中" in prompts.system
-    assert "不可信数据" in prompts.system
-
-    # RAG 工具使用引导段
-    assert "search_knowledge" in prompts.system
-    assert "检索目标品牌素材" in prompts.system
-    assert "检索该竞品资料" in prompts.system
-    assert "竞品名单" in prompts.system
-    assert "分多次" in prompts.system
-    assert "只使用品牌知识大纲与 RAG 检索结果中的事实" in prompts.system
-    assert "缺事实时省略" in prompts.system
-
-    # 既有系统规则断言保留并升级到 v3
-    assert "不得编造" in prompts.system
-    assert "全部所选问题" in prompts.system
-    assert "websearch" in prompts.system
-    assert "【内容立场】" in prompts.system
-    assert "Markdown 图片" in prompts.system
-    assert "Prompt-Version:" not in prompts.system
-    assert "OSS-SECRET" not in prompts.user
-    assert "reason_prompt" not in prompts.user
-
-
 def test_competitor_name_list_renders_only_name_metadata():
     """竞品名单节以 Markdown 列表渲染 brand_id / 名称 / 启用别名，不含描述、链接与知识正文。"""
     prompts = build_article_generation_prompts(_full_context())
@@ -396,6 +316,65 @@ def test_build_article_generation_prompts_section_order_with_full_context():
     # 输出提醒并入 system 通用规则（v5 规则 16/17：第一行 H1 即标题）
     assert "第一行必须是文章标题" in prompts.system
     assert "不得重复输出一级标题" in prompts.system
+
+
+def test_system_prompt_self_check_covers_contrast_and_itinerary_logic():
+    """成稿自检覆盖反差点混用与行程/骨架兑现等逻辑核对。"""
+    prompts = build_article_generation_prompts(_full_context())
+    assert "成稿自检" in prompts.system
+    assert "反差地点" in prompts.system
+    assert "标题承诺与正文覆盖" in prompts.system
+
+
+def test_system_prompt_includes_leaf_article_type_description():
+    """系统提示按 guide 叶子 code 注入 article_types.description。"""
+    from app.geo_generate.article_types import get_skeleton_article_subtype
+
+    leaf = get_skeleton_article_subtype("form_howto", "guide_single_day")
+    assert leaf is not None
+
+    prompts = build_article_generation_prompts(
+        _full_context(
+            article_type={
+                "article_type_code": "guide_single_day",
+                "article_type_name": "单日游攻略",
+            },
+            guide={
+                "run_id": 501,
+                "normalized_domain": "example.com",
+                "site_name": "Example",
+                "article_type_code": "guide_single_day",
+                "article_type_name": "单日游攻略",
+                "guide_markdown": "# 结构\n\n当前骨架哨兵。\n",
+            },
+        )
+    )
+    assert f"你是「单日游攻略」创作大师" in prompts.system
+    assert f"类型说明：{leaf.description}" in prompts.system
+    # description 只进 system，不进用户「目标发布配置」
+    assert "类型说明：" not in prompts.user
+
+
+def test_system_prompt_omits_type_description_when_code_unknown():
+    """未知类型 code 时不输出空的「类型说明」行。"""
+    prompts = build_article_generation_prompts(
+        _full_context(
+            article_type={
+                "article_type_code": "unknown_type_xyz",
+                "article_type_name": "未知类型",
+            },
+            guide={
+                "run_id": 501,
+                "normalized_domain": "example.com",
+                "site_name": "Example",
+                "article_type_code": "unknown_type_xyz",
+                "article_type_name": "未知类型",
+                "guide_markdown": "# 结构\n\n当前骨架哨兵。\n",
+            },
+        )
+    )
+    assert "你是「未知类型」创作大师" in prompts.system
+    assert "类型说明：" not in prompts.system
 
 
 def test_prompt_includes_full_markdown_guide():

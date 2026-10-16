@@ -173,7 +173,7 @@ backend/.venv/bin/python -m pytest -q --timeout=60 \
 - Modify: `backend/tests/geo_generate/test_layering_boundaries.py`
 - Modify: `backend/app/geo_generate/schemas/common.py`
 - Modify: `backend/app/geo_generate/services/error_summary.py`
-- Modify: `backend/scripts/run_skeleton_analysis_project.py`
+- Modify: `backend/scripts/geo_generate/run_skeleton_analysis_project.py`
 
 - [ ] **Step 1: 追加分层守护测试**
 
@@ -224,7 +224,7 @@ def project_error_summary_message(value: Any) -> str | None:
 
 `services/error_summary.py`：删除 `project_error_summary_message` 函数体（`build_error_summary`、`legacy_text_to_error_summary`、常量保留不变）。
 
-`backend/scripts/run_skeleton_analysis_project.py`：
+`backend/scripts/geo_generate/run_skeleton_analysis_project.py`：
 
 ```python
 from app.geo_generate.schemas.common import project_error_summary_message

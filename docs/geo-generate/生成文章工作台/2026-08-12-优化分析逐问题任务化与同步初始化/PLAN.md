@@ -839,7 +839,7 @@ backend/.venv/bin/python -m pytest -v \
 - Modify: `backend/app/geo_generate/services/optimization/analysis.py`
 - Modify: `backend/app/geo_generate/services/optimization/__init__.py`
 - Modify: `backend/app/worker/actors/optimization_analysis.py`
-- Modify: `backend/scripts/run_optimization_analysis_project.py`
+- Modify: `backend/scripts/geo_generate/run_optimization_analysis_project.py`
 - Modify: `backend/tests/test_config.py`
 - Modify: `backend/tests/test_nacos_config.py`
 - Modify: `backend/tests/test_deployment_contract.py`

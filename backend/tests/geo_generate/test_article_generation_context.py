@@ -88,6 +88,7 @@ def seed_usable_guide(
     completed_offset_minutes: int = 0,
     tenant_id: int = 100,
     article_type_name: str = "攻略类",
+    article_subtype_code: str = "",
     status: str = "succeeded",
 ) -> SkeletonAnalysisRun:
     completed_at = now_store() + timedelta(minutes=completed_offset_minutes)
@@ -112,6 +113,7 @@ def seed_usable_guide(
                 "normalized_domain": domain,
                 "site_name": domain,
                 "article_type_code": article_type_code,
+                "article_subtype_code": article_subtype_code,
                 "article_type_name": article_type_name,
                 "input_snapshot": {"urls": []},
                 "status": status,
@@ -123,6 +125,8 @@ def seed_usable_guide(
             skeleton_task_id=combo_tasks[0].id,
             run_id=run.id,
             tenant_id=tenant_id,
+            article_type_code=article_type_code,
+            article_subtype_code=article_subtype_code,
             status=status,
             citation_count=1,
             guide_markdown=guide_markdown,
@@ -458,6 +462,39 @@ def test_load_live_context_includes_all_current_text(
     assert "禁用竞品知识-不得出现" not in serialized
     assert "软删竞品知识-不得出现" not in serialized
     assert "禁用别名" not in context.brand_profile["aliases"]
+
+
+def test_load_live_context_resolves_leaf_article_type_code(
+    db, live_target_brand
+):
+    article = article_repo.create_article(
+        db,
+        **_article_snapshot_fields(
+            project_id=live_target_brand.project_id,
+            target_brand_id=live_target_brand.id,
+            article_type={
+                "article_type_code": "guide_single_day",
+                "article_type_name": "单日游攻略",
+            },
+            image=[],
+        ),
+    )
+    seed_usable_guide(
+        db,
+        project_id=live_target_brand.project_id,
+        domain="example.com",
+        article_type_code="form_howto",
+        article_subtype_code="guide_single_day",
+        article_type_name="单日游攻略",
+        guide_markdown="单日游攻略骨架",
+    )
+    db.commit()
+
+    context = load_live_article_generation_context(db, article_id=article.id)
+
+    assert context.article_type["article_type_code"] == "guide_single_day"
+    assert context.guide["article_type_code"] == "guide_single_day"
+    assert context.guide["guide_markdown"] == "单日游攻略骨架"
 
 
 def test_empty_knowledge_still_returns_structure(db, live_target_brand):
