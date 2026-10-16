@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -19,8 +21,11 @@ from app.geo_monitoring.models import MonitorRun, ProviderBatch
 from app.geo_monitoring.observation_models import CollectionAttempt, Observation
 from app.geo_monitoring.services import runs as run_service
 
-POLL_LIMIT_ERROR_FRAGMENT = "batch poll limit exceeded"
 ACTIVE_BACKFILL_STATUSES = frozenset({"queued", "running"})
+
+
+class CollectionBackfillDispatchError(RuntimeError):
+    """补录 job 已认领，但 Broker 明确未接受消息。"""
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,14 @@ class CollectionBackfillCandidate:
 
 
 @dataclass(frozen=True)
+class CollectionBackfillScan:
+    """失败 Attempt 扫描快照：可查询候选 + 因缺少 provider 标识无法重查的失败数。"""
+
+    candidates: list[CollectionBackfillCandidate]
+    skipped_unqueryable_attempt_count: int
+
+
+@dataclass(frozen=True)
 class CollectionBackfillTrigger:
     run_id: int
     job_id: str | None
@@ -45,10 +58,14 @@ class CollectionBackfillTrigger:
     deduplicated: bool
 
 
-def list_collection_backfill_candidates(
+def _list_collection_backfill_candidates(
     db: Session, run_id: int, attempt_id: int | None = None
 ) -> list[CollectionBackfillCandidate]:
-    """只选择「本地轮询超限假失败」候选（精确谓词矩阵，见设计 §6.1）。
+    """选择「具备完整且一致 provider task/subtask 标识」的失败 Attempt（设计 §4.1）。
+
+    谓词：Batch 未软删除；Batch/Attempt task ID 非空且一致；Attempt 有 subtask/
+    平台/模式；request_json.molizhishu_platform 非空；Observation 与 Attempt 均为
+    failed。不再限制 error_code/error_message（poll-limit 专属条件已删除）。
 
     attempt_id 非空时按 Attempt 精确过滤，供扫描中逐条重验（避免每 Attempt
     全量重查候选，P2）。
@@ -68,8 +85,6 @@ def list_collection_backfill_candidates(
             CollectionAttempt.provider_task_id == ProviderBatch.provider_task_id,
             CollectionAttempt.provider_subtask_id.is_not(None),
             CollectionAttempt.provider_status == "failed",
-            CollectionAttempt.error_code == "pending",
-            CollectionAttempt.error_message.contains(POLL_LIMIT_ERROR_FRAGMENT),
             Observation.run_id == run_id,
             Observation.status == "failed",
         )
@@ -100,6 +115,49 @@ def list_collection_backfill_candidates(
     return candidates
 
 
+def list_collection_backfill_candidates(
+    db: Session, run_id: int, attempt_id: int | None = None
+) -> list[CollectionBackfillCandidate]:
+    return _list_collection_backfill_candidates(db, run_id, attempt_id=attempt_id)
+
+
+def _count_failed_backfill_attempts(db: Session, run_id: int) -> int:
+    """统计该 Run 中 Observation 与 Attempt 均为 failed 的全部 Attempt。
+
+    与候选谓词共用同一基础联表事实（不含 provider 标识完整性），
+    使「不可查询失败数 = 全部失败 - 候选数」的划分保持一致（设计 §4.2）。
+    """
+    return int(
+        db.execute(
+            select(func.count(CollectionAttempt.id))
+            .join(
+                ProviderBatch,
+                CollectionAttempt.provider_batch_id == ProviderBatch.id,
+            )
+            .join(Observation, Observation.id == CollectionAttempt.observation_id)
+            .where(
+                ProviderBatch.run_id == run_id,
+                ProviderBatch.is_deleted.is_(False),
+                CollectionAttempt.provider_status == "failed",
+                Observation.run_id == run_id,
+                Observation.status == "failed",
+            )
+        ).scalar_one()
+    )
+
+
+def scan_collection_backfill_candidates(
+    db: Session, run_id: int
+) -> CollectionBackfillScan:
+    """先枚举全部失败 Attempt，再按完整标识划分为候选与不可查询失败（设计 §4.2）。"""
+    failed_attempt_count = _count_failed_backfill_attempts(db, run_id)
+    candidates = _list_collection_backfill_candidates(db, run_id)
+    return CollectionBackfillScan(
+        candidates=candidates,
+        skipped_unqueryable_attempt_count=failed_attempt_count - len(candidates),
+    )
+
+
 def collection_backfill_runtime(run: MonitorRun) -> dict:
     """读取 Run 最近一次补录任务 runtime（不存在返回空 dict）。"""
     result_json = run.result_json or {}
@@ -119,8 +177,19 @@ def _write_collection_backfill_runtime(run: MonitorRun, runtime: dict) -> None:
     run.result_json = result_json
 
 
-def claim_collection_backfill(db: Session, run_id: int) -> CollectionBackfillTrigger:
-    """在 Run 行锁内认领补录任务：校验状态、统计候选、幂等去重并写 queued。"""
+def claim_collection_backfill(
+    db: Session,
+    run_id: int,
+    *,
+    trigger_source: Literal["manual", "scheduled"] = "manual",
+    trigger_slot: datetime | None = None,
+    schedule_code: str | None = None,
+) -> CollectionBackfillTrigger:
+    """在 Run 行锁内认领补录任务：校验状态、统计候选、幂等去重并写 queued。
+
+    trigger_source/trigger_slot/schedule_code 只在新 job 的 runtime 中落审计字段；
+    重复认领活动 job 保留原触发来源，不覆盖为本次调用来源（设计 §7.3）。
+    """
     run = run_service.get_run_for_update(db, run_id)
     if run.collection_source != "molizhishu":
         raise BusinessException(
@@ -153,38 +222,48 @@ def claim_collection_backfill(db: Session, run_id: int) -> CollectionBackfillTri
         )
     current = collection_backfill_runtime(run)
     if current.get("status") in ACTIVE_BACKFILL_STATUSES:
-        candidates = list_collection_backfill_candidates(db, run.id)
+        scan = scan_collection_backfill_candidates(db, run.id)
         db.commit()
         return CollectionBackfillTrigger(
             run.id,
             str(current["job_id"]),
             str(current["status"]),
-            int(current.get("eligible_attempt_count") or len(candidates)),
+            int(current.get("eligible_attempt_count") or len(scan.candidates)),
             True,
             True,
         )
-    candidates = list_collection_backfill_candidates(db, run.id)
-    if not candidates:
+    scan = scan_collection_backfill_candidates(db, run.id)
+    if not scan.candidates:
         db.commit()
         return CollectionBackfillTrigger(
             run.id, None, "no_eligible_attempts", 0, False, False
         )
+    if trigger_slot is not None and trigger_slot.tzinfo is None:
+        raise ValueError("trigger_slot must be timezone-aware")
     job_id = str(uuid4())
     _write_collection_backfill_runtime(
         run,
         {
             "job_id": job_id,
             "status": "queued",
-            "eligible_attempt_count": len(candidates),
+            "eligible_attempt_count": len(scan.candidates),
+            "skipped_unqueryable_attempt_count": scan.skipped_unqueryable_attempt_count,
             "queued_at": now_store().isoformat(),
             "started_at": None,
             "finished_at": None,
             "error_summary": None,
+            "trigger_source": trigger_source,
+            "trigger_slot": (
+                trigger_slot.astimezone(timezone.utc).isoformat()
+                if trigger_slot is not None
+                else None
+            ),
+            "schedule_code": schedule_code,
         },
     )
     db.commit()
     return CollectionBackfillTrigger(
-        run.id, job_id, "queued", len(candidates), True, False
+        run.id, job_id, "queued", len(scan.candidates), True, False
     )
 
 
@@ -207,17 +286,53 @@ def mark_collection_backfill_dispatch_failed(
     db.commit()
 
 
+def trigger_collection_backfill(
+    db: Session,
+    run_id: int,
+    *,
+    dispatch: Callable[[int, str], object],
+    trigger_source: Literal["manual", "scheduled"],
+    trigger_slot: datetime | None = None,
+    schedule_code: str | None = None,
+) -> CollectionBackfillTrigger:
+    """人工 API 与每日扫描共用的「认领 → 投递 → 失败收尾」编排。
+
+    只在新 job 认领成功时投递一次；去重、noop 与无候选均视为正常结果。
+    Broker 明确拒绝时收敛 runtime 并抛 CollectionBackfillDispatchError，
+    由调用方决定映射（API 503 / 扫描逐 Run 隔离计数）。
+    """
+    claimed = claim_collection_backfill(
+        db,
+        run_id,
+        trigger_source=trigger_source,
+        trigger_slot=trigger_slot,
+        schedule_code=schedule_code,
+    )
+    if not claimed.queued or claimed.deduplicated or claimed.job_id is None:
+        return claimed
+    try:
+        dispatch(run_id, claimed.job_id)
+    except Exception as exc:
+        mark_collection_backfill_dispatch_failed(
+            db, run_id, claimed.job_id, exc.__class__.__name__
+        )
+        raise CollectionBackfillDispatchError(
+            f"collection backfill dispatch failed: {exc.__class__.__name__}"
+        ) from exc
+    return claimed
+
+
 @dataclass
 class CollectionBackfillCounters:
     eligible_attempt_count: int = 0
-    checked_batch_count: int = 0
-    provider_incomplete_batch_count: int = 0
-    request_failed_batch_count: int = 0
     checked_attempt_count: int = 0
     recovered_attempt_count: int = 0
     duplicate_attempt_count: int = 0
+    pending_attempt_count: int = 0
     provider_failed_attempt_count: int = 0
     request_failed_attempt_count: int = 0
+    invalid_result_attempt_count: int = 0
+    skipped_unqueryable_attempt_count: int = 0
     # 扫描期脱敏错误摘要：绑定单次执行，避免并发补录任务互相清空/串扰（P1）
     scan_errors: list[str] = field(default_factory=list)
 
@@ -285,11 +400,9 @@ def _start_job(session_factory, run_id: int, job_id: str) -> bool:
         return True
 
 
-def _load_candidate_snapshot(
-    session_factory, run_id: int
-) -> list[CollectionBackfillCandidate]:
+def _load_candidate_scan(session_factory, run_id: int) -> CollectionBackfillScan:
     with session_factory() as db:
-        return list_collection_backfill_candidates(db, run_id)
+        return scan_collection_backfill_candidates(db, run_id)
 
 
 def _group_candidates_by_batch(
@@ -326,91 +439,28 @@ def _candidate_still_eligible(
         )
 
 
-def _store_batch_status_response(
-    session_factory, batch_id: int, status_response: dict
-) -> None:
-    """把最新第三方主任务状态合并进 raw_status_json，保留既有 poll 数据。"""
-    with session_factory() as db:
-        batch = db.get(ProviderBatch, batch_id)
-        if batch is None:
-            db.rollback()
-            return
-        raw = dict(batch.raw_status_json or {})
-        raw["backfill_last_provider_status"] = status_response
-        batch.raw_status_json = raw
-        db.commit()
-
-
-def _mark_invalid_payload_attempt(
-    session_factory, candidate: CollectionBackfillCandidate, message: str
-) -> bool:
-    """completed 但结果非法：锁内重验仍为 poll-limit 候选才收敛为 invalid_request。
-
-    返回 True 表示已收敛；callback 已成功恢复 / Attempt 已非候选 / Run 已软删时
-    返回 False（按 duplicate/skip 处理），不反向改写并发成功事实（P1）。
-    """
-    from app.geo_monitoring.adapters.errors import ErrorCategory
-
-    with session_factory() as db:
-        observation = db.execute(
-            select(Observation)
-            .where(Observation.id == candidate.observation_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if observation is None or observation.status != "failed":
-            db.rollback()
-            return False
-        attempt = db.execute(
-            select(CollectionAttempt)
-            .where(CollectionAttempt.id == candidate.attempt_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if attempt is None:
-            db.rollback()
-            return False
-        if (
-            attempt.error_code != ErrorCategory.PENDING.value
-            or POLL_LIMIT_ERROR_FRAGMENT not in (attempt.error_message or "")
-        ):
-            # 已非 poll-limit 候选（可能已被 callback/其他进程改写）
-            db.rollback()
-            return False
-        run = db.get(MonitorRun, observation.run_id)
-        if run is None or run.is_deleted or run.status == "cancelled":
-            db.rollback()
-            return False
-        sanitized = str(message or "invalid payload")[:512]
-        attempt.provider_status = "failed"
-        attempt.error_code = ErrorCategory.INVALID_REQUEST.value
-        attempt.error_message = sanitized
-        attempt.finished_at = now_store()
-        observation.status = "failed"
-        observation.is_valid = False
-        observation.invalid_reason = sanitized
-        db.commit()
-        return True
-
-
 def _apply_backfill_result(
     session_factory,
     candidate: CollectionBackfillCandidate,
     payload: dict,
 ) -> MolizhishuCallbackResult:
-    """新会话复用 handle_molizhishu_callback 唯一写入路径；invalid_payload 单独收敛。"""
+    """新会话调用可信内部手工重查恢复入口（不走公网 callback 路径）。
+
+    非法 completed payload 只返回 invalid_payload 供 counter 记录，绝不覆盖
+    原失败事实；并发 callback 已恢复时按 duplicate 收敛。
+    """
     from app.geo_monitoring.services import collection as collection_service
 
     with session_factory() as db:
-        outcome = collection_service.handle_molizhishu_callback(db, payload)
-    if outcome.outcome == "invalid_payload":
-        marked = _mark_invalid_payload_attempt(
-            session_factory, candidate, outcome.message or "invalid payload"
+        return collection_service.recover_failed_observation_from_manual_recheck(
+            db,
+            observation_id=candidate.observation_id,
+            attempt_id=candidate.attempt_id,
+            provider_task_id=candidate.provider_task_id,
+            provider_subtask_id=candidate.provider_subtask_id,
+            provider_mode=candidate.provider_mode,
+            payload=payload,
         )
-        if not marked:
-            # 并发 callback 已恢复或 Attempt 已非候选：按 duplicate 计数，不反向改写
-            outcome = collection_service.MolizhishuCallbackResult(
-                outcome="duplicate", task_id=candidate.observation_id
-            )
-    return outcome
 
 
 def _count_outcome(
@@ -420,8 +470,8 @@ def _count_outcome(
         counters.recovered_attempt_count += 1
     elif outcome.outcome == "duplicate":
         counters.duplicate_attempt_count += 1
-    elif outcome.outcome in {"failed_task", "invalid_payload"}:
-        counters.provider_failed_attempt_count += 1
+    elif outcome.outcome == "invalid_payload":
+        counters.invalid_result_attempt_count += 1
 
 
 def _safe_adapter_message(exc: BaseException) -> str:
@@ -530,14 +580,14 @@ def _finalize_collection_backfill(
                 **current,
                 "status": "completed",
                 "eligible_attempt_count": counters.eligible_attempt_count,
-                "checked_batch_count": counters.checked_batch_count,
-                "provider_incomplete_batch_count": counters.provider_incomplete_batch_count,
-                "request_failed_batch_count": counters.request_failed_batch_count,
                 "checked_attempt_count": counters.checked_attempt_count,
                 "recovered_attempt_count": counters.recovered_attempt_count,
                 "duplicate_attempt_count": counters.duplicate_attempt_count,
+                "pending_attempt_count": counters.pending_attempt_count,
                 "provider_failed_attempt_count": counters.provider_failed_attempt_count,
                 "request_failed_attempt_count": counters.request_failed_attempt_count,
+                "invalid_result_attempt_count": counters.invalid_result_attempt_count,
+                "skipped_unqueryable_attempt_count": counters.skipped_unqueryable_attempt_count,
                 "remaining_eligible_attempt_count": remaining_count,
                 "analysis_queued": False,
                 "finished_at": now_store().isoformat(),
@@ -575,13 +625,15 @@ def _finalize_collection_backfill(
 
 
 async def execute_collection_backfill(run_id: int, job_id: str) -> None:
-    """补录 Actor 主体：job 门禁 → 逐 Batch/Attempt 扫描，HTTP 全部在事务外。"""
+    """补录 Actor 主体：job 门禁 → 逐 Batch/Attempt 直查 subtask，HTTP 全部在事务外。
+
+    不查询 /task/status/{taskId}：Provider 主任务状态不作为 subtask 结果查询门禁。
+    只有 subtask 返回可解析的 completed 才恢复事实；其余状态保持原失败事实。
+    """
     from app.geo_monitoring.adapters.errors import AdapterError
     from app.geo_monitoring.adapters.molizhishu import (
         MolizhishuPendingError,
-        extract_molizhishu_task_status_payload,
         get_molizhishu_subtask_result,
-        get_molizhishu_task_status,
     )
     from app.geo_monitoring.services import collection as collection_service
 
@@ -591,8 +643,12 @@ async def execute_collection_backfill(run_id: int, job_id: str) -> None:
     counters = CollectionBackfillCounters()
     touched_batch_ids: set[int] = set()
     try:
-        candidates = _load_candidate_snapshot(runtime.session_factory, run_id)
+        scan = _load_candidate_scan(runtime.session_factory, run_id)
+        candidates = scan.candidates
         counters.eligible_attempt_count = len(candidates)
+        counters.skipped_unqueryable_attempt_count = (
+            scan.skipped_unqueryable_attempt_count
+        )
         for batch_id, batch_candidates in _group_candidates_by_batch(candidates):
             if not _job_and_run_still_writable(
                 runtime.session_factory, run_id, job_id
@@ -605,27 +661,6 @@ async def execute_collection_backfill(run_id: int, job_id: str) -> None:
                 batch_candidates[0].provider_platform_code,
                 request_id=f"collection-backfill-{job_id}-{batch_id}",
             )
-            try:
-                status_response = await get_molizhishu_task_status(
-                    batch_candidates[0].provider_task_id,
-                    api_key=credential.api_key or "",
-                    base_url=runtime.settings.MOLIZHISHU_BASE_URL,
-                    timeout_seconds=runtime.settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
-                )
-            except AdapterError as exc:
-                counters.request_failed_batch_count += 1
-                _append_sanitized_error(counters, exc.sanitized_message())
-                continue
-            counters.checked_batch_count += 1
-            _store_batch_status_response(
-                runtime.session_factory, batch_id, status_response
-            )
-            if (
-                extract_molizhishu_task_status_payload(status_response)
-                != "completed"
-            ):
-                counters.provider_incomplete_batch_count += 1
-                continue
             for candidate in batch_candidates:
                 if not _candidate_still_eligible(
                     runtime.session_factory, run_id, candidate
@@ -642,7 +677,7 @@ async def execute_collection_backfill(run_id: int, job_id: str) -> None:
                         timeout_seconds=runtime.settings.MOLIZHISHU_REQUEST_TIMEOUT_SECONDS,
                         molizhishu_platform=candidate.molizhishu_platform,
                         mode=candidate.provider_mode,
-                        last_status="completed",
+                        last_status=None,
                     )
                 except (AdapterError, MolizhishuPendingError) as exc:
                     counters.request_failed_attempt_count += 1
@@ -655,7 +690,19 @@ async def execute_collection_backfill(run_id: int, job_id: str) -> None:
                     else ""
                 )
                 if result_status in {"pending", "assigned", "processing"}:
-                    # 保持本地 poll-limit failed/error_code=pending，供下一次手工补录
+                    # 仍未完成：保持原失败事实，供下一次手工重查
+                    counters.pending_attempt_count += 1
+                    continue
+                if result_status in {"failed", "stopped"}:
+                    # 上游终态失败：保持原失败事实，不覆盖本地 error 字段
+                    counters.provider_failed_attempt_count += 1
+                    continue
+                if result_status != "completed":
+                    counters.invalid_result_attempt_count += 1
+                    _append_sanitized_error(
+                        counters,
+                        f"unsupported subtask status: {result_status or 'unknown'}",
+                    )
                     continue
                 outcome = _apply_backfill_result(
                     runtime.session_factory,

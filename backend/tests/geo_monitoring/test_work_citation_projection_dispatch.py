@@ -37,7 +37,6 @@ _FROZEN = datetime(2026, 8, 16, 12, 0, 0, tzinfo=timezone.utc)
 _DEFAULT_SETTINGS = {
     "WORK_CITATION_PROJECTION_ENABLED": True,
     "WORK_CITATION_PROJECTION_BATCH_SIZE": 100,
-    "WORK_CITATION_PROJECTION_SCAN_SECONDS": 60,
     "WORK_CITATION_PROJECTION_MAX_IN_FLIGHT": 8,
     "WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS": 7,
     "WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS": 1,
@@ -1541,3 +1540,105 @@ class TestStructuredLogEvents:
         assert record.project_id == project.id
         assert record.duration_ms >= 420_000
         assert len(record.token_hash) == 12
+
+
+# ---------------------------------------------------------------------------
+# Task 10：投影恢复合并执行（execute_projection_recovery_branches，设计 §13.2）
+# ---------------------------------------------------------------------------
+
+
+from app.geo_monitoring.services import work_citation_projection as projection_service  # noqa: E402
+from app.geo_monitoring.services import work_link_checker as link_checker_service  # noqa: E402
+
+
+def _recovery_settings(projection: bool, tracking: bool, link_check: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        WORK_CITATION_PROJECTION_ENABLED=projection,
+        WORK_CITATION_TRACKING_ENABLED=tracking,
+        WORK_TRACKING_LINK_CHECK_ENABLED=link_check,
+    )
+
+
+@pytest.mark.parametrize(
+    "projection,tracking,link_check,proj_calls,link_calls",
+    [
+        (False, False, False, 0, 0),
+        (True, False, False, 1, 0),
+        (False, True, True, 0, 1),
+        (True, True, True, 1, 1),
+    ],
+)
+def test_recovery_branches_follow_or_gate(
+    monkeypatch,
+    session_factory,
+    projection,
+    tracking,
+    link_check,
+    proj_calls,
+    link_calls,
+):
+    """projection_branch OR link_check_branch；两分支均开时分别执行、分别计数。"""
+    counts = {"projection": 0, "link": 0}
+
+    def _fake_projection(session_factory):
+        counts["projection"] += 1
+        return 3
+
+    def _fake_link(*, session_factory, maintenance_timezone=None):
+        assert maintenance_timezone == "Asia/Shanghai"
+        counts["link"] += 1
+        return 2
+
+    monkeypatch.setattr(
+        projection_service, "work_citation_projection_scan_callback", _fake_projection
+    )
+    monkeypatch.setattr(link_checker_service, "work_link_check_scan_callback", _fake_link)
+
+    result = projection_service.execute_projection_recovery_branches(
+        session_factory,
+        _recovery_settings(projection, tracking, link_check),
+        maintenance_timezone="Asia/Shanghai",
+    )
+    assert counts == {"projection": proj_calls, "link": link_calls}
+    assert result.projection_dispatched == 3 * proj_calls
+    assert result.link_checks_dispatched == 2 * link_calls
+    assert result.branch_errors == ()
+
+
+def test_recovery_branches_isolate_failures(monkeypatch, session_factory):
+    """一分支失败不抹掉另一分支结果：错误单独记录，另一分支照常计数。"""
+    link_count = {"n": 0}
+
+    def _boom(_session_factory):
+        raise RuntimeError("projection branch boom")
+
+    def _fake_link(*, session_factory, maintenance_timezone=None):
+        link_count["n"] += 1
+        return 2
+
+    monkeypatch.setattr(
+        projection_service, "work_citation_projection_scan_callback", _boom
+    )
+    monkeypatch.setattr(link_checker_service, "work_link_check_scan_callback", _fake_link)
+
+    result = projection_service.execute_projection_recovery_branches(
+        session_factory,
+        _recovery_settings(True, True, True),
+        maintenance_timezone="Asia/Shanghai",
+    )
+    assert link_count["n"] == 1
+    assert result.projection_dispatched == 0
+    assert result.link_checks_dispatched == 2
+    assert len(result.branch_errors) == 1
+    assert "projection" in result.branch_errors[0]
+
+
+def test_recovery_branches_none_enabled_returns_zeroes(monkeypatch, session_factory):
+    result = projection_service.execute_projection_recovery_branches(
+        session_factory,
+        _recovery_settings(False, False, False),
+        maintenance_timezone="Asia/Shanghai",
+    )
+    assert result.projection_dispatched == 0
+    assert result.link_checks_dispatched == 0
+    assert result.branch_errors == ()

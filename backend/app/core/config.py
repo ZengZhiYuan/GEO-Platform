@@ -299,6 +299,16 @@ class Settings(BaseSettings):
     WORK_TRACKING_LINK_CHECK_PROXY_URL: str | None = None
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF: bool = False
     WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT: bool = False
+    # 受控代理签名密钥文件（Docker secret 挂载路径）。生产开启链接检查时必填；
+    # 全局配置阶段只校验路径非空，内容由专用 Worker preflight 读取校验。
+    WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE: str | None = None
+    # 宿主机防火墙就绪契约文件（容器内固定路径，Compose 以只读 bind 挂载
+    # 宿主 /etc/link-check-proxy/firewall.ready，create_host_path: false）。
+    # 无论 WORK_TRACKING_LINK_CHECK_ENABLED 是否开启，专用 Worker preflight
+    # 都先严格校验该契约（设计 §6）；失败退出码 2，不启动 Dramatiq 消费进程。
+    WORK_TRACKING_LINK_CHECK_FIREWALL_READY_FILE: str = (
+        "/run/link-check-firewall/firewall.ready"
+    )
     WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS: int = Field(default=10, gt=0, le=120)
     WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS: int = Field(default=5, ge=0, le=10)
     WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES: int = Field(
@@ -309,6 +319,10 @@ class Settings(BaseSettings):
     # 周期复查以「维护业务日」为间隔；兼容发布期换算由使用方按天计算，不再直接
     # 计算 checked_at + 24 小时（任务 7 将替换边界逻辑本身）。
     WORK_TRACKING_LINK_CHECK_RECHECK_DAYS: int = Field(default=1, ge=1, le=30)
+    # 每日周期复查只覆盖维护边界前滚动 N 天内创建的作品；不限制首次检查。
+    WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS: int = Field(
+        default=30, ge=1, le=365
+    )
     WORK_TRACKING_LINK_CHECK_SCAN_SECONDS: int = Field(default=300, ge=60, le=86400)
     WORK_TRACKING_LINK_CHECK_JITTER_SECONDS: int = Field(
         default=7200, ge=0, le=86400
@@ -328,7 +342,6 @@ class Settings(BaseSettings):
     WORK_CITATION_FINE_GRAINED_LOCK_ENABLED: bool = False
     WORK_CITATION_PROJECTION_READ_ENABLED: bool = False
     WORK_CITATION_PROJECTION_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
-    WORK_CITATION_PROJECTION_SCAN_SECONDS: int = Field(default=60, ge=30, le=3600)
     # 全局活动上限与 P0/P1 保留槽位：三者必须满足 P0 + P1 == MAX_IN_FLIGHT
     WORK_CITATION_PROJECTION_MAX_IN_FLIGHT: int = Field(default=8, ge=1, le=64)
     WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS: int = Field(default=7, ge=0, le=64)
@@ -348,11 +361,8 @@ class Settings(BaseSettings):
         default=120, ge=1, le=86400
     )
     WORK_CITATION_RUN_MAX_AFFECTED_WORKS: int = Field(default=2000, ge=1)
-    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）
-    WORK_CITATION_MAINTENANCE_ENABLED: bool = True
-    WORK_CITATION_MAINTENANCE_HOUR: int = Field(default=4, ge=0, le=23)
-    WORK_CITATION_MAINTENANCE_MINUTE: int = Field(default=0, ge=0, le=59)
-    WORK_CITATION_MAINTENANCE_TIMEZONE: str = "Asia/Shanghai"
+    # 每日 04:00 深度维护（URL 周期复查、WorkState 补建、缺失 RunState 补偿）；
+    # 时间与启用由 geo_schedule 平台行控制（Task 16 已删除旧时刻 Settings 键）。
     WORK_CITATION_MAINTENANCE_BATCH_SIZE: int = Field(default=100, ge=1, le=1000)
     WORK_CITATION_MAINTENANCE_MAX_CANDIDATES: int = Field(default=5000, ge=1)
     WORK_CITATION_PROJECTION_MAX_ATTEMPTS: int = Field(default=4, ge=1, le=20)
@@ -504,6 +514,13 @@ class Settings(BaseSettings):
     SCHEDULER_ENABLED: bool = False
     SCHEDULER_TIMEZONE: str = "Asia/Shanghai"
     SCHEDULER_POLL_SECONDS: int = 30
+    # 调度执行日志租约（秒）：started 日志写入 lease_expires_at = now + 该值；
+    # 到期后仅由恢复器收敛为 dispatch_outcome_unknown，迟到回调不得覆盖终态。
+    SCHEDULE_EXECUTION_LEASE_SECONDS: int = Field(default=60, ge=10, le=600)
+    # 执行日志物理保留天数：终态日志超过保留期后由维护任务分批清理。
+    SCHEDULE_EXECUTION_LOG_RETENTION_DAYS: int = Field(default=90, gt=0)
+    # 清理 Worker 单批物理删除的执行日志行数上限。
+    SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE: int = Field(default=1000, ge=1, le=10000)
 
     # 报告
     REPORT_STORAGE_DIR: str = "./data/reports"
@@ -515,6 +532,12 @@ class Settings(BaseSettings):
     REPORT_CHROMIUM_EXECUTABLE_PATH: str = ""
     REPORT_PDF_RENDER_TIMEOUT_MS: int = 30000
     REPORT_PREVIEW_ENABLED: bool = True
+    # 报告 LLM 信源优化分析（competitive_periodic_v2 第 3 章）：报告专用开关、
+    # 超时与有限重试；provider / base URL / 模型 / 密钥仍只来自 AGENT_LLM_*。
+    # 有可分析信源但开关关闭时报告失败，不得静默交付空的第 3 章。
+    REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED: bool = True
+    REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS: int = Field(default=90, gt=0)
+    REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
 
     # OSS 报告存储（新报告统一 OSS-only）。
     # 登录时按 Postman 同口径运行时加密：账号密码 + RSA 公钥 → AES 请求体 + encrypt-key。
@@ -582,7 +605,8 @@ class Settings(BaseSettings):
     )
     GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2100, gt=0)
     GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
-    GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS: int = Field(default=60, gt=0)
+    # 调和批次大小（业务内部执行参数）；调和触发时间由 geo_schedule 平台行
+    # skeleton.reconciliation 控制（Task 16 已删除旧间隔 Settings 键）。
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
 
@@ -811,7 +835,6 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS",
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
-        "GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
@@ -825,6 +848,8 @@ class Settings(BaseSettings):
         "SCHEDULER_POLL_SECONDS",
         "REPORT_RETENTION_DAYS",
         "REPORT_PDF_RENDER_TIMEOUT_MS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS",
+        "REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS",
         "OSS_CONNECT_TIMEOUT_SECONDS",
         "OSS_READ_TIMEOUT_SECONDS",
     )
@@ -1055,6 +1080,14 @@ class Settings(BaseSettings):
                     "is required when APP_ENV=prod and "
                     "WORK_TRACKING_LINK_CHECK_ENABLED=true"
                 )
+            if (
+                self.WORK_TRACKING_LINK_CHECK_ENABLED
+                and not self.WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE
+            ):
+                raise ValueError(
+                    "WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE is required "
+                    "when APP_ENV=prod and WORK_TRACKING_LINK_CHECK_ENABLED=true"
+                )
             if self.ANALYTICS_CACHE_ENABLED:
                 host = (self.ANALYTICS_CACHE_REDIS_HOST or "").strip()
                 username = (self.ANALYTICS_CACHE_REDIS_USERNAME or "").strip()
@@ -1216,6 +1249,14 @@ class Settings(BaseSettings):
                 "enabled": self.SCHEDULER_ENABLED,
                 "timezone": self.SCHEDULER_TIMEZONE,
                 "poll_seconds": self.SCHEDULER_POLL_SECONDS,
+                # 只输出数值，不输出任何 payload 或执行日志正文
+                "execution_lease_seconds": self.SCHEDULE_EXECUTION_LEASE_SECONDS,
+                "execution_log_retention_days": (
+                    self.SCHEDULE_EXECUTION_LOG_RETENTION_DAYS
+                ),
+                "execution_log_purge_batch_size": (
+                    self.SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE
+                ),
             },
             "report": {
                 "storage_dir": self.REPORT_STORAGE_DIR,
@@ -1224,6 +1265,13 @@ class Settings(BaseSettings):
                 "pdf_engine": self.REPORT_PDF_ENGINE,
                 "pdf_enable_fallback": self.REPORT_PDF_ENABLE_FALLBACK,
                 "preview_enabled": self.REPORT_PREVIEW_ENABLED,
+                "source_optimization_llm": {
+                    # 报告专用 LLM 配置只暴露开关/超时/重试；
+                    # 不输出 API key、base URL 或模型（来自 AGENT_LLM_*）
+                    "enabled": self.REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED,
+                    "timeout_seconds": self.REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS,
+                    "max_attempts": self.REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS,
+                },
                 "oss": {
                     "base_url": self.OSS_BASE_URL or None,
                     "purpose_code": self.OSS_UPLOAD_PURPOSE_CODE,

@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>{{ report_meta.title }}</title>
+<style>
+  /* 二期品牌竞争分析报告：参考样稿文章流 + 蓝色高端风。
+     不加载外部资源；普通文本由 autoescape 转义；SVG 内联。
+     页面边距由 PDF 渲染器以打印边距传入（页眉/页脚占用）；
+     正文内边距由 .paper 承担（屏幕 48px/56px，打印 4mm/6mm）。 */
+  :root {
+    --navy: #16324F; --accent: #14508C; --accent-soft: #E6F0FA;
+    --accent-soft-2: #F2F7FC; --ok: #168A3F; --bad: #C64C4C;
+    --bg: #F5F7FA; --paper: #ffffff; --muted: #5E6B7A;
+    --line: #D9E3EF; --th: #D7E6F6;
+  }
+  @page { size: A4; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--navy); line-height: 1.65;
+    font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei",
+      "PingFang SC", sans-serif;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  .paper {
+    max-width: 1080px; margin: 24px auto 64px; background: var(--paper);
+    padding: 48px 56px 64px; border-radius: 12px;
+    box-shadow: 0 12px 40px rgba(22, 50, 79, 0.08);
+  }
+  header.cover { text-align: center; padding: 8px 0; border-bottom: 3px solid var(--accent); margin-bottom: 20px; }
+  .org { color: var(--accent); letter-spacing: .08em; font-size: 13px; font-weight: 600; }
+  h1 { font-size: 32px; margin: 12px 0 8px; color: var(--navy); }
+  .sub { color: var(--muted); font-size: 14px; }
+  .src { font-size: 12px; color: var(--muted); }
+
+  /* 封面 KPI */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 22px 0 8px; }
+  .kpi-card { background: var(--accent-soft); border: 1px solid #BBD7F0; border-radius: 12px; padding: 12px 10px; text-align: center; }
+  .kpi-card .kpi-value { display: block; font-size: 26px; font-weight: 700; color: var(--accent); }
+  .kpi-card .kpi-label { font-size: 12px; color: var(--muted); }
+  .delta { font-size: 13px; font-weight: 700; margin-top: 4px; }
+  .delta-up { color: var(--ok); } .delta-down { color: var(--bad); } .delta-flat { color: var(--muted); } .delta-nc { color: var(--bad); }
+  .kpi-reason { font-size: 11px; color: var(--bad); }
+
+  /* 数据窗口 note + 目录 */
+  .note { background: #FFF8E7; border: 1px solid #F0D9A0; border-radius: 8px; padding: 10px 14px; font-size: 13px; color: #5C4813; margin: 16px 0 20px; }
+  .sec-note { background: var(--accent-soft-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12px; color: var(--navy); margin: 8px 0 12px; }
+  nav.toc h3 { margin-bottom: 6px; }
+  nav.toc ol { margin: 4px 0 0; font-size: 14px; }
+  nav.toc a { color: var(--accent); text-decoration: none; }
+
+  /* 模块标题：显眼（背景底 + 字号大于正文） */
+  h2 { font-size: 20px; font-weight: 700; color: var(--accent); background: var(--accent-soft); border-left: 5px solid var(--accent); border-radius: 8px; padding: 10px 14px; margin: 36px 0 14px; }
+  h2.h2-first { break-before: auto; }
+  h3 { font-size: 16px; font-weight: 700; color: #1D4F86; background: var(--accent-soft-2); border-left: 3px solid #6FA5D8; border-radius: 6px; padding: 7px 12px; margin: 20px 0 10px; }
+  body { font-size: 14px; }
+
+  /* 表格：圆角 + 浅蓝表头（th/td 统一字体族与行距，避免表头粗体行盒变高导致文字垂直错位） */
+  table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; margin: 10px 0 16px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", sans-serif; }
+  th, td { border: none; border-bottom: 1px solid var(--line); padding: 7px 9px; text-align: left; vertical-align: top; word-break: break-all; line-height: 1.5; }
+  /* 显式重置 UA 默认 th{font-weight:bold}：雅黑等粗体独立字体文件的行盒度量
+     与常规体不同，会在同一 line-height 下产生表头文字垂直错位（视觉区分靠背景色） */
+  th { background: var(--th); color: var(--navy); font-weight: 400; }
+  tbody tr:last-child td, table tr:last-child td { border-bottom: none; }
+  tr:nth-child(even) td { background: #FAFCFE; }
+  tr.best td { background: var(--accent-soft); }
+  tr.weak td { background: #FDEBEB; }
+  td.num, th.num { text-align: right; }
+  .v-up { color: var(--ok); font-weight: 600; } .v-down { color: var(--bad); font-weight: 600; } .v-flat { color: var(--muted); }
+
+  /* 标签与徽章 */
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; }
+  .tag-target { background: var(--accent); color: #fff; }
+  .tag-competitor { background: var(--accent-soft); color: var(--accent); }
+  .tag-metric { background: #FFF3DC; color: #A05A00; }
+  .prio { display: inline-block; background: var(--accent); color: #fff; border-radius: 4px; padding: 1px 8px; font-size: 12px; margin-right: 6px; }
+  /* 章节状态提示：不再以标题下胶囊展示；非完整状态以小字说明行提示（.sec-note） */
+
+  /* 趋势图卡 */
+  .chart { width: 100%; margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 8px; }
+  .chart svg { width: 100%; height: auto; }
+  .legend { font-size: 12px; color: var(--muted); margin: -4px 0 14px; }
+  .legend i { display: inline-block; width: 18px; height: 3px; margin: 0 6px 0 12px; vertical-align: middle; }
+  .chart-empty { color: #8A93A6; text-align: center; padding: 32px 0; font-size: 13px; }
+
+  /* 1.2 交互式趋势图：筛选控件、图例、tooltip 与无脚本数据表 */
+  .trend-chart { position: relative; }
+  .trend-controls { display: flex; flex-wrap: wrap; gap: 14px; margin: 4px 0 10px; font-size: 13px; color: var(--navy); }
+  .trend-controls label { display: inline-flex; align-items: center; gap: 6px; }
+  .trend-controls select { font: inherit; color: var(--navy); padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  #trend-legend i.dot-current { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  #trend-legend i.dot-comparison { width: 10px; height: 10px; border-radius: 50%; background: #fff; border: 2px solid var(--accent); }
+  .trend-active { color: var(--navy); }
+  /* tooltip 不拦截指针事件：否则悬停相邻数据点时会被浮层挡住。
+     .is-empty 时视觉收起但保留在无障碍树内（role=status 需要可被播报） */
+  .trend-tooltip { position: absolute; z-index: 3; pointer-events: none; max-width: 320px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; box-shadow: 0 6px 20px rgba(22, 50, 79, 0.14); font-size: 12px; line-height: 1.6; color: var(--navy); }
+  .trend-tooltip.is-empty { border: 0; padding: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .trend-static-title { font-size: 12px; color: var(--muted); margin: 6px 0 4px; }
+  .trend-print-note { display: none; font-size: 12px; color: var(--muted); margin: 6px 0; }
+  /* 1.2 总体对比：屏幕显示随筛选变化的活动行、打印固定默认组合行，两者互斥 */
+  .trend-overall { margin: 10px 0 4px; }
+  .trend-overall-title { font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+  .trend-overall table { margin: 0; }
+  @media screen { .trend-overall-print { display: none; } }
+  @media print { .trend-overall-screen { display: none; } }
+
+  /* 策略卡 */
+  .card { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin: 12px 0; background: #fff; }
+  .card h4 { margin: 0 0 8px; font-size: 15px; color: var(--navy); }
+  .card table { margin: 6px 0 0; }
+
+  /* 2.6 历史引用卡片：长 URL / 长问题必须换行，不得溢出 A4 边界 */
+  .history-citation-card p { margin: 6px 0; overflow-wrap: anywhere; }
+  .history-citation-card .src { word-break: break-all; }
+
+  ul.narration { margin: 6px 0 10px 18px; padding: 0; font-size: 13px; }
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; text-align: center; }
+
+  @media print {
+    body { background: #fff; }
+    .paper { box-shadow: none; margin: 0; max-width: none; padding: 4mm 6mm; border-radius: 0; }
+    h2.h2-first { break-before: auto; }
+    /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
+    h3 { break-after: avoid; page-break-after: avoid; }
+    object, .chart { break-inside: avoid; }
+    /* 2.6 卡片尽量不跨页拆断（超长内容自然分页时由 Chromium 处理） */
+    .history-citation-card { break-inside: avoid; page-break-inside: avoid; }
+    /* 1.2 打印规则：固定展示默认筛选组合的数据表与筛选说明，隐藏交互控件与画布；
+       同时隐藏随交互变化的活动筛选说明，避免与打印固定的默认组合口径冲突 */
+    .trend-controls { display: none; }
+    .trend-tooltip { display: none; }
+    #trend-chart { display: none; }
+    #trend-active-filters { display: none; }
+    .trend-print-note { display: block; }
+    #trend-static { display: block; }
+  }
+  @media (max-width: 800px) {
+    .paper { padding: 20px 16px; margin: 0; }
+    .kpi-grid { grid-template-columns: 1fr 1fr; }
+  }
+</style>
+</head>
+<body>
+{# 第 1.2 节总体对比表：指标 / 两期展示值 / 变化，全部值由后端按筛选组合预计算。
+   渲染两处（互斥显示）：活动副本随筛选切换（浏览器），打印副本固定默认组合。 #}
+{% macro overall_table(row, periods, filters_text, interactive) %}
+<div class="trend-overall {{ 'trend-overall-screen' if interactive else 'trend-overall-print' }}"{% if interactive %} id="trend-overall"{% endif %}>
+  <p class="trend-overall-title">总体对比 · 筛选条件：<span{% if interactive %} id="trend-overall-filters"{% endif %}>{{ filters_text }}</span></p>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:24%">指标</th>
+        <th class="num">{{ periods.comparison.header }}</th>
+        <th class="num">{{ periods.current.header }}</th>
+        <th class="num">变化</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td{% if interactive %} id="trend-overall-metric"{% endif %}>{{ row.metric_label }}</td>
+        <td class="num"{% if interactive %} id="trend-overall-comparison"{% endif %}>{{ row.comparison }}</td>
+        <td class="num"{% if interactive %} id="trend-overall-current"{% endif %}>{{ row.current }}</td>
+        <td class="num"><span class="{{ row.change_class }}"{% if interactive %} id="trend-overall-change"{% endif %}>{{ row.change }}</span></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+{% endmacro %}
+<article class="paper">
+  <!-- 封面 -->
+  <header class="cover">
+    <div class="org">GEO 运营{{ report_meta.report_type_label }}</div>
+    <h1>{{ report_meta.title }}</h1>
+    <p class="sub">
+      {% if report_meta.location_label %}<strong>{{ report_meta.location_label }}</strong>{% endif %}
+      {% if report_meta.subtitle %}· {{ report_meta.subtitle }}{% endif %}
+    </p>
+    <p class="sub">{{ report_meta.period_label }}　·　{{ '本周' if report_meta.report_type == 'weekly' else ('本月' if report_meta.report_type == 'monthly' else '本季') }} {{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比{{ report_meta.previous_period_label if report_meta.previous_period_label else '上期' }}</p>
+    <div class="kpi-grid">
+      {% for kpi in overview.kpis %}
+      <div class="kpi-card">
+        <span class="kpi-value">{{ kpi.current or '—' }}</span>
+        <span class="kpi-label">{{ kpi.label }}</span>
+        {% if kpi.comparable and kpi.change %}
+          <div class="delta delta-{{ 'up' if (kpi.change or '').startswith('+') or '提升' in (kpi.change or '') else ('down' if '下降' in (kpi.change or '') or (kpi.change or '').startswith('-') else 'flat') }}">{{ kpi.change }}</div>
+        {% elif kpi.comparable %}
+          <div class="delta delta-flat">持平</div>
+        {% else %}
+          <div class="delta delta-nc">不可比</div>
+          {% if kpi.reason %}<div class="kpi-reason">{{ kpi.reason }}</div>{% endif %}
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </header>
+
+  <!-- 数据窗口说明 -->
+  <div class="note">
+    <strong>数据窗口：</strong>第 1 章指标与趋势来自本期监测窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}，对比窗口 {{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}，时区 {{ report_meta.timezone }}）。
+    第 2 章作品按发布窗口（{{ report_meta.period_start }} ～ {{ report_meta.period_end }}）统计，引用按计算窗口（business_at 左闭右开）。
+    第 3 章信源优化分析由报告 LLM 基于第 1、2 章监测事实生成。
+    生成时间：{{ report_meta.generated_at }}。
+  </div>
+
+  <!-- 目录 -->
+  <nav class="toc">
+    <h3>目录</h3>
+    <ol>
+      <li><a href="#s1">数据概览</a></li>
+      <li><a href="#s2">文章引用追踪（GEO 作品）</a></li>
+      <li><a href="#s3">指标分析（优化哪个信源）</a></li>
+    </ol>
+  </nav>
+
+  <!-- 1 数据概览 -->
+  <h2 id="s1" class="h2-first">1. 数据概览</h2>
+  <p class="note">全部指标来自同一 Prompt 范围与平台范围；环比仅在可比条件下显示变化。</p>
+  {% if overview.summary %}
+  <ul class="narration">{% for s in overview.summary %}<li>{{ s }}</li>{% endfor %}</ul>
+  {% endif %}
+
+  <h3>1.1 核心指标环比</h3>
+  {% if not periodic_comparison.comparable %}<p class="sec-note">{{ periodic_comparison.reason or '两期口径不一致，无法环比' }}</p>{% endif %}
+  <table>
+    <thead><tr><th style="width:26%">指标</th><th class="num">本期</th><th class="num">上期</th><th class="num">变化</th><th>方向</th></tr></thead>
+    <tbody>
+      {% for row in periodic_comparison.rows %}
+      <tr>
+        <td>{{ row.label }}</td>
+        <td class="num">{{ row.current or '—' }}</td>
+        <td class="num">{{ row.previous or '—' }}</td>
+        <td class="num">{% if row.comparable and row.change %}<span class="{{ 'v-up' if (row.change or '').startswith('+') else ('v-down' if '下降' in (row.change or '') or (row.change or '').startswith('-') else 'v-flat') }}">{{ row.change }}</span>{% else %}—{% endif %}</td>
+        <td>{% if row.comparable %}{{ '改善' if '提升' in (row.change or '') else ('下降' if '下降' in (row.change or '') or (row.change or '').startswith('-') else ('上升' if (row.change or '').startswith('+') else '持平')) }}{% else %}不可比{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h3>1.2 趋势图（{{ '14 日' if report_meta.report_type == 'weekly' else ('周粒度' if report_meta.report_type == 'monthly' else '月粒度') }}）</h3>
+  {% if trend_series.status.status != 'complete' %}<p class="sec-note">{{ trend_series.status.reason }}</p>{% endif %}
+  {% set trend_default_code = trend_interactive.default_selection.metric_code %}
+  {% set trend_default_metric = (trend_interactive.metrics | selectattr('code', 'equalto', trend_default_code) | list | first) %}
+  {% set trend_default_label = trend_default_metric.label if trend_default_metric else '—' %}
+  {% set trend_default_unit = trend_default_metric.unit if trend_default_metric else 'percent' %}
+  {% set trend_default_key = (trend_default_code or '') ~ '|*|*' %}
+  {% set trend_default_points = trend_interactive.series_by_filter.get(trend_default_key) %}
+  {% set overall_default_row = trend_overall.rows_by_filter.get(trend_default_key) %}
+  {% set trend_overall_ready = trend_overall.available and overall_default_row and trend_interactive.metrics %}
+  <div class="chart trend-chart">
+    {# 无指标数据集（本行无可用趋势 Run）时不渲染筛选控件：只留一条空态文案 #}
+    {% if trend_interactive.metrics %}
+    <div class="trend-controls" id="trend-controls">
+      <label for="trend-metric">指标<select id="trend-metric"></select></label>
+      <label for="trend-core-keyword">核心词<select id="trend-core-keyword"></select></label>
+      <label for="trend-platform">平台<select id="trend-platform"></select></label>
+    </div>
+    <p class="legend" id="trend-legend">
+      <i class="dot-current"></i>本期
+      <i class="dot-comparison"></i>上期
+      <span class="trend-active" id="trend-active-filters"></span>
+    </p>
+    {% endif %}
+    <p class="trend-print-note">打印版固定为默认筛选组合：{{ trend_default_label }} · 全部核心词 · 全部平台。</p>
+    <svg id="trend-chart" viewBox="0 0 900 300" role="img" aria-label="核心词与平台趋势折线图"></svg>
+    {# 无障碍实时区：不用 hidden（display:none 会移出无障碍树，aria-live 不会播报），
+       改用 .is-empty 视觉收起；有内容时移除该类即触发一次播报 #}
+    <div id="trend-tooltip" class="trend-tooltip is-empty" role="status"></div>
+    {# 趋势图下方的总体对比：活动副本随筛选切换，固定副本只在打印时可见 #}
+    {% if trend_overall_ready %}
+    {{ overall_table(overall_default_row, trend_overall.periods, trend_default_label ~ ' · 全部核心词 · 全部平台', true) }}
+    {{ overall_table(overall_default_row, trend_overall.periods, trend_default_label ~ ' · 全部核心词 · 全部平台', false) }}
+    {% endif %}
+    <div class="trend-static" id="trend-static">
+      <p class="trend-static-title">默认筛选组合数据表：{{ trend_default_label }} · 全部核心词 · 全部平台（无脚本环境同样可读）</p>
+      {% if trend_default_points %}
+      <table>
+        <thead><tr><th>日期</th><th>周期</th><th class="num">{{ trend_default_label }}</th><th class="num">分子</th><th class="num">分母</th><th class="num">自然样本</th><th class="num">排除品牌导向</th></tr></thead>
+        <tbody>
+          {% for point in trend_default_points %}
+          <tr>
+            <td>{{ point.date }}</td>
+            <td>{{ '本期' if point.period == 'current' else '上期' }}</td>
+            <td class="num">{{ point.value | trend_value(trend_default_unit) }}</td>
+            <td class="num">{{ point.numerator or '—' }}</td>
+            <td class="num">{{ point.denominator or '—' }}</td>
+            <td class="num">{{ point.organic_answer_count }}</td>
+            <td class="num">{{ point.excluded_brand_directed_count }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="sec-note">当前周期暂无趋势数据。</p>
+      {% endif %}
+    </div>
+    <script type="application/json" id="trend-data">{{ trend_interactive | tojson }}</script>
+    <script type="application/json" id="trend-overall-data">{{ trend_overall | tojson }}</script>
+    <script>
+      /* 第 1.2 节交互趋势图与总体对比：只切换后端预计算数据，不聚合原始回答、
+         不发网络请求。数据经 Jinja tojson 写入上方 JSON 节点；tooltip 与总体对比
+         文案一律用 textContent 组装（总体对比两期值与变化文案由后端预格式化）。 */
+      (() => {
+        "use strict";
+        const chart = document.getElementById("trend-chart");
+        const dataNode = document.getElementById("trend-data");
+        const overallDataNode = document.getElementById("trend-overall-data");
+        const tooltip = document.getElementById("trend-tooltip");
+        const metricSelect = document.getElementById("trend-metric");
+        const keywordSelect = document.getElementById("trend-core-keyword");
+        const platformSelect = document.getElementById("trend-platform");
+        const caption = document.getElementById("trend-active-filters");
+        const staticBlock = document.getElementById("trend-static");
+        const overallFilters = document.getElementById("trend-overall-filters");
+        const overallMetric = document.getElementById("trend-overall-metric");
+        const overallComparison = document.getElementById("trend-overall-comparison");
+        const overallCurrent = document.getElementById("trend-overall-current");
+        const overallChange = document.getElementById("trend-overall-change");
+        // 只有画布/数据/浮层是必须的：无指标数据集时服务端不渲染筛选控件，
+        // 此时仍需展示唯一一条空态文案
+        if (!chart || !dataNode || !tooltip) {
+          return;
+        }
+        const ALL = "*";
+        const PLOT = { width: 900, height: 300, left: 64, right: 28, top: 18, bottom: 44 };
+        const LINE_COLOR = "#14508C";
+        const GRID_COLOR = "#E4E9E6";
+        const MUTED_COLOR = "#5E6B7A";
+        const EMPTY_TEXT = "当前筛选范围暂无趋势数据";
+        const UNIT_LABELS = {
+          percent: "百分比",
+          rank: "名次",
+          rank_int: "名次（1 为最优）",
+          score: "分值",
+        };
+
+        const svgNode = (name, attrs) => {
+          const node = document.createElementNS(chart.namespaceURI, name);
+          Object.keys(attrs).forEach((key) => {
+            node.setAttribute(key, String(attrs[key]));
+          });
+          return node;
+        };
+        const addText = (x, y, text, attrs) => {
+          const node = svgNode("text", Object.assign({ x: x, y: y }, attrs));
+          node.textContent = text;
+          chart.append(node);
+        };
+        const isMissing = (value) => value === null || value === undefined || value === "";
+        const formatValue = (metric, value) => {
+          if (isMissing(value)) {
+            return "—";
+          }
+          const numeric = Number(value);
+          if (!isFinite(numeric)) {
+            return "—";
+          }
+          if (metric.unit === "percent") {
+            return (numeric * 100).toFixed(2) + "%";
+          }
+          if (metric.unit === "rank_int") {
+            return String(Math.round(numeric));
+          }
+          return numeric.toFixed(2);
+        };
+        const showEmpty = (message) => {
+          chart.replaceChildren();
+          addText(PLOT.width / 2, PLOT.height / 2, message, {
+            "text-anchor": "middle",
+            "dominant-baseline": "middle",
+            fill: "#8A93A6",
+            "font-size": "14",
+          });
+        };
+        const selectedLabel = (select) => {
+          const option = select.options[select.selectedIndex];
+          return option ? option.textContent : "";
+        };
+        const seriesKey = (metricCode, keyword, platform) =>
+          metricCode + "|" + (keyword || ALL) + "|" + (platform || ALL);
+        const hideTooltip = () => {
+          tooltip.classList.add("is-empty");
+        };
+        const showTooltip = (dot, metric, point) => {
+          const lines = [
+            point.date + " · " + (point.period === "comparison" ? "上期" : "本期"),
+            metric.label + "：" + formatValue(metric, point.value),
+            "分子 " + (isMissing(point.numerator) ? "—" : String(point.numerator))
+              + " / 分母 " + (isMissing(point.denominator) ? "—" : String(point.denominator)),
+            "自然样本 " + point.organic_answer_count + " 条",
+            "排除品牌导向 " + point.excluded_brand_directed_count + " 条",
+          ];
+          if (metric.unit === "rank_int") {
+            lines.push("综合排名为目标品牌名次，无分子与分母");
+          }
+          tooltip.replaceChildren.apply(tooltip, lines.map((line) => {
+            const row = document.createElement("div");
+            row.textContent = line;
+            return row;
+          }));
+          tooltip.classList.remove("is-empty");
+          const chartBox = chart.getBoundingClientRect();
+          const dotBox = dot.getBoundingClientRect();
+          const rawLeft = dotBox.left - chartBox.left + 12;
+          const maxLeft = Math.max(0, chartBox.width - 330);
+          tooltip.style.left = Math.round(Math.max(0, Math.min(rawLeft, maxLeft))) + "px";
+          tooltip.style.top = Math.round(Math.max(0, dotBox.top - chartBox.top - 8)) + "px";
+        };
+        const updateOverall = (key, metric, keywordLabel, platformLabel) => {
+          if (!overallMetric) {
+            return;
+          }
+          if (overallFilters) {
+            overallFilters.textContent = metric.label + " · " + keywordLabel
+              + " · " + platformLabel;
+          }
+          const row = ((overall || {}).rows_by_filter || {})[key];
+          if (!row) {
+            // 服务端已渲染默认组合行：缺行时保留原值而不是清空
+            return;
+          }
+          overallMetric.textContent = row.metric_label;
+          overallComparison.textContent = row.comparison;
+          overallCurrent.textContent = row.current;
+          overallChange.textContent = row.change;
+          overallChange.className = row.change_class || "";
+        };
+        // 单调三次曲线（Fritsch–Carlson）路径：曲线逐点穿过观测点且处处平滑，但任一区间
+        // 都不越出两端点围成的值域（拐点处切线取 0、相邻区间切线受限），因此不会凭空
+        // 画出未监测到的峰谷；横轴按各点实际 x 计算，两日一采的缺口即一段更长的平滑连线。
+        const smoothPath = (coords) => {
+          if (coords.length < 2) {
+            return "";
+          }
+          const count = coords.length - 1;
+          const spanX = [];
+          const slope = [];
+          for (let index = 0; index < count; index += 1) {
+            spanX.push(coords[index + 1].x - coords[index].x);
+            slope.push((coords[index + 1].y - coords[index].y) / spanX[index]);
+          }
+          const tangent = [];
+          tangent[0] = slope[0];
+          tangent[count] = slope[count - 1];
+          for (let index = 1; index < count; index += 1) {
+            // 相邻区间异号 = 局部极值：切线取 0，曲线在此处平滑转向而不冲出观测值
+            tangent[index] = slope[index - 1] * slope[index] <= 0
+              ? 0
+              : (slope[index - 1] + slope[index]) / 2;
+          }
+          for (let index = 0; index < count; index += 1) {
+            if (slope[index] === 0) {
+              tangent[index] = 0;
+              tangent[index + 1] = 0;
+              continue;
+            }
+            const start = tangent[index] / slope[index];
+            const end = tangent[index + 1] / slope[index];
+            const norm = start * start + end * end;
+            if (norm > 9) {
+              const scale = 3 / Math.sqrt(norm);
+              tangent[index] = scale * start * slope[index];
+              tangent[index + 1] = scale * end * slope[index];
+            }
+          }
+          let path = "M " + coords[0].x.toFixed(1) + "," + coords[0].y.toFixed(1);
+          for (let index = 0; index < count; index += 1) {
+            const thirdX = spanX[index] / 3;
+            path += " C "
+              + (coords[index].x + thirdX).toFixed(1) + ","
+              + (coords[index].y + tangent[index] * thirdX).toFixed(1) + " "
+              + (coords[index + 1].x - thirdX).toFixed(1) + ","
+              + (coords[index + 1].y - tangent[index + 1] * thirdX).toFixed(1) + " "
+              + coords[index + 1].x.toFixed(1) + ","
+              + coords[index + 1].y.toFixed(1);
+          }
+          return path;
+        };
+        const render = () => {
+          hideTooltip();
+          const metric = data.metrics.filter((item) => item.code === metricSelect.value)[0];
+          if (!metric) {
+            chart.setAttribute("data-series-key", "");
+            showEmpty(EMPTY_TEXT);
+            return;
+          }
+          const key = seriesKey(metric.code, keywordSelect.value, platformSelect.value);
+          chart.setAttribute("data-series-key", key);
+          updateOverall(
+            key, metric, selectedLabel(keywordSelect), selectedLabel(platformSelect)
+          );
+          if (caption) {
+            caption.textContent = metric.label + "（" + (UNIT_LABELS[metric.unit] || metric.unit)
+              + "）· " + selectedLabel(keywordSelect) + " · " + selectedLabel(platformSelect);
+          }
+          const points = (data.series_by_filter || {})[key] || [];
+          const values = points.filter((point) => !isMissing(point.value)).map((point) => Number(point.value));
+          if (!values.length) {
+            showEmpty(EMPTY_TEXT);
+            return;
+          }
+          chart.replaceChildren();
+          const plotRight = PLOT.width - PLOT.right;
+          const plotBottom = PLOT.height - PLOT.bottom;
+          const plotHeight = plotBottom - PLOT.top;
+          const reversed = metric.axis_reversed === true;
+          const low = Math.min.apply(null, values);
+          const high = Math.max.apply(null, values);
+          const span = high - low;
+          const stepX = points.length > 1 ? (plotRight - PLOT.left) / (points.length - 1) : 0;
+          const xOf = (index) => PLOT.left + index * stepX;
+          const yOf = (value) => {
+            const ratio = span === 0 ? 0.5 : (Number(value) - low) / span;
+            return PLOT.top + (reversed ? ratio : 1 - ratio) * plotHeight;
+          };
+          for (let tick = 0; tick < 4; tick += 1) {
+            const offset = tick / 3;
+            const y = PLOT.top + offset * plotHeight;
+            const tickValue = span === 0
+              ? low
+              : (reversed ? low + offset * span : high - offset * span);
+            chart.append(svgNode("line", {
+              x1: PLOT.left, y1: y, x2: plotRight, y2: y, stroke: GRID_COLOR,
+            }));
+            addText(PLOT.left - 8, y + 4, formatValue(metric, tickValue), {
+              "text-anchor": "end", fill: MUTED_COLOR, "font-size": "11",
+            });
+          }
+          const firstCurrent = points.findIndex((point) => point.period === "current");
+          if (firstCurrent > 0 && stepX > 0) {
+            const divider = xOf(firstCurrent) - stepX / 2;
+            chart.append(svgNode("line", {
+              x1: divider, y1: PLOT.top, x2: divider, y2: plotBottom,
+              stroke: "#CFD8D3", "stroke-dasharray": "4 4",
+            }));
+          }
+          // 缺监测日是常态（可能两日一采）：空点不画圆点、不参与缩放，也不打断曲线，
+          // 只作为横轴的自然日位置保留，缺口在图上即一段更长的平滑连线。
+          const coords = [];
+          points.forEach((point, index) => {
+            if (isMissing(point.value)) {
+              return;
+            }
+            coords.push({ x: xOf(index), y: yOf(point.value) });
+          });
+          const pathData = smoothPath(coords);
+          if (pathData) {
+            chart.append(svgNode("path", {
+              d: pathData.trim(),
+              fill: "none",
+              stroke: LINE_COLOR,
+              "stroke-width": "3",
+              "stroke-linejoin": "round",
+              "stroke-linecap": "round",
+            }));
+          }
+          const labelStep = Math.max(1, Math.ceil(points.length / 8));
+          points.forEach((point, index) => {
+            if (index % labelStep !== 0 && index !== points.length - 1) {
+              return;
+            }
+            addText(xOf(index), plotBottom + 22, point.date, {
+              "text-anchor": "middle", fill: MUTED_COLOR, "font-size": "11",
+            });
+          });
+          points.forEach((point, index) => {
+            if (isMissing(point.value)) {
+              return;
+            }
+            const comparison = point.period === "comparison";
+            const dot = svgNode("circle", {
+              cx: xOf(index),
+              cy: yOf(point.value),
+              r: 4.5,
+              fill: comparison ? "#FFFFFF" : LINE_COLOR,
+              stroke: LINE_COLOR,
+              "stroke-width": "2",
+              tabindex: "0",
+              "data-index": index,
+              "data-period": point.period,
+            });
+            const show = () => {
+              showTooltip(dot, metric, point);
+            };
+            dot.addEventListener("mouseenter", show);
+            dot.addEventListener("focus", show);
+            dot.addEventListener("mouseleave", hideTooltip);
+            dot.addEventListener("blur", hideTooltip);
+            chart.append(dot);
+          });
+        };
+        const addOptions = (select, options, allLabel) => {
+          select.replaceChildren();
+          if (allLabel) {
+            select.append(new Option(allLabel, ""));
+          }
+          options.forEach((item) => {
+            select.append(new Option(item.label, item.value || item.code));
+          });
+        };
+        let data = null;
+        try {
+          data = JSON.parse(dataNode.textContent || "{}");
+        } catch (error) {
+          data = null;
+        }
+        let overall = null;
+        try {
+          overall = JSON.parse((overallDataNode || {}).textContent || "{}");
+        } catch (error) {
+          overall = null;
+        }
+        if (
+          !data
+          || !Array.isArray(data.metrics)
+          || data.metrics.length === 0
+          || !metricSelect
+          || !keywordSelect
+          || !platformSelect
+        ) {
+          // 无指标数据集：控件未渲染，隐藏无脚本数据表，只留一条空态文案
+          if (staticBlock) {
+            staticBlock.hidden = true;
+          }
+          showEmpty(EMPTY_TEXT);
+          return;
+        }
+        addOptions(metricSelect, data.metrics, null);
+        addOptions(keywordSelect, data.core_keywords || [], "全部核心词");
+        addOptions(platformSelect, data.platforms || [], "全部平台");
+        const defaults = data.default_selection || {};
+        if (defaults.metric_code) {
+          metricSelect.value = defaults.metric_code;
+        }
+        [metricSelect, keywordSelect, platformSelect].forEach((select) => {
+          select.addEventListener("change", render);
+        });
+        if (staticBlock) {
+          staticBlock.hidden = true;
+        }
+        render();
+      })();
+    </script>
+  </div>
+  <h3>1.3 分平台快照</h3>
+  {% if platform_snapshots.status.status != 'complete' %}<p class="sec-note">{{ platform_snapshots.status.reason }}</p>{% endif %}
+  {% if platform_snapshots.platforms %}
+  <table>
+    <thead><tr><th style="width:16%">平台</th><th class="num">提及率</th><th class="num">首位</th><th class="num">Top3</th><th class="num">Top10</th><th class="num">SOV</th><th class="num">综合排名</th><th class="num">覆盖样本</th></tr></thead>
+    <tbody>
+      {% for p in platform_snapshots.platforms %}
+      {% set pcls = 'best' if p.best else ('weak' if p.weak else '') %}
+      <tr class="{{ pcls }}">
+        <td>{{ p.platform_name }}</td>
+        <td class="num">{{ p.analysis.brand_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_top1_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_top3_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.brand_top10_mention_rate | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.share_of_voice | pct or '—' }}</td>
+        <td class="num">{{ p.analysis.comprehensive_rank if p.analysis.comprehensive_rank is not none else '—' }}</td>
+        <td class="num">{{ p.analysis.valid_answer_count if p.analysis.valid_answer_count is not none else '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if platform_snapshots.summary %}<p>{{ platform_snapshots.summary }}</p>{% endif %}
+  {% else %}<p class="sec-note">当前监测窗口内无平台数据。</p>{% endif %}
+
+  <h3>1.4 竞品对比</h3>
+  {% if competitor_board.status.status != 'complete' %}<p class="sec-note">{{ competitor_board.status.reason }}</p>{% endif %}
+  {% if competitor_board.target %}
+  <table>
+    <thead><tr><th class="num" style="width:8%">名次</th><th style="width:30%">品牌</th><th style="width:14%">角色</th><th class="num">提及率</th><th class="num">首位</th><th class="num">综合排名</th></tr></thead>
+    <tbody>
+      {% for row in competitor_board.rows %}
+      <tr class="{{ 'best' if row.is_target }}">
+        <td class="num">{{ loop.index }}</td>
+        <td>{{ row.brand_name }}</td>
+        <td>{% if row.is_target %}<span class="tag tag-target">目标品牌</span>{% else %}<span class="tag tag-competitor">关注竞品</span>{% endif %}</td>
+        <td class="num">{{ row.mention_rate | pct or '—' }}</td>
+        <td class="num">{{ row.top1_rate | pct or '—' }}</td>
+        <td class="num">{{ row.comprehensive_rank if row.comprehensive_rank is not none else '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if competitor_board.summary %}<p>{{ competitor_board.summary }}</p>{% endif %}
+  {% else %}<p class="sec-note">暂无竞品榜单数据。</p>{% endif %}
+
+  <h3>1.5 样本规模</h3>
+  <table>
+    <thead><tr><th style="width:40%">指标</th><th class="num">数值</th></tr></thead>
+    <tbody>
+      <tr><td>有效回答</td><td class="num">{{ sample_coverage.valid_answer_count if sample_coverage.valid_answer_count is not none else '—' }}</td></tr>
+      <tr><td>有效监测批次</td><td class="num">{{ sample_coverage.run_count }}</td></tr>
+      <tr><td>平台端点</td><td class="num">{{ sample_coverage.platform_count }}</td></tr>
+      {% for item in sample_coverage.core_keyword_dialogs %}
+      <tr><td>{{ item.label }}</td><td class="num">{{ item.count }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="sec-note">样本口径与监测窗口一致；无数据不显示为零。</p>
+
+  <!-- 2 文章引用追踪 -->
+  <h2 id="s2">2. 文章引用追踪（GEO 作品）</h2>
+  {% if work_citation_tracking.status.status != 'complete' %}<p class="sec-note">{{ work_citation_tracking.status.reason }}</p>{% endif %}
+
+  <h3>2.1 上周作品效果概览</h3>
+  {% if work_citation_tracking.overview %}
+  <table>
+    <thead><tr><th style="width:40%">指标</th><th class="num">数值</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>追踪作品（本周期发布）</td><td class="num">{{ work_citation_tracking.overview.work_count }}</td><td>发布窗口内作品</td></tr>
+      <tr><td>被引用作品</td><td class="num">{{ work_citation_tracking.overview.cited_work_count }}</td><td>至少 1 次引用</td></tr>
+      <tr><td>作品引用次数</td><td class="num">{{ work_citation_tracking.overview.citation_count }}</td><td>引用事件总数</td></tr>
+      <tr><td>引用率</td><td class="num">{{ work_citation_tracking.overview.citation_rate if work_citation_tracking.overview.citation_rate is not none else '—' }}</td><td>被引作品 / 追踪作品</td></tr>
+      <tr><td>关联 Prompt</td><td class="num">{{ work_citation_tracking.overview.related_prompt_count if work_citation_tracking.overview.related_prompt_count is not none else '—' }}</td><td>由作品明细覆盖</td></tr>
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">作品引用追踪尚未配置或无有效数据，暂无可展示的概览指标。</p>
+  {% endif %}
+
+  <h3>2.2 发布信源引用表现（上周新发）</h3>
+  {% if work_citation_tracking.source_stats %}
+  <table>
+    <thead><tr><th style="width:26%">发布来源</th><th class="num">作品数</th><th class="num">被引作品</th><th class="num">引用次数</th></tr></thead>
+    <tbody>
+      {% for row in work_citation_tracking.source_stats %}
+      <tr><td>{{ row.source_name or row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count if row.cited_work_count is not none else '—' }}</td><td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">暂无可统计的发布来源数据。</p>
+  {% endif %}
+
+  <h3>2.3 上周作品明细（节选）</h3>
+  {% if work_citation_tracking.works %}
+  {% if work_citation_tracking.works|length > 5 %}<p class="sec-note">按引用次数展示前 5 篇作品。</p>{% endif %}
+  <table>
+    <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th class="num">引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
+    <tbody>
+      {% for w in work_citation_tracking.works[:5] %}
+      <tr><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">本报告周期内无已发布作品或作品未被引用。</p>
+  {% endif %}
+
+  <h3>2.4 有效引用样本（含上周之前仍在生效的作品）</h3>
+  {% if work_citation_tracking.samples %}
+  {% for s in work_citation_tracking.samples %}
+  <div class="card">
+    <p><strong>{{ s.work_title }}</strong>{% if s.not_published_this_period %} <span class="tag tag-competitor">非上周新发</span>{% endif %}</p>
+    <p>发布平台：{{ s.publish_platform }} ｜ 发布时间：{{ s.published_at }} ｜ 引用平台：{{ s.citing_platforms | join('、') if s.citing_platforms else '—' }}</p>
+    <p>文章链接：<span class="src">{{ s.url }}</span> ｜ 本周期引用 {{ s.citation_count }} 次，最近引用 {{ s.last_cited_at }}</p>
+    <p>涉及问题（{{ s.question_count }} 个）：{{ s.questions | join('；') if s.questions else '—' }}</p>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="sec-note">本报告周期内无引用发生的作品。</p>
+  {% endif %}
+
+  <h3>2.5 作品引用总结与行动建议</h3>
+  {% if work_citation_summary.status.status != 'complete' %}<p class="sec-note">{{ work_citation_summary.status.reason }}</p>{% endif %}
+  {% if work_citation_summary.summary %}
+  <ul class="narration">{% for sentence in work_citation_summary.summary %}<li>{{ sentence }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if work_citation_summary.suggestions %}
+  <ul class="narration">{% for s in work_citation_summary.suggestions %}<li>{{ s }}</li>{% endfor %}</ul>
+  {% endif %}
+  <p class="note">{{ work_citation_summary.basis }}；本节内容由作品引用追踪计算数据自动得出。</p>
+
+  {% if report_meta.report_type == 'weekly' %}
+  <h3>2.6 全部追踪文章历史引用数据</h3>
+  {% if work_citation_history.active_tracked_work_count == 0 %}
+  <p class="sec-note">当前尚未登记可追踪文章。</p>
+  {% elif work_citation_history.works %}
+  <p class="sec-note">统计当前未删除追踪文章自入库起至本报告周期结束前的全部引用；仅展示至少被引用 1 次的文章，共 {{ work_citation_history.historically_cited_work_count }} 篇。</p>
+  {% for work in work_citation_history.works %}
+  <div class="card history-citation-card">
+    <p><strong>{{ work.work_title }}</strong></p>
+    <p>发布平台：{{ work.publish_platform or '—' }} ｜ 发布时间：{{ work.published_at or '—' }} ｜ 引用平台：{{ work.citing_platforms | join('、') if work.citing_platforms else '—' }}</p>
+    <p>文章链接：<span class="src">{{ work.url }}</span> ｜ 历史引用 {{ work.citation_count }} 次，最近引用 {{ work.last_cited_at }}</p>
+    <p>涉及问题（{{ work.question_count }} 个）：{{ work.questions | join('；') if work.questions else '—' }}</p>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="sec-note">截至本报告周期结束，当前未删除追踪文章暂无入库后的引用记录。</p>
+  {% endif %}
+  {% endif %}
+
+  <!-- 3 指标分析（优化哪个信源） -->
+  <h2 id="s3">3. 指标分析（优化哪个信源）</h2>
+  <p class="note">信源、类型与当前引用来自监测事实；总体分析与建议由报告 LLM 基于第 1、2 章事实生成；建议仅供后续优化执行参考。</p>
+  {% if source_optimization.status.status != 'complete' %}<p class="sec-note">{{ source_optimization.status.reason }}</p>{% endif %}
+  {% if source_optimization.overall_analysis %}
+  <h3>总体分析</h3>
+  <p>{{ source_optimization.overall_analysis }}</p>
+  {% endif %}
+
+  <h3>3.1 本期优化优先级</h3>
+  {% if source_optimization.issues %}
+  <table>
+    <thead><tr><th style="width:9%">优先级</th><th style="width:16%">信源</th><th style="width:13%">类型</th><th class="num" style="width:9%">当前引用</th><th>问题</th><th style="width:14%">预期上升平台</th><th style="width:15%">建议</th></tr></thead>
+    <tbody>
+      {% for row in source_optimization.issues %}
+      <tr>
+        <td><span class="prio">{{ row.priority }}</span></td>
+        <td>{{ row.source_name or row.source_key }}</td>
+        <td>{{ row.source_type_name or row.source_type or '—' }}</td>
+        <td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td>
+        <td>{{ row.problem }}</td>
+        <td>{{ row.expected_platforms_text or '—' }}</td>
+        <td>{{ row.recommendation }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="sec-note">缺少已发布作品引用事实，无法形成信源优化分析。</p>
+  {% endif %}
+
+  <h3>3.2 逐信源优化方案</h3>
+  {% if source_optimization.issues %}
+  {% for card in source_optimization.issues %}
+  <div class="card">
+    <h4>{{ card.source_name or card.source_key }}</h4>
+    <table>
+      <thead><tr><th style="width:22%">项</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td>问题</td><td>{{ card.problem }}</td></tr>
+        <tr><td>怎么优化</td><td>{{ card.how_to_optimize }}</td></tr>
+        <tr><td>发什么文章</td><td>{{ card.article_plan | join('；') if card.article_plan else '—' }}</td></tr>
+        <tr><td>预期上升平台</td><td>{{ card.expected_platforms_text or '—' }}</td></tr>
+        <tr><td>建议</td><td>{{ card.recommendation }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="sec-note">本报告周期暂无逐信源优化方案。</p>
+  {% endif %}
+
+  <footer>
+    {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
+    数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
+    作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}<br />
+    来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析
+  </footer>
+</article>
+</body>
+</html>

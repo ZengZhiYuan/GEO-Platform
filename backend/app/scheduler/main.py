@@ -1,4 +1,13 @@
-"""独立 APScheduler 进程入口。
+"""独立 APScheduler 进程入口（表控调度，设计 §14）。
+
+除 bootstrap（``system:sync_geo_schedules``）外，所有周期任务均由数据库
+``geo_schedule`` 表控：``create_scheduler`` 不再出现任何领域
+``register_*`` 或作品引用静态 Job，Nacos 对作品引用 Job 的直接重排 hook
+已删除（Task 11）。启动顺序固定：创建 scheduler → 构建 TaskRegistry /
+Submitted registry → 安装事件监听器 → 构建 executor callback → 注册
+bootstrap → 启动前立即同步 → return；启动前同步失败（数据库不可访问、
+表不存在、注册表初始化失败）由 ``main()`` 捕获后释放 ID generator 并
+返回 1（§9.2）。
 
 启动：
     backend/.venv/Scripts/python.exe -m app.scheduler.main
@@ -16,7 +25,24 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.id_generator_runtime import initialize_id_generator, shutdown_id_generator
-from app.scheduler import jobs as scheduler_jobs
+from app.core.timezone import now_utc
+from app.scheduler.bootstrap import (
+    BootstrapDependencies,
+    register_schedule_bootstrap_job,
+    sync_geo_schedules,
+)
+from app.scheduler.executor import execute_schedule
+from app.scheduler.observability import ScheduleTelemetry
+from app.scheduler.submitted_run_times import (
+    SubmittedRunTimeRegistry,
+    install_scheduled_run_time_listeners,
+)
+from app.scheduler.task_registry import (
+    TaskRegistry,
+    register_business_task_definitions,
+    register_system_maintenance_task_definitions,
+    validate_telemetry_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,144 +55,89 @@ def _configure_logging() -> None:
     )
 
 
-# 创建阻塞式调度器并注册监测计划同步轮询任务。
+def build_task_registry() -> TaskRegistry:
+    """生产注册表：五类表控业务任务（含项目 monitor_run）+ 六类系统维护任务 = 十一个 task type（Task 9/10，§8）。"""
+    registry = TaskRegistry()
+    register_business_task_definitions(registry)
+    register_system_maintenance_task_definitions(registry)
+    return registry
+
+
+def _build_executor_callback(
+    *,
+    session_factory: sessionmaker,
+    submitted_run_times: SubmittedRunTimeRegistry,
+    task_registry: TaskRegistry,
+    telemetry: ScheduleTelemetry,
+):
+    """表控 Job 触发回调：kwargs ``schedule_id/config_fingerprint`` → Executor。"""
+
+    def _callback(*, schedule_id: int, config_fingerprint: str) -> None:
+        execute_schedule(
+            schedule_id,
+            config_fingerprint,
+            session_factory=session_factory,
+            submitted_run_times=submitted_run_times,
+            task_registry=task_registry,
+            lease_seconds=settings.SCHEDULE_EXECUTION_LEASE_SECONDS,
+            telemetry=telemetry,
+        )
+
+    return _callback
+
+
 def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingScheduler:
+    """创建表控调度器：bootstrap 注册 + 启动前立即同步（§9.2/§14）。
+
+    顺序固定：scheduler → TaskRegistry/Submitted registry → 事件监听器 →
+    executor callback → bootstrap Job → 立即同步 → return。同步期间构建的
+    schedule_id → task_type 映射同时注入监听器（Task 4 Minor-1）。
+    """
     factory = session_factory or SessionLocal
     scheduler = BlockingScheduler(timezone=settings.SCHEDULER_TIMEZONE)
-
-    # 周期性从数据库同步启用的 cron 调度任务
-    def sync_job() -> None:
-        scheduler_jobs.sync_schedules(scheduler, factory)
-
-    scheduler.add_job(
-        sync_job,
-        trigger="interval",
-        seconds=settings.SCHEDULER_POLL_SECONDS,
-        id="sync_monitor_schedules",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
+    task_registry = build_task_registry()
+    telemetry = ScheduleTelemetry(label_value_validator=validate_telemetry_label)
+    task_type_by_schedule_id: dict[int, str] = {}
+    submitted_run_times = SubmittedRunTimeRegistry(
+        poll_seconds=settings.SCHEDULER_POLL_SECONDS
     )
-    sync_job()  # 启动时立即同步一次
-
-    # 注册四个固定系统周期报告 Cron（周/月/季/年），不写入 geo_monitor_schedule
-    scheduler_jobs.register_periodic_report_jobs(scheduler)
-    # 每周一 06:00 Asia/Shanghai 优化分析批次
-    scheduler_jobs.register_optimization_analysis_job(scheduler)
-    # 每日 03:00 Asia/Shanghai 骨架分析扫描，以及 60 秒 reconciliation
-    scheduler_jobs.register_skeleton_analysis_job(scheduler)
-    # 事实完整性周期巡检：最近 24 小时 passed Run 复查
-    scheduler_jobs.register_fact_integrity_audit_job(scheduler, factory)
-    # LLM 失败审计日志保留清理：每日 03:15 物理删除过期行
-    scheduler_jobs.register_llm_failure_log_purge_job(scheduler, factory)
-    # 60 秒轻量兜底：Dispatcher 恢复 + 首次 URL 补偿（合并 Job，设计 §10.3）
-    scheduler_jobs.register_work_citation_projection_job(scheduler, factory)
-    # 每日 04:00 维护：缺失状态补建、增量对账、URL 周期复查投递
-    scheduler_jobs.register_work_citation_maintenance_job(scheduler, factory)
-    # Nacos 配置热更新：扫描周期/维护时间/enabled 变化 → 固定 Job ID 调整
-    install_scheduler_settings_reload_hook(scheduler, factory)
+    install_scheduled_run_time_listeners(
+        scheduler,
+        submitted_run_times,
+        telemetry,
+        task_type_by_schedule_id=task_type_by_schedule_id,
+    )
+    executor_callback = _build_executor_callback(
+        session_factory=factory,
+        submitted_run_times=submitted_run_times,
+        task_registry=task_registry,
+        telemetry=telemetry,
+    )
+    dependencies = BootstrapDependencies(
+        task_registry=task_registry,
+        executor_callback=executor_callback,
+        telemetry=telemetry,
+        task_type_by_schedule_id=task_type_by_schedule_id,
+    )
+    register_schedule_bootstrap_job(
+        scheduler,
+        factory,
+        dependencies,
+        poll_seconds=settings.SCHEDULER_POLL_SECONDS,
+    )
+    # 启动前同步：失败视为进程级错误，由 main() 捕获后拒绝启动
+    sync_geo_schedules(
+        scheduler,
+        factory,
+        task_registry=task_registry,
+        executor_callback=executor_callback,
+        now=now_utc(),
+        task_type_by_schedule_id=task_type_by_schedule_id,
+    )
     return scheduler
 
 
-def install_scheduler_settings_reload_hook(
-    scheduler: BlockingScheduler, session_factory: sessionmaker | None = None
-) -> None:
-    """注册 Nacos 热更新回调（设计 §18）：对固定 Job ID 执行重排/暂停/恢复。
-
-    - ``WORK_CITATION_PROJECTION_SCAN_SECONDS`` 变化 → 重排 60 秒兜底 Job；
-    - ``WORK_CITATION_MAINTENANCE_HOUR/MINUTE/TIMEZONE`` 变化 → 重排维护 Cron；
-    - enabled 开关关闭 → ``pause_job``，重新开启 → ``resume_job``；
-    - 启动时全关而未注册的 Job 在 Nacos 开启时按新配置补注册；
-    - Worker 进程数/线程数属 Compose 启动参数，不在热更新范围。
-    """
-    from apscheduler.triggers.cron import CronTrigger
-    from apscheduler.triggers.interval import IntervalTrigger
-
-    from app.core.config import register_settings_reload_hook
-    from app.scheduler.jobs import (
-        WORK_CITATION_MAINTENANCE_JOB_ID,
-        WORK_CITATION_PROJECTION_JOB_ID,
-        work_citation_daily_maintenance_fire,
-        work_citation_projection_dispatch_scan_fire,
-        _work_citation_dispatch_scan_should_run,
-    )
-
-    factory = session_factory or SessionLocal
-
-    def _maintenance_trigger(new) -> CronTrigger:
-        return CronTrigger(
-            hour=new.WORK_CITATION_MAINTENANCE_HOUR,
-            minute=new.WORK_CITATION_MAINTENANCE_MINUTE,
-            timezone=new.WORK_CITATION_MAINTENANCE_TIMEZONE,
-        )
-
-    def _ensure_scan_job(new) -> None:
-        job = scheduler.get_job(WORK_CITATION_PROJECTION_JOB_ID)
-        if job is None:
-            if _work_citation_dispatch_scan_should_run(new):
-                scheduler.add_job(
-                    work_citation_projection_dispatch_scan_fire,
-                    trigger=IntervalTrigger(
-                        seconds=new.WORK_CITATION_PROJECTION_SCAN_SECONDS
-                    ),
-                    kwargs={"session_factory": factory},
-                    id=WORK_CITATION_PROJECTION_JOB_ID,
-                    replace_existing=True,
-                    max_instances=1,
-                    coalesce=True,
-                    misfire_grace_time=3600,
-                )
-            return
-        if not _work_citation_dispatch_scan_should_run(new):
-            scheduler.pause_job(WORK_CITATION_PROJECTION_JOB_ID)
-            return
-        if (
-            job.trigger.interval.total_seconds()
-            != new.WORK_CITATION_PROJECTION_SCAN_SECONDS
-        ):
-            scheduler.reschedule_job(
-                WORK_CITATION_PROJECTION_JOB_ID,
-                trigger=IntervalTrigger(
-                    seconds=new.WORK_CITATION_PROJECTION_SCAN_SECONDS
-                ),
-            )
-        scheduler.resume_job(WORK_CITATION_PROJECTION_JOB_ID)
-
-    def _ensure_maintenance_job(new) -> None:
-        job = scheduler.get_job(WORK_CITATION_MAINTENANCE_JOB_ID)
-        if job is None:
-            if new.WORK_CITATION_MAINTENANCE_ENABLED:
-                scheduler.add_job(
-                    work_citation_daily_maintenance_fire,
-                    trigger=_maintenance_trigger(new),
-                    kwargs={"session_factory": factory},
-                    id=WORK_CITATION_MAINTENANCE_JOB_ID,
-                    replace_existing=True,
-                    max_instances=1,
-                    coalesce=True,
-                    misfire_grace_time=3600,
-                )
-            return
-        if not new.WORK_CITATION_MAINTENANCE_ENABLED:
-            scheduler.pause_job(WORK_CITATION_MAINTENANCE_JOB_ID)
-            return
-        if str(job.trigger) != str(
-            _maintenance_trigger(new)
-        ) or job.trigger.timezone.key != new.WORK_CITATION_MAINTENANCE_TIMEZONE:
-            scheduler.reschedule_job(
-                WORK_CITATION_MAINTENANCE_JOB_ID,
-                trigger=_maintenance_trigger(new),
-            )
-        scheduler.resume_job(WORK_CITATION_MAINTENANCE_JOB_ID)
-
-    def _on_settings_reload(old, new) -> None:  # noqa: ARG001
-        _ensure_scan_job(new)
-        _ensure_maintenance_job(new)
-
-    register_settings_reload_hook(_on_settings_reload)
-
-
-# 调度进程主入口：校验开关、初始化号段、注册信号处理并启动调度器。
+# 调度进程主入口：校验开关、初始化号段、构建调度器并启动。
 def main() -> int:
     if not settings.SCHEDULER_ENABLED:
         logger.error("SCHEDULER_ENABLED=false，拒绝启动调度进程")
@@ -175,12 +146,11 @@ def main() -> int:
     _configure_logging()
     try:
         initialize_id_generator(SessionLocal)
+        scheduler = create_scheduler()
     except Exception:
-        logger.exception("id generator initialization failed; refusing scheduler start")
+        logger.exception("scheduler startup failed; refusing to start")
         shutdown_id_generator()
         return 1
-
-    scheduler = create_scheduler()
     stop_requested = False
 
     # 捕获 SIGINT/SIGTERM 以优雅停止调度器

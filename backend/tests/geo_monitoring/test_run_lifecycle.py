@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 
-import pytest
 from sqlalchemy import select
 
 from app.geo_monitoring.models import (
@@ -46,25 +45,32 @@ def _seed_platforms(session_factory, disabled: set[str] | None = None) -> None:
 
 
 def _active_prompt_setup(client, project_id: int, prompt_count: int = 2) -> dict:
-    prompt_set = client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        json={"set_name": "生命周期", "version_no": "v1"},
+    """通过 monitor-setup 直接建立 active PromptSet（Prompt 写 API 已删除）。"""
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "competitors": [],
+            "ai_questions": [
+                {
+                    "prompt_code": f"prompt_{index + 1}",
+                    "prompt_text": f"监测问题 {index + 1}",
+                }
+                for index in range(prompt_count)
+            ],
+            "selected_platform_codes": [],
+        },
+    ).json()
+    assert saved["code"] == 0, saved
+    active_id = saved["data"]["active_prompt_set_id"]
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{active_id}/prompts",
+        params={"page": 1, "page_size": 500},
     ).json()["data"]
-    prompt_ids = []
-    for index in range(prompt_count):
-        prompt = client.post(
-            f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
-            json={
-                "prompt_code": f"lc_{index + 1}",
-                "prompt_text": f"问题 {index + 1}",
-                "sort_order": index,
-            },
-        ).json()["data"]
-        prompt_ids.append(prompt["id"])
-    activated = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
-    ).json()["data"]
-    return {"prompt_set": activated, "prompt_ids": prompt_ids}
+    prompt_ids = [item["id"] for item in listed["items"]]
+    prompt_set = dict(saved["data"])
+    prompt_set["id"] = active_id
+    return {"prompt_set": prompt_set, "prompt_ids": prompt_ids}
 
 
 def _create_run(client, project_id: int, *, platform_codes: list[str] | None = None) -> dict:
@@ -596,57 +602,6 @@ def test_stop_molizhishu_provider_tasks_continues_after_adapter_error(
     assert set(stop_calls) == {"task-bad", "task-good"}
     assert stopped == 1
 
-
-@pytest.mark.skip(
-    reason="obsolete legacy Answer/QueryTask seed after Task 16 cutover; live contracts covered by "
-    "test_collection_contract tests (test_answer_id_round_trips_as_json_integer / "
-    "test_answers_list_by_run_hides_running_and_invalid / test_answers_explicit_unready_run_rejected)"
-)
-def test_run_answers_and_answer_detail(client, session_factory, project_id, db):
-    _active_prompt_setup(client, project_id, prompt_count=1)
-    _seed_platforms(session_factory, disabled={p["platform_code"] for p in DEFAULT_PLATFORMS if p["platform_code"] != "qwen"})
-    run = _create_run(client, project_id, platform_codes=["qwen"])
-    task_ids = _set_observation_statuses(session_factory, run["id"], ["success"])
-
-    with session_factory() as session:
-        task = session.get(QueryTask, task_ids[0])
-        answer = Answer(
-            task_id=task.id,
-            platform_code=task.platform_code,
-            prompt_id=task.prompt_id,
-            raw_text="  有效回答  ",
-            normalized_text="有效回答",
-        )
-        session.add(answer)
-        session.flush()
-        session.add(
-            AnswerCitation(
-                answer_id=answer.id,
-                citation_no=1,
-                title="引用来源",
-                url="https://example.com/source",
-                domain="example.com",
-                source_type="web",
-                quoted_text="片段",
-            )
-        )
-        session.commit()
-
-    listed = client.get(
-        f"/api/geo-monitoring/runs/{run['id']}/answers"
-    ).json()["data"]
-    detail = client.get(
-        f"/api/geo-monitoring/answers/{listed['items'][0]['id']}"
-    ).json()["data"]
-
-    assert listed["total"] == 1
-    listed_citations = listed["items"][0]["citations"]
-    assert len(listed_citations) == 1
-    assert listed_citations[0]["url"] == "https://example.com/source"
-    assert listed_citations[0]["domain"] == "example.com"
-    assert detail["normalized_text"] == "有效回答"
-    assert [c["url"] for c in detail["citations"]] == ["https://example.com/source"]
-    assert detail["brand_results"] == []
 
 # ---------------------------------------------------------------------------
 # Task 5：Run 聚合按 fact_schema_version 选择 Observation（legacy QueryTask 已删除）

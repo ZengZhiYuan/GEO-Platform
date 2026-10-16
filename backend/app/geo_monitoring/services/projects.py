@@ -12,9 +12,13 @@ from app.geo_monitoring.services.tenant_access import (
     ensure_tenant_access,
     list_tenant_filter,
     stamp_tenant_fields,
+    stamp_updated_by,
 )
 from app.geo_monitoring.schemas import (
     MonitorSetupSave,
+    ProjectOrderRead,
+    ProjectOrdersUpdate,
+    ProjectOrdersUpdateRead,
     ProjectOut,
     ProjectSetupCreate,
     ProjectSetupOut,
@@ -67,47 +71,48 @@ def list_projects(
 
 def _validate_run_after_create_preconditions(
     monitor_setup: MonitorSetupSave,
-    prompt_set,
 ) -> None:
-    if prompt_set.prompt_count <= 0:
+    if not monitor_setup.ai_questions:
         raise BusinessException(
             message="创建后运行需要至少一个监测问题",
             code=40901,
             status_code=409,
         )
-    if not monitor_setup.activate_prompt_set:
-        raise BusinessException(message="创建后运行需要激活问题集", code=40055)
 
 
 # 一步创建项目并保存监测设置，失败时不留下半成品项目
 def setup_project(db: Session, payload: ProjectSetupCreate) -> ProjectSetupOut:
     from app.geo_monitoring.services import monitor_setup as monitor_setup_service
     from app.geo_monitoring.services import runs as run_service
-    from app.geo_monitoring.services.prompts import activate_prompt_set
     from app.geo_monitoring.schemas import MonitorRunOut
 
-    project = MonitorProject(**payload.project.model_dump(), status="active")
+    # 新项目序号取当前可见项目最大值 +1；空表首个项目从 1 开始。
+    # 展示按序号降序，因此最大值 +1 同时保证新项目排在最前。
+    max_sort_order = project_repo.get_max_sort_order(
+        db, tenant_id=list_tenant_filter()
+    )
+    project = MonitorProject(
+        **payload.project.model_dump(),
+        status="active",
+        sort_order=1 if max_sort_order is None else max_sort_order + 1,
+    )
     stamp_tenant_fields(project)
     try:
         project_repo.add(db, project)
         db.flush()
-        setup_result = monitor_setup_service.persist_monitor_setup(
+        # 创建后运行的前置问题校验先于配置持久化：空问题直接 40901，
+        # 不进入会因"首次保存必须提供有效问题"被拒绝的 persist 流程。
+        if payload.run_after_create and not payload.monitor_setup.ai_questions:
+            raise BusinessException(
+                message="创建后运行需要至少一个监测问题",
+                code=40901,
+                status_code=409,
+            )
+        monitor_setup_service.persist_monitor_setup(
             db, project, payload.monitor_setup
         )
-        prompt_set = setup_result.prompt_set
         if payload.run_after_create:
-            _validate_run_after_create_preconditions(
-                payload.monitor_setup, prompt_set
-            )
-        # 新项目无 active 集，changed_vs_active 恒为 True；仍保留判定以防御后续复用。
-        if (
-            payload.monitor_setup.activate_prompt_set
-            and setup_result.changed_vs_active
-            and prompt_set.status == "draft"
-            and prompt_set.prompt_count > 0
-        ):
-            db.flush()
-            activate_prompt_set(db, prompt_set.id, commit=False)
+            _validate_run_after_create_preconditions(payload.monitor_setup)
         if payload.run_after_create:
             db.flush()
             run_service.prepare_run_create(
@@ -147,6 +152,49 @@ def update_project(
     db.commit()
     db.refresh(project)
     return project
+
+
+# 批量更新项目展示序号：先整体校验可见性，再同事务写入，任一项不可见则整批不落库
+def update_project_orders(
+    db: Session, payload: ProjectOrdersUpdate
+) -> ProjectOrdersUpdateRead:
+    project_ids = [item.project_id for item in payload.items]
+    visible = {
+        project.id: project
+        for project in project_repo.list_visible_by_ids(
+            db, project_ids, tenant_id=list_tenant_filter()
+        )
+    }
+    missing = [project_id for project_id in project_ids if project_id not in visible]
+    if missing:
+        raise BusinessException(
+            message=f"监测项目不存在: {', '.join(str(item) for item in missing)}",
+            code=40400,
+        )
+
+    try:
+        for item in payload.items:
+            project = visible[item.project_id]
+            project.sort_order = item.sort_order
+            stamp_updated_by(project)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return ProjectOrdersUpdateRead(
+        updated_count=len(payload.items),
+        items=[
+            ProjectOrderRead(
+                project_id=item.project_id,
+                sort_order=item.sort_order,
+            )
+            # 与列表接口同一展示顺序：序号降序，同序号按 project_id 倒序兜底
+            for item in sorted(
+                payload.items, key=lambda item: (-item.sort_order, -item.project_id)
+            )
+        ],
+    )
 
 
 # 软删除项目：先取消未终态运行，再同事务级联软删除运行与调度

@@ -30,7 +30,8 @@ def test_skeleton_settings_defaults():
     assert settings.GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS == 1800
     assert settings.GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS == 2100
     assert settings.GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS == 2
-    assert settings.GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS == 60
+    # Task 16 已删除 GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS：
+    # 调和触发时间由 geo_schedule 平台行 skeleton.reconciliation 控制
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE == 200
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE == 50
 

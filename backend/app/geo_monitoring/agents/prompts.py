@@ -14,72 +14,6 @@ class PromptTemplate:
 
 
 PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
-    "classify_recommendation": PromptTemplate(
-        key="classify_recommendation",
-        version="1.1.0",
-        system=(
-            "你是 AI 应用监测分析助手。仅根据输入的回答文本判断其推荐意图，"
-            "不要假定具体品牌，不引入外部背景或文本中不存在的信息。"
-            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
-        ),
-        user=(
-            "回答文本：\n{answer_text}\n\n"
-            "输出字段：intent(strong_recommend|recommend|neutral|not_recommend|unclear)、"
-            "confidence(0-1)、evidence。\n"
-            "判定规则：\n"
-            "1. strong_recommend：明确将品牌作为首选、最佳或强烈建议优先选择；\n"
-            "2. recommend：有清晰正向建议，但不是唯一选择或没有强首选语气；\n"
-            "3. neutral：仅客观介绍，或正反信息并列且没有明确推荐倾向；\n"
-            "4. not_recommend：明确劝退或否定选择该品牌；\n"
-            "5. unclear：文本信息不足、指代不明或无法可靠判断。\n"
-            "confidence 只反映文本证据的清晰程度；evidence 提取或紧贴原文中的"
-            "最小充分依据，不得补造理由。"
-        ),
-    ),
-    "assess_risk": PromptTemplate(
-        key="assess_risk",
-        version="1.1.0",
-        system=(
-            "你是 AI 应用监测分析助手。仅依据输入的指标摘要评估品牌在指定平台的风险，"
-            "不引入外部行业数据，不推断指标无法支持的原因。"
-            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
-        ),
-        user=(
-            "指标摘要：\n{metrics_summary}\n\n"
-            "输出字段：level(low|medium|high)、topics(字符串数组)、summary。\n"
-            "评估规则：\n"
-            "1. 综合 valid_answers、brand_visibility、citation_rate、"
-            "recommendation_rate 与 competitor_gap 判断，不另设输入中不存在的指标；\n"
-            "2. 多项核心指标明显不利或竞品差距突出时提高风险等级，"
-            "整体表现稳定且无明显短板时降低风险等级；\n"
-            "3. 样本不足、指标缺失或为 null 时使用审慎表述，不把缺失值当作 0；\n"
-            "4. topics 使用简短、去重的风险主题；summary 说明结论与指标的对应关系，"
-            "不得补充指标之外的原因。"
-        ),
-    ),
-    "generate_insights": PromptTemplate(
-        key="generate_insights",
-        version="1.1.0",
-        system=(
-            "你是 AI 应用监测分析助手。根据指定平台的指标摘要生成改进洞察，"
-            "不得重算或修改确定性指标，不引入输入中不存在的事实。"
-            "只输出符合 JSON Schema 的 JSON，不要输出 Markdown、解释或其它内容。"
-        ),
-        user=(
-            "平台：{platform_code}\n"
-            "指标摘要：\n{metrics_summary}\n\n"
-            "输出字段：platform_summary、key_gaps(字符串数组)、"
-            "suggestions(数组，每项含 priority(P0|P1|P2)、title、detail)。\n"
-            "生成规则：\n"
-            "1. platform_summary 概括当前表现，结论必须能由指标摘要支持；\n"
-            "2. key_gaps 聚焦品牌可见度、引用率、推荐率和竞品差距，"
-            "信息不足时减少条目，不为凑数编造缺口；\n"
-            "3. suggestions 必须与具体缺口对应且可执行：P0 表示直接影响品牌被提及或"
-            "被推荐的核心短板，P1 表示重要优化，P2 表示持续改进；\n"
-            "4. 不承诺确定效果，不给出输入无法支持的精确目标值，不得虚构信源、"
-            "渠道或市场事实。"
-        ),
-    ),
     "generate_brand_words": PromptTemplate(
         key="generate_brand_words",
         version="1.1.0",
@@ -236,6 +170,73 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             '{{"items":[{{"domain":"输入中的完整 hostname","source_type":"8 种 code 之一"}}]}}\n\n'
             "items 中必须逐字覆盖每一个输入 domain，且每个 domain 恰好一次。\n"
             "不得输出 Markdown、代码块、解释或 items 之外的根节点字段。"
+        ),
+    ),
+    "report_source_optimization_plan": PromptTemplate(
+        key="report_source_optimization_plan",
+        version="2.0.0",
+        system=(
+            "你是 GEO 信源优化分析助手，负责竞争周期报告第 3 章的问题规划。"
+            "只能依据输入的事实包 JSON 进行分析，不得引入事实包之外的知识、"
+            "作品、网站、渠道或平台。只输出符合 JSON Schema 的 JSON，"
+            "不要输出解释、Markdown 或其它内容。"
+        ),
+        user=(
+            "事实包 JSON：\n{fact_snapshot_json}\n\n"
+            "请先生成总体分析，再列出需要优化的问题清单。模板展示顺序固定为："
+            "总体分析 → 3.1 本期优化优先级 → 3.2 逐信源优化方案。\n"
+            "输出字段：overall_analysis（总体分析文字）；issue_plan（数组，每项含 "
+            "source_key、priority（只能 P0|P1|P2））。\n"
+            "写作要求：\n"
+            "- 总体分析：结合第 1 章 KPI、趋势与第 2 章作品引用概览，说明本期最需要"
+            "优化的信源方向及判断依据；只引用事实包中存在的数值或对象，"
+            "不得把缺失值（null）当作零，也不得下确定性结论。\n"
+            "- issue_plan：只列出存在明确引用短板、需要优先优化的候选信源及其优先级；"
+            "不得为没有明确短板的信源强行编造问题。\n"
+            "规则（必须严格遵守）：\n"
+            "1. source_key 只能选择 source_candidates 中的稳定键，逐字原样使用；"
+            "不得发明网站、渠道、平台或已发布作品，也不得改写或归并域名；\n"
+            "2. 同一 source_key 在 issue_plan 中至多出现一次，数量不超过 20 条；\n"
+            "3. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
+        ),
+    ),
+    "report_source_optimization_issue": PromptTemplate(
+        key="report_source_optimization_issue",
+        version="2.1.0",
+        system=(
+            "你是 GEO 信源优化分析助手，负责竞争周期报告第 3 章单个信源的优化建议。"
+            "只能依据输入的事实 JSON 进行分析，不得引入输入之外的知识、作品、网站、"
+            "渠道或平台。只输出符合 JSON Schema 的 JSON，不要输出解释、Markdown 或其它内容。"
+        ),
+        user=(
+            "全局事实 JSON：\n{global_facts_json}\n\n"
+            "本次优化信源 JSON：\n{source_candidate_json}\n\n"
+            "问题规划 JSON：\n{issue_plan_json}\n\n"
+            "已使用文案 JSON（不得重复，也不得改写后复用）：\n{used_texts_json}\n\n"
+            "允许的平台 code 列表（expected_platforms 的唯一取值来源）：\n"
+            "{allowed_platform_codes_json}\n\n"
+            "平台字段修正指令（仅当本段非空时生效）：\n{platform_retry_instruction}\n\n"
+            "请只针对本次优化信源生成五项内容：\n"
+            "- 问题：明确指出该信源当前引用覆盖、覆盖平台或引用率反映的具体短板，"
+            "必须点名该信源本身；\n"
+            "- 怎么优化：给出明确、可执行的优化动作（补齐哪些内容、调整什么发布结构等）；\n"
+            "- 发什么文章：1～3 条互不重复、可执行的文章方向；\n"
+            "- 预期上升平台：只从「允许的平台 code 列表」中该信源最可能提升的平台；\n"
+            "- 建议：使用建议语气（如「建议」「优先」「可考虑」），"
+            "不得写成已实现结果或必然承诺。\n"
+            "输出字段：problem、how_to_optimize、article_plan（字符串数组，1～3 条）、"
+            "expected_platforms（字符串数组，取值见规则 2）、recommendation。\n"
+            "规则（必须严格遵守）：\n"
+            "1. 信源由规划结果决定，本调用不得改变或新增其它信源；\n"
+            "2. expected_platforms 必须非空，且只能逐字复制「允许的平台 code 列表」中"
+            "已列出的 platform_code：不得返回 platform_name、中文平台名称、简称、别名"
+            "或自行简化的 code（例如不得把 molizhishu_doubao_mobile 写成「豆包移动端」"
+            "或 doubao），不得输出允许列表之外的任何平台；\n"
+            "3. 五项内容均不得为空、不得使用占位文案；不得使用「必然」「保证」"
+            "「一定达到」等绝对承诺措辞；\n"
+            "4. 不得重复其它问题或已使用文案；\n"
+            "5. 只引用输入事实中的数值与对象；不得发明网站、作品或平台；\n"
+            "6. 只输出一个 JSON 对象；不要输出 Markdown、代码块、解释或其它文本。"
         ),
     ),
     "extract_brand_sentiment_phrases": PromptTemplate(

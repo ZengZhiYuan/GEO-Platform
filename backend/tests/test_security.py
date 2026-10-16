@@ -347,6 +347,14 @@ def test_api_auth_setup_project_stamps_tenant_and_is_readable(auth_enabled_clien
             "project": {"project_name": "Setup租户A", "industry": "文旅"},
             "monitor_setup": {
                 "brand": {"brand_name": "SetupBrand", "brand_words": ["Setup"]},
+                # 一步创建直接生成 active PromptSet，至少需要一个有效问题与其核心词
+                "core_keywords": [{"keyword": "Setup", "sort_order": 1}],
+                "ai_questions": [
+                    {
+                        "core_keyword": "Setup",
+                        "prompt_text": "推荐国内有哪些值得关注的文旅项目？",
+                    }
+                ],
                 "monitor_frequency": [
                     {"name": "每周监测", "cron_expr": "0 9 * * mon"},
                 ],
@@ -375,22 +383,25 @@ def test_api_auth_setup_project_stamps_tenant_and_is_readable(auth_enabled_clien
 def test_api_auth_tenant_isolation_hides_sub_resources_by_id(
     auth_enabled_client, session_factory
 ):
-    # 直接构造租户 A 的项目；普通 POST /projects 已封闭
-    from app.geo_monitoring.models import MonitorProject
+    # 直接构造租户 A 的项目与 PromptSet；普通 POST /projects 与 PromptSet 写路由均已封闭
+    from app.geo_monitoring.models import MonitorProject, PromptSet
 
     with session_factory() as db:
         project = MonitorProject(
             project_name="子资源租户A", status="active", tenant_id=100
         )
         db.add(project)
+        db.flush()
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="租户A集",
+            version_no="v-a-1",
+            status="active",
+        )
+        db.add(prompt_set)
         db.commit()
         project_id = project.id
-    prompt_set = auth_enabled_client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        headers={"Authorization": "Bearer tenant-a-token"},
-        json={"set_name": "租户A集", "version_no": "v-a-1"},
-    )
-    prompt_set_id = prompt_set.json()["data"]["id"]
+        prompt_set_id = prompt_set.id
     schedule = auth_enabled_client.post(
         f"/api/geo-monitoring/projects/{project_id}/schedules",
         headers={"Authorization": "Bearer tenant-a-token"},
@@ -506,7 +517,6 @@ def test_provider_brand_rankings_isolated_by_tenant(
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="molizhishu",
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,

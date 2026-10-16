@@ -254,7 +254,7 @@ def _seed_backfill_run_in_new_session(session_factory, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-def test_list_backfill_candidates_only_selects_poll_limit_failed(db):
+def test_list_backfill_candidates_selects_failed_attempt_with_complete_ids(db):
     seeded = _seed_backfill_run(db)
     from app.geo_monitoring.services.collection_backfill import (
         list_collection_backfill_candidates,
@@ -268,11 +268,44 @@ def test_list_backfill_candidates_only_selects_poll_limit_failed(db):
     ] == [(seeded["attempt_id"], "task-backfill-1", "sub-backfill-1")]
 
 
+def test_backfill_candidate_accepts_non_poll_limit_failed_attempt(db):
+    """error_code/error_message 不再是候选限制：非 poll-limit 失败也可重查。"""
+    seeded = _seed_backfill_run(db)
+    attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+    attempt.error_code = "invalid_request"
+    attempt.error_message = "molizhishu provider batch failed"
+    db.commit()
+    from app.geo_monitoring.services.collection_backfill import (
+        list_collection_backfill_candidates,
+    )
+
+    candidates = list_collection_backfill_candidates(db, seeded["run_id"])
+
+    assert [candidate.attempt_id for candidate in candidates] == [seeded["attempt_id"]]
+
+
+def test_backfill_scan_counts_failed_attempt_without_queryable_provider_ids(db):
+    """缺失 provider_subtask_id 的失败 Attempt：非候选，但计入不可查询失败数。"""
+    seeded = _seed_backfill_run(db)
+    attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+    attempt.provider_subtask_id = None
+    db.commit()
+    from app.geo_monitoring.services.collection_backfill import (
+        scan_collection_backfill_candidates,
+    )
+
+    scan = scan_collection_backfill_candidates(db, seeded["run_id"])
+
+    assert scan.candidates == []
+    assert scan.skipped_unqueryable_attempt_count == 1
+
+
 @pytest.mark.parametrize(
     ("attempt_change", "observation_status", "expected"),
     [
-        ({"error_code": "invalid_request"}, "failed", 0),
-        ({"error_message": "provider timeout"}, "failed", 0),
+        # error_code/error_message 不影响候选资格（poll-limit 限制已删除）
+        ({"error_code": "invalid_request"}, "failed", 1),
+        ({"error_message": "provider timeout"}, "failed", 1),
         ({"provider_status": "error"}, "failed", 0),
         ({"provider_subtask_id": None}, "failed", 0),
         ({}, "success", 0),
@@ -411,8 +444,9 @@ def test_backfill_api_completed_and_no_candidate_are_noops(
     )
     no_candidate = _seed_backfill_run_in_new_session(session_factory, task_suffix="n")
     with session_factory() as db:
+        # 新语义下 error_code 不再是候选限制；缺失 provider_subtask_id 才不可查询
         attempt = db.get(CollectionAttempt, no_candidate["attempt_id"])
-        attempt.error_code = "invalid_request"
+        attempt.provider_subtask_id = None
         db.commit()
     sent: list[tuple[int, str]] = []
     monkeypatch.setattr(
@@ -482,6 +516,59 @@ def test_backfill_api_dispatch_failure_closes_queued_runtime(
         assert runtime["status"] == "failed"
         assert runtime["error_summary"] == "dispatch_failed:RuntimeError"
         assert "secret-token" not in str(runtime)
+
+
+def test_backfill_api_records_manual_trigger_source(
+    client, session_factory, monkeypatch
+):
+    seeded = _seed_backfill_run_in_new_session(session_factory, task_suffix="manual")
+    monkeypatch.setattr(
+        "app.geo_monitoring.api.runs.backfill_failed_collections.send",
+        lambda run_id, job_id: None,
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/runs/{seeded['run_id']}/backfill-failed-collections"
+    )
+
+    assert response.status_code == 200
+    with session_factory() as db:
+        runtime = db.get(MonitorRun, seeded["run_id"]).result_json[
+            "collection_backfill_runtime"
+        ]
+    assert runtime["trigger_source"] == "manual"
+    assert runtime["trigger_slot"] is None
+    assert runtime["schedule_code"] is None
+
+
+def test_trigger_collection_backfill_dispatches_new_job_once(
+    session_factory, db
+):
+    from app.geo_monitoring.services import collection_backfill
+
+    seeded = _seed_backfill_run_in_new_session(session_factory, task_suffix="shared")
+    sent = []
+    with session_factory() as db:
+        first = collection_backfill.trigger_collection_backfill(
+            db,
+            seeded["run_id"],
+            dispatch=lambda run_id, job_id: sent.append((run_id, job_id)),
+            trigger_source="scheduled",
+            trigger_slot=datetime.fromisoformat("2026-09-09T00:00:00+08:00"),
+            schedule_code="monitoring.failed_collection_backfill",
+        )
+        second = collection_backfill.trigger_collection_backfill(
+            db,
+            seeded["run_id"],
+            dispatch=lambda run_id, job_id: sent.append((run_id, job_id)),
+            trigger_source="scheduled",
+            trigger_slot=datetime.fromisoformat("2026-09-09T00:00:00+08:00"),
+            schedule_code="monitoring.failed_collection_backfill",
+        )
+
+    assert first.queued is True and first.deduplicated is False
+    assert second.job_id == first.job_id and second.deduplicated is True
+    assert sent == [(seeded["run_id"], first.job_id)]
 
 
 # ---------------------------------------------------------------------------
@@ -557,61 +644,76 @@ def _claim_job(session_factory, run_id: int) -> str:
     return claimed.job_id
 
 
+def _completed_result_payload():
+    """第三方 /task/result 的合法 completed 结果（无 taskId/subTaskId，由本地候选补全）。"""
+    return {
+        "success": True,
+        "code": 200,
+        "data": {
+            "subTaskId": "sub-backfill-1",
+            "status": "completed",
+            "answerContent": "晚到回答",
+            "pageScreenshot": "https://img.example/backfill.png",
+            "sentiment": "positive",
+            "reasoningProcess": {"summary": "摘要", "content": "补录推理"},
+            "referenceList": [
+                {
+                    "index": 1,
+                    "title": "补录引用",
+                    "url": "https://example.com/backfill",
+                    "site": "示例站点",
+                }
+            ],
+            "citationList": [{"index": 1}],
+        },
+    }
+
+
 def _mock_completed_status_and_rich_result():
-    status_route = respx.get(f"{BACKFILL_BASE_URL}/task/status/task-backfill-1").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "data": {"status": "completed"},
-            },
-        )
-    )
+    """只 mock subtask 结果接口；主任务状态接口不再被调用（无门禁）。"""
     result_route = respx.get(
+        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
+    ).mock(return_value=httpx.Response(200, json=_completed_result_payload()))
+    return result_route
+
+
+def _mock_subtask_result_status(result_status: str):
+    payload = {"status": result_status, "subTaskId": "sub-backfill-1"}
+    if result_status in {"failed", "stopped"}:
+        payload["errorMessage"] = f"provider {result_status}"
+    respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
     ).mock(
         return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "data": {
-                    "subTaskId": "sub-backfill-1",
-                    "status": "completed",
-                    "answerContent": "晚到回答",
-                    "pageScreenshot": "https://img.example/backfill.png",
-                    "sentiment": "positive",
-                    "reasoningProcess": {"summary": "摘要", "content": "补录推理"},
-                    "referenceList": [
-                        {
-                            "index": 1,
-                            "title": "补录引用",
-                            "url": "https://example.com/backfill",
-                            "site": "示例站点",
-                        }
-                    ],
-                    "citationList": [{"index": 1}],
-                },
-            },
+            200, json={"success": True, "code": 200, "data": payload}
         )
     )
-    return status_route, result_route
+
+
+def _attempt_failure_snapshot(session_factory, attempt_id: int) -> dict:
+    """失败事实快照：Attempt 失败字段 + Observation 失败字段，用于断言未改写。"""
+    with session_factory() as db:
+        attempt = db.get(CollectionAttempt, attempt_id)
+        observation = db.get(Observation, attempt.observation_id)
+        return {
+            "provider_status": attempt.provider_status,
+            "error_code": attempt.error_code,
+            "error_message": attempt.error_message,
+            "finished_at": attempt.finished_at,
+            "observation_status": observation.status,
+            "invalid_reason": observation.invalid_reason,
+        }
 
 
 @respx.mock
-def test_backfill_only_fetches_results_after_batch_completed(
+def test_backfill_does_not_query_task_status_before_subtask_result(
     collection_backfill_env, session_factory
 ):
+    """不再查询主任务状态：subtask 非 completed 时保持原失败事实并计数。"""
     seeded = _seed_backfill_run_in_new_session(session_factory)
     status_route = respx.get(
         f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "processing"}},
-        )
-    )
+    ).mock(return_value=httpx.Response(500))
     result_route = respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
     ).mock(
@@ -620,7 +722,7 @@ def test_backfill_only_fetches_results_after_batch_completed(
             json={
                 "success": True,
                 "code": 200,
-                "data": {"status": "completed", "answerContent": "晚到回答"},
+                "data": {"status": "processing", "subTaskId": "sub-backfill-1"},
             },
         )
     )
@@ -632,12 +734,12 @@ def test_backfill_only_fetches_results_after_batch_completed(
 
     asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
 
-    assert status_route.call_count == 1
-    assert result_route.call_count == 0
+    assert status_route.call_count == 0
+    assert result_route.call_count == 1
     with session_factory() as db:
         attempt = db.get(CollectionAttempt, seeded["attempt_id"])
         observation = db.get(Observation, seeded["observation_id"])
-        # 未完成 Batch 不修改本地失败事实
+        # 未完成 subtask 不修改本地失败事实
         assert attempt.error_code == "pending"
         assert "batch poll limit exceeded" in attempt.error_message
         assert observation.status == "failed"
@@ -645,7 +747,63 @@ def test_backfill_only_fetches_results_after_batch_completed(
             "collection_backfill_runtime"
         ]
         assert runtime["status"] == "completed"
-        assert runtime["provider_incomplete_batch_count"] == 1
+        assert runtime["pending_attempt_count"] == 1
+
+
+@respx.mock
+def test_backfill_queries_completed_subtask_when_parent_task_is_failed(
+    collection_backfill_env, session_factory
+):
+    """Provider 主任务为 failed 时，已完成 subtask 仍被直接查询并恢复。"""
+    seeded = _seed_backfill_run_in_new_session(session_factory)
+    status_route = respx.get(
+        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
+    ).mock(return_value=httpx.Response(500))
+    result_route = respx.get(
+        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
+    ).mock(return_value=httpx.Response(200, json=_completed_result_payload()))
+    job_id = _claim_job(session_factory, seeded["run_id"])
+
+    from app.geo_monitoring.services.collection_backfill import (
+        execute_collection_backfill,
+    )
+
+    asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+
+    assert status_route.call_count == 0
+    assert result_route.call_count == 1
+    with session_factory() as db:
+        assert db.get(Observation, seeded["observation_id"]).status == "success"
+
+
+@respx.mock
+@pytest.mark.parametrize("result_status", ["pending", "processing", "failed", "stopped"])
+def test_backfill_keeps_existing_failure_for_non_completed_subtask(
+    collection_backfill_env, session_factory, result_status
+):
+    """subtask 非 completed：不调用主任务状态、原失败事实（含 finished_at/error 字段）不改写。"""
+    seeded = _seed_backfill_run_in_new_session(session_factory)
+    # 注册主任务状态路由（返回 completed 放行旧实现）：断言新实现完全不调用它
+    status_route = respx.get(
+        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"success": True, "code": 200, "data": {"status": "completed"}},
+        )
+    )
+    _mock_subtask_result_status(result_status)
+    before = _attempt_failure_snapshot(session_factory, seeded["attempt_id"])
+    job_id = _claim_job(session_factory, seeded["run_id"])
+
+    from app.geo_monitoring.services.collection_backfill import (
+        execute_collection_backfill,
+    )
+
+    asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+
+    assert status_route.call_count == 0
+    assert _attempt_failure_snapshot(session_factory, seeded["attempt_id"]) == before
 
 
 @respx.mock
@@ -753,15 +911,8 @@ def test_backfill_no_recovery_keeps_projection_untouched(
         db.commit()
 
     job_id = _claim_job(session_factory, seeded["run_id"])
-    # 第三方仍 pending，不恢复任何 Observation
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "pending"}},
-        )
-    )
+    # 第三方 subtask 仍 pending，不恢复任何 Observation
+    _mock_subtask_result_status("pending")
 
     monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
     get_settings.cache_clear()
@@ -789,17 +940,9 @@ def test_backfill_first_batch_request_failure_does_not_block_second(
 ):
     seeded = _seed_backfill_run_in_new_session(session_factory, extra_batch=True)
     respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
+        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
     ).mock(
         return_value=httpx.Response(500, json={"success": False, "message": "boom"})
-    )
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-21"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
     )
     respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-21/sub-backfill-21"
@@ -830,10 +973,10 @@ def test_backfill_first_batch_request_failure_does_not_block_second(
     with session_factory() as db:
         first = db.get(CollectionAttempt, seeded["attempt_id"])
         second = db.get(CollectionAttempt, seeded["attempt2_id"])
-        # 第一个 Batch 状态请求失败：本地失败事实保持不变
+        # 第一个 subtask 结果请求失败：本地失败事实保持不变
         assert first.error_code == "pending"
         assert "batch poll limit exceeded" in first.error_message
-        # 第二个 Batch 正常恢复
+        # 第二个 subtask 正常恢复
         assert second.provider_status == "success"
         assert second.error_code is None
         observation2 = db.get(Observation, seeded["observation2_id"])
@@ -843,7 +986,7 @@ def test_backfill_first_batch_request_failure_does_not_block_second(
             "collection_backfill_runtime"
         ]
         assert runtime["status"] == "completed"
-        assert runtime["request_failed_batch_count"] == 1
+        assert runtime["request_failed_attempt_count"] == 1
         assert runtime["recovered_attempt_count"] == 1
 
 
@@ -852,26 +995,7 @@ def test_backfill_result_pending_keeps_candidate(
     collection_backfill_env, session_factory
 ):
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-    )
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "data": {"status": "processing", "subTaskId": "sub-backfill-1"},
-            },
-        )
-    )
+    _mock_subtask_result_status("processing")
     job_id = _claim_job(session_factory, seeded["run_id"])
 
     from app.geo_monitoring.services.collection_backfill import (
@@ -883,7 +1007,7 @@ def test_backfill_result_pending_keeps_candidate(
     with session_factory() as db:
         attempt = db.get(CollectionAttempt, seeded["attempt_id"])
         observation = db.get(Observation, seeded["observation_id"])
-        # 仍 pending：保持 poll-limit 候选，供再次补录
+        # 仍 processing：保持原失败事实，供再次补录
         assert attempt.error_code == "pending"
         assert "batch poll limit exceeded" in attempt.error_message
         assert observation.status == "failed"
@@ -892,38 +1016,18 @@ def test_backfill_result_pending_keeps_candidate(
         ]
         assert runtime["status"] == "completed"
         assert runtime["recovered_attempt_count"] == 0
+        assert runtime["pending_attempt_count"] == 1
         assert runtime["remaining_eligible_attempt_count"] == 1
 
 
 @respx.mock
-def test_backfill_result_failed_marks_terminal_failure(
+def test_backfill_result_failed_keeps_existing_failure_facts(
     collection_backfill_env, session_factory
 ):
+    """subtask 终态 failed：保持原失败事实，不覆盖 error 字段、不恢复答案。"""
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-    )
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "data": {
-                    "status": "failed",
-                    "subTaskId": "sub-backfill-1",
-                    "errorMessage": "provider failed permanently",
-                },
-            },
-        )
-    )
+    _mock_subtask_result_status("failed")
+    before = _attempt_failure_snapshot(session_factory, seeded["attempt_id"])
     job_id = _claim_job(session_factory, seeded["run_id"])
 
     from app.geo_monitoring.services.collection_backfill import (
@@ -932,52 +1036,25 @@ def test_backfill_result_failed_marks_terminal_failure(
 
     asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
 
+    assert _attempt_failure_snapshot(session_factory, seeded["attempt_id"]) == before
     with session_factory() as db:
-        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
-        observation = db.get(Observation, seeded["observation_id"])
-        assert attempt.provider_status == "failed"
-        assert attempt.error_code == "invalid_request"
-        assert attempt.error_message == "provider failed permanently"
-        assert "poll limit" not in attempt.error_message
-        # Observation 保持 failed，不恢复答案
-        assert observation.status == "failed"
-        assert observation.is_valid is False
         runtime = db.get(MonitorRun, seeded["run_id"]).result_json[
             "collection_backfill_runtime"
         ]
         assert runtime["provider_failed_attempt_count"] == 1
-        assert runtime["remaining_eligible_attempt_count"] == 0
+        assert runtime["recovered_attempt_count"] == 0
+        # 原失败事实保持候选资格，供后续手工重查
+        assert runtime["remaining_eligible_attempt_count"] == 1
 
 
 @respx.mock
-def test_backfill_result_stopped_marks_cancelled(
+def test_backfill_result_stopped_keeps_existing_failure_facts(
     collection_backfill_env, session_factory
 ):
+    """subtask 终态 stopped：保持原失败事实，不把 Observation 改为 cancelled。"""
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-    )
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "success": True,
-                "code": 200,
-                "data": {
-                    "status": "stopped",
-                    "subTaskId": "sub-backfill-1",
-                    "errorMessage": "task stopped",
-                },
-            },
-        )
-    )
+    _mock_subtask_result_status("stopped")
+    before = _attempt_failure_snapshot(session_factory, seeded["attempt_id"])
     job_id = _claim_job(session_factory, seeded["run_id"])
 
     from app.geo_monitoring.services.collection_backfill import (
@@ -986,16 +1063,13 @@ def test_backfill_result_stopped_marks_cancelled(
 
     asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
 
+    assert _attempt_failure_snapshot(session_factory, seeded["attempt_id"]) == before
     with session_factory() as db:
-        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
-        observation = db.get(Observation, seeded["observation_id"])
-        assert attempt.provider_status == "stopped"
-        assert attempt.error_code == "cancelled"
-        assert observation.status == "cancelled"
         runtime = db.get(MonitorRun, seeded["run_id"]).result_json[
             "collection_backfill_runtime"
         ]
         assert runtime["provider_failed_attempt_count"] == 1
+        assert runtime["recovered_attempt_count"] == 0
 
 
 @respx.mock
@@ -1003,14 +1077,6 @@ def test_backfill_result_invalid_envelope_keeps_candidate(
     collection_backfill_env, session_factory
 ):
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-    )
     respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
     ).mock(
@@ -1040,18 +1106,11 @@ def test_backfill_result_invalid_envelope_keeps_candidate(
 
 
 @respx.mock
-def test_backfill_result_empty_answer_marks_invalid_payload(
+def test_backfill_completed_invalid_payload_keeps_failure_facts(
     collection_backfill_env, session_factory
 ):
+    """completed 但答案非法：原失败事实不改写，只计 invalid_result_attempt_count。"""
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-    )
     respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
     ).mock(
@@ -1070,6 +1129,7 @@ def test_backfill_result_empty_answer_marks_invalid_payload(
             },
         )
     )
+    before = _attempt_failure_snapshot(session_factory, seeded["attempt_id"])
     job_id = _claim_job(session_factory, seeded["run_id"])
 
     from app.geo_monitoring.services.collection_backfill import (
@@ -1078,19 +1138,14 @@ def test_backfill_result_empty_answer_marks_invalid_payload(
 
     asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
 
+    assert _attempt_failure_snapshot(session_factory, seeded["attempt_id"]) == before
     with session_factory() as db:
-        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
-        observation = db.get(Observation, seeded["observation_id"])
-        # completed 但答案非法：移出 poll-limit 候选，不恢复答案
-        assert attempt.provider_status == "failed"
-        assert attempt.error_code == "invalid_request"
-        assert "poll limit" not in (attempt.error_message or "")
-        assert observation.status == "failed"
         runtime = db.get(MonitorRun, seeded["run_id"]).result_json[
             "collection_backfill_runtime"
         ]
         assert runtime["recovered_attempt_count"] == 0
-        assert runtime["remaining_eligible_attempt_count"] == 0
+        assert runtime["invalid_result_attempt_count"] == 1
+        assert runtime["remaining_eligible_attempt_count"] == 1
 
 
 @respx.mock
@@ -1100,7 +1155,7 @@ def test_backfill_transaction_boundary_commits_running_before_http(
     """HTTP 发出前 job runtime 已提交为 running，且无 Run/Observation 行锁。"""
     seeded = _seed_backfill_run_in_new_session(session_factory)
 
-    def status_side_effect(request: httpx.Request) -> httpx.Response:
+    def result_side_effect(request: httpx.Request) -> httpx.Response:
         with session_factory() as check_db:
             run = check_db.get(MonitorRun, seeded["run_id"])
             runtime = run.result_json["collection_backfill_runtime"]
@@ -1108,17 +1163,6 @@ def test_backfill_transaction_boundary_commits_running_before_http(
             # 无害读：验证未持有行锁（SQLite StaticPool 单连接，不做跨会话写断言）
             assert run.status in {"partial_success", "completed", "failed"}
         return httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(side_effect=status_side_effect)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
             200,
             json={
                 "success": True,
@@ -1132,7 +1176,10 @@ def test_backfill_transaction_boundary_commits_running_before_http(
                 },
             },
         )
-    )
+
+    respx.get(
+        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
+    ).mock(side_effect=result_side_effect)
     job_id = _claim_job(session_factory, seeded["run_id"])
 
     from app.geo_monitoring.services.collection_backfill import (
@@ -1227,14 +1274,6 @@ def test_backfill_partial_recovery_reconciles_remaining_failure(
     seeded = _seed_backfill_run_in_new_session(session_factory, extra_batch=True)
     _mock_completed_status_and_rich_result()
     respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-21"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
-    )
-    respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-21/sub-backfill-21"
     ).mock(
         return_value=httpx.Response(
@@ -1291,14 +1330,7 @@ def test_no_recovery_reconciles_run_but_does_not_enqueue_analysis(
     collection_backfill_env, session_factory, monkeypatch
 ):
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(
-        f"{BACKFILL_BASE_URL}/task/status/task-backfill-1"
-    ).mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "processing"}},
-        )
-    )
+    _mock_subtask_result_status("processing")
     analysis_calls: list[int] = []
     monkeypatch.setattr(
         "app.geo_monitoring.services.runs.retrigger_run_analysis_after_recovery",
@@ -1322,7 +1354,7 @@ def test_no_recovery_reconciles_run_but_does_not_enqueue_analysis(
         assert run.failed_tasks == 1
         assert "batch poll limit exceeded" in run.error_summary
         runtime = run.result_json["collection_backfill_runtime"]
-        assert runtime["provider_incomplete_batch_count"] == 1
+        assert runtime["pending_attempt_count"] == 1
         assert runtime["recovered_attempt_count"] == 0
         assert runtime["analysis_queued"] is False
     assert analysis_calls == []
@@ -1638,18 +1670,85 @@ def test_scan_errors_isolated_between_jobs():
     assert second.scan_errors == ["error-from-run-b"]
 
 
+def _mark_attempt_as_provider_failure(session_factory, attempt_id: int) -> None:
+    """把失败 Attempt 标记为非 poll-limit 历史失败（error 字段无批次轮询特征）。"""
+    with session_factory() as db:
+        attempt = db.get(CollectionAttempt, attempt_id)
+        attempt.error_code = "invalid_request"
+        attempt.error_message = "molizhishu provider batch failed"
+        db.commit()
+
+
 @respx.mock
-def test_backfill_terminal_failure_sanitizes_provider_error(
+def test_manual_recheck_recovers_non_poll_limit_failed_attempt(
     collection_backfill_env, session_factory
 ):
-    """provider errorMessage 含 Authorization/Bearer 时持久化与 error_summary 均脱敏。"""
+    """内部手工重查可恢复非 poll-limit 失败 Attempt（error_code/error_message 不再是边界）。"""
     seeded = _seed_backfill_run_in_new_session(session_factory)
-    respx.get(f"{BACKFILL_BASE_URL}/task/status/task-backfill-1").mock(
-        return_value=httpx.Response(
-            200,
-            json={"success": True, "code": 200, "data": {"status": "completed"}},
-        )
+    _mark_attempt_as_provider_failure(session_factory, seeded["attempt_id"])
+    _mock_completed_status_and_rich_result()
+    job_id = _claim_job(session_factory, seeded["run_id"])
+
+    from app.geo_monitoring.services.collection_backfill import (
+        execute_collection_backfill,
     )
+
+    asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+
+    with session_factory() as db:
+        assert db.get(Observation, seeded["observation_id"]).status == "success"
+        assert db.get(CollectionAttempt, seeded["attempt_id"]).error_code is None
+
+
+@respx.mock
+def test_backfill_concurrent_callback_recovery_counts_as_duplicate(
+    collection_backfill_env, session_factory
+):
+    """结果写入窗口内 callback 抢先恢复：补录按 duplicate 收敛，不回写失败事实。"""
+    seeded = _seed_backfill_run_in_new_session(session_factory)
+    job_id = _claim_job(session_factory, seeded["run_id"])
+
+    def recovered_before_write(request: httpx.Request) -> httpx.Response:
+        # 模拟并发公网 callback 在 Actor 结果写入前已恢复同一 Observation
+        with session_factory() as db:
+            observation = db.get(Observation, seeded["observation_id"])
+            observation.status = "success"
+            observation.is_valid = True
+            observation.raw_text = "callback 抢先恢复"
+            db.commit()
+        return httpx.Response(200, json=_completed_result_payload())
+
+    result_route = respx.get(
+        f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
+    ).mock(side_effect=recovered_before_write)
+
+    from app.geo_monitoring.services.collection_backfill import (
+        execute_collection_backfill,
+    )
+
+    asyncio.run(execute_collection_backfill(seeded["run_id"], job_id))
+
+    assert result_route.call_count == 1
+    with session_factory() as db:
+        observation = db.get(Observation, seeded["observation_id"])
+        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
+        assert observation.status == "success"
+        assert observation.raw_text == "callback 抢先恢复"
+        # 不回写失败事实：Attempt 仍保留原失败标记
+        assert attempt.provider_status == "failed"
+        runtime = db.get(MonitorRun, seeded["run_id"]).result_json[
+            "collection_backfill_runtime"
+        ]
+        assert runtime["duplicate_attempt_count"] == 1
+        assert runtime["recovered_attempt_count"] == 0
+
+
+@respx.mock
+def test_backfill_terminal_failure_never_persists_provider_error(
+    collection_backfill_env, session_factory
+):
+    """subtask 终态失败：payload 一律不落库（含 errorMessage 中的密钥）。"""
+    seeded = _seed_backfill_run_in_new_session(session_factory)
     respx.get(
         f"{BACKFILL_BASE_URL}/task/result/task-backfill-1/sub-backfill-1"
     ).mock(
@@ -1678,88 +1777,11 @@ def test_backfill_terminal_failure_sanitizes_provider_error(
         attempt = db.get(CollectionAttempt, seeded["attempt_id"])
         observation = db.get(Observation, seeded["observation_id"])
         run = db.get(MonitorRun, seeded["run_id"])
-        for text in (
-            attempt.error_message,
-            observation.invalid_reason,
-            run.error_summary,
-        ):
-            assert "sk-provider-secret-123" not in (text or "")
-            assert "[REDACTED]" in (text or "")
-        # 原始失败 payload 持久化前同样脱敏（P1：provider_result_json 不得含密钥）
-        stored_result = attempt.provider_result_json or {}
-        assert "sk-provider-secret-123" not in str(stored_result)
-        assert "[REDACTED]" in str(stored_result.get("errorMessage") or "")
-
-
-def test_invalid_payload_skip_when_callback_recovered_first(
-    collection_backfill_env, session_factory
-):
-    """callback 先恢复成功时，非法结果收敛不得把成功 Observation 回写为 failed。"""
-    from app.geo_monitoring.services.collection_backfill import (
-        CollectionBackfillCandidate,
-        _mark_invalid_payload_attempt,
-    )
-
-    seeded = _seed_backfill_run_in_new_session(session_factory)
-    with session_factory() as db:
-        observation = db.get(Observation, seeded["observation_id"])
-        observation.status = "success"
-        observation.is_valid = True
-        db.commit()
-    candidate = CollectionBackfillCandidate(
-        batch_id=seeded["batch_id"],
-        attempt_id=seeded["attempt_id"],
-        observation_id=seeded["observation_id"],
-        provider_task_id="task-backfill-1",
-        provider_subtask_id="sub-backfill-1",
-        provider_platform_code="molizhishu_deepseek_web",
-        provider_mode="reasoning_search",
-        molizhishu_platform="deepseek",
-    )
-
-    _mark_invalid_payload_attempt(session_factory, candidate, "empty payload")
-
-    with session_factory() as db:
-        observation = db.get(Observation, seeded["observation_id"])
-        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
-        assert observation.status == "success"
-        assert observation.is_valid is True
-        assert attempt.error_code == "pending"
-        assert attempt.provider_status == "failed"
-
-
-def test_invalid_payload_skip_when_attempt_no_longer_candidate(
-    collection_backfill_env, session_factory
-):
-    """Attempt 已非 poll-limit 候选（被其他进程改写）时，非法结果收敛不覆盖。"""
-    from app.geo_monitoring.services.collection_backfill import (
-        CollectionBackfillCandidate,
-        _mark_invalid_payload_attempt,
-    )
-
-    seeded = _seed_backfill_run_in_new_session(session_factory)
-    with session_factory() as db:
-        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
-        attempt.error_code = "invalid_request"
-        attempt.error_message = "already marked"
-        db.commit()
-    candidate = CollectionBackfillCandidate(
-        batch_id=seeded["batch_id"],
-        attempt_id=seeded["attempt_id"],
-        observation_id=seeded["observation_id"],
-        provider_task_id="task-backfill-1",
-        provider_subtask_id="sub-backfill-1",
-        provider_platform_code="molizhishu_deepseek_web",
-        provider_mode="reasoning_search",
-        molizhishu_platform="deepseek",
-    )
-
-    _mark_invalid_payload_attempt(session_factory, candidate, "empty payload")
-
-    with session_factory() as db:
-        attempt = db.get(CollectionAttempt, seeded["attempt_id"])
-        assert attempt.error_code == "invalid_request"
-        assert attempt.error_message == "already marked"
+        # 上游失败 payload 不写回本地：原失败事实保持不变，密钥无处落库
+        assert attempt.error_message == "molizhishu batch poll limit exceeded"
+        assert observation.invalid_reason == "molizhishu batch poll limit exceeded"
+        assert "sk-provider-secret-123" not in str(run.result_json)
+        assert "sk-provider-secret-123" not in str(attempt.provider_result_json or {})
 
 
 def test_backfill_candidate_query_filters_by_attempt_id(db):

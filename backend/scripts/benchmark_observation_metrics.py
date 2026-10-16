@@ -169,6 +169,7 @@ def _seed_graph(
     project_name: str,
     prompt_count: int,
     platform_count: int,
+    competitor_count: int,
 ) -> dict:
     project = MonitorProject(
         project_name=project_name,
@@ -184,13 +185,16 @@ def _seed_graph(
         brand_type="target",
         status="active",
     )
-    competitor = Brand(
-        project_id=project.id,
-        brand_name="竞品乐园",
-        brand_type="competitor",
-        status="active",
-    )
-    db.add_all([target, competitor])
+    competitors = [
+        Brand(
+            project_id=project.id,
+            brand_name=f"竞品乐园{index:02d}",
+            brand_type="competitor",
+            status="active",
+        )
+        for index in range(1, competitor_count + 1)
+    ]
+    db.add_all([target, *competitors])
     db.flush()
 
     prompt_set = PromptSet(
@@ -239,7 +243,7 @@ def _seed_graph(
     return {
         "project": project,
         "target": target,
-        "competitor": competitor,
+        "competitors": competitors,
         "prompt_set": prompt_set,
         "prompts": prompts,
         "platforms": platforms,
@@ -260,7 +264,7 @@ def _eligible_run(
     analysis_status: str = "completed",
     fact_integrity_status: str = "passed",
     prompt_set_version: str = "v1",
-    brand_scope_version: str = "bs-v1",
+    target_scope_version: str = "tsv-bench-v1",
     collection_source: str = "official",
 ) -> MonitorRun:
     run = MonitorRun(
@@ -268,7 +272,7 @@ def _eligible_run(
         project_id=project.id,
         prompt_set_id=prompt_set.id,
         prompt_set_version=prompt_set_version,
-        brand_scope_version=brand_scope_version,
+        target_scope_version=target_scope_version,
         collection_source=collection_source,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         metric_version=CURRENT_METRIC_VERSION,
@@ -299,6 +303,19 @@ def _take(ids: list[int], cursor: list[int], count: int) -> list[int]:
     return ids[start:end]
 
 
+def _scopes_by_role(scopes) -> dict:
+    """target 行 + competitors 列表的多竞品映射。"""
+    mapping: dict = {"target": None, "competitors": []}
+    for row in scopes:
+        if row.brand_role == "target":
+            mapping["target"] = row
+        elif row.brand_role == "competitor":
+            mapping["competitors"].append(row)
+    if mapping["target"] is None:
+        raise RuntimeError("freeze_run_brand_scope missing target row")
+    return mapping
+
+
 def _seed_observations_for_run(
     db: Session,
     *,
@@ -313,10 +330,15 @@ def _seed_observations_for_run(
 ) -> int:
     """Insert Observation + Brand/Citation/Sentiment facts; return observation count."""
     target_scope = scopes_by_role["target"]
-    competitor_scope = scopes_by_role["competitor"]
+    competitor_scopes = scopes_by_role["competitors"]
+    if not competitor_scopes:
+        raise RuntimeError("freeze_run_brand_scope missing competitor rows")
     count = 0
     for prompt in prompts:
-        for platform_code in platform_codes:
+        for platform_index, platform_code in enumerate(platform_codes):
+            competitor_scope = competitor_scopes[
+                platform_index % len(competitor_scopes)
+            ]
             obs_id = _take(id_pool, id_cursor, 1)[0]
             target_brand_id, competitor_brand_id = _take(id_pool, id_cursor, 2)
             citation_id = _take(id_pool, id_cursor, 1)[0]
@@ -420,9 +442,9 @@ def _seed_observations_for_run(
     return count
 
 
-def _estimate_ids_per_observation() -> int:
-    # obs + 2 brands + 1 citation + 3 states + 1 phrase
-    return 8
+def _estimate_ids_per_observation(competitor_count: int = 1) -> int:
+    # obs + (1 target + N competitors) + 1 citation + 3 states + 1 phrase
+    return 8 + competitor_count
 
 
 def _seed_benchmark_data(
@@ -433,16 +455,19 @@ def _seed_benchmark_data(
     runs_per_day: int,
     prompts: int,
     platforms: int,
+    competitor_count: int,
 ) -> dict:
     project_name = f"{PROJECT_NAME_PREFIX}{uuid.uuid4().hex[:12]}"
     obs_per_run = prompts * platforms
     eligible_run_count = days * runs_per_day
     observation_count = eligible_run_count * obs_per_run
-    # eligible runs need brand scopes (2) + observations*8; plus extras for
-    # running/incompatible scopes/observations budgeted conservatively.
+    # eligible runs need brand scopes + observations*(8+N competitors); plus extras
+    # for running/incompatible scopes/observations budgeted conservatively.
+    per_obs = _estimate_ids_per_observation(competitor_count)
     id_budget = (
-        eligible_run_count * (2 + obs_per_run * _estimate_ids_per_observation())
-        + 2 * (2 + obs_per_run * _estimate_ids_per_observation())
+        eligible_run_count
+        * (2 + competitor_count + obs_per_run * per_obs)
+        + 2 * (2 + competitor_count + obs_per_run * per_obs)
         + 10_000
     )
 
@@ -474,7 +499,9 @@ def _seed_benchmark_data(
             project_name=project_name,
             prompt_count=prompts,
             platform_count=platforms,
+            competitor_count=competitor_count,
         )
+        competitor_brands = graph["competitors"]
         project = graph["project"]
         prompt_set = graph["prompt_set"]
         prompt_rows: list[Prompt] = graph["prompts"]
@@ -482,7 +509,15 @@ def _seed_benchmark_data(
 
         start_day = datetime(2025, 8, 1, 10, 0, 0)
         written_obs = 0
+        # 代次干扰：前半天数冻结 generation 1，后半冻结当前 generation 2；
+        # 旧代次事实保留在库中作为查询干扰数据，不进入当前竞品分母。
+        generation_split_day = days // 2
         for day_index in range(days):
+            if day_index == generation_split_day:
+                db.flush()
+                for brand_row in competitor_brands:
+                    brand_row.activation_generation = 2
+                db.flush()
             day = start_day + timedelta(days=day_index)
             for run_index in range(runs_per_day):
                 completed_at = day + timedelta(minutes=run_index)
@@ -496,9 +531,7 @@ def _seed_benchmark_data(
                     expected_query_count=obs_per_run,
                 )
                 scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
-                # freeze_run_brand_scope allocates its own IDs via process generator;
-                # ensure process generator is initialized for scope rows.
-                scopes_by_role = {row.brand_role: row for row in scopes}
+                scopes_by_role = _scopes_by_role(scopes)
                 written_obs += _seed_observations_for_run(
                     db,
                     project_id=project.id,
@@ -551,12 +584,12 @@ def _seed_benchmark_data(
             completed_at=start_day + timedelta(days=days, hours=1),
             expected_query_count=obs_per_run,
             prompt_set_version="v-other",
-            brand_scope_version="bs-other",
+            target_scope_version="tsv-bench-other",
         )
 
         for extra in (running, incompatible):
             scopes = brand_facts_repo.freeze_run_brand_scope(db, extra)
-            scopes_by_role = {row.brand_role: row for row in scopes}
+            scopes_by_role = _scopes_by_role(scopes)
             written_obs += _seed_observations_for_run(
                 db,
                 project_id=project.id,
@@ -718,7 +751,11 @@ def _run_trends(db: Session, project_id: int, start_at: datetime, end_at: dateti
 
 
 def _run_competitor(db: Session, project_id: int, start_at: datetime, end_at: datetime) -> None:
-    scope = resolve_observation_scope(
+    from app.geo_monitoring.services.observation_scope import (
+        resolve_brand_observation_scope,
+    )
+
+    scope = resolve_brand_observation_scope(
         db,
         ObservationScopeRequest(
             project_id=project_id,
@@ -884,6 +921,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--platforms", type=int, default=8)
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument(
+        "--competitors",
+        type=int,
+        default=10,
+        help="number of configured competitor brands (generation interference)",
+    )
+    parser.add_argument(
         "--p95-ms",
         type=int,
         default=500,
@@ -967,6 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
             runs_per_day=args.runs_per_day,
             prompts=args.prompts,
             platforms=args.platforms,
+            competitor_count=args.competitors,
         )
         project_id = int(meta["project_id"])
         start_at = meta["start_at"]

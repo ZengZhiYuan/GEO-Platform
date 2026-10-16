@@ -60,6 +60,11 @@ pipeline {
             defaultValue: false,
             description: '是否在构建生产镜像前运行完整后端回归测试。'
         )
+        booleanParam(
+            name: 'LINK_CHECK_BOOTSTRAP_ONLY',
+            defaultValue: false,
+            description: '生产首次部署阶段 1：仅同步配置、离线加载并启动链接检查 Proxy；不重启其他服务、不启动专用 Worker。'
+        )
         string(
             name: 'PROD_HOST',
             defaultValue: '',
@@ -77,6 +82,12 @@ pipeline {
             defaultValue: '/home/admin/project/GEO-Platform',
             trim: true,
             description: '生产服务器部署目录，必须包含 docker-compose.yml 与 .env。'
+        )
+        string(
+            name: 'LINK_CHECK_PROXY_IMAGE_DIGEST',
+            defaultValue: '',
+            trim: true,
+            description: '已批准的作品引用链接检查代理镜像不可变 digest（来自 test 流水线构建产物 ops/link-check-proxy/artifacts/link-check-proxy-image.digest），格式 sha256:<64 位 hex>。仅接受已批准 digest，禁止 tag 或浮动引用；校验失败将阻止发布。'
         )
     }
 
@@ -123,6 +134,7 @@ pipeline {
                     def host = params.PROD_HOST?.trim()
                     def port = params.PROD_SSH_PORT?.trim()
                     def deployPath = params.PROD_DEPLOY_PATH?.trim()
+                    def proxyDigest = params.LINK_CHECK_PROXY_IMAGE_DIGEST?.trim()
 
                     if (!host || !(host ==~ /[A-Za-z0-9.-]+/)) {
                         error 'PROD_HOST 必须是非空 IPv4 地址或域名。'
@@ -133,11 +145,17 @@ pipeline {
                     if (!deployPath || !(deployPath ==~ /\/[A-Za-z0-9._\/-]+/)) {
                         error 'PROD_DEPLOY_PATH 必须是仅包含字母、数字、点、下划线、横线和斜线的绝对路径。'
                     }
+                    // 供应链门禁：代理镜像只接受已批准不可变 digest，校验失败阻止发布。
+                    if (!proxyDigest || !(proxyDigest ==~ /^sha256:[a-f0-9]{64}$/)) {
+                        error 'LINK_CHECK_PROXY_IMAGE_DIGEST 必须是已批准的不可变 digest（sha256:<64 位 hex>），禁止 tag / 浮动引用；请从 test 流水线构建产物 link-check-proxy-image.digest 获取。'
+                    }
 
                     env.PROD_HOST = host
                     env.PROD_SSH_PORT = port
                     env.PROD_DEPLOY_PATH = deployPath.replaceAll('/+$', '')
+                    env.LINK_CHECK_PROXY_IMAGE = proxyDigest
                     echo "生产部署目标：${env.PROD_HOST}:${env.PROD_SSH_PORT}${env.PROD_DEPLOY_PATH}"
+                    echo "已批准代理镜像 digest：${env.LINK_CHECK_PROXY_IMAGE}"
                 }
             }
         }
@@ -202,6 +220,8 @@ pytest-tmp
 ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
 PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
 CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
+PROXY_PACKAGE_NAME="link-check-proxy-${BUILD_NUMBER}.tar.gz"
+PROXY_CHECKSUM_NAME="${PROXY_PACKAGE_NAME}.sha256"
 
 if ! docker image inspect "$GEO_PLAYWRIGHT_BASE_IMAGE" >/dev/null 2>&1; then
     echo "ERROR: missing local Playwright base image: $GEO_PLAYWRIGHT_BASE_IMAGE"
@@ -220,6 +240,20 @@ PACKAGE_PATH="$PACKAGE_NAME"
 CHECKSUM_PATH="$CHECKSUM_NAME"
 docker save "$IMAGE_NAME:$SELECTED_TAG" | gzip > "$PACKAGE_PATH"
 sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
+
+# 代理镜像（Task 9 Important 2 遗留补全）：并入同一离线镜像链，随应用包
+# 一起 SFTP 传输、远端 docker load 后以 digest 引用启动。
+# 供应链门禁（传输前本地校验）：参数即不可变 digest（构建产物为镜像 ID），
+# 以该 digest 引用 inspect 本地镜像——未加载或与参数不一致立即失败，
+# 禁止 tag / 浮动引用进入发布。
+if ! docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null 2>&1; then
+    echo "ERROR: 代理镜像 digest 未在构建节点加载: $LINK_CHECK_PROXY_IMAGE"
+    exit 1
+fi
+PROXY_PACKAGE_PATH="$PROXY_PACKAGE_NAME"
+PROXY_CHECKSUM_PATH="$PROXY_CHECKSUM_NAME"
+docker save "$LINK_CHECK_PROXY_IMAGE" | gzip > "$PROXY_PACKAGE_PATH"
+sha256sum "$PROXY_PACKAGE_PATH" > "$PROXY_CHECKSUM_PATH"
 '''
             }
         }
@@ -230,6 +264,8 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
             }
             steps {
                 script {
+                    // 代理容器不随 stop 列表停止（避免中断链接检查）；up 单独执行，
+                    // 镜像 digest 未变化时 compose 视为 no-op，不重建不中断。
                     def restartServices = [
                         'worker-collection',
                         'worker-work-tracking',
@@ -239,6 +275,7 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
                         'worker-analytics-cache',
                         'worker-geo-generate',
                         'worker-skeleton-task',
+                        'worker-maintenance',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')
@@ -259,11 +296,17 @@ sha256sum "$PACKAGE_PATH" > "$CHECKSUM_PATH"
 ARTIFACT_DIR="$WORKSPACE/.jenkins-artifacts"
 PACKAGE_NAME="${IMAGE_NAME}-${BUILD_NUMBER}.tar.gz"
 CHECKSUM_NAME="${PACKAGE_NAME}.sha256"
+PROXY_PACKAGE_NAME="link-check-proxy-${BUILD_NUMBER}.tar.gz"
+PROXY_CHECKSUM_NAME="${PROXY_PACKAGE_NAME}.sha256"
 PACKAGE_PATH="$ARTIFACT_DIR/$PACKAGE_NAME"
 CHECKSUM_PATH="$ARTIFACT_DIR/$CHECKSUM_NAME"
+PROXY_PACKAGE_PATH="$ARTIFACT_DIR/$PROXY_PACKAGE_NAME"
+PROXY_CHECKSUM_PATH="$ARTIFACT_DIR/$PROXY_CHECKSUM_NAME"
 REMOTE_RELEASE_DIR="$PROD_DEPLOY_PATH/releases"
 REMOTE_PACKAGE="$REMOTE_RELEASE_DIR/$PACKAGE_NAME"
 REMOTE_CHECKSUM="$REMOTE_RELEASE_DIR/$CHECKSUM_NAME"
+REMOTE_PROXY_PACKAGE="$REMOTE_RELEASE_DIR/$PROXY_PACKAGE_NAME"
+REMOTE_PROXY_CHECKSUM="$REMOTE_RELEASE_DIR/$PROXY_CHECKSUM_NAME"
 
 ssh -i "$SSH_KEY" \
     -p "$PROD_SSH_PORT" \
@@ -285,9 +328,12 @@ cleanup_remote_artifacts() {
         "$SSH_USER@$PROD_HOST" \
         bash -s -- \
             "$REMOTE_PACKAGE" \
-            "$REMOTE_CHECKSUM" <<'REMOTE_CLEANUP' || true
+            "$REMOTE_CHECKSUM" \
+            "$REMOTE_PROXY_PACKAGE" \
+            "$REMOTE_PROXY_CHECKSUM" <<'REMOTE_CLEANUP' || true
 set -u
 rm -f "$1" "$2" "$1.part" "$2.part"
+rm -f "$3" "$4" "$3.part" "$4.part"
 REMOTE_CLEANUP
 }
 trap cleanup_remote_artifacts EXIT
@@ -301,8 +347,12 @@ sftp -b - \
     "$SSH_USER@$PROD_HOST" <<SFTP_BATCH
 put "$PACKAGE_PATH" "$REMOTE_PACKAGE.part"
 put "$CHECKSUM_PATH" "$REMOTE_CHECKSUM.part"
+put "$PROXY_PACKAGE_PATH" "$REMOTE_PROXY_PACKAGE.part"
+put "$PROXY_CHECKSUM_PATH" "$REMOTE_PROXY_CHECKSUM.part"
 rename "$REMOTE_PACKAGE.part" "$REMOTE_PACKAGE"
 rename "$REMOTE_CHECKSUM.part" "$REMOTE_CHECKSUM"
+rename "$REMOTE_PROXY_PACKAGE.part" "$REMOTE_PROXY_PACKAGE"
+rename "$REMOTE_PROXY_CHECKSUM.part" "$REMOTE_PROXY_CHECKSUM"
 SFTP_BATCH
 
 ssh -i "$SSH_KEY" \
@@ -311,6 +361,10 @@ ssh -i "$SSH_KEY" \
     -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$KNOWN_HOSTS" \
     "$SSH_USER@$PROD_HOST" \
+    env LINK_CHECK_PROXY_IMAGE="$LINK_CHECK_PROXY_IMAGE" \
+        LINK_CHECK_BOOTSTRAP_ONLY="$LINK_CHECK_BOOTSTRAP_ONLY" \
+        REMOTE_PROXY_PACKAGE="$REMOTE_PROXY_PACKAGE" \
+        REMOTE_PROXY_CHECKSUM="$REMOTE_PROXY_CHECKSUM" \
     bash -s -- \
         "$REMOTE_PACKAGE" \
         "$REMOTE_CHECKSUM" \
@@ -327,11 +381,101 @@ IMAGE_NAME="$5"
 # ssh 会将远端命令参数按空格重组；服务列表会成为第 6 个起的多个参数。
 RESTART_BACKGROUND_SERVICES="${*:6}"
 
-trap 'rm -f "$REMOTE_PACKAGE" "$REMOTE_CHECKSUM"' EXIT
+trap 'rm -f "$REMOTE_PACKAGE" "$REMOTE_CHECKSUM" "$REMOTE_PROXY_PACKAGE" "$REMOTE_PROXY_CHECKSUM"' EXIT
 cd "$(dirname "$REMOTE_PACKAGE")"
 sha256sum --check "$REMOTE_CHECKSUM"
 gzip -dc "$REMOTE_PACKAGE" | docker load
 docker image inspect "$IMAGE_NAME:$SELECTED_TAG" >/dev/null
+
+# 代理镜像离线传输门禁（远端二次校验）：checksum 校验 + docker load 后按
+# 已批准 digest 引用（digest 即镜像 ID）确认加载结果，与本地打包门禁一致；
+# compose 侧 image: ${LINK_CHECK_PROXY_IMAGE:?...} 在 --pull never 下按同一
+# digest 解析，缺失/不匹配即发布失败。
+sha256sum --check "$REMOTE_PROXY_CHECKSUM"
+gzip -dc "$REMOTE_PROXY_PACKAGE" | docker load
+docker image inspect "$LINK_CHECK_PROXY_IMAGE" >/dev/null
+echo "代理镜像已加载并按已批准 digest 确认：$LINK_CHECK_PROXY_IMAGE"
+
+
+cd "$PROD_DEPLOY_PATH"
+if ! [[ "$SELECTED_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: 非法发布 Tag：$SELECTED_TAG"
+    exit 1
+fi
+git rev-parse --is-inside-work-tree >/dev/null
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "ERROR: 生产部署目录存在已跟踪文件的未提交改动，拒绝切换发布版本。"
+    git status --short
+    exit 1
+fi
+git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"
+git checkout --detach "refs/tags/${SELECTED_TAG}"
+TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"
+HEAD_COMMIT="$(git rev-parse HEAD)"
+if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then
+    echo "ERROR: 服务器代码未切换到所选 Tag。"
+    exit 1
+fi
+echo "服务器部署代码已对齐：tag=$SELECTED_TAG commit=$HEAD_COMMIT"
+export APP_IMAGE_TAG="$SELECTED_TAG"
+# 供应链门禁（双保险，与 Validate Production Target 一致）：代理镜像只接受
+# 已批准不可变 digest；docker-compose 侧 image: ${LINK_CHECK_PROXY_IMAGE:?...}
+# 的 :? 必需形式同样会在缺失时拒绝 compose 启动。
+if ! [[ "${LINK_CHECK_PROXY_IMAGE:-}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "ERROR: 非法代理镜像 digest：${LINK_CHECK_PROXY_IMAGE:-<empty>}"
+    exit 1
+fi
+export LINK_CHECK_PROXY_IMAGE
+echo "代理镜像 digest 已批准：$LINK_CHECK_PROXY_IMAGE"
+
+# 代理与专用 Worker 的 deadline 密钥文件必须已配置且存在（compose secret
+# 挂载要求；缺失时容器启动失败，提前给出清晰错误）。路径值在远端 .env。
+if ! grep -q '^LINK_CHECK_DEADLINE_KEYS_FILE=' .env; then
+    echo "ERROR: 远端 .env 缺少 LINK_CHECK_DEADLINE_KEYS_FILE（deadline 签名密钥文件路径），代理与专用 Worker 无法启动"
+    exit 1
+fi
+KEYS_FILE="$(sed -n 's/^LINK_CHECK_DEADLINE_KEYS_FILE=//p' .env | tail -n 1 | tr -d '"')"
+if [[ -z "$KEYS_FILE" || ! -f "$KEYS_FILE" ]]; then
+    echo "ERROR: deadline 密钥文件不存在或不可读：${KEYS_FILE:-<empty>}（LINK_CHECK_DEADLINE_KEYS_FILE）"
+    exit 1
+fi
+
+docker compose config --quiet
+
+# 生产 bootstrap-only（设计 §7.3 / 首次部署阶段 1）：批准 digest、checksum、
+# 离线 load 与 Tag 对齐门禁均已通过，但只启动 link-check-proxy 完成网络与
+# 端点创建；不重启其他服务、不启动专用 Worker、不执行防火墙门禁（此时
+# 防火墙尚未安装）。root 安装防火墙并确认就绪契约后，用
+# LINK_CHECK_BOOTSTRAP_ONLY=false 重跑同一 Tag。
+if [[ "$LINK_CHECK_BOOTSTRAP_ONLY" == "true" ]]; then
+    docker compose up -d --no-build --pull never link-check-proxy
+    docker compose ps link-check-proxy
+    echo "生产 Proxy-only bootstrap 完成；防火墙门禁尚未放行 Worker"
+    exit 0
+fi
+
+# 防火墙实时复核门禁（设计 §14 / 安全不变量 3，无 sudo；必须在停止任何后台
+# 服务之前）：1) egress 单元 active；2) systemctl start
+# link-check-firewall-reverify.service —— 经 polkit 白名单（仓库分发的
+# 50-link-check-firewall-gate.rules）触发 root 原子执行「清 marker → 实时检查
+# 实际内核规则 → 通过才重签」；规则在 marker 签发后漂移时单元失败、旧 marker
+# 被撤销，杜绝「marker 仍有效但实际未隔离」；3) .env 的 backend 与就绪契约
+# 一致；4) check-ready 返回 0。任一失败即拒绝启动 worker-work-link-check，
+# 且不触碰其他服务。
+FIREWALL_BACKEND="$(sed -n 's/^LINK_CHECK_FIREWALL_BACKEND=//p' .env | tail -n 1 | tr -d '"')"
+case "$FIREWALL_BACKEND" in
+  iptables|nftables) ;;
+  *) echo "ERROR: LINK_CHECK_FIREWALL_BACKEND 非法或缺失（.env 必须与就绪契约 backend 一致）"; exit 1 ;;
+esac
+systemctl is-active --quiet link-check-egress.service || {
+  echo "ERROR: link-check-egress.service 未 active，拒绝启动专用 Worker（请先由 root 安装并启用防火墙）"
+  exit 1
+}
+systemctl start link-check-firewall-reverify.service || {
+  echo "ERROR: 防火墙实时复核失败（专用规则漂移/缺失、复核单元未安装，或部署账号未获 polkit 白名单授权——Interactive authentication required），拒绝启动专用 Worker（请由 root 检查 iptables.sh check / polkit 配置后重试）"
+  exit 1
+}
+LINK_CHECK_FIREWALL_BACKEND="$FIREWALL_BACKEND" /usr/local/sbin/iptables.sh check-ready
 
 check_no_running_geo_tasks() {
     docker compose run --rm -T api python - <<'CHECK_RUNNING_GEO_TASKS'
@@ -361,33 +505,14 @@ if blocked:
 print("未检测到正在跑的采集/分析/报告任务，可以重启后台服务。")
 CHECK_RUNNING_GEO_TASKS
 }
-
-cd "$PROD_DEPLOY_PATH"
-if ! [[ "$SELECTED_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-    echo "ERROR: 非法发布 Tag：$SELECTED_TAG"
-    exit 1
-fi
-git rev-parse --is-inside-work-tree >/dev/null
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-    echo "ERROR: 生产部署目录存在已跟踪文件的未提交改动，拒绝切换发布版本。"
-    git status --short
-    exit 1
-fi
-git fetch --no-tags origin "refs/tags/${SELECTED_TAG}:refs/tags/${SELECTED_TAG}"
-git checkout --detach "refs/tags/${SELECTED_TAG}"
-TAG_COMMIT="$(git rev-parse "${SELECTED_TAG}^{commit}")"
-HEAD_COMMIT="$(git rev-parse HEAD)"
-if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then
-    echo "ERROR: 服务器代码未切换到所选 Tag。"
-    exit 1
-fi
-echo "服务器部署代码已对齐：tag=$SELECTED_TAG commit=$HEAD_COMMIT"
-export APP_IMAGE_TAG="$SELECTED_TAG"
-docker compose config --quiet
 check_no_running_geo_tasks
+# 代理容器不随 stop 列表停止（避免中断链接检查）；up 单独执行，镜像 digest
+# 未变化时 compose 视为 no-op，不重建不中断。worker-work-link-check 的
+# depends_on: link-check-proxy: service_healthy 保证代理健康后才启动专用 Worker。
 docker compose stop $RESTART_BACKGROUND_SERVICES
 # 禁止迁移容器继承 SSH heredoc 的 stdin，避免吞掉后续 Compose 发布命令。
 docker compose run --rm -T api python -m alembic -c backend/alembic.ini upgrade head </dev/null
+docker compose up -d --no-build --pull never link-check-proxy
 docker compose up -d --no-build --pull never $RESTART_BACKGROUND_SERVICES
 docker compose up -d --no-build --pull never api
 docker compose ps

@@ -26,9 +26,7 @@ from app.geo_monitoring.agents.llm import (
 )
 from app.geo_monitoring.agents import llm as llm_module
 from app.geo_monitoring.agents.schemas import (
-    InsightSummaryOutput,
-    RecommendationIntentOutput,
-    RiskAssessmentOutput,
+    DomainSourceTypeLLMOutput,
 )
 from app.core.exceptions import BusinessException
 from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
@@ -58,11 +56,7 @@ def _config(**overrides: Any) -> AgentLLMConfig:
 
 
 def _recommendation_payload(**overrides: Any) -> dict[str, Any]:
-    payload = {
-        "intent": "recommend",
-        "confidence": 0.92,
-        "evidence": "回答明确推荐目标品牌。",
-    }
+    payload = {"items": []}
     payload.update(overrides)
     return payload
 
@@ -105,16 +99,16 @@ class FakeTransport:
 
 def _request(**overrides: Any) -> AgentLLMRequest:
     defaults = {
-        "template_key": "classify_recommendation",
-        "variables": {"answer_text": "品牌表现不错，值得推荐。"},
-        "output_schema": RecommendationIntentOutput,
-        "agent_code": "classify_recommendation",
+        "template_key": "classify_domain_source_types",
+        "variables": {"items_json": "[]"},
+        "output_schema": DomainSourceTypeLLMOutput,
+        "agent_code": "classify_domain_source_types",
         "request_id": "req-agent-1",
         "run_id": 1,
         "platform_code": "qwen",
         "failure_context": LLMCallContext.new(
             source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
-            operation="classify_recommendation",
+            operation="classify_domain_source_types",
             request_id="req-agent-1",
             biz_type="monitor_run",
             biz_id="1",
@@ -162,6 +156,97 @@ def test_openai_chat_transport_disables_sdk_retries(monkeypatch):
     assert captured["max_retries"] == 0
 
 
+def test_agent_llm_client_aclose_closes_transport():
+    closed: list[bool] = []
+
+    class _ClosingTransport(FakeTransport):
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    client = _client(_ClosingTransport(responses=[]))
+
+    asyncio.run(client.aclose())
+
+    assert closed == [True]
+
+
+def test_agent_llm_client_aclose_noop_when_transport_has_no_aclose():
+    # DashScope 传输层无异步 HTTP 客户端；close 应为空操作且不抛错
+    client = _client(FakeTransport(responses=[]))
+
+    asyncio.run(client.aclose())
+
+
+def test_openai_chat_transport_aclose_closes_sdk_client(monkeypatch):
+    closed: list[bool] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+    transport = llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    asyncio.run(transport.aclose())
+
+    assert closed == [True]
+
+
+def test_openai_chat_transport_aclose_falls_back_to_coroutine_close_when_sdk_lacks_aclose(
+    monkeypatch,
+):
+    # openai 1.109.x 移除 AsyncOpenAI.aclose，且 close() 本身返回协程，必须被等待
+    closed: list[bool] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+    transport = llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    asyncio.run(transport.aclose())
+
+    assert closed == [True]
+
+
+def test_openai_chat_transport_aclose_tolerates_sync_close_returning_none(monkeypatch):
+    # 兼容 close() 为普通同步函数、返回 None 的 SDK 变体
+    closed: list[bool] = []
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(llm_module, "AsyncOpenAI", FakeAsyncOpenAI)
+    transport = llm_module.OpenAIChatTransport(
+        base_url=BASE_URL,
+        api_key=API_KEY,
+        timeout_seconds=5.0,
+    )
+
+    asyncio.run(transport.aclose())
+
+    assert closed == [True]
+
+
 def test_success_structured_output():
     transport = FakeTransport(
         [_completion(json.dumps(_recommendation_payload(), ensure_ascii=False))]
@@ -171,13 +256,12 @@ def test_success_structured_output():
     result = asyncio.run(client.generate_structured(_request()))
 
     assert isinstance(result, AgentLLMResult)
-    assert isinstance(result.parsed, RecommendationIntentOutput)
-    assert result.parsed.intent.value == "recommend"
-    assert result.parsed.confidence == pytest.approx(0.92)
-    assert result.prompt_version == "1.1.0"
-    assert result.input_metadata["prompt_version"] == "1.1.0"
-    assert result.input_metadata["agent_code"] == "classify_recommendation"
-    assert result.input_metadata["template_key"] == "classify_recommendation"
+    assert isinstance(result.parsed, DomainSourceTypeLLMOutput)
+    assert result.parsed.items == []
+    assert result.prompt_version == "1.2.0"
+    assert result.input_metadata["prompt_version"] == "1.2.0"
+    assert result.input_metadata["agent_code"] == "classify_domain_source_types"
+    assert result.input_metadata["template_key"] == "classify_domain_source_types"
     assert result.model == MODEL
     assert result.prompt_tokens == 10
     assert result.completion_tokens == 5
@@ -461,14 +545,14 @@ def test_invalid_json_repair_still_fails():
     assert result.repair_attempted is True
     assert result.error_code == "parse_failed"
     assert result.raw_text is not None
-    assert result.prompt_version == "1.1.0"
+    assert result.prompt_version == "1.2.0"
     assert "parse" in result.error_message.lower() or "json" in result.error_message.lower()
 
 
 def test_missing_fields_repair_once_success():
     transport = FakeTransport(
         [
-            _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
+            _completion(json.dumps({"items": [{"domain": "", "source_type": "x"}]}, ensure_ascii=False)),
             _completion(json.dumps(_recommendation_payload(), ensure_ascii=False)),
         ]
     )
@@ -483,8 +567,8 @@ def test_missing_fields_repair_once_success():
 def test_missing_fields_repair_still_fails():
     transport = FakeTransport(
         [
-            _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
-            _completion(json.dumps({"intent": "recommend"}, ensure_ascii=False)),
+            _completion(json.dumps({"items": [{"domain": "", "source_type": "x"}]}, ensure_ascii=False)),
+            _completion(json.dumps({"items": [{"domain": "", "source_type": "x"}]}, ensure_ascii=False)),
         ]
     )
     client, sink = _failure_sink_client(transport)
@@ -512,7 +596,7 @@ def test_logs_redact_api_key_and_truncates_input(caplog: pytest.LogCaptureFixtur
     with caplog.at_level(logging.INFO, logger="app.geo_monitoring.agents.llm"):
         asyncio.run(
             client.generate_structured(
-                _request(variables={"answer_text": long_answer})
+                _request(variables={"items_json": long_answer})
             )
         )
 
@@ -530,7 +614,7 @@ def test_input_metadata_records_truncation():
     client = _client(transport, max_input_chars=80)
 
     result = asyncio.run(
-        client.generate_structured(_request(variables={"answer_text": long_answer}))
+        client.generate_structured(_request(variables={"items_json": long_answer}))
     )
 
     assert isinstance(result, AgentLLMResult)
@@ -538,16 +622,12 @@ def test_input_metadata_records_truncation():
     assert result.input_metadata["original_input_chars"] == len(long_answer)
 
 
-def test_other_output_schemas():
+def test_domain_source_type_output_schema():
     transport = FakeTransport(
         [
             _completion(
                 json.dumps(
-                    {
-                        "intent": "recommend",
-                        "confidence": 0.8,
-                        "evidence": "明确推荐目标品牌。",
-                    },
+                    {"items": [{"domain": "example.com", "source_type": "news_media"}]},
                     ensure_ascii=False,
                 )
             )
@@ -558,74 +638,13 @@ def test_other_output_schemas():
     result = asyncio.run(
         client.generate_structured(
             _request(
-                template_key="classify_recommendation",
-                output_schema=RecommendationIntentOutput,
-                agent_code="classify_recommendation",
+                variables={"items_json": '[{"domain": "example.com"}]'},
             )
         )
     )
 
-    assert isinstance(result.parsed, RecommendationIntentOutput)
-    assert result.parsed.intent.value == "recommend"
-
-
-def test_risk_and_insight_schemas():
-    transport = FakeTransport(
-        [
-            _completion(
-                json.dumps(
-                    {
-                        "level": "medium",
-                        "topics": ["竞品压制"],
-                        "summary": "存在可见度风险。",
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-            _completion(
-                json.dumps(
-                    {
-                        "platform_summary": "整体表现中等。",
-                        "key_gaps": ["首推不足"],
-                        "suggestions": [
-                            {
-                                "priority": "P1",
-                                "title": "加强首推",
-                                "detail": "优化 Prompt 证据。",
-                            }
-                        ],
-                    },
-                    ensure_ascii=False,
-                )
-            ),
-        ]
-    )
-    client = _client(transport)
-
-    risk = asyncio.run(
-        client.generate_structured(
-            _request(
-                template_key="assess_risk",
-                variables={"metrics_summary": "mention_rate=0.2"},
-                output_schema=RiskAssessmentOutput,
-                agent_code="assess_risk",
-            )
-        )
-    )
-    insight = asyncio.run(
-        client.generate_structured(
-            _request(
-                template_key="generate_insights",
-                variables={"platform_code": "qwen", "metrics_summary": "mention_rate=0.2"},
-                output_schema=InsightSummaryOutput,
-                agent_code="generate_insights",
-            )
-        )
-    )
-
-    assert isinstance(risk.parsed, RiskAssessmentOutput)
-    assert isinstance(insight.parsed, InsightSummaryOutput)
-    assert insight.parsed.suggestions[0].priority.value == "P1"
+    assert isinstance(result.parsed, DomainSourceTypeLLMOutput)
+    assert result.parsed.items[0].domain == "example.com"
 
 
 def test_build_agent_llm_config_raises_when_settings_incomplete(tmp_path):
@@ -860,7 +879,7 @@ def test_unconfigured_client_emits_config_failure_with_zero_attempts():
             _request(
                 failure_context=LLMCallContext.new(
                     source=LLMFailureSource.GEO_MONITORING_ANALYSIS,
-                    operation="assess_risk",
+                    operation="classify_domain_source_types",
                     biz_type="monitor_run",
                     biz_id="7",
                     run_id=7,
@@ -876,11 +895,11 @@ def test_unconfigured_client_emits_config_failure_with_zero_attempts():
     assert record.error_code == "agent_llm_not_configured"
     assert record.attempts == 0
     assert record.run_id == 7
-    assert record.operation == "assess_risk"
+    assert record.operation == "classify_domain_source_types"
 
 
 def test_success_call_does_not_emit_failure_sink():
-    transport = FakeTransport([_completion('{"intent": "recommend", "confidence": 0.9, "evidence": "x"}')])
+    transport = FakeTransport([_completion('{"items": []}')])
     client, sink = _failure_sink_client(transport)
 
     import asyncio
@@ -905,7 +924,7 @@ def test_parse_failure_emits_record_with_raw_response_and_repair():
     record = sink[0]
     assert record.run_id == 1
     assert record.platform_code == "qwen"
-    assert record.operation == "classify_recommendation"
+    assert record.operation == "classify_domain_source_types"
     assert record.request_id == "req-agent-1"
     # Codex P1：解析/修复最终失败属 parse 阶段，非传输 invoke
     assert record.failure_stage == "parse"
@@ -913,7 +932,7 @@ def test_parse_failure_emits_record_with_raw_response_and_repair():
     assert record.raw_response == "not-json-at-all"
     assert record.repair_attempted is True
     assert record.rendered_prompt is not None
-    assert "值得推荐" in record.rendered_prompt
+    assert "items" in record.rendered_prompt
     # 首次解析错误必须记录；repair 未得到响应时对应字段保持 NULL
     assert record.initial_parse_error is not None
     assert "json" in record.initial_parse_error.lower()
@@ -957,7 +976,7 @@ def test_rendered_prompt_truncated_to_max_failure_log_chars():
 
     import asyncio
 
-    asyncio.run(client.generate_structured(_request(variables={"answer_text": "长" * 500})))
+    asyncio.run(client.generate_structured(_request(variables={"items_json": "长" * 500})))
     assert len(sink) == 1
     assert len(sink[0].rendered_prompt) <= 50
 
@@ -1043,16 +1062,16 @@ def test_empty_main_response_keeps_raw_response_empty():
 
 def test_failure_log_redacts_api_key_across_truncation_boundary():
     # 脱敏必须先于截断：key 跨截断边界时不得以明文片段入库。
-    # answer_text 位于 user prompt 中部（模板其后还有规则后缀），因此直接用同一
+    # items_json 位于 user prompt 中部（模板其后还有规则后缀），因此直接用同一
     # 渲染函数算出 key 在原始 prompt 中的位置，把截断窗口精确落在 key 内部
     # （旧顺序「先截断后脱敏」会残留 key 头部明文片段）。
     import asyncio
 
     from app.geo_monitoring.agents.prompts import render_prompt
 
-    answer_text = API_KEY + "x" * 100  # 119 字符 < max_input_chars=200，不会被输入截断
+    items_json = API_KEY + "x" * 100  # 119 字符 < max_input_chars=200，不会被输入截断
     system_prompt, user_prompt, _ = render_prompt(
-        "classify_recommendation", {"answer_text": answer_text}
+        "classify_domain_source_types", {"items_json": items_json}
     )
     raw = system_prompt + "\n\n" + user_prompt
     key_pos = raw.index(API_KEY)
@@ -1068,7 +1087,7 @@ def test_failure_log_redacts_api_key_across_truncation_boundary():
     )
     asyncio.run(
         client.generate_structured(
-            _request(variables={"answer_text": answer_text})
+            _request(variables={"items_json": items_json})
         )
     )
     record_prompt = sink[0].rendered_prompt

@@ -384,6 +384,9 @@ def evaluate_project_platforms(
                 prompt_ids=(prompt_id,),
                 platform_codes=(platform_code,),
                 configured_brand_ids=metric_base.configured_brand_ids,
+                # 手工构造子 scope 必须复制品牌比较范围与指标定义指纹
+                brand_comparison_scope=metric_base.brand_comparison_scope,
+                metric_definition_fingerprint=metric_base.metric_definition_fingerprint,
             )
             platform_name = platform_names.get(platform_code, platform_code)
             if frozen:

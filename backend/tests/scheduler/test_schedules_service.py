@@ -7,16 +7,12 @@ from freezegun import freeze_time
 from sqlalchemy import select
 
 from app.core.exceptions import BusinessException
-from app.geo_monitoring.models import (
-    MonitorRun,
-    MonitorSchedule,
-    MonitorScheduleExecutionLog,
-)
 from app.geo_monitoring.schemas import ScheduleCreate, ScheduleUpdate
 from app.geo_monitoring.services import schedules as schedule_service
+from app.models.schedule import GeoSchedule
 
 
-def _create_schedule(db, project_id: int, **overrides) -> MonitorSchedule:
+def _create_schedule(db, project_id: int, **overrides) -> GeoSchedule:
     payload = ScheduleCreate(
         name=overrides.pop("name", "daily-run"),
         cron_expr=overrides.pop("cron_expr", "0 9 * * *"),
@@ -63,9 +59,9 @@ def test_reconcile_changed_collection_soft_deletes_old_and_creates_new(db, proje
     assert old.enabled is False
     assert old.deleted_at is not None
     active = db.execute(
-        select(MonitorSchedule).where(
-            MonitorSchedule.project_id == project_id,
-            MonitorSchedule.is_deleted.is_(False),
+        select(GeoSchedule).where(
+            GeoSchedule.scope_id == project_id,
+            GeoSchedule.is_deleted.is_(False),
         )
     ).scalar_one()
     assert active.id != old.id
@@ -84,8 +80,13 @@ def test_reconcile_unique_conflict_raises_40904_without_internal_rollback(
     时撞部分唯一索引触发 IntegrityError；修复点是不在服务内部 rollback，否则
     phantom 代表的"外层无关写入"会在外层捕获异常前被静默清除。
     """
-    phantom = MonitorSchedule(
-        project_id=project_id,
+    phantom = GeoSchedule(
+        scope_id=project_id,
+        scope_type="project",
+        managed_by="project",
+        task_class="business",
+        task_type="monitor_run",
+        trigger_type="cron",
         name="冲突调度",
         cron_expr="0 9 * * *",
         timezone="Asia/Shanghai",
@@ -108,7 +109,7 @@ def test_reconcile_unique_conflict_raises_40904_without_internal_rollback(
     # 外层统一回滚：phantom 与本次协调写入全部撤销，会话可复用
     db.rollback()
     remaining = db.execute(
-        select(MonitorSchedule.id).where(MonitorSchedule.project_id == project_id)
+        select(GeoSchedule.id).where(GeoSchedule.scope_id == project_id)
     ).scalars().all()
     assert remaining == []
 
@@ -150,9 +151,9 @@ def test_reconcile_same_name_rebuild_after_soft_delete(db, project_id):
     )
     assert second_pass is True
     active = db.execute(
-        select(MonitorSchedule).where(
-            MonitorSchedule.project_id == project_id,
-            MonitorSchedule.is_deleted.is_(False),
+        select(GeoSchedule).where(
+            GeoSchedule.scope_id == project_id,
+            GeoSchedule.is_deleted.is_(False),
         )
     ).scalar_one()
     assert active.cron_expr == "0 11 * * *"
@@ -236,7 +237,7 @@ def test_shanghai_cron_nine_am_idempotency_key_uses_utc_store_time():
 
 
 @freeze_time("2026-06-17 01:00:00")
-def test_compute_next_fire_time_uses_schedule_timezone(db, project_id):
+def test_create_schedule_provisional_next_run_uses_schedule_timezone(db, project_id):
     schedule = _create_schedule(
         db,
         project_id,
@@ -254,7 +255,7 @@ def test_compute_next_fire_time_uses_schedule_timezone(db, project_id):
 
 
 @freeze_time("2026-03-08 06:30:00")
-def test_compute_next_fire_time_handles_dst_gap(db, project_id):
+def test_create_schedule_provisional_next_run_handles_dst_gap(db, project_id):
     schedule = _create_schedule(
         db,
         project_id,
@@ -273,103 +274,6 @@ def test_build_idempotency_key_uses_utc_iso(db, project_id):
     key = schedule_service.build_idempotency_key(42, planned)
 
     assert key == "schedule:42:2026-06-17T09:00:00+00:00"
-
-
-@freeze_time("2026-06-17 09:00:00")
-def test_fire_schedule_creates_run_with_schedule_trigger(db, schedule_setup):
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
-
-    run = schedule_service.fire_schedule(db, schedule.id, planned)
-
-    assert run.trigger_type == "schedule"
-    assert run.triggered_by == schedule.id
-    assert run.collection_source == "molizhishu"
-    assert run.result_json["schedule_idempotency_key"].startswith(
-        f"schedule:{schedule.id}:"
-    )
-    assert run.status == "collecting"
-
-
-@freeze_time("2026-06-17 09:00:00")
-def test_fire_schedule_creates_fact_run_with_observation_matrix(
-    db, schedule_setup
-):
-    """调度 Run 事实化：冻结版本、观察矩阵 prompts × platforms。"""
-    from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
-    from app.geo_monitoring.repositories.observations import list_observations
-
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
-
-    run = schedule_service.fire_schedule(db, schedule.id, planned)
-
-    assert run.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION
-    assert run.fact_integrity_status == "pending"
-    # schedule_setup 装配 1 prompt × 1 平台（molizhishu_doubao_web）
-    assert len(list_observations(db, run.id)) == 1
-
-
-@freeze_time("2026-06-17 09:00:00")
-def test_fire_schedule_is_idempotent_for_same_planned_time(db, schedule_setup):
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
-
-    first = schedule_service.fire_schedule(db, schedule.id, planned)
-    second = schedule_service.fire_schedule(db, schedule.id, planned)
-
-    assert first.id == second.id
-    from sqlalchemy import func, select
-
-    count = db.scalar(
-        select(func.count())
-        .select_from(MonitorRun)
-        .where(MonitorRun.triggered_by == schedule.id)
-    )
-    assert count == 1
-
-
-@freeze_time("2026-06-17 09:00:00")
-def test_fire_schedule_updates_last_and_next_run(db, schedule_setup):
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
-
-    schedule_service.fire_schedule(db, schedule.id, planned)
-    db.refresh(schedule)
-
-    assert schedule.last_run_at is not None
-    assert schedule.next_run_at is not None
-    assert schedule.next_run_at > schedule.last_run_at
-
-
-@freeze_time("2026-06-17 09:00:00")
-def test_resolve_missed_fire_time_fire_once_returns_latest_only(db, schedule_setup):
-    schedule = _create_schedule(
-        db,
-        schedule_setup["project_id"],
-        cron_expr="0 * * * *",
-        misfire_policy="fire_once",
-    )
-    now = datetime(2026, 6, 17, 9, 0, tzinfo=timezone.utc)
-    last_run = datetime(2026, 6, 17, 6, 0, tzinfo=timezone.utc)
-
-    missed = schedule_service.resolve_missed_fire_time(schedule, last_run, now)
-
-    assert missed == datetime(2026, 6, 17, 8, 0, tzinfo=timezone.utc)
-
-
-@freeze_time("2026-06-17 09:00:00")
-def test_resolve_missed_fire_time_ignore_returns_none(db, schedule_setup):
-    schedule = _create_schedule(
-        db,
-        schedule_setup["project_id"],
-        cron_expr="0 * * * *",
-        misfire_policy="ignore",
-    )
-    now = datetime(2026, 6, 17, 9, 0, tzinfo=timezone.utc)
-    last_run = datetime(2026, 6, 17, 6, 0, tzinfo=timezone.utc)
-
-    assert schedule_service.resolve_missed_fire_time(schedule, last_run, now) is None
 
 
 def test_create_schedule_rejects_invalid_cron(db, project_id):
@@ -423,239 +327,163 @@ def test_set_schedule_enabled(db, project_id):
     assert enabled.enabled is True
 
 
-def test_fire_schedule_skips_when_project_has_running_run(db, schedule_setup):
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    running_run = MonitorRun(
-        run_no="RUNNING-SCHEDULE-BLOCKER",
-        project_id=schedule_setup["project_id"],
-        prompt_set_id=schedule_setup["prompt_set"]["id"],
-        prompt_set_version="v1",
-        trigger_type="manual",
-        status="collecting",
-        collection_status="running",
-        analysis_status="skipped",
-        report_status="skipped",
-        collection_source="molizhishu",
-        platform_codes=["deepseek"],
-        expected_query_count=1,
-        total_tasks=1,
+# ---------- Task 7：通用 GeoSchedule 分类列、平台任务隔离与白名单 ----------
+
+
+def _platform_schedule(db, **overrides) -> GeoSchedule:
+    """构造 global 平台调度行：tenant_id=NULL，不关联任何项目。"""
+    row = GeoSchedule(
+        code="platform.skeleton_reconcile",
+        name="平台骨架协调",
+        task_class="system",
+        task_type="skeleton_reconciliation",
+        scope_type="platform",
+        scope_id=None,
+        managed_by="platform",
+        trigger_type="interval",
+        interval_seconds=60,
+        timezone=None,
+        anchor_at=datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc),
+        task_payload={},
+        enabled=True,
+        misfire_policy="fire_once",
     )
-    db.add(running_run)
+    for key, value in overrides.items():
+        setattr(row, key, value)
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_project_schedule_create_sets_generic_project_scope(db, project_id):
+    schedule = _create_schedule(
+        db, project_id, name="daily", cron_expr="0 9 * * *"
+    )
+
+    assert (schedule.scope_type, schedule.scope_id) == ("project", project_id)
+    assert (
+        schedule.managed_by,
+        schedule.task_class,
+        schedule.task_type,
+        schedule.trigger_type,
+    ) == ("project", "business", "monitor_run", "cron")
+    assert schedule.code is None and schedule.task_payload == {}
+
+
+def test_get_schedule_returns_404_for_platform_row(db, project_id):
+    platform = _platform_schedule(db)
+
+    with pytest.raises(BusinessException) as exc:
+        schedule_service.get_schedule(db, platform.id)
+
+    assert exc.value.code == 40400
+    # 显式守卫消息：不是依赖 project_id=NULL 偶然 fail-closed 的租户/项目缺失路径
+    assert exc.value.message == "监测调度不存在"
+
+
+def test_list_schedules_excludes_platform_rows(db, project_id):
+    platform = _platform_schedule(db)
+
+    items, total = schedule_service.list_schedules(
+        db, project_id=project_id, page=1, page_size=10
+    )
+
+    assert total == 0
+    assert all(item.id != platform.id for item in items)
+
+
+def test_list_project_monitor_frequencies_excludes_platform_rows(db, project_id):
+    _platform_schedule(db)
+
+    assert schedule_service.list_project_monitor_frequencies(db, project_id) == []
+
+
+def test_set_schedule_enabled_invalid_cron_returns_40050(db, project_id):
+    # 存量非法行：绕过校验直插（模拟滚动期遗留数据），启用时须返回业务错误而非 500
+    row = GeoSchedule(
+        scope_id=project_id,
+        scope_type="project",
+        managed_by="project",
+        task_class="business",
+        task_type="monitor_run",
+        trigger_type="cron",
+        name="非法 cron 存量行",
+        cron_expr="not-a-cron",
+        timezone="Asia/Shanghai",
+        enabled=False,
+        misfire_policy="fire_once",
+        task_payload={},
+    )
+    db.add(row)
     db.commit()
 
-    planned = schedule_service.as_utc(schedule.next_run_at)
-    result = schedule_service.fire_schedule(db, schedule.id, planned)
+    with pytest.raises(BusinessException) as exc:
+        schedule_service.set_schedule_enabled(db, row.id, True)
 
-    assert result is None
-    from sqlalchemy import select
+    assert exc.value.code == 40050
 
-    logs = list(
-        db.execute(
-            select(MonitorScheduleExecutionLog).where(
-                MonitorScheduleExecutionLog.schedule_id == schedule.id
-            )
-        )
-        .scalars()
-        .all()
+
+def test_set_schedule_enabled_invalid_timezone_returns_40051(db, project_id):
+    row = GeoSchedule(
+        scope_id=project_id,
+        scope_type="project",
+        managed_by="project",
+        task_class="business",
+        task_type="monitor_run",
+        trigger_type="cron",
+        name="非法时区存量行",
+        cron_expr="0 9 * * *",
+        timezone="Not/AZone",
+        enabled=False,
+        misfire_policy="fire_once",
+        task_payload={},
     )
-    assert len(logs) == 1
-    assert logs[0].status == "skipped"
-    assert logs[0].skip_reason == "running_run_exists"
-    assert logs[0].blocking_run_id == running_run.id
-    assert logs[0].run_id is None
-    db.refresh(schedule)
-    assert schedule.next_run_at is not None
-    assert schedule.next_run_at > schedule.last_run_at if schedule.last_run_at else True
-
-
-def test_fire_schedule_writes_success_execution_log(db, schedule_setup):
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = schedule_service.as_utc(schedule.next_run_at)
-
-    run = schedule_service.fire_schedule(db, schedule.id, planned)
-
-    from sqlalchemy import select
-
-    log = db.execute(
-        select(MonitorScheduleExecutionLog).where(
-            MonitorScheduleExecutionLog.schedule_id == schedule.id
-        )
-    ).scalar_one()
-    assert log.status == "success"
-    assert log.run_id == run.id
-    assert log.idempotency_key == run.result_json["schedule_idempotency_key"]
-    assert log.finished_at is not None
-
-
-def test_fire_schedule_reuses_execution_log_for_same_planned_time(db, schedule_setup):
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = schedule_service.as_utc(schedule.next_run_at)
-
-    first = schedule_service.fire_schedule(db, schedule.id, planned)
-    second = schedule_service.fire_schedule(db, schedule.id, planned)
-
-    assert second.id == first.id
-    from sqlalchemy import select
-
-    logs = list(
-        db.execute(
-            select(MonitorScheduleExecutionLog).where(
-                MonitorScheduleExecutionLog.schedule_id == schedule.id
-            )
-        )
-        .scalars()
-        .all()
-    )
-    assert len(logs) == 1
-    assert logs[0].status == "success"
-
-
-def test_fire_schedule_pre_commit_failure_leaves_no_orphan_run(
-    db, schedule_setup, monkeypatch
-):
-    """Pre-commit failure inside _create_scheduled_run must not persist an orphan
-    pending Run; otherwise _find_running_project_run would permanently skip every
-    subsequent scheduled fire for the project."""
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = schedule_service.as_utc(schedule.next_run_at)
-
-    def boom(*args, **kwargs):
-        raise RuntimeError("simulated run-creation failure")
-
-    # 在观察矩阵创建阶段注入失败：此时 Run 已 flush 但未提交，事务回滚应清除孤儿 Run。
-    # 不能在更晚的 compute_next_fire_time 处注入——矩阵创建会经号段生成器在共享连接上
-    # 隐式提交外层事务（SQLite StaticPool 单连接制品），回滚无法再清除 Run。
-    monkeypatch.setattr(
-        "app.geo_monitoring.repositories.observations.create_observation_matrix", boom
-    )
-
-    with pytest.raises(RuntimeError):
-        schedule_service.fire_schedule(db, schedule.id, planned)
-
-    from sqlalchemy import select
-
-    # No orphaned Run survives the failure path.
-    runs = list(
-        db.execute(
-            select(MonitorRun).where(MonitorRun.triggered_by == schedule.id)
-        )
-        .scalars()
-        .all()
-    )
-    assert runs == []
-    # A failed execution log is recorded instead.
-    log = db.execute(
-        select(MonitorScheduleExecutionLog).where(
-            MonitorScheduleExecutionLog.schedule_id == schedule.id
-        )
-    ).scalar_one()
-    assert log.status == "failed"
-    assert log.error_code == "RuntimeError"
-    assert log.run_id is None
-    # Next fire for the same planned time is NOT blocked by an orphan pending run.
-    monkeypatch.undo()
-    run2 = schedule_service.fire_schedule(db, schedule.id, planned)
-    assert run2 is not None
-    assert run2.status in ("pending", "collecting")
-
-
-def test_fire_schedule_post_commit_enqueue_failure_keeps_run_collecting(
-    db, schedule_setup, monkeypatch
-):
-    """Post-commit enqueue failure must NOT mark the Run 'failed'. By the time
-    _start_observation_collection raises, it has already committed the Run as
-    'collecting' and some observations may already be in the broker; the worker
-    may still consume them and write results. Marking the Run 'failed' would
-    create the inconsistent "failed Run keeps producing collection results"
-    state. Keep the Run 'collecting' (its true state) and record the enqueue
-    failure on the execution log for audit."""
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = schedule_service.as_utc(schedule.next_run_at)
-
-    def simulated_partial_enqueue_failure(db_arg, run_id):
-        # 模拟真实 _start_observation_collection：先把 Run 提交为 collecting，再在入队阶段失败
-        # （部分消息可能已进入 broker）。
-        from app.geo_monitoring.services.runs import get_run
-
-        run = get_run(db_arg, run_id)
-        run.status = "collecting"
-        run.collection_status = "running"
-        db_arg.commit()
-        raise RuntimeError("simulated broker failure mid-enqueue")
-
-    monkeypatch.setattr(
-        "app.geo_monitoring.services.runs._start_observation_collection",
-        simulated_partial_enqueue_failure,
-    )
-
-    with pytest.raises(RuntimeError):
-        schedule_service.fire_schedule(db, schedule.id, planned)
-
-    db.rollback()  # 清掉异常路径上残留的 session 状态
-    from sqlalchemy import select
-
-    run = db.execute(
-        select(MonitorRun).where(MonitorRun.triggered_by == schedule.id)
-    ).scalar_one()
-    # Codex P1 修复：Run 保持 collecting，不得改成 failed。
-    assert run.status == "collecting"
-    log = db.execute(
-        select(MonitorScheduleExecutionLog).where(
-            MonitorScheduleExecutionLog.schedule_id == schedule.id
-        )
-    ).scalar_one()
-    # 入队失败仍如实记入执行日志，供运维审计。
-    assert log.status == "failed"
-    assert log.run_id == run.id
-    assert log.error_code == "RuntimeError"
-
-
-def test_fire_schedule_repeated_pre_commit_failure_reuses_failed_log(
-    db, schedule_setup, monkeypatch
-):
-    """A second pre-commit failure at the same planned slot must not raise
-    IntegrityError from re-inserting a failed log with the same idempotency_key;
-    the existing failed log is updated in place."""
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    planned = schedule_service.as_utc(schedule.next_run_at)
-
-    def boom(*args, **kwargs):
-        raise RuntimeError("simulated persistent failure")
-
-    monkeypatch.setattr(
-        "app.geo_monitoring.repositories.observations.create_observation_matrix", boom
-    )
-
-    with pytest.raises(RuntimeError):
-        schedule_service.fire_schedule(db, schedule.id, planned)
-    with pytest.raises(RuntimeError):
-        schedule_service.fire_schedule(db, schedule.id, planned)
-
-    from sqlalchemy import select
-
-    logs = list(
-        db.execute(
-            select(MonitorScheduleExecutionLog).where(
-                MonitorScheduleExecutionLog.schedule_id == schedule.id
-            )
-        )
-        .scalars()
-        .all()
-    )
-    assert len(logs) == 1  # 复用，不是重复插入
-    assert logs[0].status == "failed"
-    assert logs[0].error_code == "RuntimeError"
-
-
-def test_fire_schedule_inherits_project_provider_screenshot(db, schedule_setup):
-    from app.geo_monitoring.models import MonitorProject
-
-    schedule = _create_schedule(db, schedule_setup["project_id"])
-    project = db.get(MonitorProject, schedule_setup["project_id"])
-    project.provider_screenshot = 1
+    db.add(row)
     db.commit()
 
-    planned = datetime(2026, 6, 17, 1, 0, tzinfo=timezone.utc)
-    run = schedule_service.fire_schedule(db, schedule.id, planned)
+    with pytest.raises(BusinessException) as exc:
+        schedule_service.set_schedule_enabled(db, row.id, True)
 
-    assert run.provider_screenshot == 1
+    assert exc.value.code == 40051
+
+
+def test_project_schedule_mutable_fields_whitelist_matches_client_schema():
+    assert schedule_service.PROJECT_SCHEDULE_MUTABLE_FIELDS == frozenset(
+        {"name", "cron_expr", "timezone", "enabled", "misfire_policy"}
+    )
+    classification_fields = {
+        "code",
+        "task_class",
+        "task_type",
+        "scope_type",
+        "scope_id",
+        "managed_by",
+        "trigger_type",
+        "task_payload",
+        "anchor_at",
+    }
+    assert schedule_service.PROJECT_SCHEDULE_MUTABLE_FIELDS.isdisjoint(
+        classification_fields
+    )
+
+
+def test_update_schedule_preserves_classification_fields(db, project_id):
+    schedule = _create_schedule(db, project_id, name="before")
+
+    updated = schedule_service.update_schedule(
+        db, schedule.id, ScheduleUpdate(name="after")
+    )
+
+    assert updated.name == "after"
+    assert (updated.scope_type, updated.scope_id, updated.managed_by) == (
+        "project",
+        project_id,
+        "project",
+    )
+    assert (updated.task_class, updated.task_type, updated.trigger_type) == (
+        "business",
+        "monitor_run",
+        "cron",
+    )
+    assert updated.code is None
+    assert updated.task_payload == {}

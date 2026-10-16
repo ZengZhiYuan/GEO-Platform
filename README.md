@@ -2,26 +2,33 @@
 
 GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测项目、品牌、竞品、Prompt 集和 AI 平台配置工作，按 `Prompt x Platform` 发起采集，沉淀 AI 回答、引用源、品牌识别、指标快照、Agent 洞察，并输出 Markdown / HTML / PDF 诊断报告。
 
+平台同时覆盖 GEO 生成与分析能力（`backend/app/geo_generate/`）：品牌知识库（素材解析、向量化、竞品知识）、生成文章工作台（待优化问题、优化分析、信源文章骨架、文章异步生成）。
+
 当前项目已进入生产发布准备与稳定性收口阶段。开发重点包括生产配置与安全门禁、真实采集和 Agent 闭环、运行生命周期、报告可靠性、接口文档同步及上线 smoke；早期 MVP、接口缺口清单和阶段性开发文档已退出当前文档入口。开发重心仍在 `backend/`，`frontend/` 保留 React + Vite + Ant Design 管理端壳层，按具体需求决定是否改动。
 
-- 当前业务 API 前缀：`/api/geo-monitoring`
-- 兼容业务 API 前缀：`/api/v1/geo-monitoring`
-- 当前 Alembic head：`geo_monitoring_0045`
+- 监测业务 API 前缀：`/api/geo-monitoring`
+- 监测兼容 API 前缀：`/api/v1/geo-monitoring`
+- GEO 生成与分析 API 前缀：`/api/geo-generate`
+- 当前 Alembic head：`geo_monitoring_0063`（`alembic heads` 为唯一 head）
 - 默认配置文件：仓库根目录 `.env`
-- 报告默认目录：本地 `./data/reports`，容器内 `/app/backend/data/reports`
+- 报告存储：新报告统一上传 OSS，不再写入本地；`REPORT_STORAGE_DIR`（本地 `./data/reports`，容器内 `/app/backend/data/reports`）仅用于兼容读取历史本地报告
 
 ## 当前能力
 
-- 项目管理：项目列表、项目卡片概览、项目切换器、一步创建项目、创建向导草稿、暂停/恢复监测、删除前关联检查。
+- 项目管理：项目列表、项目卡片概览、项目切换器、一步创建项目（`POST /projects:setup`）、暂停/恢复监测、删除前关联检查。
 - 监测配置：目标品牌、竞品、品牌别名、核心词、Prompt 词库、Prompt 集版本、监测设置、平台端元数据与展示字典。
 - AI 生成辅助：优先 Agent LLM 结构化生成品牌词、竞品和监测问题候选，支持按请求开启 `enable_thinking`；失败或未配置时规则兜底，候选结果不自动落库。
 - 平台采集：支持豆包、通义千问、腾讯元宝、DeepSeek、Kimi 官方 Adapter，以及 `collection_source=molizhishu` 的模力指数第三方采集（11 个 `molizhishu_*` 平台端、ProviderBatch、回调与轮询兜底）。历史 Aidso 数据只读兼容，新建 Run 不再接受 `collection_source=aidso`。
 - 异步运行：创建监测运行时预创建 Observation 事实矩阵（`Run × Prompt × Platform`，冻结 `fact_schema_version`），由 Dramatiq worker 消费 `collection`、`analysis`、`report`、`analytics_cache` 队列；支持轻量进度轮询、普通取消和模力指数采集阶段停止监测，手工触发分析会入队并返回 `queued=true`。确定性页面读取通过 EligibleRunScope 排除未就绪 Run，并只在事实/指标/Prompt 集版本兼容的 cohort 内按项目本地日选择符合条件的 Run；可选独立 Redis 预热近 7/30 天标准页面结果（默认关闭）。
 - 分析指标：品牌可见度、提及率、首位率、平均排名、平台表现、Prompt 竞争力、引用来源、竞品表现、趋势快照等确定性指标。
-- Agent 洞察：采集/分析完成后可通过 LangGraph + OpenAI-compatible LLM 生成诊断和建议，并保留 Agent 执行审计。
-- 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析等原型页面所需聚合接口。
-- 导出与报告：AI 对话记录 CSV、信源引用分析 CSV，以及 Markdown / 结构化 HTML / PDF 监测报告生成、HTML 预览、下载和删除；PDF 默认使用 Chromium，失败时可配置 ReportLab fallback。
-- 定时任务：APScheduler 独立进程轮询启用的 cron 计划并触发监测运行。
+- Agent 分析：运行分析阶段通过 LangGraph + OpenAI-compatible LLM 完成信源类型分类与品牌情感短语提取（失败可降级，不阻塞主 Run），并保留 Agent 执行审计；旧推荐/风险/平台洞察生成任务已下线。
+- 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析、品牌情感等原型页面所需聚合接口。
+- 作品引用追踪：作品库存的导入 / 导出 / 批量状态查询与批量 URL 修改、作品引用明细与趋势、引用事件与日汇总投影、受控代理链接验活与周期复查；整组接口由 `WORK_CITATION_TRACKING_ENABLED` 控制，未启用时返回 `40400`。
+- 导出与报告：AI 对话记录 CSV / XLSX、信源引用分析 CSV，以及 Markdown / 结构化 HTML / PDF 监测报告生成、HTML 预览、下载和删除；PDF 默认使用 Chromium，失败时可配置 ReportLab fallback。
+- 周期报告与报告中心：`competitive_periodic_v2` 竞争订阅周报告按项目周期数据幂等建档并走 OSS 上链，支持强制再生的版本链与项目报告中心分页、周期相交筛选。
+- 品牌知识库（`/api/geo-generate`）：目标品牌素材上传与解析（TXT / Markdown / DOCX）、素材与竞品向量化、五视角知识模板的知识项维护（Markdown 整文档 `PUT` 契约 + `ai` / `manual` 不可变版本切换）、AI 归纳、竞品同步与别名生成、图片 / 图片组 / 链接素材管理、品牌形象编辑，以及统一 KB 任务查询。
+- 生成文章工作台（`/api/geo-generate`）：待优化问题列表、优化分析（每周批次或手动触发，逐问题落库并生成 LLM 优化理由）、信源文章骨架分析（Top-N 信源 × 12 种文章类型 → 骨架指南）、文章异步生成（LangGraph Agentic RAG，仅读实时品牌知识库与最新可用骨架，不触网抓取）。
+- 定时任务：APScheduler 独立进程按 `geo_schedule` 表控平台行统一触发监测运行、竞品周期报告、事实完整性巡检、失败采集补采、作品引用投影恢复与维护、LLM 失败日志与调度执行日志清理，以及生成域的优化分析与骨架分析批次；静态领域 Job 已下线。
 
 ## 技术栈
 
@@ -32,8 +39,10 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 | 异步任务 | Redis + Dramatiq；测试中使用 stub broker |
 | 调度 | APScheduler 独立进程 |
 | 采集 | httpx、tenacity、平台 Adapter、API key 池 |
-| Agent | LangGraph、OpenAI SDK、DashScope 可选传输 |
-| 报告 | Jinja2、Markdown、结构化 HTML、Chromium/Playwright（HTML->PDF 主路径）、ReportLab（fallback）、文件存储 |
+| Agent | LangGraph、OpenAI SDK、DashScope 可选传输；生成域文章生成使用 `langchain-openai` Agentic RAG |
+| 报告 | Jinja2、Markdown、结构化 HTML、Chromium/Playwright（HTML->PDF 主路径）、ReportLab（fallback）、OSS 上链（历史本地文件仅兼容读取） |
+| 生成与分析 | 外部知识库向量服务、Trafilatura（骨架正文抽取）、python-docx（素材解析）、Playwright（抓取回退） |
+| 导出 | CSV；XLSX（openpyxl 生成，xlrd / xlwt 读取兼容） |
 | 配置 | pydantic-settings、`.env`、可选 Nacos |
 | 前端壳层 | React 18、TypeScript、Vite、Ant Design、React Router、Axios |
 
@@ -54,42 +63,62 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 │   │   │   ├── analysis/                 # 指标、品牌、竞品、信源分析
 │   │   │   ├── adapters/                 # 官方 / 模力指数 / 历史 Aidso 采集适配器
 │   │   │   ├── agents/                   # LangGraph Agent 分析链路
-│   │   │   ├── reports/                  # 报告渲染（结构化 HTML/PDF）、文件存储
+│   │   │   ├── reports/                  # 报告渲染（结构化 HTML/PDF）、OSS 上链与历史文件读取
 │   │   │   ├── templates/report/         # md / 结构化 html 报告模板
 │   │   │   ├── models.py                 # 监测域 ORM 模型
+│   │   │   ├── observation_models.py     # Observation 统一事实模型 ORM
+│   │   │   ├── work_citation_schemas.py  # 作品引用追踪 Pydantic 契约
 │   │   │   └── schemas.py                # Pydantic 入参与出参
-│   │   ├── worker/actors/                # Dramatiq collection/analysis/report actor
-│   │   └── scheduler/                    # APScheduler 入口与任务同步
+│   │   ├── geo_generate/                 # GEO 生成与分析业务域（允许依赖监测域）
+│   │   │   ├── api/                      # 品牌知识库 / 工作台接口路由
+│   │   │   ├── services/                 # 素材、知识库、向量化、优化分析、骨架、文章生成
+│   │   │   ├── repositories/             # 查询与持久化封装
+│   │   │   ├── agents/                   # 生成域 Agent 链路
+│   │   │   ├── clients/                  # 外部知识库向量服务客户端
+│   │   │   ├── models.py                 # 生成域 ORM 模型
+│   │   │   └── schemas/                  # Pydantic 入参与出参
+│   │   ├── worker/                       # Dramatiq broker、actor 与进程级 preflight
+│   │   │   ├── actors/                   # collection/analysis/report/... 队列 actor
+│   │   │   └── preflight/                # 链接验活等启动前门禁
+│   │   └── scheduler/                    # APScheduler 入口、表控平台任务与执行日志
 │   ├── alembic/                          # 数据库迁移
-│   ├── scripts/                          # API 联调、E2E、平台 smoke 脚本
-│   └── tests/                            # 后端测试
+│   ├── scripts/                          # API 联调、E2E、平台 smoke、回填与评测脚本
+│   └── tests/                            # 后端测试（含 geo_monitoring / geo_generate / scheduler / worker）
 ├── frontend/                             # 管理端壳层
-├── docs/                                 # API、生命周期、操作手册、任务书、变更片段、数据库资料
+├── docs/                                 # API、生命周期、操作手册、变更片段与设计资料
+│   ├── geo-monitor/                      # 监测侧生命周期、操作手册、作品引用追踪、代理手册
+│   └── geo-generate/                     # 生成域规格、计划与 FEATURE_CHANGES
+├── ops/link-check-proxy/                 # 链接验活受控代理（镜像构建、防火墙与 smoke）
 ├── scripts/                              # 初始化和迁移辅助脚本
 ├── Dockerfile                            # 后端运行镜像
-├── docker-compose.yml                    # API / worker / scheduler 编排
+├── docker-compose.yml                    # API / worker / scheduler / 代理编排
 └── .env.example                          # 本地配置模板
 ```
 
 ## 主要接口模块
 
-所有业务接口都挂在 `/api/geo-monitoring` 下，并同步保留 `/api/v1/geo-monitoring` 兼容前缀。
+监测侧所有业务接口都挂在 `/api/geo-monitoring` 下，并同步保留 `/api/v1/geo-monitoring` 兼容前缀；下表路径均相对 `/api/geo-monitoring`。
 
 | 模块 | 代表接口 |
 | --- | --- |
 | 探针 | `GET /api/health`、`GET /api/ready`、`GET /api/geo-monitoring/health`、`GET /api/geo-monitoring/ready` |
-| 项目 | `GET/POST /projects`、`POST /projects:setup`、`GET /projects/overview`、`POST /projects/{id}/pause`、`POST /projects/{id}/resume` |
-| 创建向导草稿 | `POST /project-drafts`、`PUT /project-drafts/current`、`GET /project-drafts/current` |
-| 品牌与核心词 | `/projects/{project_id}/brands`、`/brands/{brand_id}/aliases`、`/projects/{project_id}/core-keywords` |
-| Prompt | `/prompt-library`、`/projects/{project_id}/prompt-sets`、`/prompt-sets/{id}/prompts`、`/prompt-sets/{id}/activate` |
-| 平台与字典 | `/platforms`、`/platform-endpoints`、`/prompt-types`、`/source-types`、`/benchmarks` |
+| 项目 | `GET /projects`、`POST /projects:setup`（一步创建，唯一创建入口）、`POST /projects`（已封闭，返回迁移指引 `40058`）、`GET /projects/overview`、`GET /projects/options`、`PUT /projects/orders`（仅批量更新展示序号 `sort_order`）、`POST /projects/{project_id}/pause`、`/resume`、`GET /projects/{project_id}/delete-check` |
+| 监测设置 | `GET/PUT /projects/{project_id}/monitor-setup`（Prompt 与监测配置唯一写入口） |
+| 品牌与核心词 | `/projects/{project_id}/brands`、`/brands/{brand_id}/aliases`、`/brand-aliases/{alias_id}`、`/projects/{project_id}/core-keywords`、`/core-keywords/{keyword_id}` |
+| Prompt | `/prompt-library`、`/projects/{project_id}/prompt-sets`、`/prompt-sets/{prompt_set_id}`、`/prompt-sets/{prompt_set_id}/prompts`（以上查询接口只读） |
+| 平台与字典 | `/platforms`、`/platform-endpoints`、`/prompt-types`、`/source-types`、`/benchmarks`、`/providers/molizhishu/regions` |
 | AI 生成 | `/ai/brand-words:generate`、`/ai/competitors:generate`、`/ai/questions:generate`、`/projects/{project_id}/ai/*:generate` |
-| 运行与任务 | `/runs`、`/runs/{run_id}`、`/runs/{run_id}/progress`、`/runs/{run_id}/cancel`、`/runs/{run_id}/stop-monitoring`、`/runs/{run_id}/retry-failed`、`/runs/{run_id}/query-tasks`（兼容存根，恒空列表） |
-| 分析与看板 | `/runs/{run_id}/analyze`、`/runs/{run_id}/analysis`、`/projects/{project_id}/dashboard`、`/projects/{project_id}/dashboard/overview`、`/projects/{project_id}/trends` |
-| 页面级聚合 | `/projects/{project_id}/conversation-questions`、`/competitor-analysis`、`/source-analysis` |
-| 导出 | `/conversation-questions/export`、`/source-analysis/export` |
-| 调度 | `/projects/{project_id}/schedules`、`/schedules/{id}/enable`、`/disable`、`/trigger` |
-| 报告 | `POST /runs/{run_id}/reports`、`GET /reports/{report_id}/download`、`DELETE /reports/{report_id}` |
+| 运行与任务 | `/runs`、`/runs/{run_id}`、`/runs/{run_id}/progress`、`/runs/{run_id}/cancel`、`/runs/{run_id}/stop-monitoring`、`/runs/{run_id}/retry-failed`、`POST /runs/{run_id}/backfill-failed-collections`、`/runs/{run_id}/query-tasks` 与 `/tasks`（兼容存根，恒空列表） |
+| 回答明细 | `GET /runs/{run_id}/answers`、`GET /answers?answer_ids=`（批量）、`GET /answers/{answer_id}`（12 位 Observation ID） |
+| 分析与看板 | `/runs/{run_id}/analyze`、`/runs/{run_id}/analysis`、`/runs/{run_id}/agent-executions`、`/projects/{project_id}/dashboard`、`/dashboard/overview`、`/trends`、`/analysis-filter-options` |
+| 页面级聚合 | `/projects/{project_id}/conversation-questions`（含 `/{prompt_id}/answers`、`/{prompt_id}/evaluation-tags`）、`/competitor-analysis`、`/source-analysis`、`/provider-brand-rankings`、`/brand-sentiment/overview`、`/brand-sentiment/phrases` |
+| 导出 | `/projects/{project_id}/conversation-questions/export`（`csv` / `xlsx`）、`/projects/{project_id}/source-analysis/export`（`csv`） |
+| 调度 | `/projects/{project_id}/schedules`、`/schedules/{schedule_id}`、`/schedules/{schedule_id}/enable`、`/disable`、`/trigger`、`/projects/{project_id}/schedule-execution-logs` |
+| 报告 | `POST /runs/{run_id}/reports`、`GET /runs/{run_id}/reports/preview`、`POST /projects/{project_id}/reports/periodic`、`POST /projects/{project_id}/reports/periodic/preview`、`GET /projects/{project_id}/reports`、`GET /reports/{report_id}/download`、`DELETE /reports/{report_id}` |
+| 报告模板订阅 | `GET/PUT /projects/{project_id}/report-template-subscriptions/competitive_periodic_v2` |
+| LLM 失败审计 | `GET /llm-call-logs`、`GET /llm-call-logs/{call_id}`、`GET /runs/{run_id}/llm-call-logs` |
+| 作品引用追踪 | `/projects/{project_id}/citation-tracking/summary`、`/works`、`/works/{work_id}/citations`、`/trend`、`/works/batch`、`/works/status/batch`、`/works/urls/batch`、`/works/import`、`/works/export`、`/works/{work_id}/projection/retry`（整组受 `WORK_CITATION_TRACKING_ENABLED` 控制） |
+| 平台回调（免鉴权） | `POST /provider-callbacks/molizhishu`（按 `X-Callback-Token` 或 `?token=` 校验 `MOLIZHISHU_CALLBACK_TOKEN`） |
 
 接口返回统一使用：
 
@@ -102,6 +131,19 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 ```
 
 分页接口的 `data` 包含 `items`、`total`、`page`、`page_size`。比率与平均排名等 decimal 字段按字符串返回；无分母时返回 `null`。
+
+GEO 生成与分析接口挂在 `/api/geo-generate` 下，整组启用鉴权，路径均相对该前缀且以 `/projects/{project_id}` 开头：
+
+| 模块 | 代表接口 |
+| --- | --- |
+| 品牌素材 | `POST/GET /projects/{project_id}/brand-kb/materials`、`GET /brand-kb/materials/{material_id}`、`POST /brand-kb/materials/{material_id}/parse`、`DELETE /brand-kb/materials/{material_id}` |
+| 品牌知识 | `GET/PUT /projects/{project_id}/brand-kb/knowledge-items`（Markdown 整文档契约）、`POST /brand-kb/ai-summaries`、`GET/PUT /brand-kb/profile` |
+| 竞品知识 | `GET/POST /projects/{project_id}/competitors`、`POST /competitors/sync`、`POST /competitors/generate-aliases`、`GET/PUT/DELETE /competitors/{competitor_brand_id}` |
+| 图片与链接素材 | `GET/POST /projects/{project_id}/image-groups`、`GET/POST /brand-kb/images`、`POST /brand-kb/images/delete`、`GET/POST /brand-kb/links` |
+| KB 任务 | `GET /projects/{project_id}/kb-tasks`、`GET /kb-tasks/{task_id}` |
+| 工作台（待优化问题 / 优化分析） | `GET /projects/{project_id}/optimization-issues`、`POST /projects/{project_id}/optimization-analysis-runs` |
+| 信源骨架分析 | `POST /projects/{project_id}/skeleton-analysis-runs` |
+| 文章 | `GET /projects/{project_id}/articles`、`GET/PUT/DELETE /articles/{article_id}`、`POST /projects/{project_id}/article-config-candidates`、`POST /projects/{project_id}/generate-articles`（批量异步） |
 
 ## 本地开发
 
@@ -203,10 +245,33 @@ geo_monitoring_0001
   -> geo_generate_0007
   -> geo_monitoring_0043
   -> geo_monitoring_0044
-  -> geo_monitoring_0045 (head)
+  -> geo_generate_0008
+  -> geo_generate_0009
+  -> geo_generate_0010
+  -> geo_monitoring_0045
+  -> geo_monitoring_0046
+  -> geo_monitoring_0047
+  -> geo_monitoring_0048
+  -> geo_monitoring_0049
+  -> geo_monitoring_0050
+  -> geo_monitoring_0051
+  -> geo_monitoring_0052
+  -> geo_monitoring_0053
+  -> geo_monitoring_0054
+  -> geo_monitoring_0055
+  -> geo_monitoring_0056
+  -> geo_monitoring_0057
+  -> geo_monitoring_0058
+  -> geo_monitoring_0059
+  -> geo_monitoring_0060
+  -> geo_monitoring_0061
+  -> geo_monitoring_0062
+  -> geo_monitoring_0063 (head)
 ```
 
-空库和已有数据库都必须通过 Alembic 升级，并以 `alembic heads` 的输出为准。`docs/geo-platform_schema.sql` 是不包含 Observation 新事实 schema 的历史空库快照，不代表当前 head，也不能替代 Alembic 迁移。
+空库和已有数据库都必须通过 Alembic 升级，并以 `alembic heads` 的输出为准。
+
+`scripts/init_geo_monitoring.sql` 是空库一次性建表脚本，转录依据为 head = `geo_monitoring_0055`（2026-08-27），**不包含** 0056～0063，仅用于空库初始化（对非空库执行会重复建对象报错）；执行后仍需 `alembic upgrade head`，不能替代 Alembic 迁移。
 
 ### 3. 启动 API
 
@@ -226,15 +291,16 @@ cd backend
 
 ```powershell
 cd backend
-.\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis app.worker.actors.report `
-  -Q collection analysis report --processes 2 --threads 1
+.\.venv\Scripts\dramatiq.exe app.worker.actors.collection app.worker.actors.analysis app.worker.actors.report app.worker.actors.schedule_tasks `
+  -Q collection analysis report maintenance --processes 2 --threads 1
 ```
 
-worker 消费三类队列：
+worker 消费队列：
 
-- `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底。
-- `analysis`：生成确定性指标快照和 Agent 洞察。
+- `collection`：执行单个 Observation 采集（每次真实尝试创建新 Attempt），可按平台失败隔离和重试；模力指数走 ProviderBatch 提交与回调/轮询兜底；同时消费 `schedule_tasks` 模块中 `monitor_run` 的 `run_scheduled_monitor` Actor。
+- `analysis`：生成确定性指标快照和 Agent 洞察；同时消费 `schedule_tasks` 模块中事实完整性巡检（`run_fact_integrity_audit`）Actor。
 - `report`：生成报告文件。
+- `maintenance`：LLM 失败日志与调度执行日志清理（`run_llm_failure_log_purge` / `run_schedule_execution_log_purge`），由 `worker-maintenance` 消费。
 - `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析；优化理由 LLM（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）由 `worker-geo-generate` 与骨架分析、文章生成队列一并消费，不新增独立 Worker 进程配置。输入超限、证据不足或两次生成失败会使整个优化分析批次失败。生产启用前必须通过匿名化真实模型评测。
 - `skeleton_analysis`：信源文章骨架分析的批次扫描、短 Planner 与 reconciliation；Stage C 组合算法为「快照选 URL → 抓正文 → 上下文预算兜底淘汰 → 两阶段 LLM 结构化合成 `guide_json` / `guide_markdown`」（抓取为 httpx/Trafilatura 正文抽取 → Playwright 回退）。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费；分类/组合 task 由独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`；threads 必须为 1）。Playwright 并发按进程受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` 限制。Scheduler 每日 03:00（Asia/Shanghai）投递批次扫描；项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
 - `article_generation`：生成文章工作台单篇异步生成。由 `worker-geo-generate` 与优化分析、骨架分析队列一并消费；执行时读取实时全部有效品牌文本知识与最新可用对应骨架，不触网抓取/websearch；每篇文章独立 `pending → generating → completed/failed`，单篇失败不回滚同批其他文章。agent 检索/生成循环预算由 `GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25）限制，Actor 墙钟 `GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS`（默认 1800）仅为兜底，两者职责不混用；改 Actor 时限后需重启 worker。真实 LLM smoke 须用户显式授权。
@@ -263,6 +329,10 @@ worker 消费三类队列：
 # 骨架分类/组合 task worker：只消费 skeleton_task；threads 必须为 1
 .\.venv\Scripts\dramatiq.exe app.worker.actors.skeleton_analysis `
   -Q skeleton_task --processes 2 --threads 1
+
+# maintenance worker：LLM 失败日志与调度执行日志清理（schedule_tasks 模块）
+.\.venv\Scripts\dramatiq.exe app.worker.actors.schedule_tasks `
+  -Q maintenance --processes 1 --threads 1
 ```
 
 推荐的生产环境变量：
@@ -278,6 +348,8 @@ GEO_GENERATE_WORKER_PROCESSES=1
 GEO_GENERATE_WORKER_THREADS=1
 GEO_GENERATE_SKELETON_TASK_WORKER_PROCESSES=2
 GEO_GENERATE_SKELETON_TASK_WORKER_THREADS=1
+MAINTENANCE_WORKER_PROCESSES=1
+MAINTENANCE_WORKER_THREADS=1
 ```
 
 ### 5. 启动 scheduler
@@ -289,7 +361,7 @@ cd backend
 .\.venv\Scripts\python.exe -m app.scheduler.main
 ```
 
-scheduler 会按 `SCHEDULER_POLL_SECONDS` 周期同步数据库中启用的 cron 调度，并触发监测运行。
+scheduler 会按 `SCHEDULER_POLL_SECONDS` 周期同步数据库中启用的 cron 调度，并触发监测运行；被触发的执行日志清理等维护任务由 `worker-maintenance` 消费 `maintenance` 队列。
 
 ## 采集运行示例
 
@@ -388,7 +460,20 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 
 ### 周期报告与报告中心
 
-系统固定注册四个全局周期任务（不写入 `geo_monitor_schedule`，时区 `Asia/Shanghai`）：周报每周一 02:00、月报每月 1 日 03:00、季报每季度首月 1 日 04:00、年报每年 1 月 1 日 05:00。每个 Cron 只计算上一个自然周期（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（唯一键 `project_id+report_type+period_start+period_end+format`）并投递 **单报告 Actor** 渲染 PDF 并走 OSS-only 上链。周期报告 `run_id=NULL`、`format=pdf`、确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
+竞争订阅周批次由统一调度表 `geo_schedule` 平台行 `competitive_subscription.weekly` 表控（cron `0 7 * * mon`、时区 `Asia/Shanghai`，二期模板仅支持 weekly）。触发时按**计划触发时刻**（而非实际 Handler 开始时间）计算上一个自然周（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（逻辑版本键 `project_id+report_type+period_start+period_end+template_code+generation_no`，`format` 不参与，版本序号跨格式连续）并投递 **单报告 Actor** 渲染产物并走 OSS-only 上链。周期报告 `run_id=NULL`：新生成的 `competitive_periodic_v2` 周报 `format=html`（自包含 HTML，第 1.2 节交互趋势图与筛选联动的总体对比由报告内脚本切换后端预计算数据，不引用外部资源），历史 `format=pdf` 报告保持合法、可查询、可下载、可重试，不重命名也不批量转换；确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
+
+> **报告 LLM 信源优化分析：** `competitive_periodic_v2` 报告第 3 章「指标分析（优化哪个信源）」
+> 由 `worker-report` 在报告生成阶段同步等待一次 Agent LLM 调用（API 与 Scheduler 不等待）。
+> LLM 输入只来自监测域：第 1 章确定性指标、`geo_tracked_work` 与作品引用事实的确定性聚合；
+> `source_key` 固定为 `TrackedWork.normalized_domain`，输出必须通过候选边界校验。
+> 无已发布作品引用事实时不调用 LLM，第 3 章显示「缺少已发布作品引用事实，无法形成信源优化分析」；
+> LLM 未配置/超时/解析或校验失败时报告进入 `failed`，不交付缺失第 3 章的产物。
+> 输入与成功结果先落 `geo_report` 审计列（`report_llm_input_snapshot` /
+> `report_llm_input_hash` / `report_llm_schema_version` / `report_llm_result_json` /
+> `report_llm_model` / `report_llm_generated_at`），渲染/OSS 重试只复用已保存结果，不重复调用 LLM。
+> 生产启用前需确认 `AGENT_LLM_BASE_URL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_MODEL` 显式配置、
+> `REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED=true`、超时/重试（默认 90s / 2 次）、
+> `geo_llm_call_log` 失败审计表与 `worker-report` 的网络可达性。
 
 项目报告中心（分页、租户隔离、周期相交筛选）：
 
@@ -404,9 +489,9 @@ GET /api/geo-monitoring/projects/{project_id}/reports?report_type=weekly&status=
 
 ## 后端部署、发布与回滚
 
-`docker-compose.yml` 只编排后端 API、Dramatiq worker 和 APScheduler scheduler，不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-work-tracking`、`worker-work-link-check`、`worker-analysis`、`worker-report`、`worker-analytics-cache`、`worker-geo-generate`、`worker-skeleton-task` 等服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（作品链接检查、analytics cache / GEO 生成队列仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。`worker-geo-generate` 复用同一 Playwright 基础镜像并消费 `optimization_analysis`、`skeleton_analysis` 与 `article_generation`；`worker-skeleton-task` 只消费 `skeleton_task`。发布环境必须用出站网络策略禁止 RFC1918、loopback、link-local 和云元数据地址，作为抓取 SSRF 防护的运维补充。
+`docker-compose.yml` 编排后端 API、Dramatiq worker、APScheduler scheduler 与链接验活受控代理 `link-check-proxy`（含四个固定端点网络与 deadline 签名 Docker secret），不启动 PostgreSQL、Redis、Nacos。生产建议将 Dramatiq worker 拆分为 `worker-collection`、`worker-work-tracking`、`worker-work-link-check`、`worker-analysis`、`worker-report`、`worker-analytics-cache`、`worker-geo-generate`、`worker-skeleton-task`、`worker-maintenance` 等服务；如部署文件尚未拆分，可继续使用 all-in-one `worker` 服务临时过渡（作品链接检查、analytics cache / GEO 生成队列仍建议单独进程）。所有后端服务启用 Docker `init: true`，由容器 init 进程回收 Playwright/Chromium 等短生命周期子进程，避免业务进程承担 PID 1 reaper 职责。连接信息从根目录 `.env` 读取；现有 `REDIS_URL` 仅服务 Dramatiq / 凭证池，analytics 预热使用独立的 `ANALYTICS_CACHE_REDIS_*`。`worker-geo-generate` 复用同一 Playwright 基础镜像并消费 `optimization_analysis`、`skeleton_analysis` 与 `article_generation`；`worker-skeleton-task` 只消费 `skeleton_task`；`worker-maintenance` 只消费 `maintenance` 队列（LLM 失败日志 / 调度执行日志清理）。发布环境必须用出站网络策略禁止 RFC1918、loopback、link-local 和云元数据地址，作为抓取 SSRF 防护的运维补充。
 
-**Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/Playwright本地基础镜像运维手册.md)。
+**Playwright 本地基础镜像：** 无 Registry 环境必须先在实际 Docker 构建节点准备 `geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1`。该低频基础镜像固化 Playwright、Chromium Headless Shell、系统 Chromium 依赖、中文字体、`gosu` 和 `appuser`；日常业务构建不再访问 Playwright CDN。Jenkins 构建前会检查该镜像，缺失时明确失败，不自动下载或回退。首次构建、仓库外备份、恢复和升级步骤见 [Playwright 本地基础镜像运维手册](./docs/geo-monitor/Playwright本地基础镜像运维手册.md)。
 
 **发布前：** 备份数据库和报告目录；确认 `.env` 中 `APP_ENV=prod`、`DRAMATIQ_BROKER=redis`、Agent LLM 与需启用的平台开关已显式配置（未启用的官方平台保持 `*_ENABLED=false`；Nacos 不可用时设 `NACOS_ENABLED=false` 使用本地 `.env` 兜底）。生产还必须显式配置 `OSS_BASE_URL` 与 `OSS_CLIENT_ID` / `USERNAME` / `PASSWORD` / `RSA_PUBLIC_KEY`（`OSS_TENANT_ID` 默认 `000000`），否则新报告上链与生成域素材/图片 OSS 确认删除均无法工作，应用启动 fail-fast。
 
@@ -443,15 +528,66 @@ docker compose config --quiet
 docker image inspect "${GEO_PLAYWRIGHT_BASE_IMAGE:-geo-platform-playwright-base:py3.11-pw1.61.0-bookworm-r1}" >/dev/null
 docker compose build api
 
-docker compose stop worker-collection worker-work-tracking worker-work-link-check worker-analysis worker-report worker-analytics-cache worker-geo-generate worker-skeleton-task scheduler
+docker compose stop worker-collection worker-work-tracking worker-work-link-check worker-analysis worker-report worker-analytics-cache worker-geo-generate worker-skeleton-task worker-maintenance scheduler
 docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade head
 
-docker compose up -d worker-collection worker-work-tracking worker-work-link-check worker-analysis worker-report worker-analytics-cache worker-geo-generate worker-skeleton-task scheduler
+docker compose up -d worker-collection worker-work-tracking worker-work-link-check worker-analysis worker-report worker-analytics-cache worker-geo-generate worker-skeleton-task worker-maintenance scheduler
 docker compose up -d api
 docker compose ps
 ```
 
-若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-work-tracking worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-work-tracking` 默认 2 进程/4 线程，只消费 `work_tracking` 投影队列；`worker-work-link-check` 默认 1 进程/4 线程，只消费独立 `work_link_check` 队列（外部 HTTP 延迟与每域限流不占用投影 Worker 执行线程；投影队列不消费 URL 检查 Actor，独立队列不消费投影 Actor）；`worker-analytics-cache` / `worker-geo-generate` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢；`worker-skeleton-task` 默认 `--processes 2 --threads 1`，骨架吞吐优先加进程/副本，不提高单进程 Playwright 并发。
+若部署文件仍使用旧的 all-in-one `worker` 服务，发布命令中的 `worker-collection worker-work-tracking worker-analysis worker-report` 临时替换为 `worker`；生产新部署建议采用拆分服务名。`worker-work-tracking` 默认 2 进程/4 线程，只消费 `work_tracking` 投影队列；`worker-work-link-check` 默认 1 进程/4 线程，只消费独立 `work_link_check` 队列（外部 HTTP 延迟与每域限流不占用投影 Worker 执行线程；投影队列不消费 URL 检查 Actor，独立队列不消费投影 Actor）；`worker-analytics-cache` / `worker-geo-generate` 默认 `--processes 1 --threads 1`，避免与 analysis worker 争抢；`worker-skeleton-task` 默认 `--processes 2 --threads 1`，骨架吞吐优先加进程/副本，不提高单进程 Playwright 并发；`worker-maintenance` 默认 `--processes 1 --threads 1`，只消费 `maintenance` 队列。
+
+### 统一调度切换（0052→0055，一次性停机升级）
+
+**主口径（本分支终态）：** 统一调度表迁移链 0052→0055 线性，该链路完成时的 head 为 `geo_monitoring_0055`（当前 head 为 `geo_monitoring_0063`）：0052 expand（含首次回填与 7 个关键部分索引，在旧物理表名上建立）→ 0053 最终约束（在线校验/补建缺失索引，删旧索引与监测域外键）→ 0054 物理改名 `geo_schedule` / `geo_schedule_execution_log`（反向只做反向命名）→ 0055 删除旧兼容列（无索引操作；upgrade 自带数据审计校验，不一致整体回滚）。本分支发布物只映射最终物理表名 `geo_schedule*`，**不包含**映射旧表名 `geo_monitor_schedule*` 的 Release A 中间发布物（无兼容视图/双写），因此不能停在第 0052/0053 中间态后发布本分支应用——0054 改名后旧实例会立即丢表。正确发布方式是**短停机窗口一次性升级**（与上方「发布命令」一致）：`docker compose stop` 全部后端 → `alembic upgrade head` 顺序执行整条链到当前 head → 启动新服务。以下步骤只在「从旧应用分两批过渡且持有单独构建的 Release A 发布物」时按序执行：
+
+1. **备份：** 导出当前固定任务与 Nacos 调度配置摘要，完成数据库备份；
+2. **expand 迁移：** 仅两批过渡场景，在旧物理表名上停到 `geo_monitoring_0052`（含首次回填），Release A 期间执行**显式停点**而非 `upgrade head`（后者直达 0055 物理改名）：
+
+   ```bash
+   docker compose run --rm api python -m alembic -c backend/alembic.ini upgrade geo_monitoring_0052
+   ```
+
+3. **滚动发布 API / Worker：** 发布**单独构建的**映射旧物理表名、支持 fallback 与双写的新应用（本分支终态不含该发布物，需另行构建）；旧 API INSERT 不提供新列仍可成功，因此 API 实例可滚动发布；
+4. **重复回填：** 确认全部 API 实例已升级后，再次执行幂等回填覆盖滚动窗口内的旧写入（`create-missing` 模式可重复执行且结果一致）：
+
+   ```powershell
+   backend\.venv\Scripts\python.exe -m app.scheduler.migrate_legacy_schedule_settings
+   ```
+
+5. **停旧 Scheduler 并等待回调：** `docker compose stop scheduler`，等待旧 Scheduler 投递的采集回调全部退出；
+6. **迁移旧触发配置：** 把当前 Settings/Nacos 的旧触发配置（interval/cron/timezone/enabled）写入平台调度行，Interval 以迁移生效时刻重锚：
+
+   ```powershell
+   backend\.venv\Scripts\python.exe -m app.scheduler.migrate_legacy_schedule_settings --mode migrate-legacy
+   ```
+
+   > 旧触发 Settings 键已随 0055 删除：从已含 0055 的分支部署时 `--mode migrate-legacy` 返回非零并输出「Release A 已完成」，平台行直接由 `create-missing` 以静态默认值初始化；`migrate-legacy` 仅用于从 Release A 旧应用过渡。
+
+7. **启动新 Scheduler 与 maintenance Worker：** `docker compose up -d scheduler worker-maintenance`（新 Scheduler 只做 bootstrap 同步，静态领域 Job 已随改造下线；`worker-maintenance` 消费 `maintenance` 队列执行 LLM 失败日志与调度执行日志清理）；
+8. **核对十个平台 code 与启用 Job：** 确认十个稳定 code 均为 enabled 且已注册对应 Job——`optimization_analysis.weekly`、`skeleton_analysis.daily`、`competitive_subscription.weekly`、`skeleton.reconciliation`、`monitoring.fact_integrity_audit`、`monitoring.failed_collection_backfill`、`system.llm_failure_log_purge`、`system.schedule_execution_log_purge`、`work_citation.projection_recovery`、`work_citation.daily_maintenance`——并核对项目调度、执行日志、指纹、Trigger、`next_run_at`、Actor 队列消费者与 `sync_error_*`；
+9. **初始化失败采集自动补采平台行并核对幂等：** 执行 `create-missing` 插入缺失的 `monitoring.failed_collection_backfill` 行（cron `0 8 * * *`、时区 `Asia/Shanghai`、`enabled=true`），**再次执行同一命令**确认输出 JSON 中 `created=0`（幂等，不覆盖存量配置）；核对新行 `next_run_at` 为下一个 Asia/Shanghai 08:00、`sync_error_*` 为空，并确认 `worker-maintenance`（消费 `maintenance` 队列执行扫描 Actor）与 `worker-collection`（消费 `collection` 队列执行补录 Actor）在线：
+
+   ```bash
+   docker compose exec scheduler python -m app.scheduler.migrate_legacy_schedule_settings --mode create-missing
+   ```
+
+10. **观察窗口：** 至少覆盖 60 秒、900 秒和一个每日任务的完整触发周期。
+
+> **旧 Scheduler 回滚闸门：** 若必须恢复旧 Scheduler，须先强制执行 `--mode legacy-rollback`（全部平台行置为 `enabled=false`、清空 `next_run_at`，不删除调度与执行历史）并确认启用集合只剩项目 `monitor_run`，否则旧同步器会误注册平台任务：
+>
+> ```powershell
+> backend\.venv\Scripts\python.exe -m app.scheduler.migrate_legacy_schedule_settings --mode legacy-rollback
+> ```
+>
+> 库已执行 0054 物理改名（表名 `geo_schedule*`）后，旧应用读不到 `geo_monitor_schedule*`，回滚须先执行反向改名 downgrade 回到 0052 态，再按上一步 `legacy-rollback`：
+>
+> ```bash
+> docker compose run --rm api python -m alembic -c backend/alembic.ini downgrade geo_monitoring_0052
+> ```
+
+「平台任务开始表控」与「静态注册停止」必须在同一 Scheduler 切换窗口完成，不能让同一业务任务被两套 Job 同时触发。Release B（contract 改名与清理）在短维护窗口停止写入后执行 0053/0054/0055，发布只映射新物理表名的 contract 应用；若失败可执行已演练的反向改名 revision（`alembic downgrade geo_monitoring_0052`）回到 Release A 态，通用列与发布期间数据全部保留。部署后 `alembic heads` 必须为单一 head；本次统一调度切换完成时的 head 为 `geo_monitoring_0055`，当前 head 为 `geo_monitoring_0063`。`scripts/init_geo_monitoring.sql` 的转录依据同样是 0055，0056～0063 仍需通过 Alembic 升级。
 
 **数据库连接预算：** 每个投影 Worker 进程的数据库连接池常驻容量不得低于 4 个执行线程，并至少保留 1 个短时溢出连接用于状态回写/恢复（即每投影进程 `pool_size + max_overflow ≥ 5`）；Scheduler、API 和 link-check 进程按各自峰值单独核算。部署前必须验证「所有 API / worker / scheduler 副本的 `pool_size + max_overflow` 总和 + 运维保留连接」不超过 PostgreSQL `max_connections`（`SHOW max_connections;`），并监控连接获取等待，避免把 Worker 线程并行度转换成数据库连接排队。Worker 进程数和线程数属于 Compose 进程启动参数，不承诺通过 Nacos 热更新。
 
@@ -461,13 +597,13 @@ docker compose ps
 
 | 步骤 | 命令 / 动作 |
 | --- | --- |
-| 覆盖率审计（只读） | `backend\.venv\Scripts\python.exe backend\scripts\audit_period_fact_coverage.py`（可加 `--json`） |
-| 按缺口受控重分析 | 仅对审计列出的 Run 调用既有 analyze / 入队，禁止无条件全库重跑 |
-| Provider 排名回填 | `backend\.venv\Scripts\python.exe backend\scripts\backfill_provider_brand_rankings.py --dry-run` 后再正式执行 |
-| 综合排名回填 | `backend\.venv\Scripts\python.exe backend\scripts\backfill_brand_comprehensive_rank.py --dry-run` 后再正式执行 |
-| 回填后重新预热 | `backend\.venv\Scripts\python.exe backend\scripts\warm_analytics_cache.py`；若 backfill 未更新 `MonitorRun.updated_at`，先升 `ANALYTICS_CACHE_KEY_VERSION` 或确认 key 已被覆盖 |
+| 首次预热（只读投递） | `backend\.venv\Scripts\python.exe backend\scripts\warm_analytics_cache.py`（可加 `--dry-run`）；仅对 active 项目取最新未删除 Run 投递 warm 任务，不直接算缓存、不调 Provider / LLM |
+| 缓存探测键（只读） | `backend\.venv\Scripts\python.exe backend\scripts\compute_analytics_cache_probe_key.py`；发布 smoke 用，在版本切换前后计算精确缓存键供 `redis-cli` 定点检查，禁止全库扫描 |
+| 按缺口受控重分析 | 仅对确认存在缺口的 Run 调用既有 analyze / 入队，禁止无条件全库重跑 |
 | 启用缓存 | 先验证独立 Redis PING/AUTH，再 `ANALYTICS_CACHE_ENABLED=true` 并确保 `worker-analytics-cache` 在跑 |
 | 故障回源 / 回滚 | `ANALYTICS_CACHE_ENABLED=false` 并 `docker compose stop worker-analytics-cache`；API 自动回源数据库，索引可保留，无需 downgrade |
+
+> **已移除的历史脚本：** 随 Contract 0031 删除 legacy 表后，`audit_period_fact_coverage.py`（读 MetricSnapshot）、`backfill_provider_brand_rankings.py`、`backfill_brand_comprehensive_rank.py` 已不再存在，不要按旧 runbook 执行；历史指标缺口统一走受控重分析。
 
 独立缓存 Redis 配置字段（`.env.example` 仅为占位符，真实 host/username/password 只进 `.env` / Nacos / 密钥系统）：`ANALYTICS_CACHE_REDIS_HOST`、`PORT`（6379）、`DATABASE`（0）、`USERNAME`、`PASSWORD`、`TIMEOUT_MS`（10000）、`SSL_ENABLED`（false）。业务 payload TTL **固定** `ANALYTICS_CACHE_TTL_SECONDS=604800`（7 天），不得改成其它值。
 
@@ -486,6 +622,35 @@ backend\.venv\Scripts\python.exe backend\scripts\run_production_smoke_test.py --
 
 **回滚：** 应用回滚优先回滚镜像，不自动 downgrade 数据库；平台异常优先将对应 `*_ENABLED=false` 并重启 worker。analytics cache 回滚优先关闭 `ANALYTICS_CACHE_ENABLED` 并停止 `worker-analytics-cache`，不必回滚索引迁移。
 
+### 链接验活受控代理部署
+
+链接检查（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）要求代理逐跳执行 SSRF / DNS rebinding 防护并强制不可续期的硬墙钟总时限（对应 `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF` / `WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`）。代理、三张专用 /29 网络与专用 Worker 由 `docker-compose.yml` 直接编排（2026-09-01 起并入基础编排，原 `docker-compose.link-check-proxy.yml` 覆盖文件已删除，见 `docs/geo-monitor/作品引用链接验活受控代理开发设计.md`）；deadline 签名密钥 secret 只挂载代理与 `worker-work-link-check`，API、scheduler 和其他 Worker 不读取也不挂载。Jenkinsfile 构建流水线会自动把本次构建的代理镜像 digest 写入部署目录 `.env` 的 `LINK_CHECK_PROXY_IMAGE`，并随后台服务一并拉起代理，无需手工合并 Compose。**测试与生产首次部署的完整操作步骤（环境检查、密钥生成、bootstrap-only、root 防火墙安装与就绪契约、normal deploy、升级/重启/密钥轮换/回滚命令）见 `docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md`（2026-09-01 起为测试与生产统一手册）。**
+
+**前置条件：**
+
+- Docker Compose 必须为 2.33.1 或更高版本（固定默认路由依赖 `gw_priority`）；
+- 宿主机防火墙规则只适用于 Linux Docker Engine；Docker Desktop 网络路径不同，不受支持；
+- 部署前预检三个网段 `172.30.249.0/29`（control）、`172.30.250.0/29`（client，`internal: true`）、`172.30.251.0/29`（egress）未与宿主机、VPN、现有 Docker 网络和企业路由冲突；示例网段是设计基线，不得未经预检直接用于生产；
+- 代理镜像必须使用不可变 digest（`LINK_CHECK_PROXY_IMAGE`），不使用 `master`、浮动 tag 或 `latest`；测试 Jenkins 的 Ubuntu Agent 以 `ops/link-check-proxy/scripts/build.sh` 构建、扫描并产出 digest，前置依赖为 Bash、Docker CLI/daemon、Git、tar 与 jq。常规 CI 的 Go race/vet 只运行确定性测试：排除会直接访问第三方公网的 Smokescreen live probe，但显式保留其同文件的四项本地 cmd 安全测试；代理真实公网连通性以步骤 7 的自有、可审计端点 smoke 验收。若 Docker daemon 配置了 HTTP(S) 代理，构建脚本会只将其传给需联网的 govulncheck / Trivy 容器，loopback 代理自动使用 host network，代理值不写入仓库、日志或构建产物；生产只消费测试流水线批准的 digest，不重新构建代理。
+
+**密钥文件：** deadline 签名密钥文件（严格 JSON：`active_key_id` + `keys`，secret 为无填充 Base64URL 的 32 字节）由 Docker secret 挂载：宿主机文件路径由 `LINK_CHECK_DEADLINE_KEYS_FILE` 指定，容器内挂载到 `/run/secrets/link_check_deadline_keys`（容器内权限 0444）；宿主机源文件与 control allow 文件必须 root-only（组/其他不可写）。生产启用链接检查时 `WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE` 必填（`APP_ENV=prod` fail-fast）；env_file 会把该键带入所有服务的 Settings，但文件只在专用 Worker preflight 与代理启动时读取。密钥轮换：写入新密钥（新旧并存、`active_key_id` 指向新键）→ 代理与 Worker preflight 加载新旧密钥并通过健康检查 → 确认新签名生效后移除旧密钥；代理和 Worker 在密钥文件更新后重启生效。
+
+**Compose 启动（固定 IP、secret 与健康检查依赖由 `docker-compose.yml` 内置定义提供；Jenkinsfile 流水线部署会自动拉起代理，手工运维可用以下命令）：**
+
+```bash
+docker compose config --quiet
+docker compose up -d link-check-proxy
+docker compose ps link-check-proxy
+```
+
+**防火墙就绪契约（2026-09-01 起）：** 宿主机防火墙规则由 root 运维通过 systemd 单元 `link-check-egress.service` 安装与管理（`ExecStart=install`、`ExecStartPost=check-and-mark-ready`、`ExecReload=install + check-and-mark-ready`、`ExecStop=clear-ready`）。规则安装与 check 均成功后原子写入带当前内核 boot ID 的严格就绪契约 `/etc/link-check-proxy/firewall.ready`（root:root 0644，内容为低敏感契约字段，禁止手工伪造）；`/usr/local/sbin/iptables.sh` 按 root:root 0755 安装，使 Jenkins 可执行纯只读的 `check-ready`（校验权限、boot ID、backend、版本与固定拓扑），但不授予 sudo、不能修改防火墙。`worker-work-link-check` 以只读 bind（`create_host_path: false`）挂载该契约到容器内 `/run/link-check-firewall/firewall.ready`，preflight 无论业务开关是否开启都先严格校验——契约缺失/过期/格式错误/boot ID 不匹配时退出码 2，不启动 Dramatiq；主机重启后旧 boot ID 自动使契约失效，systemd 恢复规则并刷新契约后自动恢复。
+
+**发布顺序（两阶段门禁状态机，测试与生产首次部署相同）：** 保持 `WORK_TRACKING_LINK_CHECK_ENABLED=false` → 检查 Compose ≥ 2.33.1、firewall backend、路由与网段冲突 → 构建、扫描并签署固定 digest 的代理镜像（生产只接受测试流水线批准的 sha256 不可变 digest，禁止 tag / 浮动引用 / 本地构建替代）→ 准备 Docker secret 与 `.env`（`LINK_CHECK_PROXY_IMAGE`、`LINK_CHECK_DEADLINE_KEYS_FILE`、`LINK_CHECK_FIREWALL_BACKEND`），用 `docker compose config` 验证解析与网络成员 → **阶段 1 bootstrap-only**（Jenkins 参数 `LINK_CHECK_BOOTSTRAP_ONLY=true`：只启动 `link-check-proxy` 创建网络与 Proxy 固定端点，不重启其他服务、不启动专用 Worker）→ **root 安装防火墙**（`install + check-and-mark-ready` 写入就绪契约；`check-ready` 退出 0；验证 Worker 依赖仍可达）→ **阶段 2 normal deploy**（`LINK_CHECK_BOOTSTRAP_ONLY=false`：Jenkins 在停止任何后台服务**之前**执行只读门禁——systemd active、`.env` backend 与契约一致、`check-ready` 返回 0；通过后完成运行任务保护、stop、迁移、启动后台服务）→ 部署后 `verify-endpoints` 校验四个固定端点并从受控测试容器执行公网、SSRF、端口、签名、慢流和多跳验收（`ops/link-check-proxy/scripts/smoke.sh`）→ 下发应用配置并重建 `worker-work-link-check` → 确认 Worker 固定 IP、默认路由、代理头和队列消费 → 观察失败率、超时、拒绝、队列积压和状态写回后再完成发布。后续普通升级在 systemd、boot ID、contract version、backend 与固定拓扑契约仍有效时只执行一次 normal deploy；契约版本变化则门禁失败，必须重新 bootstrap 与 root 防火墙更新。
+
+**指标与日志：** 代理指标和结构化日志至少包含请求总数、允许/拒绝数、拒绝原因、DNS 失败、签名失败、硬超时、当前 HTTP 请求数、当前 CONNECT 隧道数、限流次数；标签不得包含完整 URL、query、签名、密钥或高基数 `check_id`。代理不可达、签名门禁失败、DNS 失败、硬超时、限流和防火墙拒绝均按请求失败（`request_failed`）处理，不直接证明作品 URL 无效，也不写 redirect/canonical 别名。
+
+**回滚（2026-09-01 起，禁止先卸载规则）：** 先将 `WORK_TRACKING_LINK_CHECK_ENABLED=false` 并重建或热更新链接检查 Worker → 确认队列不再消费新验活任务、在飞任务在 10 秒上限内结束 → 停止代理 → **移除专用 Worker 容器**（`docker compose rm -f worker-work-link-check`；`systemctl stop` 只清就绪文件不卸载规则，Worker 固定 IP 端点仍存在时显式 `uninstall` 会被拒绝且规则保持不变）→ root 显式执行 `ops/link-check-proxy/firewall/iptables.sh uninstall` → 删除专用网络前确认没有容器连接 → 保留已有作品、别名、链接状态和引用事实，不执行数据库 downgrade。应用代码需要回退时必须先关闭链接检查，旧 Worker 不会生成代理强制要求的签名头。代理镜像回滚使用已批准旧 digest 重跑正常部署，不触碰固定网络与规则。
+
 常用运维命令：
 
 ```bash
@@ -498,8 +663,9 @@ docker compose logs -f --tail=100 worker-report
 docker compose logs -f --tail=100 worker-analytics-cache
 docker compose logs -f --tail=100 worker-geo-generate
 docker compose logs -f --tail=100 worker-skeleton-task
+docker compose logs -f --tail=100 worker-maintenance
 docker compose logs -f --tail=100 scheduler
-docker compose restart worker-collection worker-work-tracking worker-work-link-check worker-analysis worker-report worker-analytics-cache worker-geo-generate worker-skeleton-task
+docker compose restart worker-collection worker-work-tracking worker-work-link-check worker-analysis worker-report worker-analytics-cache worker-geo-generate worker-skeleton-task worker-maintenance
 docker compose stop worker-work-tracking
 docker compose up -d worker-work-tracking
 docker compose stop worker-analytics-cache
@@ -526,7 +692,7 @@ docker compose down
 | `ANALYTICS_CACHE_ENABLED` | 标准页面 Redis 预热开关；默认 `false`，故障时关闭即可回源 |
 | `ANALYTICS_CACHE_REDIS_HOST` / `PORT` / `DATABASE` / `USERNAME` / `PASSWORD` / `TIMEOUT_MS` / `SSL_ENABLED` | 独立 analytics cache Redis；启用时 host/username/password 必填；禁止回退 `REDIS_URL` |
 | `ANALYTICS_CACHE_TTL_SECONDS` | 固定 `604800`（7 天）；部署不得改成其它值 |
-| `ANALYTICS_CACHE_LOCK_SECONDS` / `MAX_VALUE_BYTES` / `KEY_VERSION` | 预热锁 TTL、单 value 上限、缓存 key 版本（回填未碰 Run 时可升版本） |
+| `ANALYTICS_CACHE_LOCK_SECONDS` / `MAX_VALUE_BYTES` / `KEY_VERSION` | 预热锁 TTL、单 value 上限、缓存 key 版本（数据变更未更新 `MonitorRun.updated_at` 时可升版本强制失效） |
 | `DRAMATIQ_BROKER` | 联调/生产使用 `redis`，测试覆盖为 `stub`；`APP_ENV=prod` 时启动会拒绝 `stub` |
 | `APP_ENV` | `dev` 为本地默认；生产部署设为 `prod` 并触发 fail-fast 校验 |
 | `API_PREFIX` | 默认 `/api` |
@@ -538,15 +704,18 @@ docker compose down
 | `REPORT_CHROMIUM_EXECUTABLE_PATH` | Chromium 可执行文件路径；容器内默认 `/usr/bin/chromium`，留空用 Playwright 自带 |
 | `REPORT_PDF_RENDER_TIMEOUT_MS` | HTML 转 PDF 超时（默认 `30000`） |
 | `REPORT_PREVIEW_ENABLED` | run 级 HTML 预览接口开关（默认 `true`） |
-| `SCHEDULER_ENABLED` | scheduler 进程开关 |
-| `SCHEDULER_POLL_SECONDS` | 调度计划同步周期 |
+| `SCHEDULER_ENABLED` | scheduler 进程开关；启用后以 `geo_schedule` 表控任务为准（静态领域 Job 已下线，统一调度 Release A 后平台任务全部表控） |
+| `SCHEDULER_POLL_SECONDS` | 系统级 bootstrap 节拍（默认 30，重启生效；不属于某个表控业务任务） |
+| `SCHEDULE_EXECUTION_LEASE_SECONDS` | 调度执行日志租约（默认 60）：started 日志写入 `lease_expires_at = now + 该值`，到期后仅由恢复器收敛为 `dispatch_outcome_unknown`，迟到回调不得覆盖终态 |
+| `SCHEDULE_EXECUTION_LOG_RETENTION_DAYS` | 调度执行日志物理保留天数（默认 90）：终态日志超过保留期后由 maintenance Worker 分批清理 |
+| `SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE` | 清理 Worker 单批物理删除的执行日志行数上限（默认 1000） |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
-| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量、LLM 域名分类（`WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED`，默认开启，新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 分类并写回 `geo_domain_source_type`）和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。默认每 300 秒扫描 100 条首次检查，一天理论调度容量 28,800 条；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发 |
-| `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_SCAN_SECONDS` / `_MAX_ATTEMPTS` / `_DISPATCH_LEASE_SECONDS` / `_EXECUTION_LEASE_SECONDS` / `_BACKFILL_DAYS` / `WORK_CITATION_WORK_BACKFILL_DAYS` / `WORK_CITATION_MAINTENANCE_*` / `WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS` 等 | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false。投影状态由 `work_tracking` 队列的专用投影 Worker（2 进程/4 线程）消费，8 槽全局背压（P1 7 / P0 1）、同项目 P0 barrier、交付/执行双租约（120s/360s）、最多 4 次尝试（30-120-300s 退避）；作品级 30 天回看（`WORK_CITATION_WORK_BACKFILL_DAYS`）与 Run 级 180 天补偿（`WORK_CITATION_PROJECTION_BACKFILL_DAYS`）解耦；每日 04:00 维护与 60 秒兜底扫描在 worker 内调度，不写 `geo_monitor_schedule` 行。旧 `_LEASE_SECONDS`、`_RECHECK_HOURS` 键已删除，替换关系见 `.env.example` |
-| `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `WORK_LINK_CHECK_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` | 生产拆分 worker 的进程数和线程数；投影 Worker 默认 2 进程/4 线程（Compose 启动参数，不承诺 Nacos 热更新），链接检查 Worker 默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS`。每投影 Worker 进程连接池常驻容量 ≥ 4 并保留至少 1 个短时溢出连接用于状态回写/恢复；部署前验证全部副本 `pool_size + max_overflow` 总和 + 运维保留 ≤ PostgreSQL `max_connections` |
+| `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量、LLM 域名分类（`WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED`，默认开启，新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 分类并写回 `geo_domain_source_type`）和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。首次检查恢复由 60 秒表控任务（`geo_schedule` 平台行 `work_citation.projection_recovery`）执行，每轮按 `WORK_TRACKING_LINK_CHECK_BATCH_SIZE`（默认 100）补派从未完成首次检查的作品，`WORK_TRACKING_LINK_CHECK_SCAN_SECONDS` 已无运行时消费方、不再控制该链路；新增/导入作品在首次检查完成前保持 `link_status=checking`（待检查），检查成功后才写 `normal`；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发，但只覆盖维护边界前滚动 `WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS`（默认 30，允许 1～365）天内创建的到期作品，首次直接检查与恢复扫描不受该窗口限制 |
+| `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_MAX_ATTEMPTS` / `_DISPATCH_LEASE_SECONDS` / `_EXECUTION_LEASE_SECONDS` / `_BACKFILL_DAYS` / `WORK_CITATION_WORK_BACKFILL_DAYS` / `WORK_CITATION_MAINTENANCE_*` / `WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS` 等 | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false。投影状态由 `work_tracking` 队列的专用投影 Worker（2 进程/4 线程）消费，8 槽全局背压（P1 7 / P0 1）、同项目 P0 barrier、交付/执行双租约（120s/360s）、最多 4 次尝试（30-120-300s 退避）；作品级 30 天回看（`WORK_CITATION_WORK_BACKFILL_DAYS`）与 Run 级 180 天补偿（`WORK_CITATION_PROJECTION_BACKFILL_DAYS`）解耦。每日 04:00 维护与 60 秒兜底扫描的**触发**由 `geo_schedule` 平台行 `work_citation.daily_maintenance` / `work_citation.projection_recovery` 表控（Handler 只读能力开关并投递 `work_tracking` Actor，执行仍在投影 Worker）；旧时刻键（`_SCAN_SECONDS`、`WORK_CITATION_MAINTENANCE_ENABLED/HOUR/MINUTE/TIMEZONE`）已删除，`_LEASE_SECONDS`、`_RECHECK_HOURS` 键为更早历史删除，替换关系见 `.env.example` |
+| `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `WORK_LINK_CHECK_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` / `MAINTENANCE_WORKER_*` | 生产拆分 worker 的进程数和线程数；投影 Worker 默认 2 进程/4 线程（Compose 启动参数，不承诺 Nacos 热更新），链接检查 Worker 默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1，maintenance Worker 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS`。每投影 Worker 进程连接池常驻容量 ≥ 4 并保留至少 1 个短时溢出连接用于状态回写/恢复；部署前验证全部副本 `pool_size + max_overflow` 总和 + 运维保留 ≤ PostgreSQL `max_connections` |
 | `GEO_GENERATE_LLM_MAX_ATTEMPTS` | 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数（默认 `3`，正整数；重试只处理超时/连接/429/5xx 等可重试错误，退避基础等待固定 2 秒、指数 2、4，不新增延迟配置项） |
-| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、数据窗口与定时批次项目级间隔共用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30，窗口 = 触发间隔）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 间隔与批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径；见 `.env.example` |
+| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、数据窗口与定时批次项目级间隔共用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30，窗口 = 触发间隔）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径；见 `.env.example`。骨架日扫、调和与优化分析的**触发**由 `geo_schedule` 平台行（`skeleton_analysis.daily` / `skeleton.reconciliation` / `optimization_analysis.weekly`）表控，旧 `GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS` 键已删除 |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
@@ -563,22 +732,26 @@ docker compose down
 线上进程启动时会拒绝以下配置，避免误用测试默认值或隐式开关：
 
 - `DRAMATIQ_BROKER` 必须为 `redis`，不得为 `stub`。
-- `AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL` 不能为空。
-- `GEO_GENERATE_KB_BASE_URL` 不能为空（生成域知识库向量服务）；客户端不传外部 `tenant_id`，使用知识库服务默认租户 `1`。
+- 监测域 Agent：`AGENT_LLM_BASE_URL`、`AGENT_LLM_API_KEY`、`AGENT_LLM_MODEL` 不能为空。
+- 生成域 LLM：`GEO_GENERATE_LLM_BASE_URL`、`GEO_GENERATE_LLM_API_KEY`、`GEO_GENERATE_LLM_MODEL` 不能为空。
+- 生成域知识库：`GEO_GENERATE_KB_BASE_URL` 不能为空（知识库向量服务）；客户端不传外部 `tenant_id`，使用知识库服务默认租户 `1`。
+- OSS：`OSS_BASE_URL`、`OSS_CLIENT_ID`、`OSS_USERNAME`、`OSS_PASSWORD`、`OSS_RSA_PUBLIC_KEY` 必须显式配置（新报告统一 OSS-only 上链）。
 - `API_AUTH_ENABLED` 必须为 `true`，且必须显式配置 `API_AUTH_TOKEN_MAP_JSON` 或 `API_AUTH_BEARER_TOKENS`。
 - 启用模力指数（`MOLIZHISHU_ENABLED=true`）时，`.env` 必须显式提供 `MOLIZHISHU_ENABLED`、`MOLIZHISHU_API_TOKEN`、`MOLIZHISHU_PROVIDER_BATCH_ENABLED`，不能仅依赖代码默认值。
+- 启用 analytics cache（`ANALYTICS_CACHE_ENABLED=true`）时，`ANALYTICS_CACHE_REDIS_HOST` / `USERNAME` / `PASSWORD` 必须显式配置，且 host 不得为 `localhost` 或 `test-*` 测试地址。
+- 启用链接验活（`WORK_TRACKING_LINK_CHECK_ENABLED=true`）时，还要求 `WORK_CITATION_TRACKING_ENABLED=true`，且 `WORK_TRACKING_LINK_CHECK_PROXY_URL`、`WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE` 非空、`WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=true`、`WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=true`；详见下方「链接验活受控代理部署」。
 - `GET /api/geo-monitoring/ready` 会返回数据库、Redis、`platform_runtime` 和可选 Nacos 诊断；`platform_runtime` 用于脱敏展示 DB 启用平台、adapter 注册、凭证数量与 `ready_for_collection` 状态，不输出 token 明文。
 
 真实账号、密码、API Key 只写入 `.env`、Nacos 或服务器密钥管理系统，不写入仓库。
 
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
-- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_generate_0007`（生成域骨架任务表）→ `geo_monitoring_0043`（全表时间戳统一 UTC，timestamp → timestamptz 对齐）→ `geo_monitoring_0044`（作品引用事件/日汇总/投影状态三张表，时间戳列均为 TIMESTAMPTZ）→ `geo_monitoring_0045`（作品/项目两级投影并发控制状态表，RunState 增加 `next_retry_at` 与 `dispatched` 状态）。0031 为破坏性迁移且 downgrade 不可用；当前唯一 head 为 **`geo_monitoring_0045`**。
+- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_generate_0007`（生成域骨架任务表）→ `geo_monitoring_0043`（全表时间戳统一 UTC，timestamp → timestamptz 对齐）→ `geo_monitoring_0044`（作品引用事件/日汇总/投影状态三张表，时间戳列均为 TIMESTAMPTZ）→ `geo_monitoring_0045`（作品/项目两级投影并发控制状态表，RunState 增加 `next_retry_at` 与 `dispatched` 状态）→ `geo_generate_0008`（骨架 `guide_json` 与 `llm_input_url_ids`）→ `geo_generate_0009`（骨架 task / guide 业务主键关联去重）→ `geo_generate_0010`（guide 冗余不可变 `run_id`）→ `geo_monitoring_0046`（作品标题转 TEXT）→ `geo_monitoring_0047`（作品作者列）→ `geo_monitoring_0048`（二期竞争周期报告模板元数据 / 投影 / 行动项 / 订阅）→ `geo_monitoring_0049`（周期报告 LLM 信源优化分析审计列）→ `geo_monitoring_0050`（删除无消费者的报告投影与历史行动项残留）→ `geo_monitoring_0051`（周期报告强制再生版本链 `generation_no` / `supersedes_report_id`）→ `geo_monitoring_0052` / `0053` / `0054` / `0055`（统一调度 Release A expand → contract → 物理改名 → cleanup）→ `geo_monitoring_0056`（竞品生命周期与指标作用域解耦，并物理删除 `geo_project_draft` 表与 draft PromptSet；收缩迁移、不可自动回退）→ `geo_monitoring_0057`（历史 Run 目标范围重基线，一次性数据迁移、不可自动回退）→ `geo_monitoring_0058`（刷新 active PromptSet 定义指纹，`description` 退出指纹，一次性数据迁移）→ `geo_monitoring_0059`（模力指数 `keywordEvaluations` 结构化列与可空情感置信度）→ `geo_monitoring_0060`（项目展示序号 `geo_monitor_project.sort_order` 与批量更新接口）→ `geo_monitoring_0061`（项目展示序号改为「从 1 起、降序展示」并重编存量数据）→ `geo_monitoring_0062`（周报 2.6 全部追踪文章历史引用的内部冻结快照列）→ `geo_monitoring_0063`（周期报告跨格式逻辑版本唯一键 + 周期报告允许 `html`）。0031 为破坏性迁移且 downgrade 不可用；0056 / 0057 为不可自动回退的数据迁移；当前唯一 head 为 **`geo_monitoring_0063`**。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库，也不默认删除投影表。
 - **作品引用追踪上线门禁**：测试环境先升级到 0042，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。
 - **作品引用投影启用顺序**（固定顺序：迁移且开关关闭 → 审计/引导 → 排空旧 Worker → 一次切换统一锁协议 → 启动 2×4 投影与独立 link-check → 先 P0 后 P1 → 300 件验收 → 开启新读取 → P3 存量渐进）：
-  1. **迁移且开关关闭**：备份数据库与报告目录后执行 `alembic upgrade head`（至 0045，新增 `geo_work_citation_work_projection_state` / `geo_work_citation_project_projection_state` 两张状态表，RunState 增加 `next_retry_at`）；`WORK_CITATION_PROJECTION_ENABLED`、`WORK_CITATION_WORK_STATE_ENABLED`、`WORK_CITATION_FINE_GRAINED_LOCK_ENABLED`、`WORK_CITATION_PROJECTION_READ_ENABLED` 全部保持 false；
+  1. **迁移且开关关闭**：备份数据库与报告目录后执行 `alembic upgrade head`（升到当前 head；`geo_monitoring_0045` 引入 `geo_work_citation_work_projection_state` / `geo_work_citation_project_projection_state` 两张状态表，RunState 增加 `next_retry_at`）；`WORK_CITATION_PROJECTION_ENABLED`、`WORK_CITATION_WORK_STATE_ENABLED`、`WORK_CITATION_FINE_GRAINED_LOCK_ENABLED`、`WORK_CITATION_PROJECTION_READ_ENABLED` 全部保持 false；
   2. **审计/引导**：`backend\.venv\Scripts\python.exe backend\scripts\backfill_work_citation_projection.py` 只读 dry-run 审计存量 Run 状态缺口，审批后按脚本指引完成状态引导（Run 补偿窗口 180 天，作品回看窗口 30 天）；
   3. **排空旧 Worker**：停止并排空存量 `worker-work-tracking` 消息（旧协议消息与新协议共存会重复认领）；**同时补齐 Jenkinsfile `restartServices` 中缺失的 `worker-work-link-check` 一行**（一行补丁，否则新队列 Worker 不会随发布启动）；
   4. **一次切换统一锁协议**：`WORK_CITATION_FINE_GRAINED_LOCK_ENABLED=true`；业务写事务统一按升序加锁（`TrackedWork → WorkState/RunState → Event → Daily`），协议切换只允许单向一次，禁止反复回切；
@@ -600,6 +773,9 @@ backend\.venv\Scripts\python.exe -m pytest -v backend\tests
 
 # 当前监测域常用回归
 backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_monitoring
+
+# GEO 生成与分析域回归
+backend\.venv\Scripts\python.exe -m pytest -v backend\tests\geo_generate
 
 # 快速静默回归
 backend\.venv\Scripts\python.exe -m pytest backend\tests -q
@@ -685,19 +861,32 @@ npm run build
 
 当前行为以代码、自动化测试和 API 契约为准。生产发布、运行链路与产品使用优先从以下文档进入：
 
+监测侧：
+
 - API 接口文档：[docs/API接口文档.md](./docs/API接口文档.md)
-- 采集生命周期：[docs/采集任务生命周期说明.md](./docs/采集任务生命周期说明.md)
-- 操作手册：[docs/AI应用监测平台操作手册.md](./docs/AI应用监测平台操作手册.md)
-- 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
+- 采集生命周期：[docs/geo-monitor/采集任务生命周期说明.md](./docs/geo-monitor/采集任务生命周期说明.md)
+- 分析生命周期：[docs/geo-monitor/分析任务生命周期说明.md](./docs/geo-monitor/分析任务生命周期说明.md)
+- 操作手册：[docs/geo-monitor/AI应用监测平台操作手册.md](./docs/geo-monitor/AI应用监测平台操作手册.md)
+- 数据流转与设计：[docs/geo-monitor/数据流转说明.md](./docs/geo-monitor/数据流转说明.md)、[docs/geo-monitor/设计文档.md](./docs/geo-monitor/设计文档.md)
 - 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
+- ER 图：[docs/geo-monitor/ER图.md](./docs/geo-monitor/ER图.md)
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
-- 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[投影并发优化变更记录](./docs/change-notes/work-citation-projection-concurrency-optimization.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
-- 远程空库建表指南：[docs/PostgreSQL远程建表操作文档_无需部署代码.md](./docs/PostgreSQL远程建表操作文档_无需部署代码.md)
-- 数据库 SQL 快照：[docs/geo-platform_schema.sql](./docs/geo-platform_schema.sql)
-- ER 图：[docs/ER图.md](./docs/ER图.md)
+- 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[生产环境实施说明](./docs/geo-monitor/作品引用追踪生产环境实施说明.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[投影并发优化变更记录](./docs/change-notes/work-citation-projection-concurrency-optimization.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
+- 链接验活受控代理：[测试环境部署手册](./docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md)、[生产环境部署手册](./docs/geo-monitor/作品引用链接验活受控代理生产环境部署手册.md)、[开发设计](./docs/geo-monitor/作品引用链接验活受控代理开发设计.md)
+
+GEO 生成与分析：
+
+- API 接口文档：[docs/geo-generate/API接口文档.md](./docs/geo-generate/API接口文档.md)
+- 功能变更记录：[docs/geo-generate/FEATURE_CHANGES.md](./docs/geo-generate/FEATURE_CHANGES.md)
+- 规格与计划：`docs/geo-generate/品牌知识库/`、`docs/geo-generate/生成文章工作台/` 下按 `YYYY-MM-DD-中文功能名/` 组织的 `SPEC.md` / `PLAN.md`
+
+运维与其他：
+
+- 线上整改计划：[docs/superpowers/plans/2026-06-30-production-readiness-remediation.md](./docs/superpowers/plans/2026-06-30-production-readiness-remediation.md)
+- Playwright 基础镜像运维手册：[docs/geo-monitor/Playwright本地基础镜像运维手册.md](./docs/geo-monitor/Playwright本地基础镜像运维手册.md)
 - 代码审核要求：[docs/代码审核要求.md](./docs/代码审核要求.md)
 
-已删除的 MVP、接口缺口清单、旧版原型映射、阶段性开发说明与过期 spec / plan 不再作为当前开发依据；确需审计时通过 Git 历史局部追溯。
+已删除的 MVP、接口缺口清单、旧版原型映射、阶段性开发说明与过期 spec / plan 不再作为当前开发依据；确需审计时通过 Git 历史局部追溯。原 `docs/geo-platform_schema.sql` 历史空库快照与 `docs/PostgreSQL远程建表操作文档_无需部署代码.md` 已随文档整理删除，空库建表以 `scripts/init_geo_monitoring.sql` 加 Alembic 升级为准。
 
 ## 开发注意事项
 

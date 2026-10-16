@@ -6,6 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 import logging
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,7 @@ from app.geo_monitoring.work_citation_schemas import (
     TrackedWorkBatchCreate,
     TrackedWorkCreateInput,
     TrackedWorkImportRow,
+    TrackedWorkUrlUpdateItem,
     parse_published_at_text,
 )
 from app.geo_monitoring.models import (
@@ -62,6 +64,13 @@ from app.geo_monitoring.services.tenant_access import (
 from app.geo_monitoring.services.work_citation_matching import (
     build_citation_alias_match_condition,
 )
+
+if TYPE_CHECKING:
+    # 仅用于类型标注（本模块 `from __future__ import annotations`，运行时不求值）；
+    # 该模块的实际函数按需在调用点延迟导入，避免模块级依赖。
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        ResolvedCitationQueryScope,
+    )
 
 
 _LINK_STATUS_LABELS = {
@@ -181,13 +190,483 @@ def _get_work(
     return work
 
 
+def _batch_row_error(
+    row_no: int,
+    *,
+    field: str,
+    reason: str,
+    message: str,
+    code: int = 42215,
+    status_code: int = 200,
+) -> BusinessException:
+    """批量接口的行级错误；``message`` 不得包含 URL query/fragment 等敏感内容。"""
+    return BusinessException(
+        "作品批次校验失败",
+        code=code,
+        status_code=status_code,
+        data={
+            "errors": [
+                {
+                    "row_no": row_no,
+                    "field": field,
+                    "reason": reason,
+                    "message": f"第 {row_no} 项：{message}",
+                }
+            ]
+        },
+    )
+
+
+def _require_unique_work_ids(work_ids: list[int]) -> None:
+    seen: set[int] = set()
+    for row_no, work_id in enumerate(work_ids, start=1):
+        if work_id in seen:
+            raise _batch_row_error(
+                row_no,
+                field="work_id",
+                reason="duplicate_work_id",
+                message="work_id 在本批次内重复",
+            )
+        seen.add(work_id)
+
+
+def _load_works_by_ids(
+    db: Session,
+    project_id: int,
+    work_ids: list[int],
+    *,
+    for_update: bool = False,
+) -> dict[int, TrackedWork]:
+    """一次集合查询加载目标作品，按 ``work_id`` 升序（含加锁顺序）。
+
+    缺失任意一个 ID（不存在、已软删除、跨项目或跨租户）都整批失败，调用方
+    不得据此区分「不存在」与「无权限」。
+    """
+    statement = (
+        select(TrackedWork)
+        .where(TrackedWork.id.in_(work_ids), *_work_conditions(project_id))
+        .order_by(TrackedWork.id.asc())
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    works = list(db.execute(statement).scalars().all())
+    if len(works) != len(work_ids):
+        raise BusinessException("部分追踪作品不存在", code=40400)
+    return {work.id: work for work in works}
+
+
+def _serialize_work_status_item(work: TrackedWork) -> dict:
+    """批量接口的轻量序列化：只产生四个公开字段，见 Schema 注释。"""
+    return {
+        "work_id": work.id,
+        "title": work.title,
+        "url": work.source_url,
+        "link_status": work.link_status,
+    }
+
+
+def get_works_status_batch(
+    db: Session,
+    project_id: int,
+    work_ids: list[int],
+) -> dict:
+    """按请求顺序返回作品轻量状态；任一 ID 不可见时整批失败。"""
+    _get_project(db, project_id)
+    _require_unique_work_ids(work_ids)
+    works_by_id = _load_works_by_ids(db, project_id, work_ids)
+    return {
+        "items": [
+            _serialize_work_status_item(works_by_id[work_id]) for work_id in work_ids
+        ]
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedWorkUrlUpdate:
+    """通过预校验的单个 URL 更新项；``url`` 为去空白后的用户输入展示值。"""
+
+    row_no: int
+    work_id: int
+    url: str
+    key: CitationUrlMatchKey
+    domain: str
+
+
+def _url_key_tuple(key: CitationUrlMatchKey) -> tuple[int, str, str]:
+    return key.version, key.sha256, key.normalized_url
+
+
+def _prepare_work_url_updates(
+    items: list[TrackedWorkUrlUpdateItem],
+) -> list[_PreparedWorkUrlUpdate]:
+    """批次预校验：作品 ID 唯一、URL 合法、规范化匹配键在批次内唯一。"""
+    _require_unique_work_ids([item.work_id for item in items])
+    seen_urls: set[tuple[int, str, str]] = set()
+    prepared: list[_PreparedWorkUrlUpdate] = []
+    for row_no, item in enumerate(items, start=1):
+        key = build_citation_url_match_key(item.url)
+        if key is None:
+            raise _batch_row_error(
+                row_no, field="url", reason="invalid_url", message="作品链接无效"
+            )
+        dedupe_key = _url_key_tuple(key)
+        if dedupe_key in seen_urls:
+            raise _batch_row_error(
+                row_no,
+                field="url",
+                reason="duplicate_url_in_batch",
+                message="作品链接在本批次内重复",
+            )
+        seen_urls.add(dedupe_key)
+        hostname = urlsplit(key.normalized_url).hostname
+        if hostname is None:
+            raise _batch_row_error(
+                row_no, field="url", reason="invalid_url", message="作品链接无效"
+            )
+        prepared.append(
+            _PreparedWorkUrlUpdate(
+                row_no=row_no,
+                work_id=item.work_id,
+                url=item.url,
+                key=key,
+                domain=hostname.lower(),
+            )
+        )
+    return prepared
+
+
+def _reset_work_link_check_state(work: TrackedWork) -> None:
+    """URL 变化后重置为待检查：清空旧检查结果与派发租约，由恢复扫描兜底补派。"""
+    work.link_status = "checking"
+    work.last_http_status = None
+    work.last_checked_at = None
+    work.next_check_at = None
+    work.link_check_dispatch_token = None
+    work.consecutive_failures = 0
+    work.check_error_code = None
+    work.resolved_url = None
+    work.canonical_url = None
+
+
+def _load_relevant_active_aliases(
+    db: Session,
+    project_id: int,
+    prepared: list[_PreparedWorkUrlUpdate],
+) -> list[TrackedWorkUrlAlias]:
+    """一次查询覆盖「目标作品的全部有效别名」与「命中批次新匹配键的有效别名」。"""
+    return list(
+        db.execute(
+            select(TrackedWorkUrlAlias).where(
+                *_alias_conditions(project_id),
+                or_(
+                    TrackedWorkUrlAlias.work_id.in_(
+                        [item.work_id for item in prepared]
+                    ),
+                    TrackedWorkUrlAlias.url_match_hash.in_(
+                        [item.key.sha256 for item in prepared]
+                    ),
+                ),
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+def _raise_on_alias_conflict(
+    prepared: list[_PreparedWorkUrlUpdate],
+    aliases: list[TrackedWorkUrlAlias],
+) -> None:
+    """新 URL 命中项目内另一件有效作品的任一别名时整批拒绝。
+
+    批次内两件作品直接交换 URL 同样命中（对方的 submitted 别名仍有效），
+    不引入依赖执行顺序的例外语义。
+    """
+    for item in prepared:
+        target = _url_key_tuple(item.key)
+        if any(
+            alias.work_id != item.work_id
+            and (
+                alias.url_match_version,
+                alias.url_match_hash,
+                alias.normalized_url,
+            )
+            == target
+            for alias in aliases
+        ):
+            raise _batch_row_error(
+                item.row_no,
+                field="url",
+                reason="duplicate_in_project",
+                message="作品链接已在当前项目追踪",
+                code=40944,
+                status_code=409,
+            )
+
+
+def _prepare_same_key_submitted_alias(
+    aliases: list[TrackedWorkUrlAlias],
+    *,
+    key: CitationUrlMatchKey,
+    url: str,
+    deleted_at: datetime,
+) -> bool:
+    """匹配键未变化时就地更新展示 URL 并收敛为唯一 submitted 别名。
+
+    返回 ``True`` 表示该作品缺失此匹配键的有效别名（数据不一致），调用方需在
+    统一 ``flush`` 后补建 submitted，并把该作品计入匹配集合修复。
+    """
+    target = _url_key_tuple(key)
+    matching = next(
+        (
+            alias
+            for alias in aliases
+            if (alias.url_match_version, alias.url_match_hash, alias.normalized_url)
+            == target
+        ),
+        None,
+    )
+    if matching is not None:
+        matching.alias_type = "submitted"
+        matching.url = url
+        stamp_updated_by(matching)
+        for alias in aliases:
+            if alias is matching or alias.alias_type != "submitted":
+                continue
+            alias.is_deleted = True
+            alias.deleted_at = deleted_at
+            stamp_updated_by(alias)
+        return False
+
+    for alias in aliases:
+        if alias.alias_type != "submitted":
+            continue
+        alias.is_deleted = True
+        alias.deleted_at = deleted_at
+        stamp_updated_by(alias)
+    return True
+
+
+def update_work_urls_batch(
+    db: Session,
+    project_id: int,
+    items: list[TrackedWorkUrlUpdateItem],
+) -> dict:
+    """整批原子替换作品主 URL，并同步规范化键、有效别名、检查状态与投影代际。
+
+    事务内不执行公网请求、Broker 调用或 LLM 调用；``TrackedWork`` 按 ``work_id``
+    升序一次锁定，别名替换与投影请求写入同一事务。
+    """
+    _get_project(db, project_id)
+    prepared = _prepare_work_url_updates(items)
+    works_by_id = _load_works_by_ids(
+        db,
+        project_id,
+        [item.work_id for item in prepared],
+        for_update=True,
+    )
+    aliases = _load_relevant_active_aliases(db, project_id, prepared)
+    _raise_on_alias_conflict(prepared, aliases)
+    aliases_by_work: dict[int, list[TrackedWorkUrlAlias]] = defaultdict(list)
+    for alias in aliases:
+        if alias.work_id in works_by_id:
+            aliases_by_work[alias.work_id].append(alias)
+
+    changed_ids: set[int] = set()
+    domain_changed_ids: set[int] = set()
+    deleted_at = now_store()
+    for item in prepared:
+        work = works_by_id[item.work_id]
+        old_key = (
+            work.url_match_version,
+            work.url_match_hash,
+            work.normalized_url,
+        )
+        if old_key != _url_key_tuple(item.key):
+            # 匹配集合变化：旧的有效别名全部失效，新 URL 成为唯一 submitted 别名
+            changed_ids.add(item.work_id)
+            for alias in aliases_by_work[item.work_id]:
+                alias.is_deleted = True
+                alias.deleted_at = deleted_at
+                stamp_updated_by(alias)
+        elif _prepare_same_key_submitted_alias(
+            aliases_by_work[item.work_id],
+            key=item.key,
+            url=item.url,
+            deleted_at=deleted_at,
+        ):
+            changed_ids.add(item.work_id)
+
+        if work.normalized_domain != item.domain:
+            domain_changed_ids.add(item.work_id)
+            work.normalized_domain = item.domain
+            # 域名变化后旧站点名不再适用，回退为新域名
+            work.source_name = item.domain
+        work.source_url = item.url
+        work.normalized_url = item.key.normalized_url
+        work.url_match_version = item.key.version
+        work.url_match_hash = item.key.sha256
+        _reset_work_link_check_state(work)
+        stamp_updated_by(work)
+
+    # 先落地别名软删除与主表更新，再插入新别名，避免同键 active 唯一索引冲突
+    db.flush()
+    for item in prepared:
+        if item.work_id not in changed_ids:
+            continue
+        alias = TrackedWorkUrlAlias(
+            project_id=project_id,
+            work_id=item.work_id,
+            alias_type="submitted",
+            url=item.url,
+            normalized_url=item.key.normalized_url,
+            url_match_version=item.key.version,
+            url_match_hash=item.key.sha256,
+            discovered_at=now_store(),
+        )
+        stamp_tenant_fields(alias)
+        db.add(alias)
+
+    domains = {item.domain for item in prepared if item.work_id in domain_changed_ids}
+    # 确定性分类（官方域名→缓存→规则→other）；不在请求内同步调用 LLM
+    source_types = resolve_source_types_for_domains(db, project_id, domains)
+    for item in prepared:
+        if item.work_id not in domain_changed_ids:
+            continue
+        source_type, classifier_version = source_types[item.domain]
+        works_by_id[item.work_id].source_type = source_type
+        works_by_id[item.work_id].source_classifier_version = classifier_version
+
+    runtime_settings = get_settings()
+    projection_trigger = (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    )
+    projection_pending_count = 0
+    if projection_trigger:
+        # 匹配集合变化才推进代际：同匹配键的重复修改不触发无意义重建
+        from app.geo_monitoring.services.work_citation_projection_state import (
+            request_work_projection,
+        )
+
+        for work_id in sorted(changed_ids):
+            request_work_projection(
+                db,
+                works_by_id[work_id],
+                reason="url_updated",
+                operation="rebuild",
+                priority=2,
+            )
+            projection_pending_count += 1
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise _batch_row_error(
+            1,
+            field="url",
+            reason="duplicate_concurrent",
+            message="作品链接已由并发请求占用，请刷新后重试",
+            code=40944,
+            status_code=409,
+        ) from exc
+
+    # 以下均在生产事务提交后执行：Broker/dispatcher 失败不得回滚已提交的数据
+    link_check_queued = False
+    if (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
+    ):
+        from app.worker.actors.work_link_check import check_tracked_work_link
+
+        try:
+            for item in prepared:
+                check_tracked_work_link.send(item.work_id)
+            link_check_queued = True
+        except Exception:
+            # 作品保持 checking，由 scheduler 恢复扫描补派，避免客户端重试
+            logger.exception("failed to enqueue updated tracked work link checks")
+
+    if projection_pending_count:
+        from app.geo_monitoring.services.work_citation_projection_dispatch import (
+            kick_work_citation_projection_dispatch,
+        )
+
+        try:
+            kick_work_citation_projection_dispatch()
+        except Exception:
+            logger.exception("failed to kick updated work citation projection")
+
+    return {
+        "updated_count": len(prepared),
+        "items": [
+            _serialize_work_status_item(works_by_id[item.work_id]) for item in prepared
+        ],
+        "link_check_queued": link_check_queued,
+        "projection_pending_count": projection_pending_count,
+    }
+
+
 def create_works_batch(
     db: Session,
     project_id: int,
     payload: TrackedWorkBatchCreate,
 ) -> dict:
-    """手工接口入口；1～100 条限制由请求 Schema 保证。"""
-    return create_works(db, project_id, payload.items)
+    """手工接口入口；1～100 条限制由请求 Schema 保证。
+
+    项目内已追踪的 URL 不重复写入，按请求行号返回已有作品作为正常出参。
+    """
+    return create_works(db, project_id, payload.items, reuse_existing=True)
+
+
+def _existing_work_ids_by_url_key(
+    db: Session,
+    project_id: int,
+    keys: list[CitationUrlMatchKey],
+) -> dict[tuple[int, str, str], int]:
+    """项目内未软删除别名命中的 URL 匹配键 → 作品 ID。
+
+    含 submitted/redirect/canonical 别名，与引用匹配语义一致；只读查询。
+    """
+    if not keys:
+        return {}
+    rows = db.execute(
+        select(
+            TrackedWorkUrlAlias.url_match_version,
+            TrackedWorkUrlAlias.url_match_hash,
+            TrackedWorkUrlAlias.normalized_url,
+            TrackedWorkUrlAlias.work_id,
+        ).where(
+            TrackedWorkUrlAlias.project_id == project_id,
+            TrackedWorkUrlAlias.is_deleted.is_(False),
+            TrackedWorkUrlAlias.url_match_hash.in_({key.sha256 for key in keys}),
+        )
+    ).all()
+    return {
+        (int(version), str(digest), str(normalized_url)): int(work_id)
+        for version, digest, normalized_url, work_id in rows
+    }
+
+
+def _load_active_works_by_id(
+    db: Session, project_id: int, work_ids: set[int]
+) -> dict[int, TrackedWork]:
+    """按 ID 读取项目内未软删除作品；用于复用已存在 URL 的行出参。"""
+    if not work_ids:
+        return {}
+    works = (
+        db.execute(
+            select(TrackedWork).where(
+                TrackedWork.project_id == project_id,
+                TrackedWork.id.in_(work_ids),
+                TrackedWork.is_deleted.is_(False),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {work.id: work for work in works}
 
 
 def create_works(
@@ -196,12 +675,19 @@ def create_works(
     items: list[TrackedWorkCreateInput],
     *,
     llm_client: AgentLLMClient | None = None,
+    reuse_existing: bool = False,
 ) -> dict:
-    """原子批量新增作品；任意一行非法或重复则整批不写入。
+    """批量新增作品；任意一行非法或批内重复则整批不写入。
+
+    ``reuse_existing=True``（手工批量接口）时项目内已追踪的 URL 不重复写入，
+    按请求行号返回已有作品，``created_count`` 只计实际新建行；提交时命中唯一
+    索引（并发写入）则回滚后重新查询冲突行转为复用，其余行有界重试。
+    ``False``（导入编排）时命中项目内重复即整批回滚并抛 ``duplicate_in_project``。
 
     创建事务提交后，若 WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED 开启且存在
     未命中官方域名/缓存/规则的域名，请求内调用 LLM 域名分类并回写
     TrackedWork.source_type（LLM 不进长事务）；LLM 失败降级 other，不回滚创建。
+    复用的既有作品不重新分类。
     """
     _get_project(db, project_id)
     prepared: list[tuple[str, str, object, str]] = []
@@ -264,47 +750,35 @@ def create_works(
             )
         prepared.append((item.title, item.url, key, hostname.lower()))
 
-    hashes = [entry[2].sha256 for entry in prepared]
-    existing_keys = {
-        (int(version), str(digest), str(normalized_url))
-        for version, digest, normalized_url in db.execute(
-            select(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ).where(
-                TrackedWorkUrlAlias.project_id == project_id,
-                TrackedWorkUrlAlias.is_deleted.is_(False),
-                TrackedWorkUrlAlias.url_match_hash.in_(hashes),
-            )
-        ).all()
-    }
-    if existing_keys:
-        duplicate_index = next(
-            index
-            for index, entry in enumerate(prepared, start=1)
-            if (
-                entry[2].version,
-                entry[2].sha256,
-                entry[2].normalized_url,
-            )
-            in existing_keys
+    existing_by_key = _existing_work_ids_by_url_key(
+        db, project_id, [entry[2] for entry in prepared]
+    )
+    reused_work_ids: dict[int, int] = {}
+    pending: list[tuple[int, str, str, CitationUrlMatchKey, str]] = []
+    for index, (title, url, key, domain) in enumerate(prepared, start=1):
+        existing_work_id = existing_by_key.get(
+            (key.version, key.sha256, key.normalized_url)
         )
-        raise row_error(
-            duplicate_index,
-            field="url",
-            reason="duplicate_in_project",
-            message="作品链接已在当前项目追踪",
-            code=40944,
-            status_code=409,
-        )
+        if existing_work_id is None:
+            pending.append((index, title, url, key, domain))
+            continue
+        if not reuse_existing:
+            raise row_error(
+                index,
+                field="url",
+                reason="duplicate_in_project",
+                message="作品链接已在当前项目追踪",
+                code=40944,
+                status_code=409,
+            )
+        reused_work_ids[index] = existing_work_id
 
     # 创建前按域名批量解析分类（单次缓存查询，无 N+1）；只读缓存表，不写回。
     source_types_by_domain = resolve_source_types_for_domains(
-        db, project_id, {entry[3] for entry in prepared}
+        db, project_id, {entry[4] for entry in pending}
     )
 
-    created: list[TrackedWork] = []
+    created_by_index: dict[int, TrackedWork] = {}
     created_projection_states: list[WorkCitationWorkProjectionState] = []
     discovered_at = now_store()
     runtime_settings = get_settings()
@@ -312,71 +786,111 @@ def create_works(
         runtime_settings.WORK_CITATION_TRACKING_ENABLED
         and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
     )
-    try:
-        for index, (title, url, key, domain) in enumerate(prepared, start=1):
-            item = items[index - 1]
-            published_at = (
-                item.published_at_utc
-                if item.published_at_utc is not None
-                else (
-                    parse_published_at_text(item.published_at)
-                    if item.published_at
-                    else None
+    remaining = pending
+    # 每次唯一索引冲突至少解出一行，重试次数不超过本次候选数加一。
+    for _attempt in range(len(pending) + 1):
+        if not remaining:
+            break
+        created_by_index = {}
+        created_projection_states = []
+        try:
+            for index, title, url, key, domain in remaining:
+                item = items[index - 1]
+                published_at = (
+                    item.published_at_utc
+                    if item.published_at_utc is not None
+                    else (
+                        parse_published_at_text(item.published_at)
+                        if item.published_at
+                        else None
+                    )
                 )
-            )
-            resolved_type, classifier_version = source_types_by_domain[domain]
-            work = TrackedWork(
-                project_id=project_id,
-                title=title,
-                source_url=url,
-                normalized_url=key.normalized_url,
-                url_match_version=key.version,
-                url_match_hash=key.sha256,
-                normalized_domain=domain,
-                source_name=domain,
-                source_type=resolved_type,
-                source_classifier_version=classifier_version,
-                author=item.author,
-                published_at=published_at,
-                # 导入/手工提供发稿时间时来源为文章记录，链接检查不降级覆盖
-                published_at_source="article_record" if published_at else None,
-                # 手动新增与批量导入统一默认 normal；链接检查器后续按检查结果改写
-                link_status="normal",
-            )
-            stamp_tenant_fields(work)
-            db.add(work)
-            db.flush()
-            alias = TrackedWorkUrlAlias(
-                project_id=project_id,
-                work_id=work.id,
-                alias_type="submitted",
-                url=url,
-                normalized_url=key.normalized_url,
-                url_match_version=key.version,
-                url_match_hash=key.sha256,
-                discovered_at=discovered_at,
-            )
-            stamp_tenant_fields(alias)
-            db.add(alias)
-            created.append(work)
-            if projection_trigger:
-                # 与创建共用事务写入新一代请求；new_work 带 debounce，提交后补位
-                # 不会立即派发，由 Dispatcher 按调度时刻投递 generation + token Actor。
-                from app.geo_monitoring.services.work_citation_projection_state import (
-                    request_work_projection,
+                resolved_type, classifier_version = source_types_by_domain[domain]
+                work = TrackedWork(
+                    project_id=project_id,
+                    title=title,
+                    source_url=url,
+                    normalized_url=key.normalized_url,
+                    url_match_version=key.version,
+                    url_match_hash=key.sha256,
+                    normalized_domain=domain,
+                    source_name=domain,
+                    source_type=resolved_type,
+                    source_classifier_version=classifier_version,
+                    author=item.author,
+                    published_at=published_at,
+                    # 导入/手工提供发稿时间时来源为文章记录，链接检查不降级覆盖
+                    published_at_source="article_record" if published_at else None,
+                    # 手工新增与批量导入在首次链接检查完成前统一为待检查。
+                    link_status="checking",
                 )
+                stamp_tenant_fields(work)
+                db.add(work)
+                db.flush()
+                alias = TrackedWorkUrlAlias(
+                    project_id=project_id,
+                    work_id=work.id,
+                    alias_type="submitted",
+                    url=url,
+                    normalized_url=key.normalized_url,
+                    url_match_version=key.version,
+                    url_match_hash=key.sha256,
+                    discovered_at=discovered_at,
+                )
+                stamp_tenant_fields(alias)
+                db.add(alias)
+                created_by_index[index] = work
+                if projection_trigger:
+                    # 与创建共用事务写入新一代请求；new_work 带 debounce，提交后补位
+                    # 不会立即派发，由 Dispatcher 按调度时刻投递 generation + token Actor。
+                    from app.geo_monitoring.services.work_citation_projection_state import (
+                        request_work_projection,
+                    )
 
-                state = request_work_projection(
-                    db,
-                    work,
-                    reason="new_work",
-                    operation="rebuild",
-                    priority=1,
+                    state = request_work_projection(
+                        db,
+                        work,
+                        reason="new_work",
+                        operation="rebuild",
+                        priority=1,
+                    )
+                    created_projection_states.append(state)
+            db.commit()
+            break
+        except IntegrityError as exc:
+            db.rollback()
+            if not reuse_existing:
+                raise row_error(
+                    1,
+                    field="url",
+                    reason="duplicate_concurrent",
+                    message="作品链接已由并发请求添加，请刷新列表",
+                    code=40944,
+                    status_code=409,
+                ) from exc
+            # 竞态：重新查询冲突行转为复用，其余行进入下一轮创建。
+            existing_by_key.update(
+                _existing_work_ids_by_url_key(
+                    db, project_id, [entry[3] for entry in remaining]
                 )
-                created_projection_states.append(state)
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
+            )
+            still_pending: list[tuple[int, str, str, CitationUrlMatchKey, str]] = []
+            for entry in remaining:
+                conflict_index, _title, _url, conflict_key, _domain = entry
+                conflict_work_id = existing_by_key.get(
+                    (
+                        conflict_key.version,
+                        conflict_key.sha256,
+                        conflict_key.normalized_url,
+                    )
+                )
+                if conflict_work_id is None:
+                    still_pending.append(entry)
+                else:
+                    reused_work_ids[conflict_index] = conflict_work_id
+            remaining = still_pending
+    else:
+        # 重试次数耗尽仍未避开冲突；不暴露 SQL 或内部异常。
         raise row_error(
             1,
             field="url",
@@ -384,13 +898,13 @@ def create_works(
             message="作品链接已由并发请求添加，请刷新列表",
             code=40944,
             status_code=409,
-        ) from exc
+        )
 
-    if runtime_settings.WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED:
+    created = list(created_by_index.values())
+    if runtime_settings.WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED and created:
+        # 只对本次新建作品分类；复用的既有作品不重新分类、不改写信源类型。
         unknown_domains = {
-            entry[3]
-            for entry in prepared
-            if source_types_by_domain[entry[3]][0] == "other"
+            work.normalized_domain for work in created if work.source_type == "other"
         }
         if unknown_domains:
             client = llm_client or create_agent_llm_client(
@@ -398,9 +912,11 @@ def create_works(
                 failure_sink=build_llm_failure_sink(runtime_settings),
             )
             titles_by_domain: dict[str, list[str]] = {}
-            for title, _url, _key, domain in prepared:
-                if domain in unknown_domains:
-                    titles_by_domain.setdefault(domain, []).append(title)
+            for work in created:
+                if work.normalized_domain in unknown_domains:
+                    titles_by_domain.setdefault(work.normalized_domain, []).append(
+                        work.title
+                    )
             classify_result = classify_domains_for_work_creation(
                 db,
                 project_id,
@@ -416,7 +932,8 @@ def create_works(
 
     link_check_queued = False
     if (
-        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        created
+        and runtime_settings.WORK_CITATION_TRACKING_ENABLED
         and runtime_settings.WORK_TRACKING_LINK_CHECK_ENABLED
     ):
         from app.worker.actors.work_link_check import check_tracked_work_link
@@ -438,25 +955,51 @@ def create_works(
             kick_work_citation_projection_dispatch()
         except Exception:
             logger.exception("failed to kick work citation projection dispatch")
+    reused_works = _load_active_works_by_id(
+        db, project_id, set(reused_work_ids.values())
+    )
+    missing_reused_index = next(
+        (
+            index
+            for index, work_id in reused_work_ids.items()
+            if work_id not in reused_works
+        ),
+        None,
+    )
+    if missing_reused_index is not None:
+        # 删除在同事务内软删除别名，活动别名必然指向未删除作品；此处只防御
+        # 数据不一致，按原有重复语义报错，不把不可见作品当正常出参返回。
+        raise row_error(
+            missing_reused_index,
+            field="url",
+            reason="duplicate_in_project",
+            message="作品链接已在当前项目追踪",
+            code=40944,
+            status_code=409,
+        )
     projection_by_work = {
         state.work_id: _serialize_pending_work_projection(state)
         for state in created_projection_states
     }
+    works_by_index: dict[int, TrackedWork] = {
+        index: reused_works[work_id] for index, work_id in reused_work_ids.items()
+    }
+    works_by_index.update(created_by_index)
+    items_payload: list[dict] = []
+    for index in range(1, len(prepared) + 1):
+        work = works_by_index[index]
+        payload = {
+            **_serialize_work_base(work),
+            "row_no": index,
+            "work_id": work.id,
+        }
+        projection = projection_by_work.get(work.id)
+        if projection is not None:
+            payload["projection"] = projection
+        items_payload.append(payload)
     return {
         "created_count": len(created),
-        "items": [
-            {
-                **_serialize_work_base(item),
-                "row_no": index,
-                "work_id": item.id,
-                **(
-                    {"projection": projection_by_work[item.id]}
-                    if item.id in projection_by_work
-                    else {}
-                ),
-            }
-            for index, item in enumerate(created, start=1)
-        ],
+        "items": items_payload,
         "link_check_queued": link_check_queued,
         "projection_pending_count": len(created_projection_states),
     }
@@ -500,24 +1043,9 @@ def _remove_existing_import_candidates(
     """
     if not candidates:
         return [], []
-    existing_rows = db.execute(
-        select(
-            TrackedWorkUrlAlias.url_match_version,
-            TrackedWorkUrlAlias.url_match_hash,
-            TrackedWorkUrlAlias.normalized_url,
-            TrackedWorkUrlAlias.work_id,
-        ).where(
-            TrackedWorkUrlAlias.project_id == project_id,
-            TrackedWorkUrlAlias.is_deleted.is_(False),
-            TrackedWorkUrlAlias.url_match_hash.in_(
-                [candidate.key.sha256 for candidate in candidates]
-            ),
-        )
-    ).all()
-    existing_by_key = {
-        (int(version), str(digest), str(normalized_url)): work_id
-        for version, digest, normalized_url, work_id in existing_rows
-    }
+    existing_by_key = _existing_work_ids_by_url_key(
+        db, project_id, [candidate.key for candidate in candidates]
+    )
     kept: list[_ImportCreateCandidate] = []
     skips: list[dict[str, object]] = []
     for candidate in candidates:

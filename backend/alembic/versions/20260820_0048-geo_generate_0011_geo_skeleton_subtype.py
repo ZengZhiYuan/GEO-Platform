@@ -39,7 +39,7 @@ from sqlalchemy.dialects import postgresql
 logger = logging.getLogger("alembic.runtime.migration")
 
 revision = "geo_generate_0011"
-down_revision = "geo_monitoring_0046"
+down_revision = "geo_monitoring_0064"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

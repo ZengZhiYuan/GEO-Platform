@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import json
+import time
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -20,6 +23,10 @@ from app.geo_monitoring.services.work_link_checker import (
     validate_public_http_url,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_link_proxy_deadline import (
+    DEADLINE_HEADER_NAME,
+    DeadlineKeyRingError,
+)
 from app.geo_monitoring.models import DomainSourceType, TrackedWork, TrackedWorkUrlAlias
 
 
@@ -151,7 +158,50 @@ def test_link_checker_rejects_ip_literals_and_non_standard_ports() -> None:
         )
 
 
-def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None:
+def _write_deadline_keys_file(tmp_path) -> str:
+    """写入满足设计 §6.4 的测试密钥环文件（无填充 Base64URL、恰好 32 字节）。"""
+    secret = base64.urlsafe_b64encode(b"k" * 32).decode("ascii").rstrip("=")
+    path = tmp_path / "deadline_keys.json"
+    path.write_text(
+        json.dumps({"active_key_id": "test-key", "keys": {"test-key": secret}}),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _fetch_settings(tmp_path, **overrides) -> SimpleNamespace:
+    """fetch_work_page 的完整测试设置（含能力声明与签名密钥文件）。"""
+    values = {
+        "WORK_TRACKING_LINK_CHECK_PROXY_URL": "http://proxy.example:8080",
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF": True,
+        "WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT": True,
+        "WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE": _write_deadline_keys_file(
+            tmp_path
+        ),
+        "WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS": 10,
+        "WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS": 0,
+        "WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES": 1024,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _step_clock(values: list[float]):
+    """单调时钟 fake：按注入序列返回并推进，到末值后保持（时钟单调不减）。"""
+    state = {"index": 0}
+
+    def clock() -> float:
+        value = values[state["index"]]
+        if state["index"] < len(values) - 1:
+            state["index"] += 1
+        return value
+
+    return clock
+
+
+def test_fetch_work_page_enforces_total_wall_clock_deadline(
+    monkeypatch, tmp_path
+) -> None:
     from app.geo_monitoring.services import work_link_checker
 
     class FakeResponse:
@@ -178,13 +228,16 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
         def __exit__(self, *_args):
             return False
 
-        def stream(self, *_args):
+        def stream(self, *_args, **_kwargs):
             return FakeResponse()
 
-    ticks = iter((0.0, 1.0, 2.0, 11.0))
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=_write_deadline_keys_file(
+            tmp_path
+        ),
         WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
         WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=0,
         WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES=1024,
@@ -192,7 +245,7 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
     monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
     monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
     monkeypatch.setattr(
-        work_link_checker, "monotonic", lambda: next(ticks), raising=False
+        work_link_checker, "monotonic", _step_clock([0.0, 1.0, 2.0, 11.0])
     )
     monkeypatch.setattr(
         work_link_checker,
@@ -204,7 +257,9 @@ def test_fetch_work_page_enforces_total_wall_clock_deadline(monkeypatch) -> None
         work_link_checker.fetch_work_page("https://example.com/article")
 
 
-def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch) -> None:
+def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(
+    monkeypatch, tmp_path
+) -> None:
     """受控代理负责 DNS；Worker 本地校验不得再执行不可控时长的解析。"""
     from app.geo_monitoring.services import work_link_checker
 
@@ -231,12 +286,16 @@ def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch
         def __exit__(self, *_args):
             return False
 
-        def stream(self, *_args):
+        def stream(self, *_args, **_kwargs):
             return FakeResponse()
 
     settings = SimpleNamespace(
         WORK_TRACKING_LINK_CHECK_PROXY_URL="http://proxy.example:8080",
         WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_SSRF=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=True,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=_write_deadline_keys_file(
+            tmp_path
+        ),
         WORK_TRACKING_LINK_CHECK_TIMEOUT_SECONDS=10,
         WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=0,
         WORK_TRACKING_LINK_CHECK_MAX_RESPONSE_BYTES=1024,
@@ -256,6 +315,377 @@ def test_fetch_work_page_delegates_dns_and_rebinding_checks_to_proxy(monkeypatch
     result = work_link_checker.fetch_work_page("https://example.com/article")
 
     assert result.status_code == 200
+
+
+def test_fetch_work_page_builds_one_signed_proxy_header_reused_across_redirects(
+    monkeypatch, tmp_path
+) -> None:
+    """一次验活 = 一次密钥加载 + 一次 check_id + 一个 Proxy/一个 Client。
+
+    全部跳转复用同一签名头；内部头只出现在 ``httpx.Proxy.headers``，
+    不得泄漏到目标请求头。
+    """
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path, WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=2)
+    captured = {"loads": 0, "builds": 0, "proxies": [], "clients": []}
+    real_load = work_link_checker.load_deadline_key_ring
+    real_build = work_link_checker.build_proxy_deadline_header
+
+    def counting_load(path):
+        captured["loads"] += 1
+        return real_load(path)
+
+    def counting_build(key_ring, **kwargs):
+        captured["builds"] += 1
+        return real_build(key_ring, **kwargs)
+
+    class FakeProxy:
+        def __init__(self, url, *, headers):
+            captured["proxies"].append(
+                {"proxy": self, "url": url, "headers": headers}
+            )
+
+    class RedirectResponse:
+        status_code = 302
+        headers = {"location": "https://example.com/redirected"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            return iter(())
+
+    class FinalResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            yield b"ok"
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["clients"].append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args, **_kwargs):
+            if _args[1].endswith("/redirected"):
+                return FinalResponse()
+            return RedirectResponse()
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    monkeypatch.setattr(work_link_checker.httpx, "Proxy", FakeProxy)
+    monkeypatch.setattr(work_link_checker, "load_deadline_key_ring", counting_load)
+    monkeypatch.setattr(
+        work_link_checker, "build_proxy_deadline_header", counting_build
+    )
+    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 1.0, 1.0, 1.0, 6.5]))
+    monkeypatch.setattr(
+        work_link_checker,
+        "validate_public_http_url",
+        lambda _url, **_kwargs: None,
+    )
+
+    result = work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert result.status_code == 200
+    assert result.redirect_urls == ("https://example.com/redirected",)
+    assert captured["loads"] == 1
+    assert captured["builds"] == 1
+    assert len(captured["proxies"]) == 1
+    assert len(captured["clients"]) == 1
+    proxy_kwargs = captured["proxies"][0]
+    assert proxy_kwargs["url"] == settings.WORK_TRACKING_LINK_CHECK_PROXY_URL
+    # Client 必须绑定同一个 Proxy 实例（内部头只随 Proxy 传递）
+    assert captured["clients"][0]["proxy"] is proxy_kwargs["proxy"]
+    header_value = proxy_kwargs["headers"][DEADLINE_HEADER_NAME]
+    fields = header_value.split(";")
+    assert fields[0] == "v1"
+    assert len(fields) == 5
+    assert len(fields[2]) == 32
+    assert len(fields[4]) == 64 and set(fields[4]) <= set("0123456789abcdef")
+    # deadline_epoch_ms 是代理硬时限的裁决字段：当前墙钟 + 8000ms
+    now_ms = int(time.time() * 1000)
+    assert now_ms + 7_900 <= int(fields[3]) <= now_ms + 8_100
+    # 内部头不得出现在目标请求头
+    assert DEADLINE_HEADER_NAME not in captured["clients"][0]["headers"]
+
+
+def test_fetch_work_page_tightens_each_hop_timeout_to_remaining_budget(
+    monkeypatch, tmp_path
+) -> None:
+    """第一跳消耗预算后，后续跳转只能使用原剩余预算（单操作 timeout 收紧）。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path, WORK_TRACKING_LINK_CHECK_MAX_REDIRECTS=2)
+    hop_timeouts: list[float] = []
+
+    class RedirectResponse:
+        status_code = 302
+        headers = {"location": "https://example.com/redirected"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            return iter(())
+
+    class FinalResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            yield b"ok"
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args, **_kwargs):
+            hop_timeouts.append(_kwargs["timeout"].connect)
+            if _args[1].endswith("/redirected"):
+                return FinalResponse()
+            return RedirectResponse()
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    # 调用序列：app_deadline(0.0) → Client 前预算检查(1.0) → 首跳 _raise(1.0)
+    # → 首跳 remaining(1.0，timeout=9.0s) → 次跳 _raise/remaining(6.5，3.5s)；
+    # 首跳 remaining 必须在 1.0 处计算，否则无法区分「正确收紧」与
+    # 「首跳预算被凭空扣掉 5.5s」的错误实现
+    monkeypatch.setattr(
+        work_link_checker,
+        "monotonic",
+        _step_clock([0.0, 1.0, 1.0, 1.0, 6.5]),
+    )
+    monkeypatch.setattr(
+        work_link_checker,
+        "validate_public_http_url",
+        lambda _url, **_kwargs: None,
+    )
+
+    result = work_link_checker.fetch_work_page("https://example.com/article")
+
+    assert result.status_code == 200
+    assert len(hop_timeouts) == 2
+    assert hop_timeouts[0] == pytest.approx(9.0)
+    assert hop_timeouts[1] == pytest.approx(3.5)
+    assert hop_timeouts[1] < hop_timeouts[0]
+
+
+def test_fetch_work_page_enforces_deadline_mid_stream(monkeypatch, tmp_path) -> None:
+    """响应流读取中途耗尽预算（慢速滴灌）：chunk 循环内仍强制总时限。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path)
+    hop_timeouts: list[float] = []
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "text/html"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_bytes(self):
+            yield b"first"
+            yield b"second"
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def stream(self, *_args, **_kwargs):
+            hop_timeouts.append(_kwargs["timeout"].connect)
+            return FakeResponse()
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    # 预算检查与首跳 remaining 均在 1.0 处通过（stream timeout=9s），
+    # 首个 chunk 读取时时钟跳到 11.0，只能由 chunk 循环内的聚合检查拦截
+    monkeypatch.setattr(
+        work_link_checker,
+        "monotonic",
+        _step_clock([0.0, 1.0, 1.0, 1.0, 1.0, 11.0]),
+    )
+    monkeypatch.setattr(
+        work_link_checker,
+        "validate_public_http_url",
+        lambda _url, **_kwargs: None,
+    )
+
+    with pytest.raises(TimeoutError, match="总时限"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert hop_timeouts == [pytest.approx(9.0)]
+
+
+def test_fetch_work_page_fails_closed_when_budget_exhausted_before_request(
+    monkeypatch, tmp_path
+) -> None:
+    """总预算在发起任何请求前耗尽：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(tmp_path)
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+    monkeypatch.setattr(work_link_checker, "monotonic", _step_clock([0.0, 11.0]))
+
+    with pytest.raises(TimeoutError, match="总时限"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+def test_fetch_work_page_fails_closed_when_hard_timeout_not_declared(
+    monkeypatch, tmp_path
+) -> None:
+    """代理未声明硬超时能力：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(
+        tmp_path, WORK_TRACKING_LINK_CHECK_PROXY_ENFORCES_HARD_TIMEOUT=False
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(RuntimeError, match="硬超时"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+def test_fetch_work_page_fails_closed_when_deadline_keys_file_missing(
+    monkeypatch, tmp_path
+) -> None:
+    """密钥文件缺失：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(
+        tmp_path,
+        WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=str(
+            tmp_path / "missing_keys.json"
+        ),
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(DeadlineKeyRingError, match="not readable"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+def test_fetch_work_page_fails_closed_when_deadline_keys_file_not_configured(
+    monkeypatch, tmp_path
+) -> None:
+    """密钥文件配置为空（None）：RuntimeError fail closed，不构造 Client。
+
+    空路径必须与文件不可读/非法一致映射为 request_failed（RuntimeError 在
+    actor 捕获元组内），而不是泄漏 TypeError 让消息以未处理异常失败。
+    """
+    from app.geo_monitoring.services import work_link_checker
+
+    settings = _fetch_settings(
+        tmp_path, WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=None
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(RuntimeError, match="签名密钥文件"):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not-json",
+        '{"active_key_id": "k", "keys": {"k": "x"}}',
+    ],
+)
+def test_fetch_work_page_fails_closed_when_deadline_keys_invalid(
+    monkeypatch, tmp_path, content: str
+) -> None:
+    """密钥文件内容非法：fail closed，Client 不得构造。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    bad_path = tmp_path / "bad_keys.json"
+    bad_path.write_text(content, encoding="utf-8")
+    settings = _fetch_settings(
+        tmp_path, WORK_TRACKING_LINK_CHECK_PROXY_DEADLINE_KEYS_FILE=str(bad_path)
+    )
+    constructed: list[bool] = []
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            constructed.append(True)
+
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: settings)
+    monkeypatch.setattr(work_link_checker.httpx, "Client", FakeClient)
+
+    with pytest.raises(DeadlineKeyRingError):
+        work_link_checker.fetch_work_page("https://example.com/article")
+    assert constructed == []
 
 
 def test_extract_html_metadata_uses_deterministic_priority() -> None:
@@ -380,7 +810,6 @@ def _projection_link_settings() -> SimpleNamespace:
     """开启投影代际合并的链接检查设置。"""
     values = SimpleNamespace(**vars(_link_settings()))
     values.WORK_CITATION_PROJECTION_ENABLED = True
-    values.WORK_CITATION_MAINTENANCE_TIMEZONE = "Asia/Shanghai"
     values.WORK_TRACKING_LINK_CHECK_PER_DOMAIN_CONCURRENCY = 1
     values.WORK_TRACKING_LINK_CHECK_PER_DOMAIN_MIN_INTERVAL_SECONDS = 1
     return values
@@ -533,6 +962,32 @@ def test_first_check_explicit_failure_releases_same_generation_debounce(
     assert released < store_to_utc(original_debounce)
 
 
+def test_missing_deadline_keys_config_maps_to_request_failed(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """密钥文件未配置的 RuntimeError 必须映射为 request_failed 并正常计数写回。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(
+            RuntimeError("作品链接检查未配置签名密钥文件")
+        ),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work is not None
+        assert work.check_error_code == "request_failed"
+        assert work.consecutive_failures == 1
+
+
 def test_first_check_timeout_never_delays_dispatch_beyond_debounce(
     session_factory, project_id, monkeypatch
 ) -> None:
@@ -647,12 +1102,19 @@ def test_link_check_writeback_aligns_next_check_at_to_maintenance_boundary(
         assert boundary != checked_utc + timedelta(days=1)
 
 
+@pytest.mark.parametrize("initial_status", ["checking", "unknown", "invalid"])
 def test_link_check_treats_forbidden_as_reachable(
-    session_factory, project_id, monkeypatch
+    session_factory, project_id, monkeypatch, initial_status
 ) -> None:
+    """403 属可达响应：checking/unknown/invalid 均可恢复 normal 并清零失败数。"""
     from app.geo_monitoring.services import work_link_checker
 
     work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.link_status = initial_status
+        work.consecutive_failures = 2
+        db.commit()
     monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
     monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
     monkeypatch.setattr(
@@ -672,6 +1134,107 @@ def test_link_check_treats_forbidden_as_reachable(
         work = db.get(TrackedWork, work_id)
         assert work is not None
         assert work.link_status == "normal"
+        assert work.consecutive_failures == 0
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "status_code"),
+    [("checking", 404), ("normal", 404), ("checking", 410), ("normal", 410)],
+)
+def test_not_found_keeps_status_once_then_marks_invalid(
+    session_factory,
+    project_id,
+    monkeypatch,
+    initial_status,
+    status_code,
+) -> None:
+    """第一次 404/410 按连续失败数保留原状态，第二次才判定 invalid。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        db.get(TrackedWork, work_id).link_status = initial_status
+        db.commit()
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: WorkLinkFetchResult(
+            status_code=status_code,
+            final_url="https://short.example/article",
+            redirect_urls=(),
+            metadata=WorkPageMetadata(),
+        ),
+    )
+
+    execute_work_link_check(work_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == initial_status
+        assert work.consecutive_failures == 1
+        work.next_check_at = now_store() - timedelta(seconds=1)
+        db.commit()
+
+    execute_work_link_check(work_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == "invalid"
+        assert work.consecutive_failures == 2
+
+
+def test_third_transient_failure_changes_checking_to_unknown(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """瞬时失败前两次保持原状态，第三次变为 unknown。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(httpx.ConnectTimeout("timeout")),
+    )
+
+    for attempt in range(3):
+        execute_work_link_check(work_id)
+        with session_factory() as db:
+            work = db.get(TrackedWork, work_id)
+            if attempt < 2:
+                assert work.link_status == "checking"
+                work.next_check_at = now_store() - timedelta(seconds=1)
+                db.commit()
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == "unknown"
+        assert work.consecutive_failures == 3
+
+
+def test_unsafe_url_immediately_marks_checking_work_invalid(
+    session_factory, project_id, monkeypatch
+) -> None:
+    """URL 违反公网安全边界时立即 invalid，不等待失败计数。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "get_settings", _link_settings)
+    monkeypatch.setattr(
+        work_link_checker,
+        "fetch_work_page",
+        lambda _url: (_ for _ in ()).throw(UnsafeWorkUrlError("unsafe")),
+    )
+
+    execute_work_link_check(work_id)
+
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        assert work.link_status == "invalid"
+        assert work.check_error_code == "unsafe_url"
 
 
 def test_link_check_actor_only_claims_the_current_dispatch_token(
@@ -1049,3 +1612,406 @@ def test_article_record_published_at_not_overwritten_by_json_ld(
         assert work is not None
         assert work.published_at_source == "article_record"
         assert work.published_at == datetime(2026, 8, 10, 2, 0)
+
+
+# ---------------------------------------------------------------------------
+# Task 10：维护时区显式透传 + 迁出 Scheduler 的扫描/复查派发链路
+# ---------------------------------------------------------------------------
+
+
+def utc(
+    year: int,
+    month: int,
+    day: int,
+    hour: int = 0,
+    minute: int = 0,
+    second: int = 0,
+) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def settings(monkeypatch) -> SimpleNamespace:
+    """可变 Settings 命名空间：链接检查能力开关打开，其余复制真实配置。"""
+    from app.core.config import get_settings
+    from app.geo_monitoring.services import work_link_checker
+
+    values = SimpleNamespace(**get_settings().model_dump())
+    values.WORK_CITATION_TRACKING_ENABLED = True
+    values.WORK_TRACKING_LINK_CHECK_ENABLED = True
+    values.WORK_TRACKING_LINK_CHECK_RECHECK_DAYS = 1
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: values)
+    return values
+
+
+@pytest.fixture
+def dispatch_token() -> str:
+    return "tok-maintenance-2026-08-26"
+
+
+def _claimable_tracked_work(session_factory, project_id, dispatch_token: str) -> int:
+    """带 dispatch token 的作品：链接检查可经 token CAS 认领。"""
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.link_check_dispatch_token = dispatch_token
+        db.commit()
+    return work_id
+
+
+@pytest.fixture
+def work_id(session_factory, project_id, dispatch_token) -> int:
+    return _claimable_tracked_work(session_factory, project_id, dispatch_token)
+
+
+def load_work(db, work_id: int) -> TrackedWork:
+    return db.get(TrackedWork, work_id)
+
+
+def _success_fetch(_url) -> WorkLinkFetchResult:
+    return WorkLinkFetchResult(
+        status_code=200,
+        final_url="https://short.example/article",
+        redirect_urls=(),
+        metadata=WorkPageMetadata(),
+    )
+
+
+def test_link_check_next_boundary_uses_message_timezone_not_legacy_setting(
+    monkeypatch, settings, work_id, dispatch_token, db, session_factory
+) -> None:
+    """下一次每日边界来自消息时区；旧 Settings 键已删除仍正常（设计 §13.1）。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "now_store", lambda: utc(2026, 8, 25, 21, 0))
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _success_fetch)
+
+    execute_work_link_check(
+        work_id=work_id,
+        dispatch_token=dispatch_token,
+        maintenance_date="2026-08-26",
+        maintenance_timezone="Asia/Shanghai",
+    )
+    # SQLite 回读 naive，经 from_store 归一化到 aware UTC 后比较
+    assert from_store(load_work(db, work_id).next_check_at) == utc(2026, 8, 26, 20, 0)
+
+
+def test_link_check_next_boundary_falls_back_to_constant_without_timezone(
+    monkeypatch, settings, work_id, dispatch_token, db, session_factory
+) -> None:
+    """None 时区回退模块常量（与旧默认一致），不读取已删除的旧 Settings 键。"""
+    from app.geo_monitoring.services import work_link_checker
+
+    monkeypatch.setattr(work_link_checker, "SessionLocal", session_factory)
+    monkeypatch.setattr(work_link_checker, "now_store", lambda: utc(2026, 8, 25, 21, 0))
+    monkeypatch.setattr(work_link_checker, "fetch_work_page", _success_fetch)
+
+    execute_work_link_check(work_id=work_id, dispatch_token=dispatch_token)
+    assert from_store(load_work(db, work_id).next_check_at) == utc(2026, 8, 26, 20, 0)
+
+
+def test_work_link_scan_callback_threads_maintenance_timezone(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """迁出 Scheduler 的扫描回调：显式时区写进消息 kwargs（Task 10 链路）。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent = []
+
+    def _fake_send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    monkeypatch.setattr(check_tracked_work_link, "send", _fake_send)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    work_id = _create_tracked_work(session_factory, project_id)
+
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory,
+        maintenance_timezone="Asia/Tokyo",
+    )
+    assert dispatched == 1
+    assert len(sent) == 1
+    assert len(sent[0][0]) == 2  # (work_id, dispatch_token)
+    assert sent[0][0][0] == work_id
+    assert sent[0][1] == {"maintenance_timezone": "Asia/Tokyo"}
+
+
+def test_work_link_scan_callback_keeps_legacy_message_shape_without_timezone(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """无显式时区时保持旧消息形态：2 位置参数、无 kwargs（旧静态 Job 兼容）。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent = []
+
+    def _fake_send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    monkeypatch.setattr(check_tracked_work_link, "send", _fake_send)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    _create_tracked_work(session_factory, project_id)
+
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+    assert dispatched == 1
+    assert len(sent[0][0]) == 2
+    assert sent[0][1] == {}
+
+
+def _scan_dispatch_settings() -> SimpleNamespace:
+    """扫描/周期复查派发所需能力开关与批量参数。"""
+    return SimpleNamespace(
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+        WORK_TRACKING_LINK_CHECK_JITTER_SECONDS=7200,
+        WORK_CITATION_MAINTENANCE_MAX_CANDIDATES=5000,
+        WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS=30,
+    )
+
+
+def _recheckable_work(
+    session_factory,
+    project_id,
+    next_check_at: datetime,
+    *,
+    source_url: str = "https://short.example/article",
+    created_at: datetime | None = None,
+) -> int:
+    work_id = _create_tracked_work(session_factory, project_id, source_url=source_url)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.last_checked_at = now_utc() - timedelta(days=1)
+        work.next_check_at = next_check_at
+        if created_at is not None:
+            work.created_at = created_at
+        db.commit()
+    return work_id
+
+
+def test_dispatch_periodic_link_rechecks_threads_timezone(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """周期复查派发：时区作为第 4 个消息参数，jitter 与日期保持。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent = []
+
+    def _fake_send_with_options(*, args, delay):
+        sent.append({"args": args, "delay": delay})
+
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", _fake_send_with_options)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    boundary = utc(2026, 8, 26, 4, 0)
+    work_id = _recheckable_work(
+        session_factory, project_id, next_check_at=boundary - timedelta(hours=1)
+    )
+    future_id = _recheckable_work(
+        session_factory,
+        project_id,
+        next_check_at=boundary + timedelta(hours=1),
+        source_url="https://short.example/future",
+    )
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=date(2026, 8, 26),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Tokyo",
+    )
+    assert dispatched == 1
+    assert len(sent) == 1
+    assert sent[0]["args"][0] == work_id
+    assert sent[0]["args"][2] == "2026-08-26"
+    assert sent[0]["args"][3] == "Asia/Tokyo"
+    assert sent[0]["delay"] > 0
+
+    with session_factory() as check_db:
+        reserved = check_db.get(TrackedWork, work_id)
+        assert reserved.link_check_dispatch_token is not None
+        not_reserved = check_db.get(TrackedWork, future_id)
+        assert not_reserved.link_check_dispatch_token is None
+
+
+def test_periodic_rechecks_only_dispatch_recent_window_including_left_boundary(
+    monkeypatch, session_factory, project_id
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent: list[int] = []
+
+    def _fake_send_with_options(*, args, delay):
+        sent.append(args[0])
+
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", _fake_send_with_options)
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+    boundary = utc(2026, 9, 8, 4, 0)
+    due_at = boundary - timedelta(hours=1)
+    inside_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/inside",
+        created_at=boundary - timedelta(days=30) + timedelta(seconds=1),
+    )
+    edge_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/edge",
+        created_at=boundary - timedelta(days=30),
+    )
+    expired_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/expired",
+        created_at=boundary - timedelta(days=30, seconds=1),
+    )
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=date(2026, 9, 8),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Shanghai",
+    )
+
+    assert dispatched == 2
+    assert set(sent) == {inside_id, edge_id}
+    with session_factory() as db:
+        expired = db.get(TrackedWork, expired_id)
+        assert expired.link_check_dispatch_token is None
+        assert expired.link_status == "checking"
+        assert from_store(expired.next_check_at) == due_at
+
+
+def test_first_check_recovery_does_not_apply_periodic_age_window(
+    monkeypatch, session_factory, project_id
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    work_id = _create_tracked_work(session_factory, project_id)
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        work.created_at = utc(2020, 1, 1)
+        db.commit()
+    sent = []
+    monkeypatch.setattr(
+        check_tracked_work_link,
+        "send",
+        lambda *args, **kwargs: sent.append((args, kwargs)),
+    )
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+
+    assert dispatched == 1
+    assert sent[0][0][0] == work_id
+
+
+def test_periodic_recheck_does_not_send_when_reservation_cas_loses(
+    monkeypatch, session_factory, project_id
+) -> None:
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    boundary = utc(2026, 9, 8, 4, 0)
+    _recheckable_work(
+        session_factory,
+        project_id,
+        boundary - timedelta(hours=1),
+        created_at=boundary - timedelta(days=1),
+    )
+    sent = []
+
+    class _NoReservedRow:
+        def scalar_one_or_none(self):
+            return None
+
+    class _CasLosingSession:
+        def __init__(self):
+            self._session = session_factory()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self._session.close()
+
+        def execute(self, statement, *args, **kwargs):
+            if getattr(statement, "is_update", False):
+                return _NoReservedRow()
+            return self._session.execute(statement, *args, **kwargs)
+
+        def commit(self):
+            self._session.commit()
+
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", lambda **kw: sent.append(kw))
+    monkeypatch.setattr(work_link_checker, "get_settings", _scan_dispatch_settings)
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=_CasLosingSession,
+        maintenance_date=date(2026, 9, 8),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Shanghai",
+    )
+
+    assert dispatched == 0
+    assert sent == []
+
+
+def test_periodic_rechecks_use_configured_window_days_not_hardcoded_30(
+    monkeypatch, session_factory, project_id
+) -> None:
+    """窗口天数来自配置：45 天边界纳入、窗口外排除，防止实现写死 30。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    sent: list[int] = []
+
+    def _fake_send_with_options(*, args, delay):
+        sent.append(args[0])
+
+    window_settings = SimpleNamespace(**vars(_scan_dispatch_settings()))
+    window_settings.WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS = 45
+    monkeypatch.setattr(check_tracked_work_link, "send_with_options", _fake_send_with_options)
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: window_settings)
+    boundary = utc(2026, 9, 8, 4, 0)
+    due_at = boundary - timedelta(hours=1)
+    edge_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/edge45",
+        created_at=boundary - timedelta(days=45),
+    )
+    expired_id = _recheckable_work(
+        session_factory,
+        project_id,
+        due_at,
+        source_url="https://short.example/expired45",
+        created_at=boundary - timedelta(days=45, seconds=1),
+    )
+
+    dispatched = work_link_checker.dispatch_periodic_link_rechecks(
+        session_factory=session_factory,
+        maintenance_date=date(2026, 9, 8),
+        maintenance_boundary=boundary,
+        maintenance_timezone="Asia/Shanghai",
+    )
+
+    assert dispatched == 1
+    assert set(sent) == {edge_id}
+    with session_factory() as db:
+        expired = db.get(TrackedWork, expired_id)
+        assert expired.link_check_dispatch_token is None
+        assert from_store(expired.next_check_at) == due_at

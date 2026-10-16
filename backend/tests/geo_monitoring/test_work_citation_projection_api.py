@@ -43,52 +43,6 @@ def _projection_settings(monkeypatch, *, read_enabled: bool):
     get_settings.cache_clear()
 
 
-def _build_projection(session_factory, run_id: int) -> None:
-    with session_factory() as db:
-        replace_run_projection(db, run_id)
-        # 标记 completed 状态，使投影水位为 completed
-        state = db.execute(
-            select(WorkCitationProjectionState).where(
-                WorkCitationProjectionState.run_id == run_id
-            )
-        ).scalar_one_or_none()
-        if state is None:
-            from app.geo_monitoring.models import MonitorProject
-
-            run = db.get(MonitorRun, run_id)
-            project = db.get(MonitorProject, run.project_id)
-            state = WorkCitationProjectionState(
-                project_id=project.id,
-                run_id=run_id,
-                status="completed",
-                projection_version=1,
-                source_fact_schema_version=run.fact_schema_version,
-                project_timezone_snapshot=project.timezone,
-                processed_at=datetime.now(),
-            )
-            db.add(state)
-        else:
-            state.status = "completed"
-            state.processed_at = datetime.now()
-        db.commit()
-
-
-@pytest.fixture
-def seeded_projection(client, session_factory, project_id):
-    url = "https://example.com/projection-read"
-    work = _create_work(client, project_id, url=url, title="投影读作品")
-    _seed_citation_facts(
-        session_factory, project_id=project_id, work_id=work["id"], url=url
-    )
-    with session_factory() as db:
-        run = db.execute(
-            select(MonitorRun).where(MonitorRun.project_id == project_id)
-        ).scalars().first()
-        run_id = run.id
-    _build_projection(session_factory, run_id)
-    return {"work_id": work["id"], "run_id": run_id}
-
-
 def _common_params():
     return {
         "start_at": "2026-08-01T00:00:00+08:00",

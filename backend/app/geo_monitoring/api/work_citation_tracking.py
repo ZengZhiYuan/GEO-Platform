@@ -18,6 +18,10 @@ from app.geo_monitoring.work_citation_schemas import (
     DeleteTrackedWorkResponse,
     TrackedWorkBatchCreate,
     TrackedWorkBatchResponse,
+    TrackedWorkBatchStatusRequest,
+    TrackedWorkBatchStatusResponse,
+    TrackedWorkBatchUrlUpdateRequest,
+    TrackedWorkBatchUrlUpdateResponse,
     TrackedWorkDetailResponse,
     TrackedWorkImportResponse,
     TrackedWorkListResponse,
@@ -77,7 +81,36 @@ def create_tracked_works_batch(
     project_id: int = Path(..., ge=1),
     db: Session = Depends(get_db),
 ) -> dict:
+    """1～100 条整批校验；项目内已追踪 URL 不重复写入，按行返回已有作品。"""
     return success(service.create_works_batch(db, project_id, payload))
+
+
+@router.post(
+    "/projects/{project_id}/citation-tracking/works/status/batch",
+    summary="批量查询作品状态",
+    response_model=TrackedWorkBatchStatusResponse,
+)
+def get_tracked_works_status_batch(
+    payload: TrackedWorkBatchStatusRequest,
+    project_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    """按 ``work_ids`` 顺序返回 work_id/title/url/link_status；任一不可见则整批 40400。"""
+    return success(service.get_works_status_batch(db, project_id, payload.work_ids))
+
+
+@router.patch(
+    "/projects/{project_id}/citation-tracking/works/urls/batch",
+    summary="批量修改作品 URL",
+    response_model=TrackedWorkBatchUrlUpdateResponse,
+)
+def update_tracked_work_urls_batch(
+    payload: TrackedWorkBatchUrlUpdateRequest,
+    project_id: int = Path(..., ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    """按 ``work_id`` 整批原子替换主 URL；任一项失败则全部回滚。"""
+    return success(service.update_work_urls_batch(db, project_id, payload.items))
 
 
 @router.get(

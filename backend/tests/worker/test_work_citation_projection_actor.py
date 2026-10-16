@@ -57,10 +57,13 @@ from app.geo_monitoring.services.work_citation_projection_state import (
     request_work_projection,
 )
 
+# 造数固定在 2026-08-10；作品投影窗口自 requested_at 起回看
+# WORK_CITATION_WORK_BACKFILL_DAYS（30 天），断言投影事件的用例需冻结请求时刻。
+REQUESTED_AT = datetime(2026, 8, 11, tzinfo=timezone.utc)
+
 _DEFAULT_SETTINGS = {
     "WORK_CITATION_PROJECTION_ENABLED": True,
     "WORK_CITATION_PROJECTION_BATCH_SIZE": 100,
-    "WORK_CITATION_PROJECTION_SCAN_SECONDS": 60,
     "WORK_CITATION_PROJECTION_MAX_IN_FLIGHT": 8,
     "WORK_CITATION_PROJECTION_P1_RESERVED_SLOTS": 7,
     "WORK_CITATION_PROJECTION_P0_RESERVED_SLOTS": 1,
@@ -313,14 +316,24 @@ def _request_and_dispatch(
     operation: str = "rebuild",
     priority: int = 2,
     lease_seconds: int = 119,
+    requested_at: datetime | None = None,
 ) -> None:
-    """请求新一代并模拟 Dispatcher 派发（dispatched + token + 交付租约）。"""
+    """请求新一代并模拟 Dispatcher 派发（dispatched + token + 交付租约）。
+
+    ``requested_at`` 冻结投影回看窗口起点；断言投影事件的用例必须显式传入，
+    否则窗口按当前时刻滚动，会随造数的固定日期过期而失配。
+    """
     db.expire_all()
     work = db.execute(
         select(TrackedWork).where(TrackedWork.id == work_id)
     ).scalar_one()
     request_work_projection(
-        db, work, reason=reason, operation=operation, priority=priority
+        db,
+        work,
+        reason=reason,
+        operation=operation,
+        priority=priority,
+        requested_at=requested_at,
     )
     db.commit()
     db.execute(
@@ -1005,7 +1018,13 @@ def test_work_actor_claim_starts_execution_lease_and_increments_attempt(
 ):
     """dispatched→running CAS 才启动 360 秒执行租约并递增 attempt（Broker 等待不侵蚀租约）。"""
     seeded = _seed_work_scenario(db)
-    _request_and_dispatch(db, seeded["work_id"], "tok-lease", lease_seconds=119)
+    _request_and_dispatch(
+        db,
+        seeded["work_id"],
+        "tok-lease",
+        lease_seconds=119,
+        requested_at=REQUESTED_AT,
+    )
 
     from app.geo_monitoring.services import work_citation_projection as svc
 
@@ -1250,7 +1269,9 @@ def test_work_actor_killed_before_commit_recovered_via_execution_lease(
 def test_work_actor_purge_operation_removes_events(db, session_factory, monkeypatch):
     """purge 由认领的 operation 派生：同一 Actor 入口清理全部事件并完成状态。"""
     seeded = _seed_work_scenario(db)
-    _request_and_dispatch(db, seeded["work_id"], "tok-build")
+    _request_and_dispatch(
+        db, seeded["work_id"], "tok-build", requested_at=REQUESTED_AT
+    )
     execute_work_projection(seeded["work_id"], 1, "tok-build", session_factory=session_factory)
     with session_factory() as s:
         count = s.scalar(

@@ -118,19 +118,19 @@ def backfill_failed_collections_api(
     from app.geo_monitoring.schemas import CollectionBackfillTriggerOut
     from app.geo_monitoring.services import collection_backfill as backfill_service
 
-    claimed = backfill_service.claim_collection_backfill(db, run_id)
-    if claimed.queued and not claimed.deduplicated and claimed.job_id is not None:
-        try:
-            backfill_failed_collections.send(run_id, claimed.job_id)
-        except Exception as exc:
-            backfill_service.mark_collection_backfill_dispatch_failed(
-                db, run_id, claimed.job_id, exc.__class__.__name__
-            )
-            raise BusinessException(
-                message="补录任务投递失败",
-                code=1,
-                status_code=503,
-            ) from exc
+    try:
+        claimed = backfill_service.trigger_collection_backfill(
+            db,
+            run_id,
+            dispatch=backfill_failed_collections.send,
+            trigger_source="manual",
+        )
+    except backfill_service.CollectionBackfillDispatchError as exc:
+        raise BusinessException(
+            message="补录任务投递失败",
+            code=1,
+            status_code=503,
+        ) from exc
     payload = CollectionBackfillTriggerOut(**claimed.__dict__)
     return success(payload.model_dump(mode="json"))
 

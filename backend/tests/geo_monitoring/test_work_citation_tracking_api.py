@@ -51,6 +51,8 @@ def test_citation_tracking_openapi_exposes_typed_json_and_file_responses(
         ("get", f"{base}/summary"),
         ("get", f"{base}/works"),
         ("post", f"{base}/works/batch"),
+        ("post", f"{base}/works/status/batch"),
+        ("patch", f"{base}/works/urls/batch"),
         ("post", f"{base}/works/import"),
         ("get", f"{base}/works/{{work_id}}"),
         ("get", f"{base}/works/{{work_id}}/citations"),
@@ -142,6 +144,685 @@ def _seed_domain_source_type(db, *, domain: str, source_type: str) -> None:
         )
     )
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Task 1：批量作品状态查询
+# ---------------------------------------------------------------------------
+
+
+def test_batch_work_status_returns_requested_order_and_exact_fields(
+    client, project_id, session_factory
+) -> None:
+    first = _create_work(
+        client, project_id, url="https://example.com/status/first", title="作品一"
+    )
+    second = _create_work(
+        client, project_id, url="https://example.com/status/second", title="作品二"
+    )
+    with session_factory() as db:
+        db.get(TrackedWork, first["id"]).link_status = "invalid"
+        db.get(TrackedWork, second["id"]).link_status = "normal"
+        db.commit()
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/status/batch",
+        json={"work_ids": [second["id"], first["id"]]},
+    )
+    body = response.json()
+    assert body["code"] == 0, body
+    assert [item["work_id"] for item in body["data"]["items"]] == [
+        second["id"], first["id"]
+    ]
+    assert body["data"]["items"][0] == {
+        "work_id": second["id"],
+        "title": "作品二",
+        "url": "https://example.com/status/second",
+        "link_status": "normal",
+    }
+    assert set(body["data"]["items"][1]) == {
+        "work_id", "title", "url", "link_status"
+    }
+
+
+def test_batch_work_status_rejects_partial_result(client, project_id) -> None:
+    work = _create_work(
+        client, project_id, url="https://example.com/status/visible"
+    )
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/status/batch",
+        json={"work_ids": [work["id"], work["id"] + 10_000]},
+    )
+    assert response.status_code == 200
+    assert response.json()["code"] == 40400
+    assert response.json()["data"] is None
+
+
+# ---------------------------------------------------------------------------
+# Task 2：批量修改作品 URL 的核心原子事务
+# ---------------------------------------------------------------------------
+
+
+def test_batch_update_work_urls_replaces_primary_urls_and_active_aliases(
+    client, project_id, session_factory, monkeypatch
+) -> None:
+    first = _create_work(
+        client, project_id, url="https://old.example.com/works/first", title="作品一"
+    )
+    second = _create_work(
+        client, project_id, url="https://old.example.com/works/second", title="作品二"
+    )
+    redirect_key = build_citation_url_match_key(
+        "https://redirect.example.com/works/first"
+    )
+    assert redirect_key is not None
+    with session_factory() as db:
+        work = db.get(TrackedWork, first["id"])
+        work.link_status = "normal"
+        work.last_http_status = 200
+        work.last_checked_at = datetime.now(timezone.utc)
+        work.consecutive_failures = 2
+        work.resolved_url = redirect_key.normalized_url
+        work.canonical_url = redirect_key.normalized_url
+        db.add(
+            TrackedWorkUrlAlias(
+                project_id=project_id,
+                work_id=first["id"],
+                alias_type="redirect",
+                url=redirect_key.normalized_url,
+                normalized_url=redirect_key.normalized_url,
+                url_match_version=redirect_key.version,
+                url_match_hash=redirect_key.sha256,
+                discovered_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(
+        "app.worker.actors.work_link_check.check_tracked_work_link.send",
+        lambda _work_id: None,
+    )
+    response = client.patch(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+        json={
+            "items": [
+                {"work_id": second["id"], "url": "https://new.example.com/works/second"},
+                {"work_id": first["id"], "url": "https://new.example.com/works/first"},
+            ]
+        },
+    )
+    body = response.json()
+    assert body["code"] == 0, body
+    assert body["data"]["updated_count"] == 2
+    assert [item["work_id"] for item in body["data"]["items"]] == [
+        second["id"],
+        first["id"],
+    ]
+    assert all(item["link_status"] == "checking" for item in body["data"]["items"])
+    assert body["data"]["items"][1]["url"] == "https://new.example.com/works/first"
+
+    with session_factory() as db:
+        stored = db.get(TrackedWork, first["id"])
+        assert stored.source_url == "https://new.example.com/works/first"
+        assert stored.normalized_url == "https://new.example.com/works/first"
+        assert stored.normalized_domain == "new.example.com"
+        assert stored.source_name == "new.example.com"
+        assert stored.link_status == "checking"
+        assert stored.last_http_status is None
+        assert stored.last_checked_at is None
+        assert stored.next_check_at is None
+        assert stored.link_check_dispatch_token is None
+        assert stored.consecutive_failures == 0
+        assert stored.check_error_code is None
+        assert stored.resolved_url is None
+        assert stored.canonical_url is None
+        aliases = list(
+            db.execute(
+                select(TrackedWorkUrlAlias).where(
+                    TrackedWorkUrlAlias.work_id == first["id"]
+                )
+            ).scalars()
+        )
+        active = [alias for alias in aliases if not alias.is_deleted]
+        assert len(active) == 1
+        assert active[0].alias_type == "submitted"
+        assert active[0].url == "https://new.example.com/works/first"
+        assert active[0].normalized_url == "https://new.example.com/works/first"
+        assert all(alias.deleted_at is not None for alias in aliases if alias.is_deleted)
+
+
+def test_batch_update_work_url_reclassifies_changed_domain_without_llm(
+    client, project_id, session_factory, monkeypatch
+) -> None:
+    work = _create_work(
+        client, project_id, url="https://old.example.com/classify", title="分类作品"
+    )
+    with session_factory() as db:
+        _seed_domain_source_type(
+            db,
+            domain="cached.example.com",
+            source_type="news_media",
+        )
+    monkeypatch.setattr(
+        work_citation_tracking,
+        "create_agent_llm_client",
+        lambda *args, **kwargs: pytest.fail("URL 更新接口不得同步调用 LLM"),
+    )
+    response = client.patch(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+        json={
+            "items": [
+                {
+                    "work_id": work["id"],
+                    "url": "https://cached.example.com/new-location",
+                }
+            ]
+        },
+    ).json()
+    assert response["code"] == 0, response
+    with session_factory() as db:
+        stored = db.get(TrackedWork, work["id"])
+        assert stored.source_type == "news_media"
+        assert stored.source_classifier_version is not None
+        assert stored.normalized_domain == "cached.example.com"
+
+
+# ---------------------------------------------------------------------------
+# Task 3：链接检查投递与引用投影代际
+# ---------------------------------------------------------------------------
+
+
+def test_batch_url_update_advances_projection_only_when_match_key_changes(
+    client, project_id, session_factory, monkeypatch
+) -> None:
+    from app.geo_monitoring.models import WorkCitationWorkProjectionState
+
+    _enable_work_projection(monkeypatch)
+    monkeypatch.setattr(
+        "app.worker.actors.work_link_check.check_tracked_work_link.send",
+        lambda _work_id: None,
+    )
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.work_citation_projection_dispatch."
+        "kick_work_citation_projection_dispatch",
+        lambda: None,
+    )
+    try:
+        created = _create_work(
+            client, project_id, url="https://example.com/projection/original"
+        )
+        work_id = created["id"]
+        changed = client.patch(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+            json={
+                "items": [
+                    {
+                        "work_id": work_id,
+                        "url": "https://example.com/projection/changed",
+                    }
+                ]
+            },
+        ).json()
+        assert changed["code"] == 0, changed
+        assert changed["data"]["projection_pending_count"] == 1
+        with session_factory() as db:
+            state = db.execute(
+                select(WorkCitationWorkProjectionState).where(
+                    WorkCitationWorkProjectionState.work_id == work_id
+                )
+            ).scalar_one()
+            assert state.requested_generation == 2
+            assert state.request_reason == "url_updated"
+            assert state.operation == "rebuild"
+            assert state.priority == 2
+            generation = state.requested_generation
+
+        same_key = client.patch(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+            json={
+                "items": [
+                    {
+                        "work_id": work_id,
+                        "url": "https://EXAMPLE.com/projection/changed#display",
+                    }
+                ]
+            },
+        ).json()
+        assert same_key["code"] == 0, same_key
+        assert same_key["data"]["projection_pending_count"] == 0
+        with session_factory() as db:
+            state = db.execute(
+                select(WorkCitationWorkProjectionState).where(
+                    WorkCitationWorkProjectionState.work_id == work_id
+                )
+            ).scalar_one()
+            assert state.requested_generation == generation
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+
+def test_batch_url_update_link_check_send_failure_keeps_committed_change(
+    client, project_id, session_factory, monkeypatch
+) -> None:
+    work = _create_work(
+        client, project_id, url="https://example.com/update/send-old"
+    )
+
+    def _send_fails(_work_id: int) -> None:
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(
+        "app.worker.actors.work_link_check.check_tracked_work_link.send",
+        _send_fails,
+    )
+    response = client.patch(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+        json={
+            "items": [
+                {
+                    "work_id": work["id"],
+                    "url": "https://example.com/update/send-new",
+                }
+            ]
+        },
+    ).json()
+    assert response["code"] == 0, response
+    assert response["data"]["link_check_queued"] is False
+    with session_factory() as db:
+        stored = db.get(TrackedWork, work["id"])
+        assert stored.source_url == "https://example.com/update/send-new"
+        assert stored.link_status == "checking"
+
+
+# ---------------------------------------------------------------------------
+# Task 4：批量校验、隔离、并发与 OpenAPI 契约
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "payload", "expected_code", "expected_reason"),
+    [
+        ("status/batch", "post", {"work_ids": []}, 422, None),
+        ("status/batch", "post", {"work_ids": [1, 1]}, 42215, "duplicate_work_id"),
+        (
+            "urls/batch",
+            "patch",
+            {"items": [{"work_id": 1, "url": "ftp://example.com/a"}]},
+            42215,
+            "invalid_url",
+        ),
+        (
+            "urls/batch",
+            "patch",
+            {
+                "items": [
+                    {"work_id": 1, "url": "https://example.com/a"},
+                    {"work_id": 1, "url": "https://example.com/b"},
+                ]
+            },
+            42215,
+            "duplicate_work_id",
+        ),
+        (
+            "urls/batch",
+            "patch",
+            {
+                "items": [
+                    {"work_id": 1, "url": "https://EXAMPLE.com/a#one"},
+                    {"work_id": 2, "url": "https://example.com/a#two"},
+                ]
+            },
+            42215,
+            "duplicate_url_in_batch",
+        ),
+    ],
+)
+def test_work_batch_endpoints_validate_payloads(
+    client,
+    project_id,
+    path,
+    method,
+    payload,
+    expected_code,
+    expected_reason,
+) -> None:
+    response = getattr(client, method)(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{path}",
+        json=payload,
+    )
+    body = response.json()
+    assert body["code"] == expected_code, body
+    if expected_reason is not None:
+        assert body["data"]["errors"][0]["reason"] == expected_reason
+
+
+@pytest.mark.parametrize("path", ["status/batch", "urls/batch"])
+def test_work_batch_endpoints_reject_more_than_100_items(
+    client, project_id, path
+) -> None:
+    if path == "status/batch":
+        method = "post"
+        payload = {"work_ids": list(range(1, 102))}
+    else:
+        method = "patch"
+        payload = {
+            "items": [
+                {"work_id": index, "url": f"https://example.com/{index}"}
+                for index in range(1, 102)
+            ]
+        }
+    response = getattr(client, method)(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{path}",
+        json=payload,
+    )
+    assert response.json()["code"] == 422, response.json()
+
+
+def test_batch_url_update_rejects_swap_and_rolls_back_all_items(
+    client, project_id, session_factory
+) -> None:
+    first = _create_work(
+        client, project_id, url="https://example.com/swap/first", title="作品一"
+    )
+    second = _create_work(
+        client, project_id, url="https://example.com/swap/second", title="作品二"
+    )
+    response = client.patch(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+        json={
+            "items": [
+                {"work_id": first["id"], "url": second["source_url"]},
+                {"work_id": second["id"], "url": first["source_url"]},
+            ]
+        },
+    )
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 40944
+    assert body["data"]["errors"][0]["reason"] == "duplicate_in_project"
+    assert body["data"]["errors"][0]["row_no"] == 1
+    with session_factory() as db:
+        assert db.get(TrackedWork, first["id"]).source_url == first["source_url"]
+        assert db.get(TrackedWork, second["id"]).source_url == second["source_url"]
+
+
+def test_batch_url_update_rejects_url_occupied_by_other_work_alias(
+    client, project_id, session_factory
+) -> None:
+    first = _create_work(
+        client, project_id, url="https://example.com/occupied/first", title="作品一"
+    )
+    second = _create_work(
+        client, project_id, url="https://example.com/occupied/second", title="作品二"
+    )
+    holder = _create_work(
+        client, project_id, url="https://example.com/occupied/holder", title="作品三"
+    )
+    occupied_key = build_citation_url_match_key(
+        "https://example.com/occupied/redirect-target"
+    )
+    assert occupied_key is not None
+    with session_factory() as db:
+        db.add(
+            TrackedWorkUrlAlias(
+                project_id=project_id,
+                work_id=holder["id"],
+                alias_type="redirect",
+                url=occupied_key.normalized_url,
+                normalized_url=occupied_key.normalized_url,
+                url_match_version=occupied_key.version,
+                url_match_hash=occupied_key.sha256,
+                discovered_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+    response = client.patch(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+        json={
+            "items": [
+                {"work_id": first["id"], "url": "https://example.com/occupied/moved"},
+                {"work_id": second["id"], "url": occupied_key.normalized_url},
+            ]
+        },
+    )
+    assert response.status_code == 409
+    body = response.json()
+    assert body["code"] == 40944
+    assert body["data"]["errors"][0]["reason"] == "duplicate_in_project"
+    assert body["data"]["errors"][0]["row_no"] == 2
+    with session_factory() as db:
+        # 整批回滚：同批次中先出现的合法项也不得落库
+        assert db.get(TrackedWork, first["id"]).source_url == first["source_url"]
+        assert db.get(TrackedWork, second["id"]).source_url == second["source_url"]
+
+
+@pytest.mark.parametrize("method", ["post", "patch"])
+def test_work_batch_endpoints_reject_cross_project_work(
+    client, project_id, session_factory, method
+) -> None:
+    work = _create_work(
+        client, project_id, url="https://example.com/batch-isolation/source"
+    )
+    other_project_id = _create_project(session_factory, name="批量接口隔离项目")
+    if method == "post":
+        path = "status/batch"
+        payload = {"work_ids": [work["id"]]}
+    else:
+        path = "urls/batch"
+        payload = {
+            "items": [
+                {
+                    "work_id": work["id"],
+                    "url": "https://example.com/batch-isolation/changed",
+                }
+            ]
+        }
+    response = getattr(client, method)(
+        f"/api/geo-monitoring/projects/{other_project_id}/citation-tracking/works/{path}",
+        json=payload,
+    )
+    assert response.json()["code"] == 40400, response.json()
+    with session_factory() as db:
+        assert db.get(TrackedWork, work["id"]).source_url == work["source_url"]
+
+
+@pytest.mark.parametrize("method", ["post", "patch"])
+def test_work_batch_endpoints_reject_soft_deleted_work(
+    client, project_id, session_factory, method
+) -> None:
+    work = _create_work(
+        client, project_id, url="https://example.com/batch-deleted/source"
+    )
+    deleted = client.delete(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}"
+    )
+    assert deleted.json()["code"] == 0, deleted.json()
+
+    if method == "post":
+        path = "status/batch"
+        payload = {"work_ids": [work["id"]]}
+    else:
+        path = "urls/batch"
+        payload = {
+            "items": [
+                {
+                    "work_id": work["id"],
+                    "url": "https://example.com/batch-deleted/changed",
+                }
+            ]
+        }
+    response = getattr(client, method)(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{path}",
+        json=payload,
+    )
+    assert response.json()["code"] == 40400, response.json()
+    with session_factory() as db:
+        assert db.get(TrackedWork, work["id"]).source_url == work["source_url"]
+
+
+@pytest.mark.parametrize("method", ["post", "patch"])
+def test_work_batch_endpoints_ignore_work_owned_by_another_tenant(
+    auth_enabled_client, session_factory, method
+) -> None:
+    headers = {"Authorization": "Bearer tenant-a-token"}
+    project_id = _create_project(session_factory, name="批量接口租户隔离", tenant_id=100)
+    created = auth_enabled_client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        headers=headers,
+        json={
+            "items": [
+                {
+                    "title": "被篡改租户的作品",
+                    "url": "https://example.com/batch-tenant/source",
+                }
+            ]
+        },
+    ).json()
+    work_id = created["data"]["items"][0]["id"]
+    with session_factory() as db:
+        work = db.get(TrackedWork, work_id)
+        aliases = db.execute(
+            select(TrackedWorkUrlAlias).where(TrackedWorkUrlAlias.work_id == work_id)
+        ).scalars()
+        work.tenant_id = 200
+        for alias in aliases:
+            alias.tenant_id = 200
+        db.commit()
+
+    if method == "post":
+        path = "status/batch"
+        payload = {"work_ids": [work_id]}
+    else:
+        path = "urls/batch"
+        payload = {
+            "items": [
+                {
+                    "work_id": work_id,
+                    "url": "https://example.com/batch-tenant/changed",
+                }
+            ]
+        }
+    response = getattr(auth_enabled_client, method)(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{path}",
+        headers=headers,
+        json=payload,
+    )
+    assert response.json()["code"] == 40400, response.json()
+    with session_factory() as db:
+        assert (
+            db.get(TrackedWork, work_id).source_url
+            == "https://example.com/batch-tenant/source"
+        )
+
+
+def test_work_batch_endpoints_available_on_v1_prefix_only(client, project_id) -> None:
+    work = _create_work(
+        client, project_id, url="https://example.com/batch-prefix/source", title="前缀作品"
+    )
+    status_response = client.post(
+        f"/api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works/status/batch",
+        json={"work_ids": [work["id"]]},
+    )
+    assert status_response.status_code == 200, status_response.text
+    assert status_response.json()["code"] == 0, status_response.json()
+
+    update_response = client.patch(
+        f"/api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works/urls/batch",
+        json={
+            "items": [
+                {"work_id": work["id"], "url": "https://example.com/batch-prefix/moved"}
+            ]
+        },
+    )
+    assert update_response.status_code == 200, update_response.text
+    assert update_response.json()["code"] == 0, update_response.json()
+
+    for method, path, payload in (
+        ("post", "status/batch", {"work_ids": [work["id"]]}),
+        (
+            "patch",
+            "urls/batch",
+            {"items": [{"work_id": work["id"], "url": "https://example.com/x"}]},
+        ),
+    ):
+        removed = getattr(client, method)(
+            f"/api/geo-generate/projects/{project_id}/citation-tracking/works/{path}",
+            json=payload,
+        )
+        assert removed.status_code == 404, (method, path, removed.text)
+
+
+def test_work_batch_openapi_uses_explicit_models(client) -> None:
+    openapi = client.get("/openapi.json").json()
+    paths = openapi["paths"]
+    base = "/api/geo-monitoring/projects/{project_id}/citation-tracking/works"
+    status_operation = paths[f"{base}/status/batch"]["post"]
+    update_operation = paths[f"{base}/urls/batch"]["patch"]
+    assert status_operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/TrackedWorkBatchStatusRequest"
+    }
+    assert update_operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/TrackedWorkBatchUrlUpdateRequest"
+    }
+    item_schema = openapi["components"]["schemas"]["TrackedWorkBatchStatusItem"]
+    assert set(item_schema["properties"]) == {
+        "work_id", "title", "url", "link_status"
+    }
+
+
+def test_batch_url_update_maps_concurrent_unique_conflict(
+    db, project_id, monkeypatch
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from app.geo_monitoring.work_citation_schemas import (
+        TrackedWorkCreateInput,
+        TrackedWorkUrlUpdateItem,
+    )
+
+    created = work_citation_tracking.create_works(
+        db,
+        project_id,
+        [
+            TrackedWorkCreateInput(
+                title="并发冲突作品",
+                url="https://example.com/concurrent/original",
+            )
+        ],
+    )
+    work_id = created["items"][0]["work_id"]
+    original_commit = type(db).commit
+
+    def _raise_integrity_error(_session) -> None:
+        raise IntegrityError("INSERT", {}, RuntimeError("duplicate"))
+
+    monkeypatch.setattr(type(db), "commit", _raise_integrity_error)
+    try:
+        with pytest.raises(BusinessException) as exc_info:
+            work_citation_tracking.update_work_urls_batch(
+                db,
+                project_id,
+                [
+                    TrackedWorkUrlUpdateItem(
+                        work_id=work_id,
+                        url="https://example.com/concurrent/changed",
+                    )
+                ],
+            )
+    finally:
+        monkeypatch.setattr(type(db), "commit", original_commit)
+
+    assert exc_info.value.code == 40944
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.data["errors"][0]["reason"] == "duplicate_concurrent"
+    db.expire_all()
+    assert (
+        db.get(TrackedWork, work_id).source_url
+        == "https://example.com/concurrent/original"
+    )
 
 
 def test_batch_create_classifies_source_type_from_cache(
@@ -302,22 +983,71 @@ def test_import_classifies_unknown_domain_via_llm(client, project_id, monkeypatc
     assert body["data"]["items"][0]["source_type"] == "content_social"
 
 
-def test_import_creates_works_with_default_normal_link_status(
+def test_import_creates_works_with_default_checking_link_status(
     client, project_id
 ) -> None:
-    """批量导入新建作品默认 link_status=normal（与手动新增一致）。"""
+    """批量导入新建作品默认 link_status=checking（与手动新增一致，待检查）。"""
     response = _upload_import_xlsx(
         client,
         project_id,
-        [("https://example.com/import-default-normal", "导入作品")],
+        [("https://example.com/import-default-checking", "导入作品")],
     )
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["code"] == 0, body
     assert body["data"]["created_count"] == 1
     item = body["data"]["items"][0]
-    assert item["link_status"] == "normal"
-    assert item["link_status_label"] == "正常"
+    assert item["link_status"] == "checking"
+    assert item["link_status_label"] == "待检查"
+
+
+def test_create_keeps_checking_and_recovery_scan_repairs_enqueue_failure(
+    db, session_factory, project_id, monkeypatch
+) -> None:
+    """直接投递失败时作品已提交并保持 checking；恢复扫描可补派首次检查。"""
+    from app.geo_monitoring.services import work_link_checker
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+    from app.worker.actors.work_link_check import check_tracked_work_link
+
+    runtime_settings = SimpleNamespace(
+        WORK_CITATION_TRACKING_ENABLED=True,
+        WORK_CITATION_PROJECTION_ENABLED=False,
+        WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED=False,
+        WORK_TRACKING_LINK_CHECK_ENABLED=True,
+        WORK_TRACKING_LINK_CHECK_BATCH_SIZE=100,
+    )
+
+    def _send_fails(_work_id):
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(work_citation_tracking, "get_settings", lambda: runtime_settings)
+    monkeypatch.setattr(work_link_checker, "get_settings", lambda: runtime_settings)
+    monkeypatch.setattr(check_tracked_work_link, "send", _send_fails)
+
+    result = work_citation_tracking.create_works(
+        db,
+        project_id,
+        [TrackedWorkCreateInput(title="待补派作品", url="https://example.com/pending")],
+    )
+
+    assert result["link_check_queued"] is False
+    assert result["items"][0]["link_status"] == "checking"
+    db.expire_all()
+    stored = db.get(TrackedWork, result["items"][0]["work_id"])
+    assert stored.link_status == "checking"
+    assert stored.last_checked_at is None
+
+    repaired_messages = []
+    monkeypatch.setattr(
+        check_tracked_work_link,
+        "send",
+        lambda *args, **kwargs: repaired_messages.append((args, kwargs)),
+    )
+    dispatched = work_link_checker.work_link_check_scan_callback(
+        session_factory=session_factory
+    )
+    assert dispatched == 1
+    assert repaired_messages[0][0][0] == stored.id
 
 
 def _create_project(
@@ -434,7 +1164,6 @@ def _seed_citation_facts(
             report_status="skipped",
             collection_source="official",
             platform_codes=["qwen_web", "doubao_app"],
-            brand_scope_version="v1",
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -629,7 +1358,6 @@ def _seed_works_citation_facts(
             report_status="skipped",
             collection_source="official",
             platform_codes=["qwen_web"],
-            brand_scope_version="v1",
             fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
             normalization_version=CURRENT_NORMALIZATION_VERSION,
             metric_version=CURRENT_METRIC_VERSION,
@@ -697,8 +1425,8 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
     assert body["data"]["total"] == 1
     assert body["data"]["items"][0]["id"] == created["id"]
     assert body["data"]["items"][0]["source_url"].endswith("#fragment")
-    assert body["data"]["items"][0]["link_status"] == "normal"
-    assert body["data"]["items"][0]["link_status_label"] == "正常"
+    assert body["data"]["items"][0]["link_status"] == "checking"
+    assert body["data"]["items"][0]["link_status_label"] == "待检查"
 
     monitoring_v1_route = client.get(
         f"/api/v1/geo-monitoring/projects/{project_id}/citation-tracking/works"
@@ -722,9 +1450,10 @@ def test_batch_add_list_duplicate_and_route_domain_contract(client, project_id) 
             ]
         },
     )
-    assert duplicate.status_code == 409
-    assert duplicate.json()["code"] == 40944
-    assert duplicate.json()["data"]["errors"][0]["reason"] == "duplicate_in_project"
+    assert duplicate.status_code == 200
+    duplicate_data = duplicate.json()["data"]
+    assert duplicate_data["created_count"] == 0
+    assert [item["work_id"] for item in duplicate_data["items"]] == [created["id"]]
 
 
 def test_batch_create_accepts_title_longer_than_255_characters(
@@ -773,6 +1502,12 @@ def test_work_citation_openapi_does_not_publish_a_title_max_length(client) -> No
                     "file": ("works.xlsx", b"disabled", "application/octet-stream")
                 }
             },
+        ),
+        ("post", "works/status/batch", {"json": {"work_ids": [1]}}),
+        (
+            "patch",
+            "works/urls/batch",
+            {"json": {"items": [{"work_id": 1, "url": "https://example.com/a"}]}},
         ),
         ("get", "works/import-template", {}),
         ("get", "works/export", {}),
@@ -1563,9 +2298,42 @@ def test_downloaded_import_template_is_fixed_real_format_and_structurally_valid(
             sheet["D1"].value,
         ] == ["文章链接", "文章标题", "发稿时间", "作者"]
 
+    # 模板当前产品形态：表头 + 一行示例数据（示例行 E 列含表头外的提示文字）。
+    # 解析器按业务列校验，对示例行返回 unexpected_column_data（code=42215）。
     with pytest.raises(BusinessException) as exc_info:
         work_citation_files.parse_import_file(
             template.content,
+            filename=filename,
+        )
+    assert exc_info.value.code == 42215
+    assert exc_info.value.data == {
+        "errors": [
+            {
+                "field": "file",
+                "reason": "unexpected_column_data",
+                "message": "第 2 行：不允许表头之外的业务列",
+                "row_no": 2,
+            }
+        ]
+    }
+
+    # 仅表头、无数据的文件仍按「空导入」校验（示例行是上传引导，正式上传前应删除）
+    header_only = BytesIO()
+    if file_format == "xls":
+        book = xlwt.Workbook()
+        sheet = book.add_sheet("Sheet1")
+        for column, value in enumerate(("文章链接", "文章标题", "发稿时间", "作者")):
+            sheet.write(0, column, value)
+        book.save(header_only)
+    else:
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "Sheet1"
+        sheet.append(["文章链接", "文章标题", "发稿时间", "作者"])
+        book.save(header_only)
+    with pytest.raises(BusinessException) as exc_info:
+        work_citation_files.parse_import_file(
+            header_only.getvalue(),
             filename=filename,
         )
     assert exc_info.value.code == 42215
@@ -1937,15 +2705,177 @@ def test_import_empty_title_message_prefixes_physical_row(client, project_id) ->
     assert error["message"] == "第 2 行：文章标题不能为空"
 
 
-def test_batch_duplicate_in_project_message_prefixes_row_no(client, project_id) -> None:
-    _create_work(client, project_id, url="https://example.com/already")
+def test_batch_create_reuses_tracked_url_without_inserting(
+    client, project_id, session_factory
+) -> None:
+    """表中已存在的 URL 不再整批失败，也不重复写入，按正常出参返回已有作品。"""
+    existing = _create_work(
+        client, project_id, url="https://example.com/already", title="已有作品"
+    )
 
     response = client.post(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
         json={
             "items": [
+                {"title": "重复提交", "url": "https://example.com/already"},
                 {"title": "新作品", "url": "https://example.com/fresh"},
-                {"title": "重复", "url": "https://example.com/already"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    # created_count 只计实际新建行；items 仍按请求行号返回全部行
+    assert data["created_count"] == 1
+    reused, created = data["items"]
+    assert [item["row_no"] for item in data["items"]] == [1, 2]
+    assert reused["row_no"] == 1
+    assert reused["work_id"] == existing["id"]
+    # 返回库内记录，不用提交内容覆盖已有作品
+    assert reused["title"] == "已有作品"
+    assert reused["source_url"] == "https://example.com/already"
+    assert reused["projection"] is None
+    assert created["work_id"] != existing["id"]
+    assert created["title"] == "新作品"
+
+    with session_factory() as db:
+        works = (
+            db.execute(
+                select(TrackedWork).where(
+                    TrackedWork.project_id == project_id,
+                    TrackedWork.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(work.id for work in works) == sorted(
+            [existing["id"], created["work_id"]]
+        )
+        aliases = (
+            db.execute(
+                select(TrackedWorkUrlAlias).where(
+                    TrackedWorkUrlAlias.project_id == project_id,
+                    TrackedWorkUrlAlias.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(aliases) == 2
+
+
+def test_batch_create_all_tracked_urls_writes_nothing(
+    client, project_id, session_factory
+) -> None:
+    """整批都已追踪时响应仍为成功，且不产生任何写入。"""
+    first = _create_work(client, project_id, url="https://example.com/exists-a")
+    second = _create_work(client, project_id, url="https://example.com/exists-b")
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "重复甲", "url": "https://example.com/exists-a"},
+                {"title": "重复乙", "url": "https://example.com/exists-b"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    assert data["created_count"] == 0
+    assert [item["work_id"] for item in data["items"]] == [first["id"], second["id"]]
+    assert data["projection_pending_count"] == 0
+    assert data["link_check_queued"] is False
+
+    with session_factory() as db:
+        works = (
+            db.execute(
+                select(TrackedWork).where(
+                    TrackedWork.project_id == project_id,
+                    TrackedWork.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(work.id for work in works) == sorted([first["id"], second["id"]])
+
+
+def test_batch_create_reuses_work_inserted_by_concurrent_request(
+    client, project_id, session_factory, monkeypatch
+) -> None:
+    """唯一索引冲突时回滚并复用并发写入的作品，其余行继续创建。"""
+    from app.geo_monitoring.work_citation_schemas import TrackedWorkCreateInput
+
+    original_lookup = work_citation_tracking._existing_work_ids_by_url_key
+    lookups: list[int] = []
+
+    def lookup_with_competitor(database, target_project_id, keys):
+        lookups.append(1)
+        if len(lookups) == 1:
+            # 预检查窗口内竞争请求提交同一 URL，本次预检查看不到它
+            with session_factory() as competitor_db:
+                work_citation_tracking.create_works(
+                    competitor_db,
+                    target_project_id,
+                    [
+                        TrackedWorkCreateInput(
+                            title="竞争写入",
+                            url="https://example.com/race-existing",
+                        )
+                    ],
+                )
+            return {}
+        return original_lookup(database, target_project_id, keys)
+
+    monkeypatch.setattr(
+        work_citation_tracking, "_existing_work_ids_by_url_key", lookup_with_competitor
+    )
+
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "竞态行", "url": "https://example.com/race-existing"},
+                {"title": "独立行", "url": "https://example.com/race-fresh"},
+            ]
+        },
+    )
+
+    body = response.json()
+    assert body["code"] == 0, body
+    data = body["data"]
+    # 预检查看不到竞争行，因此成功响应只能来自「回滚后重新查询并复用」的重试
+    assert len(lookups) >= 2
+    assert data["created_count"] == 1
+    assert data["items"][0]["title"] == "竞争写入"
+    assert data["items"][1]["title"] == "独立行"
+
+    with session_factory() as db:
+        works = (
+            db.execute(
+                select(TrackedWork).where(
+                    TrackedWork.project_id == project_id,
+                    TrackedWork.is_deleted.is_(False),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(works) == 2
+
+
+def test_batch_duplicate_in_batch_message_prefixes_row_no(client, project_id) -> None:
+    response = client.post(
+        f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/batch",
+        json={
+            "items": [
+                {"title": "新作品", "url": "https://example.com/fresh"},
+                {"title": "重复", "url": "https://example.com/fresh"},
             ]
         },
     )
@@ -1954,8 +2884,8 @@ def test_batch_duplicate_in_project_message_prefixes_row_no(client, project_id) 
     assert body["code"] == 40944, body
     error = body["data"]["errors"][0]
     assert error["row_no"] == 2
-    assert error["reason"] == "duplicate_in_project"
-    assert error["message"] == "第 2 行：作品链接已在当前项目追踪"
+    assert error["reason"] == "duplicate_in_batch"
+    assert error["message"] == "第 2 行：作品链接在本批次内重复"
 
 
 def test_citation_tracking_openapi_exposes_import_dedup_fields(client) -> None:

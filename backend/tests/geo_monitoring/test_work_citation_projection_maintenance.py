@@ -36,10 +36,6 @@ _PROJECT_ID_ZERO = 0
 
 def _settings(**overrides):
     base = {
-        "WORK_CITATION_MAINTENANCE_ENABLED": True,
-        "WORK_CITATION_MAINTENANCE_HOUR": 4,
-        "WORK_CITATION_MAINTENANCE_MINUTE": 0,
-        "WORK_CITATION_MAINTENANCE_TIMEZONE": "Asia/Shanghai",
         "WORK_CITATION_MAINTENANCE_BATCH_SIZE": 100,
         "WORK_CITATION_MAINTENANCE_MAX_CANDIDATES": 5000,
         "WORK_CITATION_PROJECTION_BACKFILL_DAYS": 180,
@@ -51,15 +47,22 @@ def _settings(**overrides):
         "WORK_CITATION_TRACKING_ENABLED": True,
         "WORK_TRACKING_LINK_CHECK_ENABLED": True,
         "WORK_TRACKING_LINK_CHECK_JITTER_SECONDS": 7200,
+        "WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS": 30,
     }
     base.update(overrides)
     return SimpleNamespace(**base)
 
 
 def _monkeypatch_settings(monkeypatch, **overrides):
+    values = _settings(**overrides)
+    monkeypatch.setattr("app.core.config.get_settings", lambda: values)
+    # Task 10：周期复查派发已迁入 work_link_checker，其模块级 get_settings
+    # 绑定同样需要覆盖，否则维护内投递读真实配置而提前返回 0
     monkeypatch.setattr(
-        "app.core.config.get_settings", lambda: _settings(**overrides)
+        "app.geo_monitoring.services.work_link_checker.get_settings",
+        lambda: values,
     )
+    return values
 
 
 def _seed_project(db) -> tuple[MonitorProject, PromptSet, Prompt]:
@@ -402,7 +405,12 @@ def test_failed_batch_does_not_advance_reconcile_watermark(
     )
 
     with pytest.raises(RuntimeError, match="reconcile request boom"):
-        maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+        maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
 
     row = _control_row(db)
     assert row is not None
@@ -440,7 +448,12 @@ def test_failed_round_releases_lease_in_finally_and_next_call_reacquires(
     monkeypatch.setattr(state_mod, "request_work_projection", _boom)
 
     with pytest.raises(RuntimeError, match="reconcile request boom"):
-        maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+        maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
 
     # finally 兜底释放：租约与 token 均已清空，水位未推进
     row = _control_row(db)
@@ -451,7 +464,12 @@ def test_failed_round_releases_lease_in_finally_and_next_call_reacquires(
 
     # 同窗口第二次调用：解除异常注入后整轮可重新获取租约并正常完成
     monkeypatch.setattr(state_mod, "request_work_projection", orig_request)
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.cursor_exhausted is True
     row = _control_row(db)
     assert row.maintenance_token is None
@@ -470,7 +488,12 @@ def test_successful_round_saves_cursors_and_watermark_and_releases_lease(
     work = _seed_work(db, project, "补建作品")
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.run_states_created == 1
     assert result.work_states_created == 1
     assert result.reconcile_candidates == 0
@@ -488,17 +511,31 @@ def test_successful_round_saves_cursors_and_watermark_and_releases_lease(
     assert store_to_utc(row.last_maintenance_at) == now
 
 
-def test_maintenance_disabled_returns_empty_result(monkeypatch, db, session_factory):
-    _monkeypatch_settings(monkeypatch, WORK_CITATION_MAINTENANCE_ENABLED=False)
+def test_legacy_schedule_enabled_setting_does_not_gate_dispatch(
+    monkeypatch, db, session_factory
+):
+    """旧 WORK_CITATION_MAINTENANCE_ENABLED 第二门禁已删除（设计 §13.1）：
+
+    已投递维护必须实际执行，不再被旧时刻开关静默跳过；开关只由调度行
+    enabled 控制，service 照常补建并推进控制行。Task 16 已删除该 Settings 键，
+    这里直接以未覆盖该键的默认设置验证。"""
+    _monkeypatch_settings(monkeypatch)
+    now = now_utc()
     project, prompt_set, prompt = _seed_project(db)
-    _seed_publishable_run(db, project, prompt_set, "RUN-DISABLED", now_utc() - timedelta(days=1))
+    _seed_publishable_run(
+        db, project, prompt_set, "RUN-DISPATCHED", now - timedelta(days=1)
+    )
     db.commit()
 
     result = maintenance.run_work_citation_daily_maintenance(
-        session_factory, now=now_utc()
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
     )
-    assert result == maintenance.MaintenanceResult(0, 0, 0, 0, False)
-    assert _control_row(db) is None  # 未写任何控制行
+    assert result.lease_acquired is True
+    assert result.run_states_created == 1
+    assert result.cursor_exhausted is True
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +572,12 @@ def test_backfill_runs_respects_180_days_and_publish_gate(monkeypatch, db, sessi
     deleted.is_deleted = True
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.run_states_created == 1
 
     created_ids = set(
@@ -553,7 +595,12 @@ def test_backfill_works_creates_p3_version_upgrade_pending(monkeypatch, db, sess
     deleted_work = _seed_work(db, project, "已删除作品", deleted=True)
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.work_states_created == 2
 
     states = {
@@ -579,12 +626,20 @@ def test_backfill_is_idempotent_on_repeat(monkeypatch, db, session_factory):
     _seed_work(db, project, "重复作品")
     db.commit()
 
-    first = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    first = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert first.run_states_created == 1
     assert first.work_states_created == 1
 
     second = maintenance.run_work_citation_daily_maintenance(
-        session_factory, now=now + timedelta(hours=1)
+        session_factory,
+        planned_fire_time=now + timedelta(hours=1),
+        schedule_timezone="Asia/Shanghai",
+        now=now + timedelta(hours=1),
     )
     assert second.run_states_created == 0
     assert second.work_states_created == 0
@@ -606,7 +661,12 @@ def test_backfill_writes_only_states_never_events_or_dailies(
     event_count_before = len(db.execute(select(WorkCitationEvent)).scalars().all())
     daily_count_before = len(db.execute(select(WorkCitationDaily)).scalars().all())
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.run_states_created == 1
     assert result.work_states_created == 1
 
@@ -641,7 +701,12 @@ def test_backfill_caps_at_max_candidates_and_keeps_cursor(
     db.commit()
 
     with caplog.at_level("WARNING", logger="app.geo_monitoring.services.work_citation_projection_maintenance"):
-        result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+        result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
 
     assert result.run_states_created == 2
     assert result.cursor_exhausted is False
@@ -672,7 +737,12 @@ def test_reconcile_work_mismatch_requests_p3_without_inline_repair(
     _seed_events(db, project, work, run, prompt, 3)
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.reconcile_candidates == 1
 
     db.expire_all()
@@ -702,7 +772,12 @@ def test_reconcile_run_mismatch_marks_stale(monkeypatch, db, session_factory):
     _seed_events(db, project, work, run, prompt, 2)
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.reconcile_candidates == 1
 
     db.expire_all()
@@ -742,7 +817,12 @@ def test_reconcile_watermark_filters_old_states(monkeypatch, db, session_factory
     _force_updated_at(db, WorkCitationWorkProjectionState, old_state.id, watermark - timedelta(days=1))
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     # 只有水位后更新的 recent_work 被对账并请求
     assert result.reconcile_candidates == 1
     db.expire_all()
@@ -791,7 +871,12 @@ def test_reconcile_48h_rebuilt_daily_buckets_are_candidates(monkeypatch, db, ses
     _force_updated_at(db, WorkCitationWorkProjectionState, ancient_state.id, watermark - timedelta(days=1))
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.reconcile_candidates == 1
     db.expire_all()
     state = db.execute(
@@ -845,7 +930,12 @@ def test_reconcile_stable_1pct_sample_adds_candidates(monkeypatch, db, session_f
 
     monkeypatch.setattr(maintenance, "_maintenance_sample_match", _sample_match)
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.reconcile_candidates == 1
 
     db.expire_all()
@@ -879,7 +969,12 @@ def test_reconcile_skips_inflight_work_states(monkeypatch, db, session_factory):
     _seed_events(db, project, work, run, prompt, 3)
     db.commit()
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.reconcile_candidates == 0
     db.expire_all()
     after = db.execute(
@@ -917,7 +1012,12 @@ def test_reconcile_weekly_full_dry_run_flag_does_not_enter_daily_maintenance(
 
     monkeypatch.setattr(maintenance, "_maintenance_sample_match", lambda *a, **k: False)
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     # 未做任何全量扫描：水位之后无候选、样本关闭 → 0 候选
     assert result.reconcile_candidates == 0
     db.expire_all()
@@ -974,11 +1074,17 @@ def test_maintenance_dispatches_periodic_link_rechecks(monkeypatch, db, session_
         _fake_send_with_options,
     )
 
-    result = maintenance.run_work_citation_daily_maintenance(session_factory, now=now)
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=datetime(2026, 8, 17, 20, 0, tzinfo=timezone.utc),
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
     assert result.link_checks_dispatched == 1
     assert len(sent) == 1
     assert sent[0]["args"][0] == due_work.id
     assert sent[0]["args"][2] == "2026-08-18"  # 维护业务日期
+    assert sent[0]["args"][3] == "Asia/Shanghai"  # 显式时区透传到链接复查消息
     assert 0 < sent[0]["delay"] <= 2 * 3600 * 1000  # 抖动落在 04:00~06:00
 
     with session_factory() as db2:
@@ -1007,7 +1113,10 @@ def test_watermark_advance_logs_reconcile_event(monkeypatch, db, session_factory
         logger="app.geo_monitoring.services.work_citation_projection_maintenance",
     ):
         result = maintenance.run_work_citation_daily_maintenance(
-            session_factory, now=now
+            session_factory,
+            planned_fire_time=now,
+            schedule_timezone="Asia/Shanghai",
+            now=now,
         )
 
     assert result.run_states_created == 1
@@ -1046,7 +1155,10 @@ def test_no_watermark_event_when_cursor_not_exhausted(
         logger="app.geo_monitoring.services.work_citation_projection_maintenance",
     ):
         result = maintenance.run_work_citation_daily_maintenance(
-            session_factory, now=now
+            session_factory,
+            planned_fire_time=now,
+            schedule_timezone="Asia/Shanghai",
+            now=now,
         )
 
     assert result.run_states_created == 2

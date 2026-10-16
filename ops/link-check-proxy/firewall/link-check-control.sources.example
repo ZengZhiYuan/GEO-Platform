@@ -1,0 +1,16 @@
+# GEO 作品引用链接验活受控代理 —— control 动态源文件示例
+#
+# 注意：本文件只使用 RFC 5737 文档域名/地址（example.com/net 与
+# 192.0.2.0/24、198.51.100.0/24），不可部署，仅供展示格式。
+#
+# 生产契约：
+#   * 每行格式：tcp FQDN PORT APPROVED_CIDR LABEL
+#   * 每次刷新解析 FQDN 的全部 A 记录；任一记录不在该行 APPROVED_CIDR 内、
+#     解析失败或无 A 记录时，整次刷新失败并保留上一版集合（fail-closed）；
+#   * 禁止 APPROVED_CIDR 为全网 0.0.0.0/0；
+#   * 依赖地址变化时由 link-check-control-refresh.timer 每 5 分钟原子刷新；
+#     未通过真实主机验收前不得启用（发布门禁要求链接检查保持关闭）。
+# 路径由 LINK_CHECK_CONTROL_SOURCES_FILE 指定（默认 /etc/link-check-proxy/link-check-control.sources）。
+
+tcp db.example.com 5432 192.0.2.0/24 postgres-dynamic-example
+tcp cache.example.net 6379 198.51.100.0/24 redis-dynamic-example

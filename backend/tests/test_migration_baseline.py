@@ -148,12 +148,28 @@ WORK_CITATION_IMPORT_DEDUP_NAME = (
 WORK_AUTHOR_NAME = (
     "20260820_0047-geo_monitoring_0047_work_author.py"
 )
+COMPETITIVE_REPORT_V2_NAME = (
+    "20260821_0048-geo_monitoring_0048_competitive_report_v2.py"
+)
+MOLIZHISHU_KEYWORD_EVALUATIONS_NAME = (
+    "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py"
+)
+PROJECT_SORT_ORDER_NAME = (
+    "20260912_0060_geo_monitoring_project_sort_order.py"
+)
+PROJECT_SORT_ORDER_RENUMBER_NAME = (
+    "20260914_0061_geo_monitoring_project_sort_order_renumber.py"
+)
 GEO_GENERATE_0009_SKELETON_TASK_GUIDE_KEY_NAME = (
     "20260817_0046-geo_generate_0009_skeleton_task_guide_business_key.py"
 )
 GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME = (
     "20260817_0047-geo_generate_0010_skeleton_guide_run_id.py"
 )
+DOMAIN_CANONICAL_SITE_NAME_NAME = (
+    "20260917_0063_geo_monitoring_domain_canonical_site_name.py"
+)
+PERIODIC_HTML_NAME = "20260917_0064_geo_monitoring_periodic_html.py"
 EXPECTED_MIGRATIONS = [
     BASELINE_NAME,
     COLLECTION_NAME,
@@ -209,6 +225,36 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME,
     WORK_CITATION_IMPORT_DEDUP_NAME,
     WORK_AUTHOR_NAME,
+    # 骨架二级分类（合并 origin/main 0047-0064 后挂到链尾，文件序号保留创建时点）
+    "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py",
+    COMPETITIVE_REPORT_V2_NAME,
+    "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
+    "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
+    "20260825_0051-geo_monitoring_0051_periodic_report_regeneration.py",
+    # 统一调度表迁移链（与 test 分支报告再生 0051 撞号后顺延为 0052-0055）
+    "20260826_0052-geo_monitoring_0052_expand_unified_schedule.py",
+    "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py",
+    "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py",
+    "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
+    # 竞品生命周期与指标作用域（合并 test 统一调度链后顺延为 0056）
+    "20260827_0056-geo_monitoring_0056_competitor_lifecycle_metric_scope.py",
+    # 历史目标范围重建基线（同步 origin/test 2026-08-29 批次）
+    "20260829_0057_geo_monitoring_history_target_scope_rebaseline.py",
+    # description 退出定义指纹（同步 origin/test 2026-08-31 批次）
+    "20260831_0058_geo_monitoring_fingerprint_description_exclusion.py",
+    # 模力指数 keywordEvaluations 接管品牌评价词（结构化 Provider 列与可空置信度）
+    "20260901_0059_geo_monitoring_molizhishu_keyword_evaluations.py",
+    # 首页项目卡片展示序号（新增列 + 按 id 倒序回填，保持既有观感）
+    "20260912_0060_geo_monitoring_project_sort_order.py",
+    # 展示序号改为「1 起、降序展示」并重编存量数据（一次性数据迁移）
+    "20260914_0061_geo_monitoring_project_sort_order_renumber.py",
+    # 周报 2.6 全部追踪文章历史引用的内部冻结快照列（同步 origin/test !210 批次）
+    "20260914_0062_geo_monitoring_report_work_citation_history_snapshot.py",
+    # 域名规范站点名：跨 provider siteName 统一信源展示名的三列与一致性约束
+    DOMAIN_CANONICAL_SITE_NAME_NAME,
+    # 周期报告跨格式逻辑版本唯一键 + 周期报告允许 html（二期周报新建首选 html）
+    # 同步 origin/test 时原 0063 与「域名规范站点名」撞号，顺延为 0064
+    PERIODIC_HTML_NAME,
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -224,7 +270,84 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0047"]
+    assert script_directory.get_heads() == ["geo_generate_0011"]
+
+
+def test_periodic_html_migration_extends_current_head():
+    """0064 位于 0063 之后的单一 head 链上，且不改写历史报告数据。"""
+    migration = (VERSIONS_DIR / PERIODIC_HTML_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0064"' in migration
+    assert 'down_revision = "geo_monitoring_0063"' in migration
+    # 只重建周期约束：不删除/改名任何表或列，不批量改写历史报告
+    assert "op.drop_table" not in migration
+    assert "op.drop_column" not in migration
+    assert "DELETE" not in migration
+    assert "UPDATE geo_report" not in migration
+
+
+def test_molizhishu_keyword_evaluations_migration_extends_current_head():
+    migration = (VERSIONS_DIR / MOLIZHISHU_KEYWORD_EVALUATIONS_NAME).read_text(
+        encoding="utf-8"
+    )
+    assert 'revision = "geo_monitoring_0059"' in migration
+    assert 'down_revision = "geo_monitoring_0058"' in migration
+
+
+def test_project_sort_order_migration_extends_current_head():
+    migration = (VERSIONS_DIR / PROJECT_SORT_ORDER_NAME).read_text(encoding="utf-8")
+
+    assert 'revision = "geo_monitoring_0060"' in migration
+    assert 'down_revision = "geo_monitoring_0059"' in migration
+    # 回填按 id 倒序编号，保证升级后展示顺序与改动前一致
+    assert "ROW_NUMBER() OVER (ORDER BY id DESC)" in migration
+    # 列已存在时不得重写数据（防止覆盖用户已调整的排序）
+    assert "_column_exists" in migration
+
+
+def test_project_sort_order_renumber_migration_extends_current_head():
+    migration = (VERSIONS_DIR / PROJECT_SORT_ORDER_RENUMBER_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0061"' in migration
+    assert 'down_revision = "geo_monitoring_0060"' in migration
+    # 重编号取「重编号前展示顺序」的逆序，保证降序展示结果与升级前一致
+    assert "ROW_NUMBER() OVER (ORDER BY sort_order DESC, id ASC)" in migration
+    # 一次性数据迁移：离线模式不读表数据，须联机执行
+    assert "context.as_sql" in migration
+    # downgrade 落回 0060 的编号口径，保持迁移链可逆
+    assert "def downgrade" in migration
+
+
+def test_domain_canonical_site_name_migration_extends_current_head():
+    migration = (VERSIONS_DIR / DOMAIN_CANONICAL_SITE_NAME_NAME).read_text(
+        encoding="utf-8"
+    )
+
+    assert 'revision = "geo_monitoring_0063"' in migration
+    assert 'down_revision = "geo_monitoring_0062"' in migration
+    # 只新增可空列，不 backfill 历史数据
+    assert (
+        'sa.Column("canonical_site_name", sa.String(length=255), nullable=True)'
+        in migration
+    )
+    assert (
+        'sa.Column("canonical_site_name_source", sa.String(length=20), '
+        "nullable=True)" in migration
+    )
+    assert (
+        'sa.Column(\n            "canonical_site_name_updated_at",\n'
+        "            sa.DateTime(timezone=True),\n"
+        "            nullable=True,\n"
+        "        )" in migration
+    )
+    assert migration.count("op.add_column") == 3
+    # 三列要么同时为空、要么同时有值且来源受枚举约束：人工配置不被静默覆盖
+    assert "ck_geo_domain_source_type_canonical_site_name" in migration
+    assert "'manual', 'provider'" in migration
+    assert migration.count("op.create_check_constraint") == 1
+    assert "def downgrade" in migration
 
 
 def test_work_tracking_migrations_extend_current_monitoring_revision_chain():
@@ -350,6 +473,20 @@ def test_only_utc_migration_creates_timestamptz_columns():
             UTC_TIMESTAMPTZ_NAME,
             WORK_CITATION_PROJECTION_NAME,
             WORK_CITATION_PROJECTION_CONCURRENCY_NAME,
+            # 竞争周期报告 V2：投影/行动项/订阅表审计时间列有意使用 TIMESTAMPTZ
+            COMPETITIVE_REPORT_V2_NAME,
+            # 0049 报告 LLM 审计列 / 0050 投影表基线列沿用 TIMESTAMPTZ 约定
+            "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
+            "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
+            # 统一调度链 0052-0055：调度触发时刻/租约列沿用 TIMESTAMPTZ 约定
+            "20260826_0052-geo_monitoring_0052_expand_unified_schedule.py",
+            "20260826_0053-geo_monitoring_0053_contract_schedule_constraints.py",
+            "20260826_0054-geo_monitoring_0054_rename_unified_schedule_tables.py",
+            "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
+            # 0063 域名规范站点名：与同表 classified_at 一致沿用 TIMESTAMPTZ 约定
+            DOMAIN_CANONICAL_SITE_NAME_NAME,
+            # geo_generate_0011 骨架正文缓存表：审计/抓取时间列沿用 TIMESTAMPTZ 约定
+            "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")

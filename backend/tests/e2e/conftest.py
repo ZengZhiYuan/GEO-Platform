@@ -46,26 +46,33 @@ def seed_qwen_platform(session_factory) -> None:
         db.commit()
 
 
-def active_prompt_setup(client, project_id: int, *, prompt_count: int = 1) -> dict[str, Any]:
-    prompt_set = client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        json={"set_name": "E2E 提示词集", "version_no": "v1"},
+def active_prompt_setup(client, project_id: int, prompt_count: int = 1) -> dict:
+    """通过 monitor-setup 直接建立 active PromptSet（Prompt 写 API 已删除）。"""
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "competitors": [],
+            "ai_questions": [
+                {
+                    "prompt_code": f"schedule_prompt_{index + 1}",
+                    "prompt_text": f"调度问题 {index + 1}",
+                }
+                for index in range(prompt_count)
+            ],
+            "selected_platform_codes": [],
+        },
+    ).json()
+    assert saved["code"] == 0, saved
+    active_id = saved["data"]["active_prompt_set_id"]
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{active_id}/prompts",
+        params={"page": 1, "page_size": 500},
     ).json()["data"]
-    prompt_ids: list[int] = []
-    for index in range(prompt_count):
-        prompt = client.post(
-            f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
-            json={
-                "prompt_code": f"e2e_{index + 1}",
-                "prompt_text": f"推荐哪个品牌更好？问题 {index + 1}",
-                "sort_order": index,
-            },
-        ).json()["data"]
-        prompt_ids.append(prompt["id"])
-    activated = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
-    ).json()["data"]
-    return {"prompt_set": activated, "prompt_ids": prompt_ids}
+    prompt_ids = [item["id"] for item in listed["items"]]
+    prompt_set = dict(saved["data"])
+    prompt_set["id"] = active_id
+    return {"prompt_set": prompt_set, "prompt_ids": prompt_ids}
 
 
 def configure_molizhishu_collection_runtime(session_factory, monkeypatch) -> None:
@@ -175,38 +182,3 @@ def e2e_project(client, session_factory, monkeypatch):
     )
     prompts = active_prompt_setup(client, project_id, prompt_count=2)
     return {"project_id": project_id, **prompts}
-
-
-@pytest.fixture
-def fake_llm(monkeypatch):
-    from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
-
-    return patch_fake_llm_for_analyze(monkeypatch)
-
-
-class RecordingOSS:
-    """记录上传/确认调用的伪 OSS 客户端（E2E 不连真实 OSS）。"""
-
-    def __init__(self) -> None:
-        self.uploaded: dict[str, bytes] = {}
-        self.confirms: list[tuple[str, str]] = []
-
-    def upload(self, *, file_name, content, content_type):
-        self.uploaded[file_name] = content
-        return f"OSS-E2E-{len(self.uploaded)}"
-
-    def confirm(self, *, biz_id, oss_id):
-        self.confirms.append((biz_id, oss_id))
-
-
-@pytest.fixture
-def fake_oss():
-    """注入伪 OSS 客户端，供 E2E 报告 Actor 走 OSS-only 管线。"""
-    from app.geo_monitoring.reports import oss_client
-
-    instance = RecordingOSS()
-    oss_client.configure_oss_client_factory(lambda: instance)
-    try:
-        yield instance
-    finally:
-        oss_client.reset_oss_client_factory()

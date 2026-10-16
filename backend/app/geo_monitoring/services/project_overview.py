@@ -13,10 +13,10 @@ from app.geo_monitoring.models import (
     BrandAlias,
     MonitorProject,
     MonitorRun,
-    MonitorSchedule,
     Prompt,
     PromptSet,
 )
+from app.models.schedule import GeoSchedule
 from app.geo_monitoring.repositories import projects as project_repo
 from app.geo_monitoring.reports.storage import GeoReport
 from app.geo_monitoring.schemas import (
@@ -33,6 +33,10 @@ from app.geo_monitoring.services.metadata import (
     serialize_platform_endpoint_summary,
 )
 from app.geo_monitoring.services.projects import get_project
+from app.geo_monitoring.services.schedules import (
+    project_schedule_predicate,
+    project_schedule_scope_condition,
+)
 from app.geo_monitoring.services.tenant_access import list_tenant_filter
 
 _MAX_BRAND_WORDS = 10
@@ -355,6 +359,7 @@ def list_project_overview(
                 project_name=project.project_name,
                 industry=project.industry,
                 status=project.status,
+                sort_order=project.sort_order,
                 monitoring_paused=project.monitoring_paused,
                 target_brand_name=target_brand.brand_name if target_brand else None,
                 brand_word_count=brand_word_counts.get(project.id, 0),
@@ -418,10 +423,10 @@ def get_delete_check(db: Session, project_id: int) -> ProjectDeleteCheckRead:
     ) or 0
     schedule_count = db.scalar(
         select(func.count())
-        .select_from(MonitorSchedule)
+        .select_from(GeoSchedule)
         .where(
-            MonitorSchedule.project_id == project_id,
-            MonitorSchedule.is_deleted.is_(False),
+            project_schedule_scope_condition(project_id),
+            project_schedule_predicate(),
         )
     ) or 0
 

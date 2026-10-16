@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+#
+# getent mock：只支持 `getent ahostsv4 <fqdn>`。
+# 数据来自 $MOCK_GETENT_MAP（bats 注入）：每行 `fqdn ip1 ip2...`；
+# 行 `fqdn fail` 模拟解析失败（getent 非零退出）；`fqdn` 后无 IP 模拟"无 A 记录"；
+# FQDN 不在映射中视为解析失败。
+
+set -u
+
+map_file=${MOCK_GETENT_MAP:?}
+
+if [[ $# -ne 2 || "$1" != "ahostsv4" ]]; then
+  echo "unsupported getent invocation: $*" >&2
+  exit 1
+fi
+
+fqdn=$2
+matched=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  [[ -z "$line" || "$line" == \#* ]] && continue
+  if [[ "${line%% *}" != "$fqdn" ]]; then
+    continue
+  fi
+  matched=1
+  # 无空格的行表示"无 A 记录"（rest 为空）；有空格才剥离 FQDN 前缀
+  if [[ "$line" == *" "* ]]; then
+    rest=${line#* }
+  else
+    rest=""
+  fi
+  if [[ "$rest" == "fail"* ]]; then
+    exit 1
+  fi
+  # 输出形式对齐 ahostsv4 的 STREAM 行：IP FQDN STREAM
+  for ip in $rest; do
+    printf '%-16s %s STREAM\n' "$ip" "$fqdn"
+  done
+  break
+done <"$map_file"
+
+if [[ $matched -eq 0 ]]; then
+  exit 1
+fi
+exit 0

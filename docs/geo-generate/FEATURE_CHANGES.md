@@ -1,5 +1,29 @@
 # GEO 生成与分析功能变更
 
+## 2026-09-14 骨架 Stage A 与作品引用投影失败用例修复（内部修复说明）
+
+### 变更摘要
+
+修复全量回归中的 11 个失败用例（`geo_generate/skeleton` 9 个 + `worker/test_work_citation_projection_actor.py` 2 个）。其中 9 个即 `docs/change-notes/unified-geo-schedule.md` 记录的「骨架日历漂移既有失败」，本次定位为三个独立根因，全部修复：
+
+- **Stage A 读不到引用（9 个用例）**：
+  1. `tests/geo_generate/skeleton/conftest.py::_seed_citations` 造数的 MonitorRun 未写 `fact_integrity_status`，而候选 Run 门禁要求该字段为 `"passed"`，引用虽在窗口内仍被判非候选；补齐为 `"passed"`（与 `observation_factories`、`test_skeleton_citations.py` 既有造数一致）。
+  2. `prepare_skeleton_run` 从 Run 行读出的 `window_start` / `window_end` 是存储时区时间，SQLite 读回为 naive 后被下游按「naive 即项目本地时区」解释，窗口整体前移 8 小时（Asia/Shanghai），把窗口末尾的 Run 排除；改为经 `store_to_utc` 归一化为 aware UTC 后再交给窗口解析（PostgreSQL timestamptz 读回本就 aware，该调用为恒等变换，生产行为不变）。
+- **断言值回归（1 个用例）**：`test_prepare_skeleton_run_creates_classification_manifest` 的 `source_count` 断言在「生成域测试精简治理」中被误改为 10，与同用例的 `domains=20`、`url_total == 60`、`len(tasks) == 20` 自相矛盾；恢复为 20（该用例最初版本即为 20）。
+- **作品投影窗口漂移（2 个用例）**：作品投影窗口自 `requested_at` 起回看 `WORK_CITATION_WORK_BACKFILL_DAYS`（30 天），两个用例的造数固定在 2026-08-10，真实时钟越过窗口后投影事件归零；`_request_and_dispatch` 新增 `requested_at` 参数，两用例显式传入 `REQUESTED_AT`（2026-08-11T00:00Z）冻结窗口起点。
+
+### 影响范围
+
+- 源码仅 `services/skeleton/preparation.py` 一处窗口归一化：生成域内部路径，无 API / Schema / 配置 / Alembic migration 变化；生产 PostgreSQL 路径行为不变。
+- 测试改动三个文件：`skeleton/conftest.py`（造数）、`test_skeleton_preparation.py`（断言值）、`worker/test_work_citation_projection_actor.py`（请求时刻）。
+- 骨架分类结果语义、Actor 队列、投影口径与既有文档契约不变。
+
+### 验证方式
+
+- `pytest -q backend/tests`：4714 passed / 277 skipped / 0 failed（修复前同一命令基线为 11 failed）。
+- 定向：`pytest -q backend/tests/geo_generate/skeleton`、`backend/tests/worker/test_work_citation_projection_actor.py` 全绿。
+- 注意：`tests/test_migrations.py` 两个 SQL 渲染用例在设置 `PYTHONIOENCODING=utf-8` 时，会因 subprocess 读取使用本地编码解码而失败，与本修复无关；不设置该变量时通过。
+
 ## 2026-08-26 探查脚本自定义骨架同步叶子文章类型
 
 ### 变更摘要
@@ -65,6 +89,26 @@
 ### 验证方式
 
 - `skeleton/test_skeleton_synthesize_prompts.py`
+
+## 2026-08-26 优化分析 / 骨架日扫与调和迁入统一调度表控
+
+### 变更摘要
+
+优化分析（每周）、骨架分析日扫（每日 03:00）与确定性 Planner / reconciliation（调和）的**触发来源**从 `backend/app/scheduler/main.py` 静态注册迁入统一定时调度表 `geo_schedule`（平台行 code：`optimization_analysis.weekly`、`skeleton_analysis.daily`、`skeleton.reconciliation`）。Scheduler 进程不再静态注册任何领域任务，只做「同步 → 注册 Trigger → 按计划时刻投递」，Handler 仍只投递既有领域 Actor（优化分析 / 骨架分析 / 调和 Actor 与 Worker 队列不变）。
+
+### 影响范围
+
+- 调度时间来源变化：旧触发 Settings 键已删除——`GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS`（调和间隔改由 `skeleton.reconciliation` 平台行 interval 60 秒控制）；优化分析 / 骨架日扫时间改由对应平台行 cron 控制。业务内部执行参数保留：`GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE` / `GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE`、`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（项目级触发间隔与数据窗口）。
+- 领域幂等与 Actor 队列不变：优化分析批次、骨架批次扫描 / 分类 / 组合、调和任务仍由生成域 Actor 与 Worker（`worker-geo-generate` / `worker-skeleton-task`）消费，调度投递失败由 Worker 既有重试与领域幂等兜底，不改变生成结果语义。
+- 本主题是跨域调度基础设施改造（监测侧 change-note 见 `docs/change-notes/unified-geo-schedule.md`），不新建 GEO Generate 产品主题目录；历史归档的规格 / 计划（2026-08-08 优化分析执行、2026-08-10 骨架定时调度、2026-08-12/13 逐任务化等）不做批量改写。
+
+### 验证方式
+
+- `pytest -q backend/tests/scheduler`（同步器 / 执行器 / 观察语义全绿）
+- `pytest -q backend/tests/geo_generate/skeleton backend/tests/geo_generate/test_optimization_analysis_actors.py`（9 个日历漂移既有失败除外，见交付报告）
+- `pytest -q backend/tests/geo_monitoring/reports/test_competitive_periodic_subscription.py`
+- `pytest -q backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_deployment_contract.py`（六旧触发键删除与 maintenance Worker 部署契约）
+- `alembic heads` 单一 `geo_monitoring_0055`；`alembic upgrade head --sql` 离线渲染通过
 
 ## 2026-08-25 标题反差与推荐清单一致性
 
@@ -134,6 +178,23 @@
 - `test_skeleton_pipeline_probe.py` 覆盖 Stage A/AB/ABC 编排、阶段输出和 Settings 配置读取。
 - 专项：16 passed（tiered fetch）+ 8 passed（probe）；skeleton 全目录 453 passed。
 - 生成域全量回归：1148 passed。
+
+## 2026-08-24 移除无消费者的报告投影发布
+
+### 变更摘要
+
+文章生成完成、优化分析成功后不再向监测域写入 `geo_report_generation_projection` 脱敏快照。当前竞争周期报告不读取该表，报告第 3 章仅基于监测域确定性事实与报告专用 LLM 结果生成；删除该 best-effort 写入不会改变文章或优化分析的成功/失败语义。
+
+### 影响范围
+
+- 代码：删除 `services/report_projection.py`、优化分析与文章生成完成后的投影发布调用，以及历史回填脚本。
+- 数据库：监测域 `geo_monitoring_0050` 删除 `geo_report_generation_projection`；同一迁移兼容清理早期草稿迁移可能遗留的 `geo_report_operational_action`。升级永久删除可能存在的历史快照/行动项数据，生产升级前须按部署规范备份。
+- API、文章与优化分析的请求/响应契约、前端均无变化。
+
+### 验证方式
+
+- Alembic 离线升级 SQL 断言投影表与历史行动项表清理，并验证升级迁移链。
+- 运行生成域、竞争周期报告和订阅专项回归，确保业务生成、报告与订阅调度不受影响。
 
 ## 2026-08-22 文章生成探查脚本支持自定义 Markdown 骨架
 

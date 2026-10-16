@@ -3,24 +3,20 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
-
-import pytest
 
 import app.geo_monitoring.models as models_module  # noqa: F401 — legacy 符号存在性断言
 import app.geo_monitoring.services.analysis as analysis_module  # noqa: F401
 from app.geo_monitoring.models import (
     AIPlatform,
     Brand,
-    CoreKeyword,
     MonitorProject,
     MonitorRun,
     Prompt,
     PromptSet,
 )
 from tests.geo_monitoring.analysis_support import patch_fake_llm_for_analyze
-from tests.geo_monitoring.agents.test_graph import FakeLLMClient
 
 
 def _seed_source_analysis_run(
@@ -166,445 +162,6 @@ def _seed_source_analysis_run(
     }
 
 
-@pytest.fixture
-def source_analysis_run(client, session_factory):
-    with session_factory() as db:
-        return _seed_source_analysis_run(db)
-
-
-@pytest.fixture
-def analyzed_source_run(client, session_factory, monkeypatch):
-    llm = patch_fake_llm_for_analyze(monkeypatch)
-    with session_factory() as db:
-        seeded = _seed_source_analysis_run(db, with_source_stats=False)
-    response = client.post(f"/api/geo-monitoring/runs/{seeded['run_id']}/analyze")
-    assert response.json()["code"] == 0
-    return seeded
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_empty_when_no_citation_data(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_source_analysis_run(
-            db,
-            with_answer_citations=False,
-            with_source_stats=False,
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["run_id"] == seeded["run_id"]
-    assert data["has_citation_data"] is False
-    assert data["kpi"]["citation_count"] == 0
-    assert data["kpi"]["site_count"] == 0
-    assert data["kpi"]["article_count"] == 0
-    assert data["kpi"]["citation_rate"] is None
-    assert data["type_distribution"] == []
-    assert data["sites"]["items"] == []
-    assert data["sites"]["total"] == 0
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_returns_platform_matrix_columns(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["has_citation_data"] is True
-    assert data["kpi"]["citation_count"] == 7
-    assert data["kpi"]["site_count"] == 3
-    assert data["kpi"]["article_count"] == 2
-
-    column_codes = [item["platform_code"] for item in data["platform_columns"]]
-    assert column_codes == ["qwen", "deepseek"]
-
-    qwen_column = next(
-        item for item in data["platform_columns"] if item["platform_code"] == "qwen"
-    )
-    deepseek_column = next(
-        item for item in data["platform_columns"] if item["platform_code"] == "deepseek"
-    )
-    assert qwen_column["has_citation_data"] is True
-    assert deepseek_column["has_citation_data"] is True
-
-    sites = data["sites"]["items"]
-    assert data["sites"]["total"] == 3
-    blog_row = next(item for item in sites if item["domain"] == "blog.example.com")
-    assert blog_row["link_count"] == 4
-    assert len(blog_row["platform_values"]) == 2
-    blog_deepseek = next(
-        item for item in blog_row["platform_values"] if item["platform_code"] == "deepseek"
-    )
-    assert blog_deepseek["link_count"] == 4
-    assert blog_deepseek["has_citation_data"] is True
-
-
-@pytest.mark.skip(
-    reason=(
-        "obsolete AnswerCitation seed after Task 15 ObservationCitation cutover; "
-        "see Observation regression test_source_observation_excludes_reference_rows"
-    )
-)
-def test_source_analysis_excludes_reference_rows(client, session_factory):
-    """Obsolete Answer seed — replaced by ObservationCitation is_citation=False test."""
-    pass
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_source_type_filter(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"source_type": "enterprise_official"},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["kpi"]["citation_count"] == 2
-    assert data["kpi"]["site_count"] == 1
-    assert data["sites"]["total"] == 1
-    assert data["sites"]["items"][0]["domain"] == "example.com"
-    assert data["type_distribution"][0]["source_type"] == "enterprise_official"
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_keyword_filter(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"keyword": "news"},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["kpi"]["site_count"] == 1
-    assert data["sites"]["items"][0]["domain"] == "news.example.com"
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_metric_switch(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    links_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"metric": "links"},
-    )
-    rate_response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"metric": "rate"},
-    )
-    links_data = links_response.json()["data"]
-    rate_data = rate_response.json()["data"]
-    assert links_data["metric"] == "links"
-    assert rate_data["metric"] == "rate"
-
-    top_site = links_data["sites"]["items"][0]
-    assert top_site["display_value"] == str(top_site["link_count"])
-    rate_top_site = next(
-        item for item in rate_data["sites"]["items"] if item["domain"] == top_site["domain"]
-    )
-    assert rate_top_site["display_value"] == rate_top_site["citation_rate"]
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_platform_codes_filter(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"platform_codes": ["qwen"]},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["kpi"]["citation_count"] == 3
-    assert data["kpi"]["site_count"] == 2
-    assert [item["platform_code"] for item in data["platform_columns"]] == ["qwen"]
-    assert all(
-        len(item["platform_values"]) == 1 for item in data["sites"]["items"]
-    )
-
-
-def _seed_taxonomy_source_analysis_run(db) -> dict[str, Any]:
-    project = MonitorProject(
-        project_name="信源分析范围筛选",
-        status="active",
-        official_domain="example.com",
-    )
-    db.add(project)
-    db.flush()
-    db.add(
-        Brand(
-            project_id=project.id,
-            brand_name="目标品牌",
-            brand_type="target",
-            status="active",
-        )
-    )
-    kw_a = CoreKeyword(project_id=project.id, keyword="景点", sort_order=1)
-    kw_b = CoreKeyword(project_id=project.id, keyword="口碑", sort_order=2)
-    db.add_all([kw_a, kw_b])
-    db.flush()
-    prompt_set = PromptSet(
-        project_id=project.id,
-        set_name="信源范围集",
-        version_no="v1",
-        status="active",
-    )
-    db.add(prompt_set)
-    db.flush()
-    prompt_a = Prompt(
-        prompt_set_id=prompt_set.id,
-        prompt_code="a",
-        prompt_text="景点推荐问题",
-        prompt_type="recommendation",
-        core_keyword_id=kw_a.id,
-    )
-    prompt_b = Prompt(
-        prompt_set_id=prompt_set.id,
-        prompt_code="b",
-        prompt_text="口碑问题",
-        prompt_type="brand_sentiment",
-        core_keyword_id=kw_b.id,
-    )
-    db.add_all([prompt_a, prompt_b])
-    db.flush()
-    db.add(
-        AIPlatform(
-            platform_code="qwen",
-            platform_name="qwen",
-            model_name="qwen-model",
-            enabled=True,
-        )
-    )
-    run = MonitorRun(
-        run_no="RUN-SRC-TAX-1",
-        project_id=project.id,
-        prompt_set_id=prompt_set.id,
-        prompt_set_version="v1",
-        platform_codes=["qwen"],
-        status="completed",
-        collection_status="completed",
-        analysis_status="completed",
-        total_tasks=2,
-        expected_query_count=2,
-        succeeded_tasks=2,
-        valid_answer_count=2,
-    )
-    db.add(run)
-    db.flush()
-    now = datetime.now(timezone.utc)
-    for prompt, domain, source_type in (
-        (prompt_a, "spots.example.com", "official"),
-        (prompt_b, "review.example.com", "media"),
-    ):
-        task = QueryTask(
-            run_id=run.id,
-            prompt_id=prompt.id,
-            platform_code="qwen",
-            idempotency_key=f"src-tax-{run.id}-{prompt.id}",
-            status="success",
-            request_json={"contains_brand": False},  # Task 5：严格快照
-            completed_at=now,
-            finished_at=now,
-        )
-        db.add(task)
-        db.flush()
-        answer = Answer(
-            task_id=task.id,
-            platform_code="qwen",
-            prompt_id=prompt.id,
-            raw_text=f"{prompt.prompt_text} 回答",
-            normalized_text=f"{prompt.prompt_text} 回答",
-            model_name="qwen-model",
-            collected_at=now,
-        )
-        db.add(answer)
-        db.flush()
-        db.add(
-            AnswerCitation(
-                answer_id=answer.id,
-                citation_no=1,
-                title=domain,
-                url=f"https://{domain}/page",
-                domain=domain,
-                source_type=source_type,
-                is_citation=True,
-            )
-        )
-    db.commit()
-    return {
-        "project_id": project.id,
-        "run_id": run.id,
-        "kw_a_id": kw_a.id,
-        "kw_b_id": kw_b.id,
-        "prompt_a_id": prompt_a.id,
-        "prompt_b_id": prompt_b.id,
-    }
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_prompt_ids_filter(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_taxonomy_source_analysis_run(db)
-
-    base = f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis"
-    by_prompt = client.get(
-        base,
-        params={
-            "run_id": seeded["run_id"],
-            "prompt_ids": [seeded["prompt_a_id"]],
-        },
-    ).json()
-    assert by_prompt["code"] == 0
-    assert by_prompt["data"]["kpi"]["citation_count"] == 1
-    domains = {site["domain"] for site in by_prompt["data"]["sites"]["items"]}
-    assert domains == {"spots.example.com"}
-
-    foreign = client.get(
-        base,
-        params={
-            "run_id": seeded["run_id"],
-            "prompt_ids": [9_999_999],
-        },
-    ).json()
-    assert foreign["code"] == 0
-    assert foreign["data"]["kpi"]["citation_count"] == 0
-    assert foreign["data"]["sites"]["items"] == []
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_export_respects_prompt_ids_filter(
-    client, session_factory
-):
-    with session_factory() as db:
-        seeded = _seed_taxonomy_source_analysis_run(db)
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/export",
-        params={
-            "run_id": seeded["run_id"],
-            "prompt_ids": [seeded["prompt_b_id"]],
-        },
-    )
-    assert response.status_code == 200
-    text = response.content.decode("utf-8-sig")
-    assert "review.example.com" in text
-    assert "spots.example.com" not in text
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_populates_from_analyze(client, analyzed_source_run):
-    project_id = analyzed_source_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis"
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["has_citation_data"] is True
-    assert data["kpi"]["citation_count"] >= 1
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_time_range_excludes_all_citations(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    future_start = datetime(2099, 1, 1, tzinfo=timezone.utc).isoformat()
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={
-            # 显式 run_id 保持 single_run Answer 时间窗；裸 start_at 走 daily_latest。
-            "run_id": source_analysis_run["run_id"],
-            "start_at": future_start,
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["has_citation_data"] is False
-    assert data["kpi"]["citation_count"] == 0
-    assert data["kpi"]["site_count"] == 0
-    assert data["type_distribution"] == []
-    assert data["sites"]["items"] == []
-    assert data["sites"]["total"] == 0
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_time_range_uses_site_name_not_title(client, session_factory):
-    now = datetime.now(timezone.utc)
-    with session_factory() as db:
-        seeded = _seed_source_analysis_run(
-            db, with_source_stats=False, with_answer_citations=True
-        )
-        citations = (
-            db.query(AnswerCitation)
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .filter(QueryTask.run_id == seeded["run_id"])
-            .all()
-        )
-        by_domain = {c.domain: c for c in citations}
-        by_domain["example.com"].site_name = "示例官网"
-        by_domain["example.com"].title = "不应作为站点名的标题"
-        by_domain["news.example.com"].site_name = None
-        by_domain["news.example.com"].title = "行业报道标题"
-        db.commit()
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={
-            "run_id": seeded["run_id"],
-            "start_at": (now - timedelta(days=1)).isoformat(),
-            "end_at": (now + timedelta(days=1)).isoformat(),
-            "page_size": 100,
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0
-    items = body["data"]["sites"]["items"]
-    by_domain_out = {item["domain"]: item["source_name"] for item in items}
-    assert by_domain_out["example.com"] == "示例官网"
-    assert by_domain_out["news.example.com"] == "news.example.com"
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_time_range_skips_malformed_url(client, session_factory):
-    """带时间范围实时聚合时，单条畸形 URL（如残缺 IPv6）按行隔离，不使整个接口 500。"""
-    now = datetime.now(timezone.utc)
-    with session_factory() as db:
-        seeded = _seed_source_analysis_run(
-            db, with_source_stats=False, with_answer_citations=True
-        )
-        citations = (
-            db.query(AnswerCitation)
-            .join(Answer, Answer.id == AnswerCitation.answer_id)
-            .join(QueryTask, QueryTask.id == Answer.task_id)
-            .filter(QueryTask.run_id == seeded["run_id"])
-            .all()
-        )
-        # domain 置空 + 残缺 IPv6 URL，触发 _domain_from_citation_row 回退 urlparse().hostname
-        citations[0].domain = None
-        citations[0].url = "http://[::1"
-        db.commit()
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={
-            "run_id": seeded["run_id"],
-            "start_at": (now - timedelta(days=1)).isoformat(),
-            "end_at": (now + timedelta(days=1)).isoformat(),
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0
-    assert body["data"]["has_citation_data"] is True
-
-
 def _seed_fact_insight_run(db) -> dict[str, Any]:
     """Task 5：种子 Observation 事实 Run（legacy QueryTask/Answer 已移除）。"""
     from datetime import datetime, timezone
@@ -707,10 +264,10 @@ def _seed_fact_insight_run(db) -> dict[str, Any]:
     return {"project_id": project.id, "run_id": run.id}
 
 
-def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
+def test_analyze_writes_no_legacy_source_stats_or_platform_insight(
     client, session_factory, monkeypatch
 ):
-    """/analyze 后分析写入只落 fact 洞察（PlatformInsight），不写 legacy SourceStat。
+    """/analyze 后不再写平台洞察，也不写 legacy SourceStat。
 
     Task 6 已删除 SourceStat 模型：断言类不存在，从结构上保证分析阶段不可能写
     legacy 信源统计行。site_name 落库行为由 ObservationCitation 规范化路径覆盖
@@ -735,49 +292,14 @@ def test_analyze_writes_fact_insight_and_no_legacy_source_stats(
             assert not hasattr(analysis_module, "SourceStat")
             assert not hasattr(models_module, "SourceStat")
 
-            insight = (
+            assert (
                 db.query(PlatformInsight)
-                .filter(
-                    PlatformInsight.run_id == run_id,
-                    PlatformInsight.platform_code == "qwen",
-                )
-                .one()
+                .filter(PlatformInsight.run_id == run_id)
+                .all()
+                == []
             )
-            assert insight.status == "success"
     finally:
         shutdown_id_generator()
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_same_domain_different_source_name(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_source_analysis_run(db)
-        blog_stat = (
-            db.query(SourceStat)
-            .filter(
-                SourceStat.run_id == seeded["run_id"],
-                SourceStat.domain == "blog.example.com",
-            )
-            .one()
-        )
-        blog_stat.domain = "example.com"
-        blog_stat.source_name = "Example Mirror"
-        blog_stat.source_type = "official"
-        db.commit()
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={"page_size": 100},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    example_rows = [
-        item for item in data["sites"]["items"] if item["domain"] == "example.com"
-    ]
-    assert len(example_rows) == 2
-    source_names = {item["source_name"] for item in example_rows}
-    assert source_names == {"Example", "Example Mirror"}
 
 
 def test_source_analysis_run_id_belongs_to_other_project(client, session_factory):
@@ -797,22 +319,6 @@ def test_source_analysis_run_id_belongs_to_other_project(client, session_factory
     )
     body = response.json()
     assert body["code"] == 40400
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_pagination(client, source_analysis_run):
-    project_id = source_analysis_run["project_id"]
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis",
-        params={"page": 2, "page_size": 2},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["sites"]["total"] == 3
-    assert data["sites"]["page"] == 2
-    assert data["sites"]["page_size"] == 2
-    assert len(data["sites"]["items"]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -956,207 +462,6 @@ def _seed_source_type_trends_run(
 
     db.commit()
     return {"project_id": project.id, "run_id": run.id, "platforms": platforms}
-
-
-def _type_trend_items(data: dict[str, Any]) -> list[tuple[str, str, int, int, str]]:
-    return [
-        (
-            item["date"],
-            item["source_type"],
-            item["link_count"],
-            item["total_link_count"],
-            item["citation_rate"],
-        )
-        for item in data["items"]
-    ]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_multi_day_multi_type_rates(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_source_type_trends_run(
-            db,
-            day_specs=[
-                {
-                    "platform": "qwen",
-                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 2), ("media", 2)],
-                },
-                {
-                    "platform": "deepseek",
-                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 1), ("social", 3)],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        # 显式 run_id：单 Run Answer.collected_at 分桶（兼容旧契约）
-        params={"run_id": seeded["run_id"]},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["run_id"] == seeded["run_id"]
-    assert data["has_citation_data"] is True
-    assert data["date_granularity"] == "day"
-
-    # 按 date 升序、同日 source_type 升序；分母为当天全部引用数。
-    assert _type_trend_items(data) == [
-        ("2026-06-22", "enterprise_official", 2, 4, "0.5000"),
-        ("2026-06-22", "news_media", 2, 4, "0.5000"),
-        ("2026-06-23", "content_social", 3, 4, "0.7500"),
-        ("2026-06-23", "enterprise_official", 1, 4, "0.2500"),
-    ]
-    # 每个点回显占比展示值。
-    for item in data["items"]:
-        assert item["display_value"] == item["citation_rate"]
-        assert item["source_type_label"]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_platform_codes_filter(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_source_type_trends_run(
-            db,
-            day_specs=[
-                {
-                    "platform": "qwen",
-                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 2), ("media", 2)],
-                },
-                {
-                    "platform": "deepseek",
-                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 1), ("social", 1)],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={"run_id": seeded["run_id"], "platform_codes": ["qwen"]},
-    )
-    data = response.json()["data"]
-    # platform_codes 同时收窄分子与分母：仅 qwen 当天 4 条引用。
-    assert _type_trend_items(data) == [
-        ("2026-06-22", "enterprise_official", 2, 4, "0.5000"),
-        ("2026-06-22", "news_media", 2, 4, "0.5000"),
-    ]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_source_type_filter_keeps_full_denominator(
-    client, session_factory
-):
-    with session_factory() as db:
-        seeded = _seed_source_type_trends_run(
-            db,
-            day_specs=[
-                {
-                    "platform": "qwen",
-                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 2), ("media", 2)],
-                },
-                {
-                    "platform": "deepseek",
-                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 1), ("social", 3)],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={"run_id": seeded["run_id"], "source_type": "enterprise_official"},
-    )
-    data = response.json()["data"]
-    # source_type 仅收窄输出序列；分母仍是当天全部引用数（4）。
-    assert _type_trend_items(data) == [
-        ("2026-06-22", "enterprise_official", 2, 4, "0.5000"),
-        ("2026-06-23", "enterprise_official", 1, 4, "0.2500"),
-    ]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_source_type_filter_no_match_keeps_has_data(
-    client, session_factory
-):
-    """有引用但 source_type 过滤无匹配：数据存在，仅类型序列为空。"""
-    with session_factory() as db:
-        seeded = _seed_source_type_trends_run(
-            db,
-            day_specs=[
-                {
-                    "platform": "qwen",
-                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 2), ("media", 2)],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={"run_id": seeded["run_id"], "source_type": "content_social"},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["has_citation_data"] is True
-    assert data["items"] == []
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_time_range_filter(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_source_type_trends_run(
-            db,
-            day_specs=[
-                {
-                    "platform": "qwen",
-                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 2), ("media", 2)],
-                },
-                {
-                    "platform": "deepseek",
-                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
-                    "citations": [("official", 1), ("social", 3)],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={
-            "run_id": seeded["run_id"],
-            "start_at": datetime(2026, 6, 23, 0, 0, tzinfo=timezone.utc).isoformat(),
-            "end_at": datetime(2026, 6, 23, 23, 59, tzinfo=timezone.utc).isoformat(),
-        },
-    )
-    data = response.json()["data"]
-    assert _type_trend_items(data) == [
-        ("2026-06-23", "content_social", 3, 4, "0.7500"),
-        ("2026-06-23", "enterprise_official", 1, 4, "0.2500"),
-    ]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_empty_when_no_citation_data(client, session_factory):
-    with session_factory() as db:
-        seeded = _seed_source_type_trends_run(db, day_specs=[], with_citations=False)
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/type-trends",
-        params={"run_id": seeded["run_id"]},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["run_id"] == seeded["run_id"]
-    assert data["has_citation_data"] is False
-    assert data["date_granularity"] == "day"
-    assert data["items"] == []
 
 
 def test_source_type_trends_empty_when_no_run(client, session_factory):
@@ -1351,258 +656,6 @@ def _seed_source_url_run(
     return {"project_id": project.id, "run_id": run.id, "platforms": platforms}
 
 
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_dedup_total_and_platform_counts(client, session_factory):
-    """同一 URL 去重；总次数与各平台次数正确，未引用平台返回 0，且满足求和不变量。"""
-    citations = [
-        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com", "title": "T1"},
-        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com", "title": "T1"},
-        {"platform": "deepseek", "url": "https://example.com/a", "domain": "example.com", "title": "T1"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["run_id"] == seeded["run_id"]
-    assert data["domain"] == "example.com"
-    assert data["has_citation_data"] is True
-    assert [c["platform_code"] for c in data["platform_columns"]] == ["qwen", "deepseek"]
-
-    assert data["urls"]["total"] == 1
-    assert data["urls"]["page"] == 1
-    assert data["urls"]["page_size"] == 20
-    item = data["urls"]["items"][0]
-    assert item["url"] == "https://example.com/a"
-    assert item["citation_count"] == 3
-    assert item["title"] == "T1"
-    pv = {p["platform_code"]: p["citation_count"] for p in item["platform_values"]}
-    assert pv == {"qwen": 2, "deepseek": 1}
-    assert [p["platform_code"] for p in item["platform_values"]] == ["qwen", "deepseek"]
-    assert sum(p["citation_count"] for p in item["platform_values"]) == item["citation_count"]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_normalize_scheme_host_fragment(client, session_factory):
-    """scheme/hostname 大小写及 fragment 正确去重；path/query/尾斜杠差异不合并。"""
-    citations = [
-        {"platform": "qwen", "url": "HTTPS://EXAMPLE.COM/a?id=1#top", "domain": "example.com"},
-        {"platform": "qwen", "url": "https://example.com/a?id=1#bottom", "domain": "example.com"},
-        {"platform": "qwen", "url": "https://example.com/a?id=2", "domain": "example.com"},
-        {"platform": "qwen", "url": "https://example.com/a/?id=1", "domain": "example.com"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    data = response.json()["data"]
-    url_counts = {item["url"]: item["citation_count"] for item in data["urls"]["items"]}
-    assert url_counts == {
-        "https://example.com/a?id=1": 2,
-        "https://example.com/a?id=2": 1,
-        "https://example.com/a/?id=1": 1,
-    }
-    assert data["urls"]["total"] == 3
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_domain_exact_match_and_www_normalization(client, session_factory):
-    """domain 去除 www. 后精确匹配，但不包含子域名。"""
-    citations = [
-        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"},
-        {"platform": "qwen", "url": "https://news.example.com/b", "domain": "news.example.com"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-    run_id = seeded["run_id"]
-
-    resp_root = client.get(
-        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "example.com"}
-    )
-    data_root = resp_root.json()["data"]
-    assert [item["url"] for item in data_root["urls"]["items"]] == ["https://example.com/a"]
-
-    resp_www = client.get(
-        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "www.example.com"}
-    )
-    data_www = resp_www.json()["data"]
-    assert data_www["domain"] == "example.com"
-    assert [item["url"] for item in data_www["urls"]["items"]] == ["https://example.com/a"]
-
-    resp_sub = client.get(
-        f"/api/geo-monitoring/runs/{run_id}/source-urls", params={"domain": "news.example.com"}
-    )
-    data_sub = resp_sub.json()["data"]
-    assert [item["url"] for item in data_sub["urls"]["items"]] == ["https://news.example.com/b"]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_domain_derived_from_url_and_prefer_record(client, session_factory):
-    """domain 为空/无效时从 URL hostname 推导；存在有效 domain 时优先使用记录值。"""
-    citations = [
-        {"platform": "qwen", "url": "https://example.com/from-url", "domain": None},
-        {"platform": "qwen", "url": "https://example.com/from-url2", "domain": "invalid"},
-        {"platform": "qwen", "url": "https://other.com/x", "domain": "example.com"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    data = response.json()["data"]
-    urls = sorted(item["url"] for item in data["urls"]["items"])
-    assert urls == [
-        "https://example.com/from-url",
-        "https://example.com/from-url2",
-        "https://other.com/x",
-    ]
-    assert data["urls"]["total"] == 3
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_representative_title(client, session_factory):
-    """多标题取最高频；并列取最小 citation id；清理首尾空白；全空返回 null。"""
-    citations = [
-        {"platform": "qwen", "url": "https://example.com/u1", "domain": "example.com", "title": "B"},
-        {"platform": "qwen", "url": "https://example.com/u1", "domain": "example.com", "title": "B"},
-        {"platform": "qwen", "url": "https://example.com/u1", "domain": "example.com", "title": "A"},
-        {"platform": "qwen", "url": "https://example.com/u2", "domain": "example.com", "title": "C"},
-        {"platform": "qwen", "url": "https://example.com/u2", "domain": "example.com", "title": "D"},
-        {"platform": "qwen", "url": "https://example.com/u3", "domain": "example.com", "title": "   "},
-        {"platform": "qwen", "url": "https://example.com/u3", "domain": "example.com", "title": None},
-        {"platform": "qwen", "url": "https://example.com/u4", "domain": "example.com", "title": "  E  "},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com", "page_size": 100},
-    )
-    data = response.json()["data"]
-    titles = {item["url"]: item["title"] for item in data["urls"]["items"]}
-    assert titles["https://example.com/u1"] == "B"
-    assert titles["https://example.com/u2"] == "C"
-    assert titles["https://example.com/u3"] is None
-    assert titles["https://example.com/u4"] == "E"
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_skip_invalid_and_deleted(client, session_factory):
-    """空 URL、相对 URL、非法 URL、非 http(s) scheme、畸形 IPv6 与软删除记录不进入统计。"""
-    citations = [
-        {"platform": "qwen", "url": "https://example.com/valid", "domain": "example.com"},
-        {"platform": "qwen", "url": "", "domain": "example.com"},
-        {"platform": "qwen", "url": "/relative/path", "domain": "example.com"},
-        {"platform": "qwen", "url": "not a url", "domain": "example.com"},
-        {"platform": "qwen", "url": "ftp://example.com/x", "domain": "example.com"},
-        {"platform": "qwen", "url": "http://[::1", "domain": "example.com"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    data = response.json()["data"]
-    assert [item["url"] for item in data["urls"]["items"]] == ["https://example.com/valid"]
-
-    with session_factory() as db:
-        valid = (
-            db.query(AnswerCitation)
-            .filter(AnswerCitation.url == "https://example.com/valid")
-            .one()
-        )
-        valid.is_deleted = True
-        db.commit()
-
-    response_after = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    data_after = response_after.json()["data"]
-    assert data_after["has_citation_data"] is False
-    assert data_after["urls"]["items"] == []
-    assert data_after["urls"]["total"] == 0
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_sort_and_pagination(client, session_factory):
-    """按总次数降序、URL 升序排序后分页。"""
-    citations = []
-    for _ in range(1):
-        citations.append({"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"})
-    for _ in range(3):
-        citations.append({"platform": "qwen", "url": "https://example.com/b", "domain": "example.com"})
-    for _ in range(2):
-        citations.append({"platform": "qwen", "url": "https://example.com/c", "domain": "example.com"})
-    for _ in range(2):
-        citations.append({"platform": "qwen", "url": "https://example.com/d", "domain": "example.com"})
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-    run_id = seeded["run_id"]
-
-    resp_one = client.get(
-        f"/api/geo-monitoring/runs/{run_id}/source-urls",
-        params={"domain": "example.com", "page": 1, "page_size": 2},
-    )
-    data_one = resp_one.json()["data"]
-    assert data_one["urls"]["total"] == 4
-    assert [item["url"] for item in data_one["urls"]["items"]] == [
-        "https://example.com/b",
-        "https://example.com/c",
-    ]
-
-    resp_two = client.get(
-        f"/api/geo-monitoring/runs/{run_id}/source-urls",
-        params={"domain": "example.com", "page": 2, "page_size": 2},
-    )
-    data_two = resp_two.json()["data"]
-    assert [item["url"] for item in data_two["urls"]["items"]] == [
-        "https://example.com/d",
-        "https://example.com/a",
-    ]
-    assert data_two["urls"]["page"] == 2
-    assert data_two["urls"]["page_size"] == 2
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_empty_data_returns_stable_page(client, session_factory):
-    """Run 存在但目标 domain 无有效 URL 时返回稳定空分页和完整平台列。"""
-    citations = [
-        {"platform": "qwen", "url": "https://other.com/a", "domain": "other.com"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    body = response.json()
-    assert body["code"] == 0
-    data = body["data"]
-    assert data["run_id"] == seeded["run_id"]
-    assert data["domain"] == "example.com"
-    assert data["has_citation_data"] is False
-    assert [c["platform_code"] for c in data["platform_columns"]] == ["qwen", "deepseek"]
-    assert data["urls"]["items"] == []
-    assert data["urls"]["total"] == 0
-    assert data["urls"]["page"] == 1
-    assert data["urls"]["page_size"] == 20
-
-
 def test_source_urls_param_and_run_errors(client, session_factory):
     """Run 不存在返回 40400；run_id<1、domain 缺失/为空/非法、分页越界返回 422。"""
     with session_factory() as db:
@@ -1649,833 +702,6 @@ def test_source_urls_param_and_run_errors(client, session_factory):
     )
     assert bad_page_size.json()["code"] == 422
 
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_non_terminal_run_returns_current_citations(client, session_factory):
-    """非终态 Run 仍可返回当前已采集到的引用。"""
-    with session_factory() as db:
-        seeded = _seed_source_url_run(
-            db,
-            citations=[
-                {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"}
-            ],
-            run_status="collecting",
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    data = response.json()["data"]
-    assert data["has_citation_data"] is True
-    assert [item["url"] for item in data["urls"]["items"]] == ["https://example.com/a"]
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_urls_appends_extra_platform_column(client, session_factory):
-    """Answer 平台未列在 Run 配置时追加平台列，并保持总次数等于平台次数之和。"""
-    citations = [
-        {"platform": "qwen", "url": "https://example.com/a", "domain": "example.com"},
-        {"platform": "kimi", "url": "https://example.com/a", "domain": "example.com"},
-    ]
-    with session_factory() as db:
-        seeded = _seed_source_url_run(db, platforms=("qwen", "deepseek"), citations=citations)
-
-    response = client.get(
-        f"/api/geo-monitoring/runs/{seeded['run_id']}/source-urls",
-        params={"domain": "example.com"},
-    )
-    data = response.json()["data"]
-    assert [c["platform_code"] for c in data["platform_columns"]] == [
-        "qwen",
-        "deepseek",
-        "kimi",
-    ]
-    item = data["urls"]["items"][0]
-    assert item["citation_count"] == 2
-    pv = {p["platform_code"]: p["citation_count"] for p in item["platform_values"]}
-    assert pv == {"qwen": 1, "deepseek": 0, "kimi": 1}
-    assert sum(p["citation_count"] for p in item["platform_values"]) == item["citation_count"]
-
-
-# ---------------------------------------------------------------------------
-# Task 6：期间 SourceStat 聚合 / type-trends Run 日期 / project URL 下钻
-# ---------------------------------------------------------------------------
-
-
-def _seed_period_source_project(
-    db,
-    *,
-    run_specs: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """构造期间信源测试项目。
-
-    每个 run_spec::
-        {
-          "run_no": str,
-          "completed_at": datetime,
-          "platforms": ("qwen", "deepseek"),  # 可选
-          "source_stats": [
-             {"platform_code", "domain", "source_name", "source_type", "citation_count"},
-          ],
-          "citations": [
-             {"platform", "url", "domain", "source_type", "title?", "is_citation?"},
-          ],
-        }
-    """
-    project = MonitorProject(
-        project_name="信源期间测试",
-        status="active",
-        official_domain="example.com",
-        timezone="Asia/Shanghai",
-    )
-    db.add(project)
-    db.flush()
-
-    db.add(
-        Brand(
-            project_id=project.id,
-            brand_name="目标品牌",
-            brand_type="target",
-            status="active",
-        )
-    )
-    db.flush()
-
-    prompt_set = PromptSet(
-        project_id=project.id,
-        set_name="期间信源集",
-        version_no="v1",
-        status="active",
-    )
-    db.add(prompt_set)
-    db.flush()
-
-    prompt = Prompt(
-        prompt_set_id=prompt_set.id,
-        prompt_code="period-src-q1",
-        prompt_text="期间哪家文旅品牌更值得推荐？",
-        prompt_type="brand_recommendation",
-    )
-    db.add(prompt)
-    db.flush()
-
-    platform_codes: set[str] = set()
-    for spec in run_specs:
-        platform_codes.update(spec.get("platforms") or ("qwen", "deepseek"))
-        for citation in spec.get("citations") or []:
-            platform_codes.add(citation.get("platform") or "qwen")
-        for row in spec.get("source_stats") or []:
-            if row.get("platform_code"):
-                platform_codes.add(row["platform_code"])
-
-    for code in sorted(platform_codes):
-        db.add(
-            AIPlatform(
-                platform_code=code,
-                platform_name=code,
-                model_name=f"{code}-model",
-                enabled=True,
-            )
-        )
-
-    run_ids: dict[str, int] = {}
-    for spec in run_specs:
-        platforms = tuple(spec.get("platforms") or ("qwen", "deepseek"))
-        completed_at = spec["completed_at"]
-        run = MonitorRun(
-            run_no=spec["run_no"],
-            project_id=project.id,
-            prompt_set_id=prompt_set.id,
-            prompt_set_version="v1",
-            platform_codes=list(platforms),
-            status="completed",
-            collection_status="completed",
-            analysis_status="completed",
-            total_tasks=len(platforms),
-            expected_query_count=len(platforms),
-            succeeded_tasks=len(platforms),
-            valid_answer_count=len(platforms),
-            completed_at=completed_at,
-            finished_at=completed_at,
-        )
-        db.add(run)
-        db.flush()
-        run_ids[spec["run_no"]] = run.id
-
-        answers_by_platform: dict[str, Answer] = {}
-        citation_platforms = {
-            (c.get("platform") or platforms[0]) for c in (spec.get("citations") or [])
-        }
-        for platform_code in dict.fromkeys([*platforms, *sorted(citation_platforms)]):
-            task = QueryTask(
-                run_id=run.id,
-                prompt_id=prompt.id,
-                platform_code=platform_code,
-                idempotency_key=f"period-src-{run.id}-{platform_code}",
-                status="success",
-                request_json={"contains_brand": False},
-                completed_at=completed_at,
-                finished_at=completed_at,
-            )
-            db.add(task)
-            db.flush()
-            text = f"{platform_code} 推荐目标品牌。"
-            answer = Answer(
-                task_id=task.id,
-                platform_code=platform_code,
-                prompt_id=prompt.id,
-                raw_text=text,
-                normalized_text=text,
-                model_name=f"{platform_code}-model",
-                # collected_at 故意落在窗口外，daily-latest 不得再按 Answer 时间裁剪
-                collected_at=datetime(2025, 1, 1, 0, 0, 0),
-            )
-            db.add(answer)
-            db.flush()
-            answers_by_platform[platform_code] = answer
-
-        per_platform_no: dict[str, int] = defaultdict(int)
-        for citation in spec.get("citations") or []:
-            platform_code = citation.get("platform") or platforms[0]
-            answer = answers_by_platform[platform_code]
-            per_platform_no[platform_code] += 1
-            db.add(
-                AnswerCitation(
-                    answer_id=answer.id,
-                    citation_no=per_platform_no[platform_code],
-                    url=citation.get("url"),
-                    domain=citation.get("domain"),
-                    title=citation.get("title"),
-                    source_type=citation.get("source_type"),
-                    is_citation=citation.get("is_citation", True),
-                )
-            )
-
-        for row in spec.get("source_stats") or []:
-            db.add(
-                SourceStat(
-                    run_id=run.id,
-                    platform_code=row.get("platform_code"),
-                    domain=row["domain"],
-                    source_name=row.get("source_name"),
-                    source_type=row.get("source_type"),
-                    citation_count=row.get("citation_count", 0),
-                    brand_related_count=row.get("brand_related_count", 0),
-                    share_rate=row.get("share_rate", "0.0000"),
-                    rank_no=row.get("rank_no"),
-                )
-            )
-
-    db.commit()
-    return {"project_id": project.id, "run_ids": run_ids, "prompt_id": prompt.id}
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_period_sums_source_stat_excludes_same_day_old(
-    client, session_factory
-):
-    """相同 domain 跨 selected Run 累加；同日旧 Run 排除；平台矩阵求和一致。"""
-    with session_factory() as db:
-        seeded = _seed_period_source_project(
-            db,
-            run_specs=[
-                {
-                    "run_no": "SRC-OLD",
-                    "completed_at": datetime(2026, 7, 1, 8, 0, 0),
-                    "platforms": ("qwen", "deepseek"),
-                    "source_stats": [
-                        {
-                            "platform_code": "qwen",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 99,
-                            "rank_no": 1,
-                        }
-                    ],
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/old",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        }
-                    ],
-                },
-                {
-                    "run_no": "SRC-DAY1",
-                    "completed_at": datetime(2026, 7, 1, 18, 0, 0),
-                    "platforms": ("qwen", "deepseek"),
-                    "source_stats": [
-                        {
-                            "platform_code": "qwen",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 2,
-                            "rank_no": 1,
-                        },
-                        {
-                            "platform_code": "deepseek",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 1,
-                            "rank_no": 1,
-                        },
-                    ],
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/a",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/b",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "deepseek",
-                            "url": "https://shared.example.com/c",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                    ],
-                },
-                {
-                    "run_no": "SRC-DAY2",
-                    "completed_at": datetime(2026, 7, 2, 15, 0, 0),
-                    "platforms": ("qwen", "deepseek"),
-                    "source_stats": [
-                        {
-                            "platform_code": "qwen",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 3,
-                            "rank_no": 1,
-                        }
-                    ],
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/d",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/e",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/f",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                    ],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={
-            "start_at": "2026-07-01T00:00:00",
-            "end_at": "2026-07-02T23:59:59",
-            "page_size": 100,
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0, body
-    data = body["data"]
-    assert data["data_scope"]["mode"] == "daily_latest"
-    assert set(data["data_scope"]["run_ids"]) == {
-        seeded["run_ids"]["SRC-DAY1"],
-        seeded["run_ids"]["SRC-DAY2"],
-    }
-    assert seeded["run_ids"]["SRC-OLD"] not in data["data_scope"]["run_ids"]
-    assert data["run_id"] == seeded["run_ids"]["SRC-DAY2"]
-    # 2+1 (day1) + 3 (day2) = 6；不得混入旧 Run 的 99
-    assert data["kpi"]["citation_count"] == 6
-    shared = next(
-        item for item in data["sites"]["items"] if item["domain"] == "shared.example.com"
-    )
-    assert shared["link_count"] == 6
-    pv = {p["platform_code"]: p["link_count"] for p in shared["platform_values"]}
-    assert pv["qwen"] == 5
-    assert pv["deepseek"] == 1
-    assert sum(pv.values()) == shared["link_count"]
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_period_merges_divergent_platform_columns(
-    client, session_factory
-):
-    """期间 selected Runs 平台配置分歧时，列取并集且各站点 platform_values 求和=link_count。"""
-    with session_factory() as db:
-        seeded = _seed_period_source_project(
-            db,
-            run_specs=[
-                {
-                    "run_no": "SRC-DAY1",
-                    "completed_at": datetime(2026, 7, 1, 18, 0, 0),
-                    "platforms": ("qwen",),
-                    "source_stats": [
-                        {
-                            "platform_code": "qwen",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 2,
-                            "rank_no": 1,
-                        }
-                    ],
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/a",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/b",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                    ],
-                },
-                {
-                    "run_no": "SRC-DAY2",
-                    "completed_at": datetime(2026, 7, 2, 15, 0, 0),
-                    "platforms": ("deepseek",),
-                    "source_stats": [
-                        {
-                            "platform_code": "deepseek",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 3,
-                            "rank_no": 1,
-                        }
-                    ],
-                    "citations": [
-                        {
-                            "platform": "deepseek",
-                            "url": "https://shared.example.com/c",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "deepseek",
-                            "url": "https://shared.example.com/d",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                        {
-                            "platform": "deepseek",
-                            "url": "https://shared.example.com/e",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        },
-                    ],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={
-            "start_at": "2026-07-01T00:00:00",
-            "end_at": "2026-07-02T23:59:59",
-            "page_size": 100,
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0, body
-    data = body["data"]
-    assert data["data_scope"]["mode"] == "daily_latest"
-    column_codes = [c["platform_code"] for c in data["platform_columns"]]
-    assert column_codes == ["qwen", "deepseek"]
-    assert data["kpi"]["citation_count"] == 5
-    for site in data["sites"]["items"]:
-        assert sum(p["link_count"] for p in site["platform_values"]) == site["link_count"]
-    shared = next(
-        item for item in data["sites"]["items"] if item["domain"] == "shared.example.com"
-    )
-    assert shared["link_count"] == 5
-    pv = {p["platform_code"]: p["link_count"] for p in shared["platform_values"]}
-    assert pv == {"qwen": 2, "deepseek": 3}
-
-
-@pytest.mark.skip(reason="obsolete Answer/SourceStat seed after Task 15 ObservationCitation cutover; see Observation regressions test_source_citation_rate_matches_metric_engine_observation / test_source_observation_url_domain_dedupe_and_frozen_type / test_source_observation_running_run_invisible")
-def test_source_analysis_period_incomplete_sourcestat_rebuilds_whole_scope(
-    client, session_factory
-):
-    """任一 selected Run SourceStat 版本不完整时，整个 scope 统一回退 Citation 事实。"""
-    with session_factory() as db:
-        seeded = _seed_period_source_project(
-            db,
-            run_specs=[
-                {
-                    "run_no": "SRC-MODERN",
-                    "completed_at": datetime(2026, 7, 10, 12, 0, 0),
-                    "platforms": ("qwen",),
-                    # 持久化故意放大，若混用会得到 100+1
-                    "source_stats": [
-                        {
-                            "platform_code": "qwen",
-                            "domain": "shared.example.com",
-                            "source_name": "Shared",
-                            "source_type": "official",
-                            "citation_count": 100,
-                            "rank_no": 1,
-                        }
-                    ],
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/modern",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        }
-                    ],
-                },
-                {
-                    "run_no": "SRC-LEGACY",
-                    "completed_at": datetime(2026, 7, 11, 12, 0, 0),
-                    "platforms": ("qwen",),
-                    # 旧版本：缺 source_name → 不完整
-                    "source_stats": [
-                        {
-                            "platform_code": "qwen",
-                            "domain": "shared.example.com",
-                            "source_name": None,
-                            "source_type": "official",
-                            "citation_count": 100,
-                            "rank_no": 1,
-                        }
-                    ],
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://shared.example.com/legacy",
-                            "domain": "shared.example.com",
-                            "source_type": "official",
-                        }
-                    ],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis",
-        params={
-            "start_at": "2026-07-10T00:00:00",
-            "end_at": "2026-07-11T23:59:59",
-            "page_size": 100,
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0, body
-    data = body["data"]
-    assert data["data_scope"]["run_count"] == 2
-    # 禁止 100+100 / 100+1 混用；整段 Citation 重算 → 2
-    assert data["kpi"]["citation_count"] == 2
-    shared = next(
-        item for item in data["sites"]["items"] if item["domain"] == "shared.example.com"
-    )
-    assert shared["link_count"] == 2
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_source_type_trends_history_one_point_per_run_date(client, session_factory):
-    """history scope：同一 Run Answer 跨午夜只一个 data_date；同日只保留 selected Run。"""
-    with session_factory() as db:
-        project = MonitorProject(
-            project_name="信源类型趋势期间",
-            status="active",
-            official_domain="example.com",
-            timezone="Asia/Shanghai",
-        )
-        db.add(project)
-        db.flush()
-        db.add(
-            Brand(
-                project_id=project.id,
-                brand_name="目标品牌",
-                brand_type="target",
-                status="active",
-            )
-        )
-        db.flush()
-        prompt_set = PromptSet(
-            project_id=project.id,
-            set_name="趋势集",
-            version_no="v1",
-            status="active",
-        )
-        db.add(prompt_set)
-        db.flush()
-        prompt = Prompt(
-            prompt_set_id=prompt_set.id,
-            prompt_code="q1",
-            prompt_text="趋势问题",
-            prompt_type="brand_recommendation",
-        )
-        db.add(prompt)
-        db.flush()
-        for code in ("qwen", "deepseek"):
-            db.add(
-                AIPlatform(
-                    platform_code=code,
-                    platform_name=code,
-                    model_name=f"{code}-model",
-                    enabled=True,
-                )
-            )
-
-        # Day1 early (应排除) / Day1 late (selected) / Day2
-        run_defs = (
-            ("TR-OLD", datetime(2026, 7, 1, 8, 0, 0), "qwen", datetime(2026, 7, 1, 1, 0, 0)),
-            ("TR-DAY1", datetime(2026, 7, 1, 20, 0, 0), "qwen", datetime(2026, 6, 30, 23, 30, 0)),
-            ("TR-DAY2", datetime(2026, 7, 2, 15, 0, 0), "qwen", datetime(2026, 7, 2, 10, 0, 0)),
-        )
-        run_ids: dict[str, int] = {}
-        for run_no, completed_at, platform_code, answer_at in run_defs:
-            run = MonitorRun(
-                run_no=run_no,
-                project_id=project.id,
-                prompt_set_id=prompt_set.id,
-                prompt_set_version="v1",
-                platform_codes=["qwen", "deepseek"],
-                status="completed",
-                collection_status="completed",
-                analysis_status="completed",
-                total_tasks=2,
-                expected_query_count=2,
-                succeeded_tasks=2,
-                valid_answer_count=2,
-                completed_at=completed_at,
-                finished_at=completed_at,
-            )
-            db.add(run)
-            db.flush()
-            run_ids[run_no] = run.id
-
-            # 同一 Run 内再加一条跨午夜 Answer，证明不得拆成两点
-            for idx, collected_at in enumerate(
-                (answer_at, answer_at + timedelta(hours=3))
-            ):
-                plat = "qwen" if idx == 0 else "deepseek"
-                task = QueryTask(
-                    run_id=run.id,
-                    prompt_id=prompt.id,
-                    platform_code=plat,
-                    idempotency_key=f"tr-hist-{run.id}-{plat}",
-                    status="success",
-                    completed_at=collected_at,
-                    finished_at=collected_at,
-                )
-                db.add(task)
-                db.flush()
-                answer = Answer(
-                    task_id=task.id,
-                    platform_code=plat,
-                    prompt_id=prompt.id,
-                    raw_text=f"{plat} answer",
-                    normalized_text=f"{plat} answer",
-                    model_name=f"{plat}-model",
-                    collected_at=collected_at,
-                )
-                db.add(answer)
-                db.flush()
-                # OLD run 故意多写引用，若误纳入会污染
-                count = 10 if run_no == "TR-OLD" else 2
-                for n in range(count):
-                    db.add(
-                        AnswerCitation(
-                            answer_id=answer.id,
-                            citation_no=n + 1,
-                            title="official",
-                            url=f"https://official.example.com/{run_no}-{plat}-{n}",
-                            domain="official.example.com",
-                            source_type="official",
-                        )
-                    )
-        db.commit()
-        project_id = project.id
-        day1_id = run_ids["TR-DAY1"]
-        day2_id = run_ids["TR-DAY2"]
-        old_id = run_ids["TR-OLD"]
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{project_id}/source-analysis/type-trends",
-        params={
-            "start_at": "2026-07-01T00:00:00",
-            "end_at": "2026-07-02T23:59:59",
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0, body
-    data = body["data"]
-    assert data["data_scope"]["mode"] == "daily_latest"
-    assert set(data["data_scope"]["run_ids"]) == {day1_id, day2_id}
-    assert old_id not in data["data_scope"]["run_ids"]
-
-    dates = sorted({item["date"] for item in data["items"]})
-    assert dates == ["2026-07-01", "2026-07-02"]
-    # 每 Run 两点 Answer 合并为一点：2 platforms × 2 citations = 4
-    by_date = {
-        item["date"]: item
-        for item in data["items"]
-        if item["source_type"] == "enterprise_official"
-    }
-    assert by_date["2026-07-01"]["link_count"] == 4
-    assert by_date["2026-07-01"]["total_link_count"] == 4
-    assert by_date["2026-07-02"]["link_count"] == 4
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_project_source_urls_period_dedupe_sums_and_excludes_non_citation(
-    client, session_factory
-):
-    """project-level URL：规范化去重累加；is_citation=false 不计；平台和=总数。"""
-    with session_factory() as db:
-        seeded = _seed_period_source_project(
-            db,
-            run_specs=[
-                {
-                    "run_no": "URL-DAY1",
-                    "completed_at": datetime(2026, 7, 1, 12, 0, 0),
-                    "platforms": ("qwen", "deepseek"),
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "HTTPS://EXAMPLE.COM/a#frag",
-                            "domain": "example.com",
-                            "title": "A1",
-                        },
-                        {
-                            "platform": "deepseek",
-                            "url": "https://example.com/a",
-                            "domain": "example.com",
-                            "title": "A1",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://example.com/skip",
-                            "domain": "example.com",
-                            "title": "skip",
-                            "is_citation": False,
-                        },
-                    ],
-                },
-                {
-                    "run_no": "URL-DAY2",
-                    "completed_at": datetime(2026, 7, 2, 12, 0, 0),
-                    "platforms": ("qwen", "deepseek"),
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://example.com/a",
-                            "domain": "example.com",
-                            "title": "A2",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://example.com/b",
-                            "domain": "example.com",
-                            "title": "B",
-                        },
-                    ],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/source-urls",
-        params={
-            "domain": "example.com",
-            "start_at": "2026-07-01T00:00:00",
-            "end_at": "2026-07-02T23:59:59",
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0, body
-    data = body["data"]
-    assert data["data_scope"]["mode"] == "daily_latest"
-    assert set(data["data_scope"]["run_ids"]) == {
-        seeded["run_ids"]["URL-DAY1"],
-        seeded["run_ids"]["URL-DAY2"],
-    }
-    assert data["domain"] == "example.com"
-    assert data["run_id"] == seeded["run_ids"]["URL-DAY2"]
-    by_url = {item["url"]: item for item in data["urls"]["items"]}
-    assert set(by_url) == {"https://example.com/a", "https://example.com/b"}
-    assert "https://example.com/skip" not in by_url
-    item_a = by_url["https://example.com/a"]
-    assert item_a["citation_count"] == 3
-    pv = {p["platform_code"]: p["citation_count"] for p in item_a["platform_values"]}
-    assert pv["qwen"] == 2
-    assert pv["deepseek"] == 1
-    assert sum(pv.values()) == item_a["citation_count"]
-    assert by_url["https://example.com/b"]["citation_count"] == 1
-
-
-@pytest.mark.skip(reason="obsolete AnswerCitation seed after Task 15 Fix1 ObservationCitation cutover for type-trends/source-urls; see test_source_type_trends_and_urls_observation_facts")
-def test_project_source_urls_includes_empty_domain_matching_host_only(
-    client, session_factory
-):
-    """空 domain 历史行：URL host 命中仍计入；无关空 domain 行不得污染结果。"""
-    with session_factory() as db:
-        seeded = _seed_period_source_project(
-            db,
-            run_specs=[
-                {
-                    "run_no": "URL-EMPTY-DOM",
-                    "completed_at": datetime(2026, 7, 1, 12, 0, 0),
-                    "platforms": ("qwen",),
-                    "citations": [
-                        {
-                            "platform": "qwen",
-                            "url": "https://example.com/from-empty-domain",
-                            "domain": None,
-                            "title": "empty-ok",
-                        },
-                        {
-                            "platform": "qwen",
-                            "url": "https://other.example.org/noise",
-                            "domain": None,
-                            "title": "noise",
-                        },
-                    ],
-                },
-            ],
-        )
-
-    response = client.get(
-        f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis/source-urls",
-        params={
-            "domain": "example.com",
-            "start_at": "2026-07-01T00:00:00",
-            "end_at": "2026-07-01T23:59:59",
-        },
-    )
-    body = response.json()
-    assert body["code"] == 0, body
-    urls = {item["url"] for item in body["data"]["urls"]["items"]}
-    assert urls == {"https://example.com/from-empty-domain"}
-
-
-# ---------------------------------------------------------------------------
 
 # Task 15: ObservationCitation + Metric Engine cutover
 # ---------------------------------------------------------------------------
@@ -2573,7 +799,6 @@ def _seed_observation_source_project(session_factory, *, with_running: bool = Tr
             project_id=project.id,
             prompt_set_id=prompt_set.id,
             prompt_set_version="v1",
-            brand_scope_version="bs-v1",
             collection_source="official",
             normalization_version=_CNV,
             metric_version=_CMV,
@@ -2698,7 +923,6 @@ def _seed_observation_source_project(session_factory, *, with_running: bool = Tr
                 project_id=project.id,
                 prompt_set_id=prompt_set.id,
                 prompt_set_version="v1",
-                brand_scope_version="bs-v1",
                 collection_source="official",
                 normalization_version=_CNV,
                 metric_version=_CMV,
@@ -2917,5 +1141,375 @@ def test_source_type_trends_and_urls_observation_facts(session_factory):
         assert urls["urls"]["items"][0]["url"] == "https://news.example.com/a"
         assert project_urls["urls"]["total"] == 1
         assert project_urls["urls"]["items"][0]["citation_count"] == 2
+    finally:
+        _shutdown_ids()
+
+
+def test_project_source_urls_prompt_ids_filter(client, session_factory):
+    """project-level source-urls 支持 prompt_ids，与 source-analysis 同口径过滤。
+
+    prompt_a 持有 news.example.com×2 / blog.example.com×1；prompt_b 仅
+    gov.example.cn。按 prompt 过滤后 URL 明细引用数与主接口站点矩阵一致。
+    """
+    seeded = _seed_observation_source_project(session_factory, with_running=False)
+    try:
+        base = (
+            f"/api/geo-monitoring/projects/{seeded['project_id']}"
+            "/source-analysis"
+        )
+        run_id = seeded["run_id"]
+        prompt_a, prompt_b = seeded["prompt_ids"]
+
+        # 主接口按 prompt_a 过滤：news.example.com 站点 link_count=2
+        summary = client.get(
+            base,
+            params={"run_id": run_id, "prompt_ids": [prompt_a]},
+        ).json()
+        assert summary["code"] == 0, summary
+        site_by_domain = {
+            site["domain"]: site for site in summary["data"]["sites"]["items"]
+        }
+        assert site_by_domain["news.example.com"]["link_count"] == 2
+
+        urls = client.get(
+            f"{base}/source-urls",
+            params={
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "prompt_ids": [prompt_a],
+            },
+        ).json()
+        assert urls["code"] == 0, urls
+        data = urls["data"]
+        assert data["has_citation_data"] is True
+        assert data["urls"]["total"] == 1
+        assert data["urls"]["items"][0]["url"] == "https://news.example.com/a"
+        assert data["urls"]["items"][0]["citation_count"] == 2
+
+        # 过滤到不含该域名的 prompt → 与主接口一致的空结果
+        filtered = client.get(
+            f"{base}/source-urls",
+            params={
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "prompt_ids": [prompt_b],
+            },
+        ).json()
+        assert filtered["code"] == 0, filtered
+        assert filtered["data"]["urls"]["items"] == []
+        assert filtered["data"]["urls"]["total"] == 0
+        assert filtered["data"]["has_citation_data"] is False
+    finally:
+        _shutdown_ids()
+
+
+# ---------------------------------------------------------------------------
+# 域名规范站点名：同一 domain 跨 provider siteName 统一为一条站点记录
+# ---------------------------------------------------------------------------
+
+from app.geo_monitoring.models import DomainSourceType as _DomainSourceType
+
+
+def _seed_canonical_site_run(
+    db,
+    *,
+    citations: list[tuple[str, str, str | None]],
+    canonical_names: list[tuple[str, str | None, str | None]] | None = None,
+) -> dict[str, Any]:
+    """种子：同 domain 跨平台的引用事实，site_name 逐条指定。
+
+    ``citations`` 每项为 ``(platform_code, domain, site_name)``；
+    ``canonical_names`` 每项为 ``(domain, canonical_site_name, source)``。
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    from app.geo_monitoring.services.domain_source_types import CLASSIFIER_VERSION
+
+    _ensure_fact_tables(db)
+    _init_segment_ids(
+        sessionmaker(bind=db.get_bind(), future=True, expire_on_commit=False)
+    )
+    now = datetime.now(timezone.utc)
+
+    project = MonitorProject(
+        project_name="规范站点名测试",
+        status="active",
+        official_domain="example.com",
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        Brand(
+            project_id=project.id,
+            brand_name="目标品牌",
+            brand_type="target",
+            status="active",
+        )
+    )
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="规范站点名集",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="q1",
+        prompt_text="哪个文旅品牌更值得推荐？",
+        prompt_type="brand_recommendation",
+    )
+    db.add(prompt)
+    db.flush()
+
+    platforms = list(dict.fromkeys(code for code, _domain, _name in citations))
+    for code in platforms:
+        db.add(
+            AIPlatform(
+                platform_code=code,
+                platform_name=code,
+                model_name=f"{code}-model",
+                enabled=True,
+            )
+        )
+    db.flush()
+
+    run = MonitorRun(
+        run_no="RUN-CANON-1",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        platform_codes=platforms,
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=len(platforms),
+        expected_query_count=len(platforms),
+        succeeded_tasks=len(platforms),
+        valid_answer_count=len(platforms),
+        collection_source="official",
+        fact_schema_version=_CFS,
+        normalization_version=_CNV,
+        metric_version=_CMV,
+        fact_integrity_status="passed",
+        completed_at=now,
+        finished_at=now,
+    )
+    db.add(run)
+    db.flush()
+    _brand_facts_repo.freeze_run_brand_scope(db, run)
+
+    by_platform: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
+    for platform_code, domain, site_name in citations:
+        by_platform[platform_code].append((domain, site_name))
+
+    for platform_code, items in by_platform.items():
+        text = f"{platform_code} 推荐目标品牌。"
+        observation = _Observation(
+            id=_next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform_code,
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            raw_text=text,
+            normalized_text=text,
+            model_name=f"{platform_code}-model",
+            collected_at=now,
+            normalization_version=_CNV,
+        )
+        db.add(observation)
+        db.flush()
+        for index, (domain, site_name) in enumerate(items, start=1):
+            url = f"https://{domain}/a{index}"
+            db.add(
+                _ObsCitation(
+                    id=_next_segment_id(),
+                    observation_id=observation.id,
+                    citation_no=index,
+                    title=f"t{index}",
+                    url=url,
+                    domain=domain,
+                    normalized_url=url,
+                    normalized_domain=domain,
+                    source_type="news_media",
+                    site_name=site_name,
+                    is_citation=True,
+                )
+            )
+
+    for domain, canonical_name, source in canonical_names or []:
+        db.add(
+            _DomainSourceType(
+                domain=domain,
+                source_type="news_media",
+                classification_source="llm",
+                classifier_version=CLASSIFIER_VERSION,
+                classified_at=now,
+                canonical_site_name=canonical_name,
+                canonical_site_name_source=source,
+                canonical_site_name_updated_at=now if canonical_name else None,
+            )
+        )
+
+    db.commit()
+    return {"project_id": project.id, "run_id": run.id}
+
+
+def test_source_analysis_merges_same_domain_site_names_via_canonical(
+    session_factory,
+):
+    """设置 canonical 后，同一 domain 的不同 provider siteName 只输出一条站点记录。"""
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", "news.example.com", "新闻站"),
+                ("deepseek", "news.example.com", "News Site"),
+            ],
+        )
+    try:
+        with session_factory() as db:
+            before = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        # 未归一化时按原始 site_name 拆行，这正是本次要修的现状
+        assert before["sites"]["total"] == 2
+        assert {
+            item["source_name"] for item in before["sites"]["items"]
+        } == {"新闻站", "News Site"}
+
+        with session_factory() as db:
+            db.add(
+                _DomainSourceType(
+                    domain="news.example.com",
+                    source_type="news_media",
+                    classification_source="llm",
+                    classifier_version="domain-source-type-v1.1.0",
+                    classified_at=datetime.now(timezone.utc),
+                    canonical_site_name="新闻站",
+                    canonical_site_name_source="provider",
+                    canonical_site_name_updated_at=datetime.now(timezone.utc),
+                )
+            )
+            db.commit()
+
+        with session_factory() as db:
+            after = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert after["sites"]["total"] == 1
+        item = after["sites"]["items"][0]
+        assert item["domain"] == "news.example.com"
+        assert item["source_name"] == "新闻站"
+        assert item["link_count"] == 2
+        assert after["kpi"]["site_count"] == 1
+        assert after["kpi"]["citation_count"] == 2
+    finally:
+        _shutdown_ids()
+
+
+def test_source_analysis_falls_back_to_raw_site_name_without_canonical(
+    session_factory,
+):
+    """无 canonical（含显式 NULL）时继续使用原始 site_name。"""
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", "news.example.com", "新闻站"),
+                ("deepseek", "news.example.com", "News Site"),
+            ],
+            canonical_names=[("news.example.com", None, None)],
+        )
+    try:
+        with session_factory() as db:
+            data = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert data["sites"]["total"] == 2
+        assert {
+            item["source_name"] for item in data["sites"]["items"]
+        } == {"新闻站", "News Site"}
+    finally:
+        _shutdown_ids()
+
+
+def test_source_analysis_falls_back_to_domain_when_site_name_blank(session_factory):
+    """原始名称为空且无 canonical 时回退为规范化 domain。"""
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", "blank.example.com", None),
+                ("deepseek", "blank.example.com", "   "),
+            ],
+            # 人工写入的空白规范名同样不得进入输出，读取侧须回落原始名称
+            canonical_names=[("blank.example.com", "  ", "manual")],
+        )
+    try:
+        with session_factory() as db:
+            data = source_analysis_svc.get_source_analysis(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert data["sites"]["total"] == 1
+        item = data["sites"]["items"][0]
+        assert item["domain"] == "blank.example.com"
+        assert item["source_name"] == "blank.example.com"
+        assert item["link_count"] == 2
+    finally:
+        _shutdown_ids()
+
+
+def test_source_analysis_loads_canonical_names_in_single_query(session_factory):
+    """canonical 名称批量读取：GET 读路径单次查询且不写库（禁止 N+1）。"""
+    from sqlalchemy import event
+
+    domains = [f"site{index}.example.com" for index in range(5)]
+    with session_factory() as db:
+        seeded = _seed_canonical_site_run(
+            db,
+            citations=[
+                ("qwen", domain, f"站点{index}")
+                for index, domain in enumerate(domains)
+            ],
+            canonical_names=[
+                (domain, f"规范站{index}", "provider")
+                for index, domain in enumerate(domains)
+            ],
+        )
+    try:
+        with session_factory() as db:
+            selects: list[str] = []
+            writes: list[str] = []
+            engine = db.get_bind()
+
+            def _record(_conn, _cursor, statement, _params, _context, _many):
+                sql = str(statement).lstrip().lower()
+                if "geo_domain_source_type" not in sql:
+                    return
+                if sql.startswith(("select", "with")):
+                    selects.append(sql)
+                else:
+                    writes.append(sql)
+
+            event.listen(engine, "before_cursor_execute", _record)
+            try:
+                data = source_analysis_svc.get_source_analysis(
+                    db, seeded["project_id"], run_id=seeded["run_id"]
+                )
+            finally:
+                event.remove(engine, "before_cursor_execute", _record)
+
+        assert len(selects) == 1, f"期望单次批量查询，实际 {len(selects)} 条"
+        assert writes == [], "GET 读路径不得写 geo_domain_source_type"
+        assert data["sites"]["total"] == 5
+        assert {item["source_name"] for item in data["sites"]["items"]} == {
+            f"规范站{index}" for index in range(5)
+        }
     finally:
         _shutdown_ids()

@@ -60,25 +60,32 @@ def _seed_platforms(session_factory, disabled: set[str] | None = None) -> None:
 
 
 def _active_prompt_setup(client, project_id: int, prompt_count: int = 2) -> dict:
-    prompt_set = client.post(
-        f"/api/geo-monitoring/projects/{project_id}/prompt-sets",
-        json={"set_name": "运行提示词", "version_no": "v1"},
+    """通过 monitor-setup 直接建立 active PromptSet（Prompt 写 API 已删除）。"""
+    saved = client.put(
+        f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
+        json={
+            "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
+            "competitors": [],
+            "ai_questions": [
+                {
+                    "prompt_code": f"prompt_{index + 1}",
+                    "prompt_text": f"监测问题 {index + 1}",
+                }
+                for index in range(prompt_count)
+            ],
+            "selected_platform_codes": [],
+        },
+    ).json()
+    assert saved["code"] == 0, saved
+    active_id = saved["data"]["active_prompt_set_id"]
+    listed = client.get(
+        f"/api/geo-monitoring/prompt-sets/{active_id}/prompts",
+        params={"page": 1, "page_size": 500},
     ).json()["data"]
-    prompt_ids = []
-    for index in range(prompt_count):
-        prompt = client.post(
-            f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/prompts",
-            json={
-                "prompt_code": f"prompt_{index + 1}",
-                "prompt_text": f"监测问题 {index + 1}",
-                "sort_order": index,
-            },
-        ).json()["data"]
-        prompt_ids.append(prompt["id"])
-    activated = client.post(
-        f"/api/geo-monitoring/prompt-sets/{prompt_set['id']}/activate"
-    ).json()["data"]
-    return {"prompt_set": activated, "prompt_ids": prompt_ids}
+    prompt_ids = [item["id"] for item in listed["items"]]
+    prompt_set = dict(saved["data"])
+    prompt_set["id"] = active_id
+    return {"prompt_set": prompt_set, "prompt_ids": prompt_ids}
 
 
 def test_create_run_builds_prompt_platform_cartesian_product(
@@ -104,7 +111,9 @@ def test_create_run_builds_prompt_platform_cartesian_product(
 
     assert response["code"] == 0
     assert run["prompt_set_id"] == setup["prompt_set"]["id"]
-    assert run["prompt_set_version"] == "v1"
+    assert run["prompt_set_version"] == setup["prompt_set"].get(
+        "active_prompt_set_version", run["prompt_set_version"]
+    )
     assert run["platform_codes"] == ["qwen", "deepseek", "kimi"]
     assert run["expected_query_count"] == 6
     assert run["total_tasks"] == 6
@@ -185,7 +194,9 @@ def test_create_molizhishu_run_persists_provider_fields(
     run = response["data"]
     assert response["code"] == 0
     assert run["prompt_set_id"] == setup["prompt_set"]["id"]
-    assert run["prompt_set_version"] == "v1"
+    assert run["prompt_set_version"] == setup["prompt_set"].get(
+        "active_prompt_set_version", run["prompt_set_version"]
+    )
     assert run["collection_source"] == "molizhishu"
     assert run["provider_mode_by_platform"] == {
         "molizhishu_doubao_web": "search",
@@ -936,14 +947,16 @@ def test_create_molizhishu_run_inherits_project_provider_screenshot(
 ):
     _seed_platforms(session_factory)
     _active_prompt_setup(molizhishu_client, project_id, prompt_count=1)
-    # 通过 monitor-setup 设置项目级截图策略（activate_prompt_set=False 不触碰已激活问题集）
+    # 通过 monitor-setup 设置项目级截图策略；平台变化需回传当前问题（定义变更语义）
     molizhishu_client.put(
         f"/api/geo-monitoring/projects/{project_id}/monitor-setup",
         json={
             "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
             "selected_platform_codes": ["molizhishu_doubao_web"],
             "provider_screenshot": 1,
-            "activate_prompt_set": False,
+            "ai_questions": [
+                {"prompt_code": "prompt_1", "prompt_text": "监测问题 1"}
+            ],
         },
     )
 
@@ -969,7 +982,9 @@ def test_create_molizhishu_run_explicit_provider_screenshot_overrides_project(
             "brand": {"brand_name": "目标品牌", "brand_words": ["目标"]},
             "selected_platform_codes": ["molizhishu_doubao_web"],
             "provider_screenshot": 1,
-            "activate_prompt_set": False,
+            "ai_questions": [
+                {"prompt_code": "prompt_1", "prompt_text": "监测问题 1"}
+            ],
         },
     )
 

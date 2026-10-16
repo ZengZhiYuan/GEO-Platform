@@ -16,30 +16,27 @@ from app.geo_monitoring.schemas import (
     BrandUpdate,
 )
 from app.geo_monitoring.services.analytics_cache import invalidate_project_scope_cache
+from app.geo_monitoring.services.project_configuration import (
+    lock_project_configuration,
+    roll_prompt_definition_from_current_state,
+    sync_target_scope_version,
+)
 from app.geo_monitoring.services.projects import require_active_project
 from app.geo_monitoring.services.tenant_access import ensure_project_tenant_access
 
 
-def _refresh_prompt_contains_brand_if_needed(
-    db: Session, *, project_id: int, should_refresh: bool
-) -> None:
-    if not should_refresh:
-        return
-    from app.geo_monitoring.services.prompts import (
-        refresh_project_prompt_contains_brand,
-    )
+def _sync_target_version_axes(db: Session, project_id: int) -> None:
+    """目标品牌相关写入口统一的目标兼容版本与 Prompt 定义同步。
 
-    refresh_project_prompt_contains_brand(db, project_id=project_id)
+    调用前应已完成本事务内的全部品牌写入；提交由调用方负责。
+    """
+    project = lock_project_configuration(db, project_id)
+    sync_target_scope_version(db, project)
+    roll_prompt_definition_from_current_state(db, project)
 
 
 def _brand_is_target(brand: Brand) -> bool:
     return brand.brand_type == "target"
-
-
-# 仅这些字段变化会影响 Prompt.contains_brand 匹配语义
-_PROMPT_CONTAINS_BRAND_RELEVANT_FIELDS = frozenset(
-    {"brand_name", "brand_type", "status"}
-)
 
 
 # 提交数据库变更，唯一约束冲突时转为业务异常
@@ -98,6 +95,7 @@ def list_brands(
 
 # 复活同名的软删品牌（复用原 id）；不存在则新建。
 # 调用方需先自行完成 active 同名校验（find_duplicate_name → 40012）。
+# ``bump_generation``：竞品复活按"软删 → 恢复"递增一次生效代次；目标品牌恒为 1。
 def _resurrect_or_create_brand(
     db: Session,
     *,
@@ -107,6 +105,7 @@ def _resurrect_or_create_brand(
     official_domain: str | None = None,
     description: str | None = None,
     status: str | None = None,
+    bump_generation: bool = False,
 ) -> Brand:
     soft = brand_repo.find_soft_deleted_by_name(db, project_id, brand_name)
     if soft is not None:
@@ -119,6 +118,8 @@ def _resurrect_or_create_brand(
         # 避免历史 disabled 残留导致品牌被 load_molizhishu_submit_context 的
         # active 过滤排除（目标品牌缺失会让整批提交业务字段都不下发）。
         soft.status = status if status is not None else "active"
+        if bump_generation:
+            soft.activation_generation += 1
         return soft
     fields: dict[str, object] = {
         "project_id": project_id,
@@ -137,6 +138,7 @@ def _resurrect_or_create_brand(
 # 创建品牌并校验名称与目标品牌唯一性
 def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
     require_active_project(db, project_id)
+    lock_project_configuration(db, project_id)
     if payload.brand_type.value == "target":
         _ensure_target_available(db, project_id)
     if (
@@ -153,10 +155,10 @@ def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
         official_domain=payload.official_domain,
         description=payload.description,
         status=payload.status.value,
+        bump_generation=payload.brand_type.value == "competitor",
     )
-    _refresh_prompt_contains_brand_if_needed(
-        db, project_id=project_id, should_refresh=_brand_is_target(brand)
-    )
+    if brand.brand_type == "target":
+        _sync_target_version_axes(db, project_id)
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
     # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
@@ -167,7 +169,9 @@ def create_brand(db: Session, project_id: int, payload: BrandCreate) -> Brand:
 # 更新品牌字段并校验目标品牌约束
 def update_brand(db: Session, brand_id: int, payload: BrandUpdate) -> Brand:
     brand = get_brand(db, brand_id)
+    lock_project_configuration(db, brand.project_id)
     old_is_target = _brand_is_target(brand)
+    old_status = brand.status
     data = payload.model_dump(exclude_unset=True)
     if data.get("brand_type") == "target" or getattr(
         data.get("brand_type"), "value", None
@@ -176,14 +180,15 @@ def update_brand(db: Session, brand_id: int, payload: BrandUpdate) -> Brand:
     for field, value in data.items():
         setattr(brand, field, value.value if isinstance(value, StrEnum) else value)
     new_is_target = _brand_is_target(brand)
-    relevant_changed = bool(
-        _PROMPT_CONTAINS_BRAND_RELEVANT_FIELDS.intersection(data)
-    )
-    _refresh_prompt_contains_brand_if_needed(
-        db,
-        project_id=brand.project_id,
-        should_refresh=relevant_changed and (old_is_target or new_is_target),
-    )
+    # 竞品 disabled → active 属于"恢复"：原子递增一次生效代次
+    if (
+        brand.brand_type == "competitor"
+        and old_status == "disabled"
+        and brand.status == "active"
+    ):
+        brand.activation_generation += 1
+    if old_is_target or new_is_target:
+        _sync_target_version_axes(db, brand.project_id)
     _commit_unique(db, code=40012, message="项目内品牌名称不能重复")
     db.refresh(brand)
     # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
@@ -195,11 +200,11 @@ def update_brand(db: Session, brand_id: int, payload: BrandUpdate) -> Brand:
 def delete_brand(db: Session, brand_id: int) -> None:
     brand = get_brand(db, brand_id)
     was_target = _brand_is_target(brand)
+    lock_project_configuration(db, brand.project_id)
     brand.is_deleted = True
     brand.deleted_at = now_store()
-    _refresh_prompt_contains_brand_if_needed(
-        db, project_id=brand.project_id, should_refresh=was_target
-    )
+    if was_target:
+        _sync_target_version_axes(db, brand.project_id)
     db.commit()
     # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
     invalidate_project_scope_cache(brand.project_id)
@@ -232,6 +237,7 @@ def create_alias(
     db: Session, brand_id: int, payload: BrandAliasCreate
 ) -> BrandAlias:
     brand = get_brand(db, brand_id)
+    lock_project_configuration(db, brand.project_id)
     if (
         brand_repo.find_duplicate_alias(db, brand_id, payload.alias_name)
         is not None
@@ -245,9 +251,8 @@ def create_alias(
         },
     )
     brand_repo.add_alias(db, alias)
-    _refresh_prompt_contains_brand_if_needed(
-        db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
-    )
+    if _brand_is_target(brand):
+        _sync_target_version_axes(db, brand.project_id)
     _commit_unique(db, code=40011, message="品牌内别名不能重复")
     db.refresh(alias)
     # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
@@ -261,11 +266,11 @@ def update_alias(
 ) -> BrandAlias:
     alias = get_alias(db, alias_id)
     brand = get_brand(db, alias.brand_id)
+    lock_project_configuration(db, brand.project_id)
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(alias, field, value.value if isinstance(value, StrEnum) else value)
-    _refresh_prompt_contains_brand_if_needed(
-        db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
-    )
+    if _brand_is_target(brand):
+        _sync_target_version_axes(db, brand.project_id)
     _commit_unique(db, code=40011, message="品牌内别名不能重复")
     db.refresh(alias)
     # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
@@ -277,11 +282,11 @@ def update_alias(
 def delete_alias(db: Session, alias_id: int) -> None:
     alias = get_alias(db, alias_id)
     brand = get_brand(db, alias.brand_id)
+    lock_project_configuration(db, brand.project_id)
     alias.is_deleted = True
     alias.deleted_at = now_store()
-    _refresh_prompt_contains_brand_if_needed(
-        db, project_id=brand.project_id, should_refresh=_brand_is_target(brand)
-    )
+    if _brand_is_target(brand):
+        _sync_target_version_axes(db, brand.project_id)
     db.commit()
     # 品牌配置变更不在 analytics 双指纹修订范围内，必须显式失效缓存
     invalidate_project_scope_cache(brand.project_id)

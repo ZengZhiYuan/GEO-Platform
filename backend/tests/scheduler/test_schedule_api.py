@@ -1,5 +1,58 @@
 """调度 API 测试。"""
 
+from datetime import UTC, datetime
+
+import pytest
+
+from app.models.schedule import GeoSchedule
+
+
+@pytest.fixture
+def platform_schedule(session_factory):
+    """global 平台调度行：tenant_id=NULL，不关联任何项目，项目接口必须一律 404。"""
+    with session_factory() as db:
+        row = GeoSchedule(
+            code="platform.skeleton_reconcile",
+            name="平台骨架协调",
+            task_class="system",
+            task_type="skeleton_reconciliation",
+            scope_type="platform",
+            managed_by="platform",
+            trigger_type="interval",
+            interval_seconds=60,
+            timezone=None,
+            anchor_at=datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+            task_payload={},
+            enabled=True,
+            misfire_policy="fire_once",
+        )
+        db.add(row)
+        db.commit()
+        return row
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("get", "/api/geo-monitoring/schedules/{id}"),
+        ("put", "/api/geo-monitoring/schedules/{id}"),
+        ("delete", "/api/geo-monitoring/schedules/{id}"),
+        ("post", "/api/geo-monitoring/schedules/{id}/enable"),
+        ("post", "/api/geo-monitoring/schedules/{id}/disable"),
+        ("post", "/api/geo-monitoring/schedules/{id}/trigger"),
+    ],
+)
+def test_project_routes_return_404_for_platform_schedule(
+    client, platform_schedule, method, path
+):
+    kwargs = {"json": {}} if method == "put" else {}
+    response = getattr(client, method)(path.format(id=platform_schedule.id), **kwargs)
+    body = response.json()
+    assert body["code"] == 40400
+    # 显式守卫：平台任务 ID 在租户校验前一律 404，
+    # 而非依赖 scope_id=NULL 导致项目查询失败的偶然 fail-closed 行为
+    assert body["message"] == "监测调度不存在"
+
 
 def test_schedule_crud_and_list(client, schedule_setup):
     project_id = schedule_setup["project_id"]

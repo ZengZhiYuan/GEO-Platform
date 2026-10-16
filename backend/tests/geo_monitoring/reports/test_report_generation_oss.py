@@ -2,17 +2,36 @@
 
 from __future__ import annotations
 
+import hashlib
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pytest
 
 import app.geo_monitoring.reports.storage  # noqa: F401
 from app.geo_monitoring.reports.oss_client import OSSUnrecoverableError
+from app.geo_monitoring.reports.periodic_service import (
+    PeriodicReportTriggerRequest,
+    trigger_periodic_report_for_project,
+)
 from app.geo_monitoring.reports.storage import (
     GeoReport,
     create_run_reports,
     process_report_generation,
     read_report_bytes,
 )
+from app.geo_monitoring.reports.template_registry import COMPETITIVE_PERIODIC_V2
 from app.core.exceptions import BusinessException
+from tests.geo_monitoring.reports._competitive_periodic_seeds import (
+    seed_competitive_periodic_project,
+)
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+WEEK_START = datetime(2026, 8, 10, 0, 0, 0, tzinfo=SHANGHAI)
+WEEK_END = datetime(2026, 8, 17, 0, 0, 0, tzinfo=SHANGHAI)
+# 已完成历史版本的产物对象（模拟 OSS 上的旧 PDF）：失败隔离测试据此断言旧版本仍可下载
+OLD_PDF_BYTES = b"%PDF-1.4 historical weekly artifact"
+OLD_PDF_NAME = "目标品牌 2026 年第 33 周品牌竞争分析报告.pdf"
 
 
 class FakeOSS:
@@ -20,6 +39,7 @@ class FakeOSS:
         self.uploads = []
         self.confirms = []
         self.confirm_attempts = 0
+        self.objects = {}
         self._fail_confirm = fail_confirm
         self._fail_upload = fail_upload
 
@@ -28,6 +48,7 @@ class FakeOSS:
             self._fail_upload -= 1
             raise OSSUnrecoverableError("upload failed")
         self.uploads.append((file_name, content, content_type))
+        self.objects["OSS-FAKE-1"] = (file_name, content, content_type)
         return "OSS-FAKE-1"
 
     def confirm(self, *, biz_id, oss_id):
@@ -36,6 +57,10 @@ class FakeOSS:
             self._fail_confirm -= 1
             raise OSSUnrecoverableError("confirm failed")
         self.confirms.append((biz_id, oss_id))
+
+    def download(self, oss_id):
+        """模拟下载已上传对象（不访问真实 OSS）。"""
+        return self.objects[oss_id][1]
 
 
 def test_single_run_uploads_and_confirms(db, analyzed_run, report_storage):
@@ -249,3 +274,149 @@ def test_upload_saves_size_and_checksum_at_upload_time(db, analyzed_run, report_
     # size/checksum 在上传时已落库（即使 confirm 失败）
     assert out.file_size and out.file_size > 0
     assert out.checksum and len(out.checksum) == 64
+
+
+# ---------- 二期 HTML 产物：UTF-8 字节 / 对象键 / 媒体类型 / 失败隔离 ----------
+
+
+def _weekly_request(*, force_regenerate: bool = False) -> PeriodicReportTriggerRequest:
+    return PeriodicReportTriggerRequest(
+        report_type="weekly",
+        period_start=WEEK_START,
+        period_end=WEEK_END,
+        template_code=COMPETITIVE_PERIODIC_V2,
+        force_regenerate=force_regenerate,
+    )
+
+
+def _create_weekly_report(session_factory, project_id: int, *, force: bool) -> int:
+    """按生产路径建二期周报（新建报告首选 html）；返回报告 ID。"""
+    with session_factory() as db:
+        result = trigger_periodic_report_for_project(
+            db,
+            project_id,
+            _weekly_request(force_regenerate=force),
+            dispatch_report=lambda report_id: None,
+        )
+        assert result.report is not None
+        return result.report.id
+
+
+def _seed_completed_pdf_version(session_factory, seed) -> int:
+    """建 gen1 并标记为已完成的历史 PDF 产物（已上传 OSS），返回报告 ID。"""
+    gen1_id = _create_weekly_report(session_factory, seed["project_id"], force=False)
+    with session_factory() as db:
+        gen1 = db.get(GeoReport, gen1_id)
+        gen1.status = "completed"
+        gen1.format = "pdf"
+        gen1.file_name = OLD_PDF_NAME
+        gen1.oss_id = "OSS-OLD"
+        gen1.file_size = len(OLD_PDF_BYTES)
+        gen1.checksum = hashlib.sha256(OLD_PDF_BYTES).hexdigest()
+        db.commit()
+    return gen1_id
+
+
+def _fake_oss_with_old_artifact(**kwargs) -> FakeOSS:
+    """假 OSS，预置已完成历史版本的对象（模拟旧版本仍可下载）。"""
+    fake = FakeOSS(**kwargs)
+    fake.objects["OSS-OLD"] = (OLD_PDF_NAME, OLD_PDF_BYTES, "application/pdf")
+    return fake
+
+
+def _assert_old_pdf_version_untouched(db, gen1_id: int) -> None:
+    """旧完成版本的行标识与产物对象保持不变（仍可按 oss_id 下载）。"""
+    gen1 = db.get(GeoReport, gen1_id)
+    assert gen1.status == "completed"
+    assert gen1.format == "pdf"
+    assert gen1.file_name == OLD_PDF_NAME
+    assert gen1.oss_id == "OSS-OLD"
+    assert gen1.file_size == len(OLD_PDF_BYTES)
+    assert gen1.checksum == hashlib.sha256(OLD_PDF_BYTES).hexdigest()
+    assert gen1.error_message is None
+
+
+def test_v2_weekly_html_report_uploads_utf8_html_bytes(session_factory, report_storage):
+    """新建二期周报产出 UTF-8 HTML：.html 对象键、text/html; charset=utf-8 与 completed。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    report_id = _create_weekly_report(session_factory, seed["project_id"], force=False)
+
+    fake = FakeOSS()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, report_id, oss_client=fake, storage=report_storage
+        )
+
+    assert out.status == "completed"
+    assert out.format == "html"
+    assert out.file_name.endswith(".html")
+    assert out.completed_at is not None
+    assert len(fake.uploads) == 1 and len(fake.confirms) == 1
+    assert fake.confirms[0] == (str(report_id), "OSS-FAKE-1")
+
+    file_name, content, content_type = fake.uploads[0]
+    # 对象键、文件名与媒体类型全部来自报告行自身（不按模板硬编码 PDF）
+    assert file_name == out.file_name
+    assert content_type == "text/html; charset=utf-8"
+    assert out.file_size == len(content)
+    assert out.checksum == hashlib.sha256(content).hexdigest()
+    # HTML 字节而不是 PDF：未调用任何 Chromium/PDF 渲染
+    assert not content.startswith(b"%PDF")
+    html = content.decode("utf-8")
+    assert html.lstrip().startswith("<!DOCTYPE html>")
+    assert "GEO 品牌竞争分析周报" in html
+    # UTF-8：中文按多字节编码落库，可原样解码
+    assert "品牌竞争分析".encode("utf-8") in content
+
+
+def test_v2_html_upload_failure_marks_only_new_version_failed(
+    session_factory, report_storage
+):
+    """HTML 上传失败：只把新版本置 failed，旧完成版本与其实体对象仍可下载。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    gen1_id = _seed_completed_pdf_version(session_factory, seed)
+    gen2_id = _create_weekly_report(session_factory, seed["project_id"], force=True)
+
+    fake = _fake_oss_with_old_artifact(fail_upload=1)
+    with session_factory() as db:
+        out = process_report_generation(
+            db, gen2_id, oss_client=fake, storage=report_storage
+        )
+
+    assert out.status == "failed"
+    assert out.oss_id is None
+    assert out.error_message
+    assert fake.uploads == []
+    with session_factory() as db:
+        _assert_old_pdf_version_untouched(db, gen1_id)
+    # 旧对象未被覆盖或删除：其字节仍与落库 checksum 一致
+    assert fake.download("OSS-OLD") == OLD_PDF_BYTES
+
+
+def test_v2_html_render_failure_marks_only_new_version_failed(
+    session_factory, report_storage, monkeypatch
+):
+    """HTML 渲染失败：只把新版本置 failed，不上传任何对象；旧版本仍可下载。"""
+    seed = seed_competitive_periodic_project(session_factory, report_type="weekly")
+    gen1_id = _seed_completed_pdf_version(session_factory, seed)
+    gen2_id = _create_weekly_report(session_factory, seed["project_id"], force=True)
+
+    def _boom(_context):
+        raise RuntimeError("html render failed")
+
+    monkeypatch.setattr(
+        "app.geo_monitoring.reports.storage.render_competitive_html", _boom
+    )
+    fake = _fake_oss_with_old_artifact()
+    with session_factory() as db:
+        out = process_report_generation(
+            db, gen2_id, oss_client=fake, storage=report_storage
+        )
+
+    assert out.status == "failed"
+    assert out.oss_id is None
+    assert out.error_message and "html render failed" in out.error_message
+    assert fake.uploads == [] and fake.confirms == []
+    with session_factory() as db:
+        _assert_old_pdf_version_untouched(db, gen1_id)
+    assert fake.download("OSS-OLD") == OLD_PDF_BYTES
