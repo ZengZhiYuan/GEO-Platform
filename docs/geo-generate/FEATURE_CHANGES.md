@@ -1,5 +1,23 @@
 # GEO 生成与分析功能变更
 
+## 2026-08-31 离线引用分析与仿写生成脚本族
+
+### 变更摘要
+
+- 新增 `backend/scripts/geo_generate/analysis/` 脚本族（只读数据库，不写库）：`analyze_brand_groups_per_domain_top1`（品牌分组 × 平台 Top1 逐篇骨架分析）、`analyze_brand_groups_top_cited_types`（组内高引类型归纳，固定 2 次 LLM 调用）、`generate_articles_from_analyses`（基于分析报告仿写生成原创文章）；分析输出对齐 Stage C 骨架格式，可直接作为 `article_gen_probe --skeleton-md` 输入。
+- 共用基建：`_fetch_file_cache`（抓取正文本地文件缓存，TTL 30 天，防重复抓取触发反爬）、`_versioned_output`（vN 自增版本输出，自动定位上游最新版本产物）。
+- `query_project_citations.py` 扩展品牌分组与信源维度；新增 `query_prompt_citations.py` 按 Prompt 维度查询引用。
+
+### 影响范围
+
+- 代码：`backend/scripts/`（离线分析工具，不影响线上服务、API 契约与数据库结构）。
+- 脚本数据库连接串一律环境变量占位符，真实凭据仅经 `.env` 注入。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate/test_fetch_file_cache.py backend/tests/geo_generate/test_versioned_output.py`。
+- 脚本已在本地对只读库实证，产物见 `docs/geo-generate/生成文章工作台/2026-08-28-按Prompt信源引用分析报告.md`。
+
 ## 2026-09-14 骨架 Stage A 与作品引用投影失败用例修复（内部修复说明）
 
 ### 变更摘要
