@@ -38,6 +38,21 @@ def _settings_str(settings: Any, name: str, default: str = "") -> str:
     return str(value)
 
 
+# Stage A 信源域名白名单默认值：固定业务信源平台（全取，不做 Top N 截断）
+DEFAULT_SOURCE_DOMAIN_WHITELIST = (
+    "tw.trip.com,m.toutiao.com,m.dianping.com,iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
+)
+
+
+def _settings_csv_list(settings: Any, name: str, default: str) -> list[str]:
+    """读取逗号分隔配置为去空白、去重、保序的列表；兼容已解析的列表值。"""
+    raw = getattr(settings, name, default)
+    if raw is None:
+        raw = default
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    return list(dict.fromkeys(str(item).strip() for item in items if str(item).strip()))
+
+
 def _resolve_settings(settings: Any | None) -> Any:
     if settings is not None:
         return settings
@@ -60,10 +75,14 @@ def create_skeleton_run(
 
     cfg = _resolve_settings(settings)
     moment = now or now_store()
-    top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 20)
+    source_domain_whitelist = _settings_csv_list(
+        cfg,
+        "GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST",
+        DEFAULT_SOURCE_DOMAIN_WHITELIST,
+    )
     # 数据窗口与定时批次触发间隔共用同一配置：窗口 = 一个调度周期
     window_days = _settings_int(
-        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
     )
     window_end = moment
     window_start = moment - timedelta(days=window_days)
@@ -88,7 +107,8 @@ def create_skeleton_run(
         ),
         "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
         "window_days": window_days,
-        "top_n": top_n,
+        # Stage A 信源域名白名单（快照冻结，preparation 只读）
+        "source_domain_whitelist": source_domain_whitelist,
     }
 
     return skeleton_repo.create_run(
@@ -97,7 +117,8 @@ def create_skeleton_run(
         tenant_id=project.tenant_id,
         window_start=window_start,
         window_end=window_end,
-        top_n=top_n,
+        # top_n 列保留（无迁移），语义改为「本次候选信源数」= 白名单长度
+        top_n=len(source_domain_whitelist),
         params=params,
     )
 
@@ -195,7 +216,7 @@ def enqueue_skeleton_batch(
     cfg = _resolve_settings(settings)
     moment = now or now_store()
     interval_days = _settings_int(
-        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
     )
     since = moment - timedelta(days=interval_days)
     result = SkeletonBatchEnqueueResult()

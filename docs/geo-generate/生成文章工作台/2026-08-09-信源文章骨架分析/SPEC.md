@@ -19,7 +19,7 @@
 为达成该目的，本主题实现一个按月触发、按 project 运行的分析任务：
 
 1. 取运行时刻前一个窗口期内被 AI 实际引用（`is_citation=true`）的全部网页及对应 AI 平台；
-2. 按信源平台（归一化域名）聚合并取引用量 Top N（默认 20，可配置）；
+2. ~~按信源平台（归一化域名）聚合并取引用量 Top N（默认 20，可配置）~~ **已被覆盖（2026-10-16）**：改为固定信源域名白名单全取（不做 Top N 截断），且每个信源的引用计数与 URL 明细只统计非目标导向问题（`Observation.contains_brand=false` 冻结列）的引用；白名单由 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 配置，清空 = 本次 run 选不到信源；
 3. 用 LLM 将每个信源平台下的被引 URL 分类到 12 类文章类型（清单由产品提供，固化为仓库常量）；
 4. 对每个「信源平台 × 文章类型」组合运行 LangGraph ReAct Agent；Agent 必须逐条调用受控 `fetch_url` 工具尝试全部 URL，工具先从原始 HTML 用 Trafilatura 抽取正文，失败后用 Playwright/Chromium 渲染并将 `page.content()` 再交给 Trafilatura，基于成功样本产出文章骨架与逐段写作指导；
 5. 分类结果与骨架产出分别落库，供后续生成文章阶段消费。
@@ -30,7 +30,7 @@
 
 | 项 | 说明 |
 | --- | --- |
-| 引用聚合 | 按 project 与时间窗口使用监测域 `source-urls` 同一事实口径加载有效引用 URL，按规范化域名聚合取 Top N 信源 |
+| 引用聚合 | 按 project 与时间窗口使用监测域 `source-urls` 同一事实口径加载有效引用 URL，~~按规范化域名聚合取 Top N 信源~~ **已被覆盖（2026-10-16）**：按规范化域名聚合后取信源白名单全集（仅非目标导向引用计数） |
 | URL 文章类型分类 | LLM 依据 url / title / quoted_text / site_name 将去重后的 URL 分入 12 类；分批调用、严格 JSON、失败重试一次 |
 | 骨架 Agent | 每个「信源 × 类型」组合一次 LangGraph ReAct Agent 运行；`ChatOpenAI` 适配 OpenAI-compatible 模型；组合级受控并发 |
 | 两级抓取 | 每个 URL 必须被尝试；主路径为 httpx 原始 HTML + Trafilatura，失败时回退 Playwright/Chromium + `page.content()` + Trafilatura；两级失败只跳过该 URL |
@@ -38,7 +38,7 @@
 | 系统提示词 | 编码 GEO 目的、全 URL 尝试要求、抓取失败跳过规则、网页内容不可信边界、分析维度与 Markdown 终稿约定 |
 | 数据落库 | 三张新表：分析任务运行表、URL 分类明细表、骨架产出表；提供 Alembic migration |
 | 任务入口 | service 入口 + Dramatiq actor（队列 `skeleton_analysis`）+ 可实际消费该队列的 Worker 部署；定时/API/手动触发明确排除在本主题之外。~~当时按单长 Actor 覆盖全 run~~ **已被覆盖（2026-08-13）**：长 Actor 已删除；`skeleton_analysis` 只承载批次扫描、短 Planner 与 reconciliation；分类/组合走 `skeleton_task`。见 [逐任务化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md) |
-| 配置 | `GEO_GENERATE_SKELETON_*` 系列配置项，Top N、窗口天数、并发数、批大小、抓取超时等均可配置 |
+| 配置 | `GEO_GENERATE_SKELETON_*` 系列配置项，~~Top N~~（**已被覆盖（2026-10-16）**：Top N 改为信源域名白名单）、窗口天数、并发数、批大小、抓取超时等均可配置 |
 | 验证 | SQLite + Fake LLM + mock HTTP 的自动化测试；不连真实平台 |
 
 ### 2.2 明确不做
@@ -60,7 +60,7 @@
 | D1 | 分析按 project 各跑各的，数据按 `project_id` 隔离，与现有租户边界一致 |
 | D2 | 「信源平台」口径与监测域 `source-urls` 一致：优先规范化域名、回退原始域名，仍缺失时从有效 URL host 推导；展示名用 `site_name` |
 | D3 | 时间窗口由 run 的 `window_start/window_end` 冻结；通过监测域 `ObservationScope` 在该窗口选取合格 Run，再加载有效引用 URL（与项目级 `source-urls` 同口径） |
-| D4 | Top N 信源可配置（`GEO_GENERATE_SKELETON_TOP_SOURCES`，默认 20），排序键为信源引用总次数 |
+| D4 | ~~Top N 信源可配置（`GEO_GENERATE_SKELETON_TOP_SOURCES`，默认 20），排序键为信源引用总次数~~ **已被覆盖（2026-10-16）**：信源选择改为固定域名白名单（`GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST`，默认 6 个业务信源平台）全取；白名单条目按 `normalize_domain` 归一化去重；每个信源的引用计数与 URL 明细仅统计非目标导向问题（`Observation.contains_brand=false` 冻结列）的引用，与指标引擎「排除品牌导向问题」同口径；白名单为空 = 本次 run 选不到信源（零信源成功结束） |
 | D5 | 12 类文章类型清单由用户提供，固化为 `backend/app/geo_generate/article_types.py` 常量；code 一经使用不得改名（是骨架表键的一部分） |
 | D6 | 不设组合阈值：Top N 信源下每个出现的「信源 × 类型」组合都跑一次 Agent；规模上限由组合并发、Agent 总步数和 Playwright 并发共同约束 |
 | D7 | ~~Agent 组合级并发执行，复用监测域 `gather_bounded`（asyncio 信号量），并发数可配置~~ **已被覆盖（2026-08-13）**：组合改为 `skeleton_task` Worker 进程级并发；删除 `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY`。见逐任务化 SPEC D10 / D20 |
@@ -88,7 +88,7 @@
         → Observation(status=success ∧ is_valid=true)
         → ObservationCitation(is_citation=true 且可规范化为有效 URL)
         → 域名字段回退 / URL host 回退与 URL 规范化
-        → 按 normalized_domain 聚合 → Top N 信源
+        → 按 normalized_domain 聚合 → ~~Top N 信源~~ 信源白名单全集（2026-10-16：仅 contains_brand=false 的非目标导向引用）
         → 每信源内按规范化 URL 去重，聚合 citation_count、AI 平台分布、quoted_text 样本
   → Stage B URL 分类（LLM，事务外）：
       短会话预取同 project 可复用成功分类 → 仅未命中 URL 分批送 LLM → 写 geo_skeleton_url_classification
@@ -132,7 +132,8 @@ ObservationCitation.is_citation = true
 ### 5.2 聚合规则
 
 - 信源键：`normalized_domain`，为空回退 `domain`；两者皆空的引用丢弃；
-- 信源排序：按信源引用总次数降序，取前 `top_n`；并列时按域名字典序保证确定性；
+- **引用准入（2026-10-16）**：仅统计非目标导向问题（`Observation.contains_brand=false` 冻结列）的引用——品牌导向问题的引用天然偏向品牌自有内容，不作为骨架归纳素材；
+- 信源选择（2026-10-16）：~~按信源引用总次数降序，取前 `top_n`；并列时按域名字典序保证确定性~~ 改为固定域名白名单全取（白名单条目 `normalize_domain` 归一化去重，输出保持白名单顺序）；窗口内没有引用的白名单域名自然缺席；白名单为空返回空列表；
 - 信源内按 `normalized_url`（为空回退 `url`）去重；每个 URL 聚合：
   - `citation_count`：被引总次数；
   - `title`：按 `ObservationCitation.id` 升序取该 URL 引用记录中首个非空 title；
@@ -262,7 +263,7 @@ AI 助手（如 DeepSeek、豆包、Kimi 等）回答用户问题时，会调用
 | `project_id` | BIGINT NOT NULL | 项目 |
 | `status` | VARCHAR(20) NOT NULL DEFAULT 'pending' | `pending/running/succeeded/partial_success/failed` |
 | `window_start` / `window_end` | DATETIME NOT NULL | 分析时间窗口 |
-| `top_n` | INT NOT NULL | 本次实际使用的 Top N |
+| `top_n` | INT NOT NULL | ~~本次实际使用的 Top N~~（**2026-10-16 起语义变更**：白名单口径下写入候选信源数 = 白名单长度；历史行保持原值） |
 | `params` | JSON NULL | 参数快照（并发数、批大小、模型、窗口天数等） |
 | `source_count` | INT NOT NULL DEFAULT 0 | 实际纳入的信源数 |
 | `url_total` / `url_classified` / `url_classification_failed` | INT NOT NULL DEFAULT 0 | URL 分类阶段统计 |
@@ -336,7 +337,8 @@ run 终态按以下确定性规则汇总：
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
-| `GEO_GENERATE_SKELETON_TOP_SOURCES` | 20 | Top N 信源 |
+| ~~`GEO_GENERATE_SKELETON_TOP_SOURCES`~~ | ~~20~~ | ~~Top N 信源~~ **已删除（2026-10-16）**：信源选择改为白名单全取，Top N 配置随之移除（Settings `extra=ignore` 兼容存量 Nacos 键） |
+| `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` | `tw.trip.com,m.toutiao.com,m.dianping.com,iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com` | Stage A 信源域名白名单（逗号分隔，全取不截断）；仅统计非目标导向引用；清空 = 选不到信源 |
 | `GEO_GENERATE_SKELETON_WINDOW_DAYS` | 30 | 时间窗口天数 |
 | `GEO_GENERATE_SKELETON_AGENT_CONCURRENCY` | 5 | ~~组合级 Agent 并发数~~ **已被覆盖（2026-08-13）**：配置项已删除；组合并发改由 `skeleton_task` Worker processes 控制 |
 | `GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE` | 200 | 分类每批 URL 数 |
@@ -380,7 +382,7 @@ run 终态按以下确定性规则汇总：
 
 - 全部自动化测试使用 SQLite、Fake LangChain chat model、httpx `MockTransport` 与 Fake Playwright runtime；不连真实平台、不触网；
 - Red-Green TDD：每个行为先写失败测试；
-- 覆盖重点：Stage A 聚合口径（窗口、软删除、is_citation、is_valid、Top N 并列、URL 去重）、分类校验与修正重试、白名单与 SSRF 防护、Trafilatura 主路径、Playwright 回退与资源关闭、全 URL 尝试续跑、重复工具调用缓存、LangGraph 累计步数、Markdown 终稿抽取与空文一次修正、run 状态机（分类全失败/部分失败、succeeded / partial_success / failed / 真实空结果）、actor 投递与队列消费部署；
+- 覆盖重点：Stage A 聚合口径（窗口、软删除、is_citation、is_valid、~~Top N 并列~~（**2026-10-16**：改为白名单全取、非目标导向过滤、空白名单零信源）、URL 去重）、分类校验与修正重试、白名单与 SSRF 防护、Trafilatura 主路径、Playwright 回退与资源关闭、全 URL 尝试续跑、重复工具调用缓存、LangGraph 累计步数、Markdown 终稿抽取与空文一次修正、run 状态机（分类全失败/部分失败、succeeded / partial_success / failed / 真实空结果）、actor 投递与队列消费部署；
 - 迁移验证：`alembic heads` 含 `geo_generate_0008` + `upgrade head --sql` 可生成；
 - 发布前必须在用户显式授权后单独运行匿名化真实 smoke，验证目标模型的 LangGraph tool-calling 与 Markdown 终稿兼容性、以及容器 Chromium 可用性；日常自动化测试仍不付费、不触网。
 

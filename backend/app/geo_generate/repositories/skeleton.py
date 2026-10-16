@@ -944,7 +944,7 @@ def get_current_succeeded_guide(
         return None
     guide, task = row
     if guide is None or not (guide.guide_markdown or "").strip():
-        # 骨架已单阶段化：只产出 guide_markdown，guide_json 不再生成；
-        # 有非空 guide_markdown 即视为可用。
+        # 可用性只看 guide_markdown：Stage C 由服务端渲染保证其非空；
+        # guide_json（v4 契约）为附带产物，不参与可用性判定。
         return None
     return run, SkeletonGuideRecord(guide=guide, task=task)

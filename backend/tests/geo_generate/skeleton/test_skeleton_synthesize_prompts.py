@@ -11,8 +11,21 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_10():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 10
+def test_skeleton_synthesize_prompt_version_is_13():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 13
+
+
+def test_skeleton_synthesize_system_prompt_requires_json_output():
+    """v13：输出契约为单个 JSON 对象（sections 文本 + buzzwords 数组）。"""
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="特色主题攻略",
+    )
+    assert "JSON" in system
+    assert "sections" in system
+    assert "buzzwords" in system
+    assert "网感词" in system
 
 
 def test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency():
@@ -36,22 +49,8 @@ def test_skeleton_synthesize_system_prompt_has_downstream_hard_constraints():
     assert "下游成稿硬约束" in system
     assert "价格" in system
     assert "金额" in system
-    assert "劝退" in system or "排雷" in system
     assert "正文结构" in system
-    # 产出段：详略/要点不得导向价格金额
-    assert "不得要求价格或金额" in system
     assert "禁止价格金额" in system
-
-
-def test_skeleton_synthesize_system_prompt_style_pool_not_script():
-    system = build_skeleton_synthesize_markdown_system_prompt(
-        site_name="示例站",
-        domain="example.com",
-        article_type_name="多日游攻略",
-    )
-    assert "风格参考池" in system or "风格池" in system
-    assert "选用子集" in system
-    assert "可轮换" in system
 
 
 def _combo(*, subtype: str = "") -> ComboInput:

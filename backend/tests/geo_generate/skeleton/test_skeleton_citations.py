@@ -1,4 +1,4 @@
-"""Stage A 引用聚合：窗口过滤、Top N 与 URL 稳定取样。"""
+"""Stage A 引用聚合：窗口过滤、信源白名单与非目标导向引用。"""
 
 from __future__ import annotations
 
@@ -75,6 +75,7 @@ def _add_obs(
     platform_code: str,
     status: str = "success",
     is_valid: bool = True,
+    contains_brand: bool = False,
 ) -> Observation:
     obs = Observation(
         id=next_segment_id(),
@@ -84,7 +85,7 @@ def _add_obs(
         platform_code=platform_code,
         status=status,
         is_valid=is_valid,
-        contains_brand=False,
+        contains_brand=contains_brand,
         normalization_version=CURRENT_NORMALIZATION_VERSION,
         collected_at=MID,
     )
@@ -367,7 +368,7 @@ def test_naive_utc_window_from_db_row_includes_recent_run(db, citation_seed):
         project_id=project_id,
         window_start=window_start,
         window_end=window_end,
-        top_n=30,
+        source_domain_whitelist=["recent.example"],
     )
     assert "recent.example" in [g.normalized_domain for g in groups]
 
@@ -378,14 +379,24 @@ def test_excludes_soft_deleted_and_window_end_runs(db, citation_seed):
         project_id=1,
         window_start=START,
         window_end=END,
-        top_n=30,
+        source_domain_whitelist=[
+            "inside.example",
+            "failed.example",
+            "invalid.example",
+            "end.example",
+            "deleted.example",
+        ],
     )
     assert [group.normalized_domain for group in groups] == ["inside.example"]
 
 
 def test_same_url_aggregates_platform_counts_and_stable_samples(db, citation_seed):
     group = load_top_source_groups(
-        db, project_id=1, window_start=START, window_end=END, top_n=30
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["inside.example"],
     )[0]
     assert group.site_name == "Inside Site"
     assert group.urls[0].citation_count == 2
@@ -395,73 +406,167 @@ def test_same_url_aggregates_platform_counts_and_stable_samples(db, citation_see
     assert group.urls[0].quoted_texts == ["早期片段", "后续片段"]
 
 
-def test_top_n_tie_breaks_by_domain_asc(db, citation_seed):
+WHITELIST_SIX = [
+    "tw.trip.com",
+    "m.toutiao.com",
+    "m.dianping.com",
+    "iesdouyin.com",
+    "m.ctrip.com",
+    "zhuanlan.zhihu.com",
+]
+
+
+def _add_whitelisted_citations(db, citation_seed, domains, *, citation_no_start=1):
+    """在窗口内 run 上新增一个观测并按域名逐条写引用，返回观测对象。"""
     project_id = citation_seed["project_id"]
     prompt_set = db.execute(
         select(PromptSet).where(PromptSet.project_id == project_id)
     ).scalar_one()
-    prompt = db.execute(
-        select(Prompt).where(
-            Prompt.prompt_set_id == prompt_set.id,
-            Prompt.prompt_code == "p1",
-        )
-    ).scalar_one()
-    run = _add_run(
-        db,
-        project_id=project_id,
+    prompt = Prompt(
         prompt_set_id=prompt_set.id,
-        run_no="RUN-TIE",
-        completed_at=MID,
+        prompt_code=f"p-wl-{domains[0]}",
+        prompt_text="白名单",
     )
-    # 另建 prompt 以避开 unique(run, prompt, platform)
-    prompt_tie = Prompt(
-        prompt_set_id=prompt_set.id,
-        prompt_code="p-tie",
-        prompt_text="并列",
-    )
-    db.add(prompt_tie)
+    db.add(prompt)
     db.flush()
-    obs_a = _add_obs(
-        db,
-        project_id=project_id,
-        run_id=run.id,
-        prompt_id=prompt_tie.id,
-        platform_code="deepseek",
-    )
-    obs_b = _add_obs(
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    obs = _add_obs(
         db,
         project_id=project_id,
         run_id=run.id,
         prompt_id=prompt.id,
-        platform_code="ernie",
+        platform_code="qwen",
     )
-    # inside.example 已有 2 次；再给 alpha / beta 各 2 次，并列取域名升序
-    for domain, obs, no in (
-        ("alpha.example", obs_a, 1),
-        ("alpha.example", obs_a, 2),
-        ("beta.example", obs_b, 1),
-        ("beta.example", obs_b, 2),
-    ):
+    for offset, domain in enumerate(domains):
         _add_citation(
             db,
             observation_id=obs.id,
-            citation_no=no,
-            url=f"https://{domain}/{no}",
+            citation_no=citation_no_start + offset,
+            url=f"https://{domain}/w{offset}",
             domain=domain,
             normalized_domain=domain,
             title=domain,
         )
     db.commit()
+    return obs
+
+
+def test_returns_all_whitelisted_domains_without_truncation(db, citation_seed):
+    """白名单域名全取：不做 Top N 排序截断，输出保持白名单顺序。"""
+    _add_whitelisted_citations(db, citation_seed, WHITELIST_SIX)
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=WHITELIST_SIX,
+    )
+    assert [g.normalized_domain for g in groups] == WHITELIST_SIX
+    assert all(group.citation_count == 1 for group in groups)
+
+
+def test_whitelist_missing_domain_in_window_is_absent(db, citation_seed):
+    """窗口内无引用的白名单域名自然缺席，不产生空组。"""
+    _add_whitelisted_citations(db, citation_seed, WHITELIST_SIX[:3])
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=WHITELIST_SIX,
+    )
+    assert [g.normalized_domain for g in groups] == WHITELIST_SIX[:3]
+
+
+def test_excludes_domains_outside_whitelist(db, citation_seed):
+    """白名单外域名（如种子 inside.example）不计入。"""
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["other.example"],
+    )
+    assert groups == []
+
+
+@pytest.mark.parametrize("whitelist", [None, []])
+def test_empty_whitelist_returns_no_groups(db, citation_seed, whitelist):
+    """白名单为空 = 本次 run 选不到信源（配置清空的严格语义）。"""
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=whitelist,
+    )
+    assert groups == []
+
+
+def test_excludes_brand_directed_observations(db, citation_seed):
+    """域名计数与 URL 明细只统计非目标导向（contains_brand=False）引用。"""
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt_brand = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code="p-brand",
+        prompt_text="宋城演艺怎么样？",
+    )
+    db.add(prompt_brand)
+    db.flush()
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    obs_organic = _add_whitelisted_citations(db, citation_seed, ["tw.trip.com"])
+    obs_brand = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt_brand.id,
+        platform_code="deepseek",
+        contains_brand=True,
+    )
+    _add_citation(
+        db,
+        observation_id=obs_brand.id,
+        citation_no=1,
+        url="https://tw.trip.com/brand-only",
+        domain="tw.trip.com",
+        normalized_domain="tw.trip.com",
+        title="品牌导向引用",
+    )
+    db.commit()
+    assert obs_organic.id is not None
 
     groups = load_top_source_groups(
         db,
         project_id=1,
         window_start=START,
         window_end=END,
-        top_n=2,
+        source_domain_whitelist=["tw.trip.com"],
     )
-    # 三者均 2 次：并列按域名升序 → alpha, beta（inside 被截断）
-    assert [g.normalized_domain for g in groups] == ["alpha.example", "beta.example"]
+    assert len(groups) == 1
+    group = groups[0]
+    # 品牌导向引用不计入域名计数，也不出现在 URL 明细中
+    assert group.citation_count == 1
+    assert [u.normalized_url for u in group.urls] == ["https://tw.trip.com/w0"]
+
+
+def test_whitelist_entries_normalized_and_deduped(db, citation_seed):
+    """白名单条目统一 normalize_domain（小写/去 www./去尾点）并去重。"""
+    _add_whitelisted_citations(db, citation_seed, ["tw.trip.com"])
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["WWW.Tw.Trip.COM.", "tw.trip.com", " tw.trip.com "],
+    )
+    assert [g.normalized_domain for g in groups] == ["tw.trip.com"]
 
 
 def test_domain_and_url_fallback_match_source_url_analysis(db, citation_seed):
@@ -512,7 +617,7 @@ def test_domain_and_url_fallback_match_source_url_analysis(db, citation_seed):
         project_id=1,
         window_start=START,
         window_end=END,
-        top_n=30,
+        source_domain_whitelist=["fallback.example", "nodomain.example"],
     )
     domains = [g.normalized_domain for g in groups]
     assert "fallback.example" in domains
@@ -598,7 +703,11 @@ def test_stage_a_excludes_ineligible_run_and_merges_urls_like_source_urls(
     db.commit()
 
     groups = load_top_source_groups(
-        db, project_id=project_id, window_start=START, window_end=END, top_n=30
+        db,
+        project_id=project_id,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["merge.example"],
     )
     merge_group = next(
         group for group in groups if group.normalized_domain == "merge.example"
@@ -670,7 +779,7 @@ def test_quoted_text_dedup_limit_and_truncate(db, citation_seed):
         project_id=1,
         window_start=START,
         window_end=END,
-        top_n=30,
+        source_domain_whitelist=["quote.example"],
     )
     quote_group = next(g for g in groups if g.normalized_domain == "quote.example")
     # 样本上限 5：片段A 去重后，片段B/长文本/片段C/片段D 依次保留，片段E 超限丢弃。
@@ -719,7 +828,7 @@ def _quote_group_for_texts(db, citation_seed, texts):
         project_id=1,
         window_start=START,
         window_end=END,
-        top_n=30,
+        source_domain_whitelist=["quote.example"],
     )
     return next(g for g in groups if g.normalized_domain == "quote.example")
 

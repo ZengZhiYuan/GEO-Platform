@@ -576,7 +576,14 @@ class Settings(BaseSettings):
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
     # 生成域信源文章骨架分析（确定性管线；凭证复用 GEO_GENERATE_LLM_*）
-    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
+    # Stage A 信源域名白名单（逗号分隔，全取不截断；空白名单 = 选不到信源）；
+    # 仅统计非目标导向问题（contains_brand=False）的引用
+    GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST: str = Field(
+        default=(
+            "tw.trip.com,m.toutiao.com,m.dianping.com,"
+            "iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
+        )
+    )
     # 分类单批 URL 数上限：token 预算之外的第二道闸门（动态分批见下）
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
     # 单次分类 LLM 调用总 token 预算（1 字符 ≈ 1.5 token 折算，动态分批依据）
@@ -591,8 +598,8 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=20_000, gt=0)
     # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
     GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
-    # 骨架分析定时批次的项目级触发间隔（天）
-    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
+    # 骨架分析定时批次的项目级触发间隔（天），兼作数据窗口：窗口 = 一个调度周期
+    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=7, gt=0)
     # 分类/组合 task Actor 墙钟与 lease；lease 必须严格大于对应 Actor 时限
     GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS: int = Field(
         default=900, gt=0
@@ -819,7 +826,6 @@ class Settings(BaseSettings):
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
-        "GEO_GENERATE_SKELETON_TOP_SOURCES",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET",
         "GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS",

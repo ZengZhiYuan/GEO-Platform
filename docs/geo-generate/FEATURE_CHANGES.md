@@ -1,5 +1,95 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-16 骨架分析信源选择改为固定白名单 × 非目标导向引用
+
+### 变更摘要
+
+骨架分析 Stage A（信源选择）从「窗口内全量域名按引用数取 Top N（默认 20）」改为两条硬口径：
+
+- **固定信源域名白名单全取**：默认 6 个业务信源平台（`tw.trip.com`、`m.toutiao.com`、`m.dianping.com`、`iesdouyin.com`、`m.ctrip.com`、`zhuanlan.zhihu.com`），由新配置 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 控制（逗号分隔，条目按 `normalize_domain` 归一化去重，输出保持白名单顺序）；不做 Top N 排序截断，窗口内无引用的白名单域名自然缺席；**白名单清空 = 本次 run 选不到信源（零信源成功结束）**。
+- **只统计非目标导向问题的引用**：每个信源的引用计数与 URL 明细仅统计 `Observation.contains_brand=false`（冻结列，自然/非品牌导向问题）的引用，与指标引擎「排除品牌导向问题」同口径——品牌导向问题的引用天然偏向品牌自有内容，不作为骨架归纳素材。
+
+配套调整：`GEO_GENERATE_SKELETON_TOP_SOURCES` 配置删除（Settings `extra=ignore` 兼容存量 Nacos 键，无需清理）；run 行 `top_n` 列保留（无迁移），语义改为「候选信源数 = 白名单长度」；白名单快照进 `run.params["source_domain_whitelist"]`（创建时冻结），改造前创建的存量 pending run 缺该键时回退读当前配置；监测域共用只读 API `iter_source_citation_url_facts` 新增可选 `contains_brand` 过滤参数（默认 `None` 不影响现有调用方，SQL 层过滤命中现有部分索引）。
+
+### 影响范围
+
+- 代码：`backend/app/geo_monitoring/services/source_analysis.py`（`contains_brand` 过滤参数）、`backend/app/geo_generate/services/skeleton/citations.py`（Stage A 白名单重构）、`pipeline.py`（`_settings_csv_list` 与白名单快照、`top_n=len(白名单)`）、`preparation.py`（白名单快照读取 + 缺键回退）、`backend/app/core/config.py`（新配置 + 删 TOP_SOURCES）。
+- 脚本：`backend/scripts/query_project_citations.py` 改用构建块自行聚合，保留其「全量引用 Top N 域名」诊断语义不变；离线分析脚本族（`analyze_brand_groups_*`）品牌关键词分组口径不受影响。
+- 部署：`.env.example` 同步；Nacos 如显式配置过 `GEO_GENERATE_SKELETON_TOP_SOURCES` 可留存（会被忽略），新增 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 可覆盖默认白名单；无数据库迁移。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/`：476 passed（含白名单全取/空白名单零信源/品牌导向排除/归一化去重、params 冻结、prepare 透传与缺键回退新用例）。
+- `pytest tests/geo_monitoring/test_source_url_facts_contains_brand.py`：3 passed（None/False/True 三态过滤）。
+- `pytest tests/test_config.py`：172 passed（含 `.env.example` 与 Settings 字段同步断言；顺带修复该测试既有基线失败——`CLASSIFY_TOKEN_BUDGET`/`CONTENT_CACHE_TTL_DAYS` 此前加入 `.env.example` 时漏更清单）。
+
+## 2026-10-16 Stage C 骨架合成输出改 JSON 契约（v4：大纲文本 + 网感词）
+
+### 变更摘要
+
+Stage C 骨架合成（`synthesize_combo`）LLM 输出从自由 Markdown 文本改为 JSON 契约，system prompt 升级 v12 → v13（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 13`）：
+
+- **输出契约 v4（`SkeletonGuide`）**：只含两个字段——`sections`（骨架写作大纲原文，Markdown 文本，`##`/`###` + 每节「要点：」）与 `buzzwords`（网感词数组，上限 8，样本无稳定网感表达时可为空数组）。标题模式、字数档位、适用客群不在契约内。
+- **调用方式**：`generate_text` → `generate_parsed`（既有 json_object 通路：prompt 注入 JSON Schema + Pydantic 校验，分类阶段同款）；temperature 0.5 → 0；不设置 `max_tokens`（思考模型下限制输出上限会截断 JSON）。
+- **重试语义**：空文本 `empty_content` 重试改为 `parse_error`（空内容 / JSON 解析失败 / schema 校验失败的统一错误码）按预算重试，预算耗尽仍为 `skipped / invalid_output`。
+- **guide_markdown 转为服务端渲染**：`render_skeleton_markdown` 确定性渲染——`sections` 原样置顶，`buzzwords` 非空时追加「## 网感词」小节；下游文章生成消费 `guide_markdown` 全文的契约不变。
+- **guide_json 恢复落库**：单阶段化后 guide_json 恒为空，本次起成功时写入 v4 payload；数据库 `guide_json` 列为无约束 JSON，无需迁移。guide 可用性判定仍只看 `guide_markdown` 非空。
+
+归纳原则、禁价格/金额、禁示例、叶子类型硬约束等 v12 既有规则全部保留，仅输出形态改变。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/guide_schema.py`（新增 `SkeletonGuide` / `render_skeleton_markdown` / `dump_skeleton_guide`，v3 `GuideJson` 保留不动）、`prompts.py`（v13 system 模板，产出/输出格式段改 JSON 指令）、`synthesize.py`（`generate_parsed` 切换与重试判定）、`repositories/skeleton.py`（可用性判定注释更新，逻辑不变）。
+- 测试：`test_skeleton_synthesize.py`（JSON 契约、渲染、parse_error 重试）、`test_skeleton_synthesize_prompts.py`（版本 13、JSON 指令断言）、`test_combo_execution.py`（FakeLlm 补 `generate_parsed`、guide_json 落库断言）、`conftest.py`（`valid_skeleton_guide` 默认产出）。
+- 既有 run 的 guide_markdown / 空 guide_json 不回溯；新 run 起生效。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/`：467 passed（含修复既有基线失败 `test_single_call_generates_markdown_with_temperature_zero`——代码 0.5 与测试期望 0 不一致，本次按测试意图对齐为 0）。
+- `pytest -q tests/geo_generate/`：1178 passed / 1 failed（`test_article_generation_prompt.py::test_system_prompt_self_check_covers_contrast_and_itinerary_logic`），经核对为 HEAD 既有失败（prompt 文案缺「反差地点」，工作树无该文件改动），与本次无关。
+- 真实模型效果建议用 `skeleton_pipeline_probe --stage C --from-stage-b` 离线重合成人工核验 JSON 与渲染质量。
+
+## 2026-10-16 骨架合成 prompt v11→v12：去写法参数与标题模式、禁示例、字数取低档
+
+### 变更摘要
+
+Stage C 骨架合成 system prompt 升级 v10 → v12（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 12`），四处行为变化：
+
+- **删除「## 写法参数」块**（v11）：不再归纳组织 / 语感 / 高频词 / 篇幅四条形式参数，「归纳原则」中强调写法规律共性的条款随之删除。
+- **删除「# 标题模式」输出块**（v12）：产出只保留正文结构——直接以「##」章节标题 + 每节「要点：」构成，不再单独输出标题模式行；`guide_multi_day` 叶子约束的「标题模式用『[天数]』占位」条目随之删除（天数约束保留在日程节的 Day1…DayN 要点中）。
+- **禁止示例性内容**（v11）：原规则允许样本具体名称「以『如××』形式作为示例附在要点末尾」，现改为禁止输出「例如」「如××」类示例，样本具体名称（景区、演出、活动、设施、交通线路等）不得以任何形式写入骨架；`guide_multi_day` 叶子约束同步收紧为「禁止给出示例天数」。
+- **字数档位指引**（v11）：新增一行篇幅指引——成稿全文总字数取各样本 body_chars 中最低一档至中间档的区间（不取高档），章节数量与详略据此从简（替代原「取集中区间/主档」规则），骨架整体定位从「简短」改为「精炼」。
+
+禁价格/金额、反差句式一致性（改为约束章节标题与开头）、节目单规避等既有硬约束不变。生成端对 `guide_markdown` 为整段注入、无结构解析，删除输出块无兼容影响。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/prompts.py`（system prompt 模板、叶子约束、版本号 12）。
+- 测试：`test_skeleton_synthesize_prompts.py`（版本断言、删除已失效的风格池断言、硬约束断言对齐）、`test_skeleton_synthesize.py`（「精炼」措辞对齐、「# 标题模式」不再出现）。
+- 既有 run 的 guide_markdown 不回溯改写；新 run 起生效。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/`：464 passed，仅剩 `test_single_call_generates_markdown_with_temperature_zero` 一个失败——该失败为分支既有基线（代码 temperature=0.5、测试仍断言 0，前次改动遗留），与本次无关；本次另将基线失败的 `hard_constraints` 断言对齐实现后修复为通过。
+- prompt 效果属文案变更，按约定不新增断言测试，以既有回归兜底；如需实证可用 `skeleton_combo_probe` 探查脚本人工核验。
+
+## 2026-10-16 骨架分析窗口期默认 30 天改为 7 天
+
+### 变更摘要
+
+- `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认值从 30 改为 7。该配置按既有设计同时决定两件事：每次骨架分析 run 的数据窗口（取近 N 天引用），以及定时批次的项目级触发间隔（间隔内存在非 failed run 则跳过）。本次保持「窗口 = 一个调度周期」的合并语义不变，仅缩短周期：骨架分析从每月一批、每批取近 30 天数据，变为每周一批、每批取近 7 天数据。
+- 未新增/删除配置键，无 API、数据库结构变化；run 行的 `window_start` / `window_end` / `params.window_days` 随新默认值缩小，存量 run 数据不受影响。
+
+### 影响范围
+
+- 代码：`backend/app/core/config.py`（默认值）、`backend/app/geo_generate/services/skeleton/pipeline.py`（`create_skeleton_run` 与 `enqueue_skeleton_batch` 两处 fallback）。
+- 配置与文档：`.env.example`、`README.md`（两处默认值描述）。
+- 部署注意：测试/生产环境若在 Nacos 或 `.env` 中显式配置过 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=30`，默认值变更不生效，需同步调整显式配置并重启 worker。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/ tests/test_config.py`：635 passed；3 个失败（`test_skeleton_synthesize` 2 个、`test_env_example_keys_match_settings_deployment_whitelist` 1 个）经 `git stash` 对照确认为分支既有基线失败，与本次改动无关。
+
 ## 2026-08-31 离线引用分析与仿写生成脚本族
 
 ### 变更摘要

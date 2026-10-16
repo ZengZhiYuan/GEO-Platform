@@ -50,10 +50,10 @@ TENANT_ID = 9
 
 
 class FakeLlm:
-    """Fake GenerateLlm：只验证单阶段 Markdown 文本调用。"""
+    """Fake GenerateLlm：验证单阶段 JSON 契约调用（generate_parsed）。"""
 
-    def __init__(self, text_outcomes: list[Any] | None = None) -> None:
-        self.text_outcomes = list(text_outcomes or [])
+    def __init__(self, parsed_outcomes: list[Any] | None = None) -> None:
+        self.parsed_outcomes = list(parsed_outcomes or [])
         self.text_calls: list[dict[str, Any]] = []
         self.parsed_calls: list[dict[str, Any]] = []
 
@@ -66,12 +66,33 @@ class FakeLlm:
         max_tokens: int | None = None,
     ) -> str:
         self.text_calls.append({"user_prompt": user_prompt})
-        if not self.text_outcomes:
+        if not self.parsed_outcomes:
             return "# 默认写作指导 Markdown"
-        outcome = self.text_outcomes.pop(0)
+        outcome = self.parsed_outcomes.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
+
+    def generate_parsed(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_format: type[Any],
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Any:
+        from tests.geo_generate.skeleton.conftest import valid_skeleton_guide
+
+        self.parsed_calls.append({"user_prompt": user_prompt})
+        if not self.parsed_outcomes:
+            return valid_skeleton_guide()
+        outcome = self.parsed_outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if isinstance(outcome, response_format):
+            return outcome
+        return response_format.model_validate(outcome)
 
 
 async def _noop_sleep(seconds: float) -> None:
@@ -317,7 +338,7 @@ def test_unselected_url_not_in_final_set(db, session_factory, project, run):
     )
 
     assert result.status == "succeeded"
-    prompt = llm.text_calls[0]["user_prompt"]
+    prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_A in prompt and URL_B in prompt
     assert URL_C not in prompt
     assert sorted(llm_url_hashes) == [_url_hash(URL_A), _url_hash(URL_B)]
@@ -359,7 +380,7 @@ def test_budget_evicted_url_not_in_final_set_or_ids(
 
     assert result.status == "succeeded"
     assert llm_url_hashes == [_url_hash(URL_A), _url_hash(URL_B)]
-    prompt = llm.text_calls[0]["user_prompt"]
+    prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_C not in prompt
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
@@ -404,7 +425,7 @@ def test_missing_single_content_excluded_from_final_set(
     )
 
     assert result.status == "succeeded"
-    prompt = llm.text_calls[0]["user_prompt"]
+    prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_A in prompt and URL_B in prompt
     assert URL_C not in prompt
     assert sorted(llm_url_hashes) == [_url_hash(URL_A), _url_hash(URL_B)]
@@ -448,7 +469,7 @@ def test_all_content_missing_raises(db, project, run):
     llm = FakeLlm()
     with pytest.raises(combo_mod.ComboContentMissing):
         _run_execute(combo, snapshot, select_k=3, llm=llm, run_id=run.id)
-    assert llm.text_calls == []
+    assert llm.parsed_calls == []
 
 
 def test_zero_usable_skipped(db, session_factory, project, run):
@@ -469,15 +490,15 @@ def test_zero_usable_skipped(db, session_factory, project, run):
 
 
 def test_invalid_output_skipped(db, session_factory, project, run):
-    """Markdown 空文本连续超过预算 → skipped / invalid_output。"""
+    """JSON 产出无效（parse_error）连续超过预算 → skipped / invalid_output。"""
     urls = [_cited(URL_A, citation_count=5)]
     _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
     combo, snapshot = _combo_and_snapshot(urls)
     llm = FakeLlm(
-        text_outcomes=[
-            GenerateLlmError("LLM response content is empty", retryable=False, code="empty_content"),
-            GenerateLlmError("LLM response content is empty", retryable=False, code="empty_content"),
-            GenerateLlmError("LLM response content is empty", retryable=False, code="empty_content"),
+        parsed_outcomes=[
+            GenerateLlmError("structured output parse failed", retryable=False, code="parse_error"),
+            GenerateLlmError("structured output parse failed", retryable=False, code="parse_error"),
+            GenerateLlmError("structured output parse failed", retryable=False, code="parse_error"),
         ]
     )
 
@@ -488,7 +509,7 @@ def test_invalid_output_skipped(db, session_factory, project, run):
 
     assert result.status == "skipped"
     assert result.skip_reason == "invalid_output"
-    assert len(llm.text_calls) == 3
+    assert len(llm.parsed_calls) == 3
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -504,7 +525,7 @@ def test_invalid_output_skipped(db, session_factory, project, run):
 
 
 def test_success_persists_markdown_and_url_ids(db, session_factory, project, run):
-    """成功时骨架 markdown 与 llm_input_url_ids 落库，guide_json 不再产出。"""
+    """成功时渲染 markdown 与 v4 guide_json、llm_input_url_ids 落库。"""
     urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
@@ -518,8 +539,15 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
     )
 
     assert result.status == "succeeded"
-    assert result.guide_json is None
-    assert result.markdown == "# 默认写作指导 Markdown"
+    assert result.guide_json == {
+        "schema_version": 4,
+        "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
+        "buzzwords": ["特种兵式遛娃"],
+    }
+    assert result.markdown == (
+        "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。\n\n"
+        "## 网感词\n- 特种兵式遛娃"
+    )
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -529,8 +557,15 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
     db.expire_all()
     guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
-    assert guide.guide_json is None
-    assert guide.guide_markdown == "# 默认写作指导 Markdown"
+    assert guide.guide_json == {
+        "schema_version": 4,
+        "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
+        "buzzwords": ["特种兵式遛娃"],
+    }
+    assert guide.guide_markdown == (
+        "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。\n\n"
+        "## 网感词\n- 特种兵式遛娃"
+    )
     assert guide.llm_input_url_ids == [
         rows[_url_hash(URL_A)].id,
         rows[_url_hash(URL_B)].id,
@@ -549,7 +584,7 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
     _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
     combo, snapshot = _combo_and_snapshot(urls)
     llm = FakeLlm(
-        text_outcomes=[
+        parsed_outcomes=[
             GenerateLlmError(
                 "LLM request error status=400",
                 retryable=False,
@@ -565,7 +600,7 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
     assert result.status == "skipped"
     assert result.skip_reason == "llm_error"
     assert result.guide_json is None
-    assert len(llm.text_calls) == 1
+    assert len(llm.parsed_calls) == 1
 
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
@@ -620,8 +655,8 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
     assert result.status == "succeeded"
     assert len(llm_url_hashes) == 1
     assert llm_url_hashes[0] == _url_hash(URL_A)
-    assert len(llm.text_calls) == 1
-    prompt = llm.text_calls[0]["user_prompt"]
+    assert len(llm.parsed_calls) == 1
+    prompt = llm.parsed_calls[0]["user_prompt"]
     assert URL_A in prompt
     assert URL_B not in prompt and URL_C not in prompt
 

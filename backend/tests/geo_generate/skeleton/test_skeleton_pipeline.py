@@ -19,7 +19,7 @@ TENANT_ID = 9
 def _settings() -> SimpleNamespace:
     return SimpleNamespace(
         GEO_GENERATE_SKELETON_SELECT_K=30,
-        GEO_GENERATE_SKELETON_TOP_SOURCES=30,
+        GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST="alpha.example,beta.example,gamma.example",
         GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=30,
         GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE=20,
         GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS=20,
@@ -72,6 +72,16 @@ def test_create_skeleton_run_freeze_select_k(db):
     assert run.params["select_k"] == 30
 
 
+DEFAULT_WHITELIST = [
+    "tw.trip.com",
+    "m.toutiao.com",
+    "m.dianping.com",
+    "iesdouyin.com",
+    "m.ctrip.com",
+    "zhuanlan.zhihu.com",
+]
+
+
 def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db):
     run = create_skeleton_run(
         db,
@@ -80,7 +90,10 @@ def test_create_skeleton_run_uses_current_defaults_for_incomplete_settings(db):
         settings=SimpleNamespace(),
     )
 
-    assert run.top_n == 20
+    # top_n 列保留，语义为「本次候选信源数」= 白名单长度
+    assert run.top_n == 6
+    assert run.params["source_domain_whitelist"] == DEFAULT_WHITELIST
+    assert "top_n" not in run.params
     assert run.params["select_k"] == 30
     assert "agent_concurrency" not in run.params
     assert "agent_max_steps" not in run.params
@@ -130,9 +143,47 @@ def test_create_skeleton_run_snapshots_explicit_settings(db):
     )
     db.commit()
 
-    assert run.top_n == 30
+    assert run.top_n == 3
     assert run.params["classify_model"] == "classify-model"
     assert run.params["classify_batch_size"] == 20
+    assert run.params["source_domain_whitelist"] == [
+        "alpha.example",
+        "beta.example",
+        "gamma.example",
+    ]
+
+
+def test_create_skeleton_run_freezes_whitelist_snapshot(db):
+    """params.source_domain_whitelist 是创建时快照：运行中改环境变量不影响已创建 run。"""
+    project_id = _project(db).id
+    run = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST="one.example, two.example",
+        ),
+    )
+    db.commit()
+    assert run.params["source_domain_whitelist"] == ["one.example", "two.example"]
+
+    # 模拟运行中环境变量变化：新 run 用新白名单，历史 run 参数保持冻结
+    new_run = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST="three.example",
+        ),
+    )
+    db.commit()
+    assert new_run.params["source_domain_whitelist"] == ["three.example"]
+
+    db.expire_all()
+    assert (
+        db.get(SkeletonAnalysisRun, run.id).params["source_domain_whitelist"]
+        == ["one.example", "two.example"]
+    )
 
 
 def test_pipeline_still_exports_batch_enqueue():

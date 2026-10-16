@@ -14,7 +14,12 @@ _TASK_WORKER_COMPOSE_KEYS = (
 def test_skeleton_settings_defaults():
     settings = Settings(_env_file=None)
     assert settings.GEO_GENERATE_SKELETON_SELECT_K == 30
-    assert settings.GEO_GENERATE_SKELETON_TOP_SOURCES == 20
+    assert (
+        settings.GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST
+        == "tw.trip.com,m.toutiao.com,m.dianping.com,iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
+    )
+    # Top N 信源配置已随白名单口径移除（extra=ignore 兼容存量 Nacos 键）
+    assert "GEO_GENERATE_SKELETON_TOP_SOURCES" not in Settings.model_fields
     assert settings.GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE == 200
     assert settings.GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET == 256000
     assert settings.GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS == 7
@@ -24,7 +29,7 @@ def test_skeleton_settings_defaults():
     assert settings.GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH == ""
     assert settings.GEO_GENERATE_SKELETON_FETCH_MAX_BYTES == 2_000_000
     assert settings.GEO_GENERATE_SKELETON_FETCH_MAX_CHARS == 20_000
-    assert settings.GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS == 30
+    assert settings.GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS == 7
     assert settings.GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS == 900
     assert settings.GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS == 1200
     assert settings.GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS == 1800

@@ -30,6 +30,7 @@ import csv
 import logging
 import os
 import sys
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -61,7 +62,9 @@ os.environ.setdefault(
 )
 
 from app.core.timezone import from_store, now_store, to_store  # noqa: E402
-from app.geo_generate.services.skeleton.citations import load_top_source_groups  # noqa: E402
+from app.geo_generate.services.skeleton.citations import (  # noqa: E402
+    _materialize_source_groups,
+)
 from app.geo_monitoring.models import MonitorRun  # noqa: E402
 from app.geo_monitoring.observation_models import (  # noqa: E402
     Observation,
@@ -433,12 +436,23 @@ def query_citations_api_aligned(
             "domain_count": 1 if rows else 0,
         }
 
-    groups = load_top_source_groups(
-        db,
-        project_id=project_id,
-        window_start=window_start,
-        window_end=window_end,
-        top_n=top_domains,
+    # 生产 load_top_source_groups 已改为固定白名单 × 非目标导向口径；
+    # 本脚本保留「全量引用按域名计数取 Top N」的诊断语义，用同口径构建块自行聚合。
+    domain_counts: dict[str, int] = defaultdict(int)
+    for fact in iter_source_citation_url_facts(db, scope):
+        domain_counts[fact.normalized_domain] += 1
+    selected_domains = [
+        domain
+        for domain, _count in sorted(
+            domain_counts.items(), key=lambda item: (-item[1], item[0])
+        )[:top_domains]
+    ]
+    groups = _materialize_source_groups(
+        iter_source_citation_url_facts(
+            db, scope, requested_domains=selected_domains, include_evidence=True
+        ),
+        domain_counts=domain_counts,
+        selected_domains=selected_domains,
     )
     rows = _source_groups_to_rows(groups, top_urls_per_domain=top_urls_per_domain)
     return {

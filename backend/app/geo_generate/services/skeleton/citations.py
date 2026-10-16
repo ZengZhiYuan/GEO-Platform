@@ -1,14 +1,22 @@
-"""Stage A：监测引用聚合为 Top N 信源与 URL 明细。"""
+"""Stage A：监测引用按信源白名单聚合为 SourceGroup 与 URL 明细。
+
+选择口径：固定信源域名白名单全取（不做 Top N 截断），且每个信源的
+引用计数与 URL 明细只统计非目标导向问题（Observation.contains_brand=False
+冻结列）的引用——品牌导向问题的引用天然偏向品牌自有内容，不作为
+骨架归纳素材。
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Sequence
 
 from sqlalchemy.orm import Session
 
 from app.core.timezone import to_store
+from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.services.source_analysis import (
     SourceCitationUrlFact,
     iter_source_citation_url_facts,
@@ -39,16 +47,34 @@ class SourceGroup:
     urls: list[CitedUrl]
 
 
+def _normalize_whitelist(entries: Sequence[str] | None) -> list[str]:
+    """白名单条目统一 normalize_domain（小写/去 www./去尾点）并按序去重。
+
+    归一化非法条目（无点、带路径等）返回 None，直接丢弃，不阻断流程。
+    """
+    result: list[str] = []
+    for entry in entries or []:
+        domain = normalize_domain(str(entry))
+        if domain and domain not in result:
+            result.append(domain)
+    return result
+
+
 def load_top_source_groups(
     db: Session,
     *,
     project_id: int,
     window_start: datetime,
     window_end: datetime,
-    top_n: int,
+    source_domain_whitelist: Sequence[str] | None,
 ) -> list[SourceGroup]:
-    """按 source-urls 同口径聚合窗口内引用，并取 Top N 域名。"""
-    if top_n <= 0:
+    """按 source-urls 同口径聚合窗口内非目标导向引用，取白名单信源全量。
+
+    白名单为空（配置清空）= 本次 run 选不到信源，直接返回空列表；
+    窗口内没有引用的白名单域名自然缺席，不产生空组。
+    """
+    whitelist = _normalize_whitelist(source_domain_whitelist)
+    if not whitelist:
         return []
 
     # 窗口来自 SkeletonAnalysisRun 行（UTC 存储）；SQLite 等驱动读回后丢失 tzinfo，
@@ -66,25 +92,29 @@ def load_top_source_groups(
         start_at=window_start,
         end_at=window_end,
     )
+
+    def _facts(*, include_evidence: bool):
+        # contains_brand=False：只统计非目标导向（自然问题）的引用，行级冻结口径。
+        return iter_source_citation_url_facts(
+            db,
+            scope,
+            requested_domains=whitelist,
+            include_evidence=include_evidence,
+            contains_brand=False,
+        )
+
+    # 第一遍不取证据列，仅计数命中域名；与旧全量口径的两遍结构一致，避免
+    # 为未入选域名加载 quoted_text 大字段。
     domain_counts: dict[str, int] = defaultdict(int)
-    for fact in iter_source_citation_url_facts(db, scope):
+    for fact in _facts(include_evidence=False):
         domain_counts[fact.normalized_domain] += 1
     if not domain_counts:
         return []
 
-    selected_domains = [
-        domain
-        for domain, _count in sorted(
-            domain_counts.items(), key=lambda item: (-item[1], item[0])
-        )[:top_n]
-    ]
+    # 输出保持白名单顺序（窗口内未命中的域名缺席）
+    selected_domains = [domain for domain in whitelist if domain in domain_counts]
     return _materialize_source_groups(
-        iter_source_citation_url_facts(
-            db,
-            scope,
-            requested_domains=selected_domains,
-            include_evidence=True,
-        ),
+        _facts(include_evidence=True),
         domain_counts=domain_counts,
         selected_domains=selected_domains,
     )

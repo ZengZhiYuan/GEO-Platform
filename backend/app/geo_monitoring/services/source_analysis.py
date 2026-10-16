@@ -946,6 +946,8 @@ def _date_key_from_value(value: Any) -> str:
 
 def _observation_citation_base_conditions(
     scope: ObservationScope,
+    *,
+    contains_brand: bool | None = None,
 ) -> list[Any]:
     conditions: list[Any] = [
         Observation.project_id == scope.project_id,
@@ -960,6 +962,9 @@ def _observation_citation_base_conditions(
         conditions.append(
             Observation.platform_code.in_(scope.platform_codes or ("__none__",))
         )
+    if contains_brand is not None:
+        # 冻结列上按品牌导向/自然问题分池；命中 (run_id, status, is_valid, contains_brand) 部分索引。
+        conditions.append(Observation.contains_brand.is_(contains_brand))
     return conditions
 
 
@@ -1261,11 +1266,14 @@ def _load_observation_source_url_rows(
     requested_domain: str | None = None,
     requested_domains: Collection[str] | None = None,
     include_evidence: bool = False,
+    contains_brand: bool | None = None,
 ):
     """Load ObservationCitation URL rows under ObservationScope."""
     if not scope.eligible.run_ids:
         return []
-    conditions = _observation_citation_base_conditions(scope)
+    conditions = _observation_citation_base_conditions(
+        scope, contains_brand=contains_brand
+    )
     conditions.extend(
         [
             ObservationCitation.url.is_not(None),
@@ -1334,11 +1342,14 @@ def iter_source_citation_url_facts(
     requested_domain: str | None = None,
     requested_domains: Collection[str] | None = None,
     include_evidence: bool = False,
+    contains_brand: bool | None = None,
 ) -> Iterator[SourceCitationUrlFact]:
     """读取与 source-urls 完全同口径的有效引用 URL 事实。
 
     统一 URL 规范化、域名字段回退和 URL host 回退，供生成域等只读消费者
     复用，避免再次实现相近但不一致的统计口径。
+    contains_brand 非 None 时按 Observation 冻结列过滤品牌导向（True）/
+    自然问题（False）的引用，行级口径与指标引擎分池一致。
     """
     rows = _load_observation_source_url_rows(
         db,
@@ -1346,6 +1357,7 @@ def iter_source_citation_url_facts(
         requested_domain=requested_domain,
         requested_domains=requested_domains,
         include_evidence=include_evidence,
+        contains_brand=contains_brand,
     )
     for row in rows:
         citation_id, normalized_domain_value, domain_value, normalized_url_value, url_value, title_value, *tail = row
