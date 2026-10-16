@@ -14,6 +14,7 @@ from app.geo_generate.models import (
     SkeletonArticleGuide,
     SkeletonTask,
     SkeletonUrlClassification,
+    SkeletonUrlContent,
 )
 from app.geo_generate.repositories import skeleton as repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
@@ -236,6 +237,7 @@ def test_insert_guides_and_finalize_run(db, pending_skeleton_run):
         counters={
             "source_count": 1,
             "url_total": 2,
+            "url_fetch_succeeded": 2,
             "url_classified": 2,
             "url_classification_failed": 0,
             "combo_total": 1,
@@ -268,7 +270,7 @@ def test_finalize_run_stores_error_summary(db, pending_skeleton_run):
         db,
         pending_skeleton_run,
         status="failed",
-        counters={"url_total": 1, "url_classification_failed": 1},
+        counters={"url_total": 1, "url_fetch_succeeded": 1, "url_classification_failed": 1},
         completed_at=NOW,
         error_summary=summary,
     )
@@ -400,6 +402,7 @@ def test_list_succeeded_guides_excludes_skipped(db):
                 skeleton_task_id=combo_tasks[0].id,
                 run_id=run.id,
                 tenant_id=1,
+                article_type_code="form_howto",
                 status="succeeded",
                 citation_count=3,
             ),
@@ -407,6 +410,7 @@ def test_list_succeeded_guides_excludes_skipped(db):
                 skeleton_task_id=combo_tasks[1].id,
                 run_id=run.id,
                 tenant_id=1,
+                article_type_code="form_news",
                 status="skipped",
                 skip_reason="all_fetch_failed",
                 citation_count=9,
@@ -758,6 +762,7 @@ def _finalize_partial_success_via_tasks(db, *, project_id: int = 1, tenant_id: i
     )
     assert repo.atomic_increment_after_classification(
         db,
+        fetch_succeeded_delta=2,
         run_id=run.id,
         classified_delta=2,
         failed_delta=0,
@@ -1098,6 +1103,7 @@ def test_insert_guides_with_finalize_run_roundtrip_both_columns(db, pending_skel
         counters={
             "source_count": 1,
             "url_total": 1,
+            "url_fetch_succeeded": 1,
             "url_classified": 1,
             "url_classification_failed": 0,
             "combo_total": 1,
@@ -1271,6 +1277,7 @@ def test_atomic_increment_after_classification_rejects_non_running(db):
     run = _seed_run(db, status="pending", url_total=10)
     ok = repo.atomic_increment_after_classification(
         db,
+        fetch_succeeded_delta=1,
         run_id=run.id,
         classified_delta=1,
         failed_delta=0,
@@ -1286,6 +1293,7 @@ def test_atomic_increment_after_classification_accumulates(db):
     run = _seed_run(db, status="running", url_total=10)
     first = repo.atomic_increment_after_classification(
         db,
+        fetch_succeeded_delta=2,
         run_id=run.id,
         classified_delta=2,
         failed_delta=0,
@@ -1293,6 +1301,7 @@ def test_atomic_increment_after_classification_accumulates(db):
     )
     second = repo.atomic_increment_after_classification(
         db,
+        fetch_succeeded_delta=2,
         run_id=run.id,
         classified_delta=1,
         failed_delta=1,
@@ -1337,7 +1346,7 @@ def test_try_finalize_run_all_success(db):
         db,
         status="running",
         url_total=2,
-        url_classified=2,
+        url_fetch_succeeded=2, url_classified=2,
         combo_total=2,
         combo_succeeded=2,
     )
@@ -1362,7 +1371,7 @@ def test_try_finalize_run_partial_success(db):
         db,
         status="running",
         url_total=2,
-        url_classified=2,
+        url_fetch_succeeded=2, url_classified=2,
         combo_total=2,
         combo_succeeded=1,
         combo_failed=1,
@@ -1387,6 +1396,7 @@ def test_try_finalize_run_all_classification_failed_zero_combo(db):
         db,
         status="running",
         url_total=3,
+        url_fetch_succeeded=3,
         url_classification_failed=3,
         combo_total=0,
     )
@@ -1413,7 +1423,7 @@ def test_try_finalize_run_skips_when_classification_not_terminal(db):
         db,
         status="running",
         url_total=2,
-        url_classified=1,
+        url_fetch_succeeded=1, url_classified=1,
         combo_total=1,
         combo_succeeded=1,
     )
@@ -1557,3 +1567,207 @@ def test_get_in_progress_run_skips_deleted_and_other_tenant(db):
     assert found is not None
     assert found.id == mine.id
     assert found.id not in {deleted.id, other_tenant.id}
+
+
+def _seed_content(
+    db,
+    *,
+    project_id: int,
+    url_hash: str,
+    content: str,
+    fetched_at: datetime,
+    run_id: int,
+    fetch_method: str = "trafilatura",
+    url_suffix: str = "x",
+) -> None:
+    db.add(
+        SkeletonUrlContent(
+            project_id=project_id,
+            tenant_id=9,
+            url_hash=url_hash,
+            url=f"https://example.com/{url_suffix}",
+            normalized_url=f"https://example.com/{url_suffix}",
+            content=content,
+            content_chars=len(content),
+            fetch_method=fetch_method,
+            source_run_id=run_id,
+            fetched_at=fetched_at,
+        )
+    )
+    db.commit()
+
+
+def test_lookup_fresh_contents_miss_fresh_expired(db, pending_skeleton_run):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    ttl_days = 7
+    _seed_content(
+        db, project_id=1, url_hash="a" * 64, content="正文a",
+        fetched_at=now, run_id=pending_skeleton_run.id, url_suffix="a",
+    )
+    # 过期：fetched_at + ttl 刚好在 now 之前
+    _seed_content(
+        db, project_id=1, url_hash="b" * 64, content="正文b",
+        fetched_at=now - timedelta(days=ttl_days, seconds=1),
+        run_id=pending_skeleton_run.id, url_suffix="b",
+    )
+    # 未命中：没有任何缓存行
+    hits = repo.lookup_fresh_contents(
+        db,
+        project_id=1,
+        url_hashes=["a" * 64, "b" * 64, "c" * 64],
+        ttl_days=ttl_days,
+        now=now,
+    )
+    assert set(hits) == {"a" * 64}
+    assert hits["a" * 64].content == "正文a"
+    assert hits["a" * 64].content_chars == 3
+
+
+def test_lookup_fresh_contents_ttl_boundary_exclusive(db, pending_skeleton_run):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    # 恰好 = fetched_at + ttl 视为过期（SPEC 口径 fetched_at + ttl > now 才命中）
+    _seed_content(
+        db, project_id=1, url_hash="a" * 64, content="正文a",
+        fetched_at=now - timedelta(days=7), run_id=pending_skeleton_run.id,
+        url_suffix="a",
+    )
+    hits = repo.lookup_fresh_contents(
+        db, project_id=1, url_hashes=["a" * 64], ttl_days=7, now=now
+    )
+    assert set(hits) == set()
+
+
+def test_lookup_fresh_contents_scopes_to_project(db, pending_skeleton_run):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    _seed_content(
+        db, project_id=1, url_hash="a" * 64, content="正文a",
+        fetched_at=now, run_id=pending_skeleton_run.id, url_suffix="a",
+    )
+    _seed_content(
+        db, project_id=2, url_hash="a" * 64, content="另一项目",
+        fetched_at=now, run_id=pending_skeleton_run.id, url_suffix="a",
+    )
+    hits = repo.lookup_fresh_contents(
+        db, project_id=1, url_hashes=["a" * 64], ttl_days=7, now=now
+    )
+    assert set(hits) == {"a" * 64}
+    assert hits["a" * 64].content == "正文a"
+
+
+def test_upsert_content_inserts_then_overwrites(db, pending_skeleton_run):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    url_hash = "a" * 64
+    repo.upsert_content(
+        db,
+        project_id=1,
+        url_hash=url_hash,
+        url="https://example.com/a",
+        normalized_url="https://example.com/a",
+        content="旧正文",
+        fetch_method="trafilatura",
+        run_id=1,
+        now=now,
+    )
+    db.commit()
+    hits = repo.lookup_fresh_contents(
+        db, project_id=1, url_hashes=[url_hash], ttl_days=7, now=now
+    )
+    assert hits[url_hash].content == "旧正文"
+    assert hits[url_hash].source_run_id == 1
+
+    later = now + timedelta(days=1)
+    repo.upsert_content(
+        db,
+        project_id=1,
+        url_hash=url_hash,
+        url="https://example.com/a",
+        normalized_url="https://example.com/a",
+        content="新正文",
+        fetch_method="playwright",
+        run_id=2,
+        now=later,
+    )
+    db.commit()
+    hits = repo.lookup_fresh_contents(
+        db, project_id=1, url_hashes=[url_hash], ttl_days=7, now=later
+    )
+    assert hits[url_hash].content == "新正文"
+    assert hits[url_hash].fetch_method == "playwright"
+    assert hits[url_hash].source_run_id == 2
+    assert hits[url_hash].fetched_at == later
+
+
+def test_upsert_contents_inserts_and_overwrites_as_one_batch(
+    db, pending_skeleton_run
+):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    hash_a = "a" * 64
+    hash_b = "b" * 64
+    original = repo.upsert_content(
+        db,
+        project_id=1,
+        url_hash=hash_a,
+        url="https://example.com/a",
+        normalized_url="https://example.com/a",
+        content="旧正文",
+        fetch_method="trafilatura",
+        run_id=1,
+        now=now,
+    )
+    original_id = int(original.id)
+
+    rows = repo.upsert_contents(
+        db,
+        project_id=1,
+        items=[
+            repo.ContentUpsert(
+                url_hash=hash_a,
+                url="https://example.com/a",
+                normalized_url="https://example.com/a",
+                content="覆盖正文",
+                fetch_method="playwright",
+            ),
+            repo.ContentUpsert(
+                url_hash=hash_b,
+                url="https://example.com/b",
+                normalized_url="https://example.com/b",
+                content="新增正文",
+                fetch_method="trafilatura",
+            ),
+        ],
+        run_id=pending_skeleton_run.id,
+        now=now + timedelta(hours=1),
+    )
+
+    assert set(rows) == {hash_a, hash_b}
+    assert int(rows[hash_a].id) == original_id
+    assert rows[hash_a].content == "覆盖正文"
+    assert rows[hash_b].content == "新增正文"
+
+
+def test_touch_content_renews_fetched_at_and_run(db, pending_skeleton_run):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    url_hash = "a" * 64
+    _seed_content(
+        db, project_id=1, url_hash=url_hash, content="正文a",
+        fetched_at=now, run_id=1, url_suffix="a",
+    )
+    later = now + timedelta(days=3)
+    touched = repo.touch_content(
+        db, project_id=1, url_hashes=[url_hash], run_id=2, now=later
+    )
+    assert url_hash in touched
+    db.commit()
+    hits = repo.lookup_fresh_contents(
+        db, project_id=1, url_hashes=[url_hash], ttl_days=7, now=now
+    )
+    assert hits[url_hash].fetched_at == later
+    assert hits[url_hash].source_run_id == 2
+
+
+def test_touch_content_missing_hash_is_ignored(db, pending_skeleton_run):
+    now = datetime(2026, 8, 20, 12, 0, 0)
+    touched = repo.touch_content(
+        db, project_id=1, url_hashes=["missing" * 16], run_id=2, now=now
+    )
+    assert touched == set()

@@ -29,9 +29,9 @@ def test_classify_actor_time_limit_defaults_to_15_minutes():
     assert actor_module.skeleton_classify_actor_time_limit_ms(object()) == 900_000
 
 
-def test_combo_actor_time_limit_defaults_to_40_minutes():
-    assert actor_module.analyze_skeleton_combo.options["time_limit"] == 2_400_000
-    assert actor_module.skeleton_combo_actor_time_limit_ms(object()) == 2_400_000
+def test_combo_actor_time_limit_defaults_to_30_minutes():
+    assert actor_module.analyze_skeleton_combo.options["time_limit"] == 1_800_000
+    assert actor_module.skeleton_combo_actor_time_limit_ms(object()) == 1_800_000
 
 
 def test_classify_actor_time_limit_ms_from_settings():

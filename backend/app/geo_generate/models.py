@@ -448,9 +448,11 @@ class SkeletonAnalysisRun(BaseModel):
             name="ck_geo_skeleton_analysis_run_status",
         ),
         CheckConstraint(
-            "source_count >= 0 AND url_total >= 0 AND url_classified >= 0"
-            " AND url_classification_failed >= 0"
-            " AND url_classified + url_classification_failed <= url_total"
+            "source_count >= 0 AND url_total >= 0"
+            " AND url_fetch_succeeded >= 0 AND url_fetch_failed >= 0"
+            " AND url_fetch_succeeded + url_fetch_failed <= url_total"
+            " AND url_classified >= 0 AND url_classification_failed >= 0"
+            " AND url_classified + url_classification_failed <= url_fetch_succeeded"
             " AND combo_total >= 0 AND combo_succeeded >= 0"
             " AND combo_skipped >= 0 AND combo_failed >= 0"
             " AND combo_succeeded + combo_skipped + combo_failed <= combo_total",
@@ -476,6 +478,13 @@ class SkeletonAnalysisRun(BaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     url_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    # 抓取计数（含正文缓存命中计入 succeeded）；分类计数仅统计进入分类的 URL
+    url_fetch_succeeded: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    url_fetch_failed: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
     url_classified: Mapped[int] = mapped_column(
@@ -511,7 +520,7 @@ class SkeletonUrlClassification(BaseModel):
             name="uq_geo_skeleton_url_classification_run_url_hash",
         ),
         CheckConstraint(
-            "fetch_status IN ('not_attempted','succeeded','skipped')",
+            "fetch_status IN ('not_attempted','succeeded','failed','skipped')",
             name="ck_geo_skeleton_url_classification_fetch_status",
         ),
         CheckConstraint(
@@ -534,6 +543,12 @@ class SkeletonUrlClassification(BaseModel):
             "project_id",
             "url_hash",
         ),
+        Index(
+            "ix_geo_skeleton_url_classification_reuse",
+            "project_id",
+            "url_hash",
+            "classification_prompt_version",
+        ),
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -545,6 +560,10 @@ class SkeletonUrlClassification(BaseModel):
     url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     title: Mapped[str | None] = mapped_column(String(500))
     article_type_code: Mapped[str | None] = mapped_column(String(64))
+    # NULL = 无子类 / 未判出 / 未分类；非 NULL 时必须属于 article_type_code 的 children
+    article_subtype_code: Mapped[str | None] = mapped_column(String(64))
+    # 逻辑关联正文缓存行（geo_skeleton_url_content.id，无外键）
+    content_id: Mapped[int | None] = mapped_column(BigInteger)
     citation_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
@@ -564,6 +583,32 @@ class SkeletonUrlClassification(BaseModel):
     fetch_error: Mapped[str | None] = mapped_column(String(64))
 
 
+# 正文缓存：同 project 下按 URL 去重的正文全文，分类与合成两端共用。
+class SkeletonUrlContent(BaseModel):
+    __tablename__ = "geo_skeleton_url_content"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id",
+            "url_hash",
+            name="uq_geo_skeleton_url_content_project_url_hash",
+        ),
+        # 缓存行永不物理删除；TTL 仅在读取复用时判定，过期由下次重抓 upsert 覆盖
+    )
+
+    project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_chars: Mapped[int] = mapped_column(Integer, nullable=False)
+    fetch_method: Mapped[str] = mapped_column(String(20), nullable=False)
+    # 最后写入/续期的 run
+    source_run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+
 # 骨架产出：通过 skeleton_task_id 逻辑关联 combo task 的指南与抓取台账。
 class SkeletonArticleGuide(BaseModel):
     __tablename__ = "geo_skeleton_article_guide"
@@ -577,12 +622,23 @@ class SkeletonArticleGuide(BaseModel):
             name="ck_geo_skeleton_article_guide_status",
         ),
         Index("ix_geo_skeleton_article_guide_run_status", "run_id", "status"),
+        Index(
+            "ix_geo_skeleton_article_guide_run_leaf_type",
+            "run_id",
+            "article_type_code",
+            "article_subtype_code",
+        ),
     )
 
     skeleton_task_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     # 冗余自 task.run_id 的不可变批次归属：写入时由仓库按 skeleton_task_id 推导，
     # 批次维度查询不必 join task，且 task 软删后归属不丢
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 冗余自 task 的叶子类型（一级/二级），写入时推导，与 run_id 冗余同模式
+    article_type_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    article_subtype_code: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     skip_reason: Mapped[str | None] = mapped_column(Text)
     url_count: Mapped[int] = mapped_column(
@@ -596,7 +652,8 @@ class SkeletonArticleGuide(BaseModel):
     fetch_succeeded: Mapped[int | None] = mapped_column(Integer)
     fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     guide_markdown: Mapped[str | None] = mapped_column(Text)
-    # 结构化骨架（schema_version=2，仅标题模式与 H2/H3 层级）；历史行保持 NULL 不回填
+    # 结构化骨架（现行 schema_version=4：sections 大纲文本 + buzzwords 网感词）；
+    # 历史行为 v3 结构或 NULL，靠 schema_version 区分，不回填
     guide_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     # 最终参与 JSON / Markdown 两阶段 LLM 输入的 URL 主键 id 集合
     llm_input_url_ids: Mapped[list[int] | None] = mapped_column(
@@ -617,7 +674,8 @@ class SkeletonTask(BaseModel):
             name="ck_geo_skeleton_task_kind",
         ),
         CheckConstraint(
-            "(kind = 'classification' AND article_type_code IS NULL)"
+            "(kind = 'classification' AND article_type_code IS NULL AND"
+            " article_subtype_code = '')"
             " OR (kind = 'combo' AND article_type_code IS NOT NULL)",
             name="ck_geo_skeleton_task_article_type_by_kind",
         ),
@@ -634,7 +692,7 @@ class SkeletonTask(BaseModel):
         ),
         Index(
             "uq_geo_skeleton_task_combo_domain_type",
-            "run_id", "normalized_domain", "article_type_code",
+            "run_id", "normalized_domain", "article_type_code", "article_subtype_code",
             unique=True,
             postgresql_where=text("kind = 'combo' AND is_deleted = false"),
             sqlite_where=text("kind = 'combo' AND is_deleted = 0"),
@@ -647,8 +705,14 @@ class SkeletonTask(BaseModel):
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     normalized_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    # combo 时存一级 code；'' 为一级粒度组（无子类或二级兜底），空串默认值
+    # 规避 NULL 不参与部分唯一索引的陷阱
     article_type_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    article_subtype_code: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
     site_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 快照叶子类型名（有二级存二级名）
     article_type_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     input_snapshot: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
     status: Mapped[str] = mapped_column(

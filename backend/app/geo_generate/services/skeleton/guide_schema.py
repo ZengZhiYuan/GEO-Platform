@@ -69,10 +69,54 @@ def guide_json_schema_for_prompt() -> dict[str, Any]:
     return GuideJson.model_json_schema()
 
 
+# ---------------------------------------------------------------------------
+# Stage C JSON 输出契约 v4（synthesize 单阶段）
+# ---------------------------------------------------------------------------
+
+
+class SkeletonGuide(BaseModel):
+    """骨架合成单阶段 LLM 输出契约（guide_json v4）。
+
+    - ``sections``：骨架写作大纲原文（Markdown 文本，``##``/``###`` 章节 +
+      每节「要点：」行）。结构不做逐字段约束，由 LLM 按 prompt 写法产出。
+    - ``buzzwords``：从样本归纳的网感词（可为空：样本无稳定网感表达）。
+    - ``title_pattern`` / 字数档位 / 适用客群等字段不在本契约内。
+
+    服务端 ``render_skeleton_markdown`` 负责把该结构确定性渲染为
+    guide_markdown，供下游文章生成消费。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    schema_version: Literal[4]
+    sections: NonEmptyStr
+    buzzwords: Annotated[list[NonEmptyStr], Field(max_length=8)]
+
+
+def render_skeleton_markdown(guide: SkeletonGuide) -> str:
+    """把 v4 JSON 契约确定性渲染为 guide_markdown。
+
+    sections 原样置于开头（不做任何改写）；buzzwords 非空时追加
+    「## 网感词」小节，为空时不输出空标题。
+    """
+    parts = [guide.sections.strip()]
+    if guide.buzzwords:
+        words = "\n".join(f"- {word}" for word in guide.buzzwords)
+        parts.append(f"## 网感词\n{words}")
+    return "\n\n".join(parts)
+
+
+def dump_skeleton_guide(guide: SkeletonGuide) -> dict[str, Any]:
+    """v4 契约的持久化序列化（JSON mode）。"""
+    return guide.model_dump(mode="json")
+
+
 __all__ = [
     "GuideJson",
     "GuideSection",
     "GuideSubsection",
+    "SkeletonGuide",
     "dump_guide_json",
+    "dump_skeleton_guide",
     "guide_json_schema_for_prompt",
+    "render_skeleton_markdown",
 ]

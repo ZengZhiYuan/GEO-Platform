@@ -225,6 +225,8 @@ EXPECTED_MIGRATIONS = [
     GEO_GENERATE_0010_SKELETON_GUIDE_RUN_ID_NAME,
     WORK_CITATION_IMPORT_DEDUP_NAME,
     WORK_AUTHOR_NAME,
+    # 骨架二级分类（合并 origin/main 0047-0064 后挂到链尾，文件序号保留创建时点）
+    "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py",
     COMPETITIVE_REPORT_V2_NAME,
     "20260824_0049-geo_monitoring_0049_report_llm_source_optimization.py",
     "20260824_0050-geo_monitoring_0050_remove_obsolete_report_tables.py",
@@ -268,7 +270,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0064"]
+    assert script_directory.get_heads() == ["geo_generate_0011"]
 
 
 def test_periodic_html_migration_extends_current_head():
@@ -483,6 +485,8 @@ def test_only_utc_migration_creates_timestamptz_columns():
             "20260826_0055-geo_monitoring_0055_drop_legacy_schedule_columns.py",
             # 0063 域名规范站点名：与同表 classified_at 一致沿用 TIMESTAMPTZ 约定
             DOMAIN_CANONICAL_SITE_NAME_NAME,
+            # geo_generate_0011 骨架正文缓存表：审计/抓取时间列沿用 TIMESTAMPTZ 约定
+            "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")

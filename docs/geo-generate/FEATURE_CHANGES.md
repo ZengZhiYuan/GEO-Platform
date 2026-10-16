@@ -1,5 +1,113 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-16 骨架分析信源选择改为固定白名单 × 非目标导向引用
+
+### 变更摘要
+
+骨架分析 Stage A（信源选择）从「窗口内全量域名按引用数取 Top N（默认 20）」改为两条硬口径：
+
+- **固定信源域名白名单全取**：默认 6 个业务信源平台（`tw.trip.com`、`m.toutiao.com`、`m.dianping.com`、`iesdouyin.com`、`m.ctrip.com`、`zhuanlan.zhihu.com`），由新配置 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 控制（逗号分隔，条目按 `normalize_domain` 归一化去重，输出保持白名单顺序）；不做 Top N 排序截断，窗口内无引用的白名单域名自然缺席；**白名单清空 = 本次 run 选不到信源（零信源成功结束）**。
+- **只统计非目标导向问题的引用**：每个信源的引用计数与 URL 明细仅统计 `Observation.contains_brand=false`（冻结列，自然/非品牌导向问题）的引用，与指标引擎「排除品牌导向问题」同口径——品牌导向问题的引用天然偏向品牌自有内容，不作为骨架归纳素材。
+
+配套调整：`GEO_GENERATE_SKELETON_TOP_SOURCES` 配置删除（Settings `extra=ignore` 兼容存量 Nacos 键，无需清理）；run 行 `top_n` 列保留（无迁移），语义改为「候选信源数 = 白名单长度」；白名单快照进 `run.params["source_domain_whitelist"]`（创建时冻结），改造前创建的存量 pending run 缺该键时回退读当前配置；监测域共用只读 API `iter_source_citation_url_facts` 新增可选 `contains_brand` 过滤参数（默认 `None` 不影响现有调用方，SQL 层过滤命中现有部分索引）。
+
+### 影响范围
+
+- 代码：`backend/app/geo_monitoring/services/source_analysis.py`（`contains_brand` 过滤参数）、`backend/app/geo_generate/services/skeleton/citations.py`（Stage A 白名单重构）、`pipeline.py`（`_settings_csv_list` 与白名单快照、`top_n=len(白名单)`）、`preparation.py`（白名单快照读取 + 缺键回退）、`backend/app/core/config.py`（新配置 + 删 TOP_SOURCES）。
+- 脚本：`backend/scripts/query_project_citations.py` 改用构建块自行聚合，保留其「全量引用 Top N 域名」诊断语义不变；离线分析脚本族（`analyze_brand_groups_*`）品牌关键词分组口径不受影响。
+- 部署：`.env.example` 同步；Nacos 如显式配置过 `GEO_GENERATE_SKELETON_TOP_SOURCES` 可留存（会被忽略），新增 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 可覆盖默认白名单；无数据库迁移。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/`：476 passed（含白名单全取/空白名单零信源/品牌导向排除/归一化去重、params 冻结、prepare 透传与缺键回退新用例）。
+- `pytest tests/geo_monitoring/test_source_url_facts_contains_brand.py`：3 passed（None/False/True 三态过滤）。
+- `pytest tests/test_config.py`：172 passed（含 `.env.example` 与 Settings 字段同步断言；顺带修复该测试既有基线失败——`CLASSIFY_TOKEN_BUDGET`/`CONTENT_CACHE_TTL_DAYS` 此前加入 `.env.example` 时漏更清单）。
+
+## 2026-10-16 Stage C 骨架合成输出改 JSON 契约（v4：大纲文本 + 网感词）
+
+### 变更摘要
+
+Stage C 骨架合成（`synthesize_combo`）LLM 输出从自由 Markdown 文本改为 JSON 契约，system prompt 升级 v12 → v13（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 13`）：
+
+- **输出契约 v4（`SkeletonGuide`）**：只含两个字段——`sections`（骨架写作大纲原文，Markdown 文本，`##`/`###` + 每节「要点：」）与 `buzzwords`（网感词数组，上限 8，样本无稳定网感表达时可为空数组）。标题模式、字数档位、适用客群不在契约内。
+- **调用方式**：`generate_text` → `generate_parsed`（既有 json_object 通路：prompt 注入 JSON Schema + Pydantic 校验，分类阶段同款）；temperature 0.5 → 0；不设置 `max_tokens`（思考模型下限制输出上限会截断 JSON）。
+- **重试语义**：空文本 `empty_content` 重试改为 `parse_error`（空内容 / JSON 解析失败 / schema 校验失败的统一错误码）按预算重试，预算耗尽仍为 `skipped / invalid_output`。
+- **guide_markdown 转为服务端渲染**：`render_skeleton_markdown` 确定性渲染——`sections` 原样置顶，`buzzwords` 非空时追加「## 网感词」小节；下游文章生成消费 `guide_markdown` 全文的契约不变。
+- **guide_json 恢复落库**：单阶段化后 guide_json 恒为空，本次起成功时写入 v4 payload；数据库 `guide_json` 列为无约束 JSON，无需迁移。guide 可用性判定仍只看 `guide_markdown` 非空。
+
+归纳原则、禁价格/金额、禁示例、叶子类型硬约束等 v12 既有规则全部保留，仅输出形态改变。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/guide_schema.py`（新增 `SkeletonGuide` / `render_skeleton_markdown` / `dump_skeleton_guide`，v3 `GuideJson` 保留不动）、`prompts.py`（v13 system 模板，产出/输出格式段改 JSON 指令）、`synthesize.py`（`generate_parsed` 切换与重试判定）、`repositories/skeleton.py`（可用性判定注释更新，逻辑不变）。
+- 测试：`test_skeleton_synthesize.py`（JSON 契约、渲染、parse_error 重试）、`test_skeleton_synthesize_prompts.py`（版本 13、JSON 指令断言）、`test_combo_execution.py`（FakeLlm 补 `generate_parsed`、guide_json 落库断言）、`conftest.py`（`valid_skeleton_guide` 默认产出）。
+- 既有 run 的 guide_markdown / 空 guide_json 不回溯；新 run 起生效。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/`：467 passed（含修复既有基线失败 `test_single_call_generates_markdown_with_temperature_zero`——代码 0.5 与测试期望 0 不一致，本次按测试意图对齐为 0）。
+- `pytest -q tests/geo_generate/`：1178 passed / 1 failed（`test_article_generation_prompt.py::test_system_prompt_self_check_covers_contrast_and_itinerary_logic`），经核对为 HEAD 既有失败（prompt 文案缺「反差地点」，工作树无该文件改动），与本次无关。
+- 真实模型效果建议用 `skeleton_pipeline_probe --stage C --from-stage-b` 离线重合成人工核验 JSON 与渲染质量。
+
+## 2026-10-16 骨架合成 prompt v11→v12：去写法参数与标题模式、禁示例、字数取低档
+
+### 变更摘要
+
+Stage C 骨架合成 system prompt 升级 v10 → v12（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 12`），四处行为变化：
+
+- **删除「## 写法参数」块**（v11）：不再归纳组织 / 语感 / 高频词 / 篇幅四条形式参数，「归纳原则」中强调写法规律共性的条款随之删除。
+- **删除「# 标题模式」输出块**（v12）：产出只保留正文结构——直接以「##」章节标题 + 每节「要点：」构成，不再单独输出标题模式行；`guide_multi_day` 叶子约束的「标题模式用『[天数]』占位」条目随之删除（天数约束保留在日程节的 Day1…DayN 要点中）。
+- **禁止示例性内容**（v11）：原规则允许样本具体名称「以『如××』形式作为示例附在要点末尾」，现改为禁止输出「例如」「如××」类示例，样本具体名称（景区、演出、活动、设施、交通线路等）不得以任何形式写入骨架；`guide_multi_day` 叶子约束同步收紧为「禁止给出示例天数」。
+- **字数档位指引**（v11）：新增一行篇幅指引——成稿全文总字数取各样本 body_chars 中最低一档至中间档的区间（不取高档），章节数量与详略据此从简（替代原「取集中区间/主档」规则），骨架整体定位从「简短」改为「精炼」。
+
+禁价格/金额、反差句式一致性（改为约束章节标题与开头）、节目单规避等既有硬约束不变。生成端对 `guide_markdown` 为整段注入、无结构解析，删除输出块无兼容影响。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/prompts.py`（system prompt 模板、叶子约束、版本号 12）。
+- 测试：`test_skeleton_synthesize_prompts.py`（版本断言、删除已失效的风格池断言、硬约束断言对齐）、`test_skeleton_synthesize.py`（「精炼」措辞对齐、「# 标题模式」不再出现）。
+- 既有 run 的 guide_markdown 不回溯改写；新 run 起生效。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/`：464 passed，仅剩 `test_single_call_generates_markdown_with_temperature_zero` 一个失败——该失败为分支既有基线（代码 temperature=0.5、测试仍断言 0，前次改动遗留），与本次无关；本次另将基线失败的 `hard_constraints` 断言对齐实现后修复为通过。
+- prompt 效果属文案变更，按约定不新增断言测试，以既有回归兜底；如需实证可用 `skeleton_combo_probe` 探查脚本人工核验。
+
+## 2026-10-16 骨架分析窗口期默认 30 天改为 7 天
+
+### 变更摘要
+
+- `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 默认值从 30 改为 7。该配置按既有设计同时决定两件事：每次骨架分析 run 的数据窗口（取近 N 天引用），以及定时批次的项目级触发间隔（间隔内存在非 failed run 则跳过）。本次保持「窗口 = 一个调度周期」的合并语义不变，仅缩短周期：骨架分析从每月一批、每批取近 30 天数据，变为每周一批、每批取近 7 天数据。
+- 未新增/删除配置键，无 API、数据库结构变化；run 行的 `window_start` / `window_end` / `params.window_days` 随新默认值缩小，存量 run 数据不受影响。
+
+### 影响范围
+
+- 代码：`backend/app/core/config.py`（默认值）、`backend/app/geo_generate/services/skeleton/pipeline.py`（`create_skeleton_run` 与 `enqueue_skeleton_batch` 两处 fallback）。
+- 配置与文档：`.env.example`、`README.md`（两处默认值描述）。
+- 部署注意：测试/生产环境若在 Nacos 或 `.env` 中显式配置过 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=30`，默认值变更不生效，需同步调整显式配置并重启 worker。
+
+### 验证方式
+
+- `pytest tests/geo_generate/skeleton/ tests/test_config.py`：635 passed；3 个失败（`test_skeleton_synthesize` 2 个、`test_env_example_keys_match_settings_deployment_whitelist` 1 个）经 `git stash` 对照确认为分支既有基线失败，与本次改动无关。
+
+## 2026-08-31 离线引用分析与仿写生成脚本族
+
+### 变更摘要
+
+- 新增 `backend/scripts/geo_generate/analysis/` 脚本族（只读数据库，不写库）：`analyze_brand_groups_per_domain_top1`（品牌分组 × 平台 Top1 逐篇骨架分析）、`analyze_brand_groups_top_cited_types`（组内高引类型归纳，固定 2 次 LLM 调用）、`generate_articles_from_analyses`（基于分析报告仿写生成原创文章）；分析输出对齐 Stage C 骨架格式，可直接作为 `article_gen_probe --skeleton-md` 输入。
+- 共用基建：`_fetch_file_cache`（抓取正文本地文件缓存，TTL 30 天，防重复抓取触发反爬）、`_versioned_output`（vN 自增版本输出，自动定位上游最新版本产物）。
+- `query_project_citations.py` 扩展品牌分组与信源维度；新增 `query_prompt_citations.py` 按 Prompt 维度查询引用。
+
+### 影响范围
+
+- 代码：`backend/scripts/`（离线分析工具，不影响线上服务、API 契约与数据库结构）。
+- 脚本数据库连接串一律环境变量占位符，真实凭据仅经 `.env` 注入。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate/test_fetch_file_cache.py backend/tests/geo_generate/test_versioned_output.py`。
+- 脚本已在本地对只读库实证，产物见 `docs/geo-generate/生成文章工作台/2026-08-28-按Prompt信源引用分析报告.md`。
+
 ## 2026-09-14 骨架 Stage A 与作品引用投影失败用例修复（内部修复说明）
 
 ### 变更摘要
@@ -24,6 +132,72 @@
 - 定向：`pytest -q backend/tests/geo_generate/skeleton`、`backend/tests/worker/test_work_citation_projection_actor.py` 全绿。
 - 注意：`tests/test_migrations.py` 两个 SQL 渲染用例在设置 `PYTHONIOENCODING=utf-8` 时，会因 subprocess 读取使用本地编码解码而失败，与本修复无关；不设置该变量时通过。
 
+## 2026-08-26 探查脚本自定义骨架同步叶子文章类型
+
+### 变更摘要
+
+- `article_gen_probe`：`--skeleton-md` 使用 Stage C 命名（如 `form_howto__guide_single_day.md`）时，除覆盖 `guide_markdown` 外，同步将 `article_type` / `guide.article_type_*` 改为对应叶子类型名与 code。
+- 非约定文件名的自定义骨架仍保留文章快照类型，行为不变。
+
+### 影响范围
+
+- 代码：`backend/scripts/geo_generate/article_gen_probe.py`
+- 行为：仅影响本地探查批次；线上文章生成仍按文章快照类型
+
+### 验证方式
+
+- `test_article_gen_probe.py`
+
+## 2026-08-26 文章生成系统提示注入叶子类型说明
+
+### 变更摘要
+
+- 文章生成 system prompt 在角色句后注入 `article_types` 叶子类型的 `description`（「类型说明：…」）。
+- 按 guide / 文章快照的 `article_type_code` 经 `get_skeleton_leaf_type` 解析；未知 code 不输出空说明行。
+- 用户提示「目标发布配置」仍只渲染类型名称，不附 description。
+
+### 影响范围
+
+- 代码：`article_types.py`、`article_generation/prompt.py`
+- 行为：新文章生成立即带上类型语义约束；不改骨架合成
+
+### 验证方式
+
+- `test_article_generation_prompt.py`、`skeleton/test_article_types.py`
+
+## 2026-08-26 骨架写法参数改为风格池（降低成稿同质化）
+
+### 变更摘要
+
+- 骨架合成：写法参数改为「风格参考池」（组织主形态非唯一、句式可轮换、高频词选用子集），禁止把单一句式/整包词/固定 Emoji 清单写成必备要点；`SKELETON_SYNTHESIZE_PROMPT_VERSION` 9→10。
+- 文章生成 Agent 采样温度为 `0.7`（与既有实现一致；专项测试对齐该契约）。
+
+### 影响范围
+
+- 代码：`skeleton/prompts.py`；测试对齐 `article_generation/agent.py` 温度契约
+- 行为：新合成骨架减少写法锁；已落库骨架需重跑后更新
+
+### 验证方式
+
+- `skeleton/test_skeleton_synthesize_prompts.py`、`test_article_generation_agent.py`（温度契约）
+
+## 2026-08-26 骨架合成对齐叶子类型与下游禁价约束
+
+### 变更摘要
+
+- 骨架合成 system 增加「下游成稿硬约束」：禁止要求价格/金额、禁止劝退排雷必备栏目、禁止把单点深挖升格为不符叶子类型的主节、禁止空的「## 正文结构」。
+- user 注入叶子「类型定义」与按 code 的「本叶子类型硬约束」（多日游/单点/目的地有专条，其余走默认）；有二级时按二级叶子展示。
+- `SKELETON_SYNTHESIZE_PROMPT_VERSION` 8→9（已落库骨架需重跑后才更新）。
+
+### 影响范围
+
+- 代码：`skeleton/prompts.py`
+- 行为：仅影响新合成的 guide；文章生成禁价规则不变
+
+### 验证方式
+
+- `skeleton/test_skeleton_synthesize_prompts.py`
+
 ## 2026-08-26 优化分析 / 骨架日扫与调和迁入统一调度表控
 
 ### 变更摘要
@@ -44,6 +218,75 @@
 - `pytest -q backend/tests/test_config.py backend/tests/test_nacos_config.py backend/tests/test_deployment_contract.py`（六旧触发键删除与 maintenance Worker 部署契约）
 - `alembic heads` 单一 `geo_monitoring_0055`；`alembic upgrade head --sql` 离线渲染通过
 
+## 2026-08-25 标题反差与推荐清单一致性
+
+### 变更摘要
+
+- 文章生成 system prompt：标题/开头反差点名的地标不得作为推荐清单独立条目，仅允许行程搭配一笔带过。
+- 骨架归纳 system prompt 同步增加同口径规则；`SKELETON_SYNTHESIZE_PROMPT_VERSION` 7→8（已落库骨架需重跑后才更新）。
+
+### 影响范围
+
+- 代码：`article_generation/prompt.py`、`skeleton/prompts.py`
+- 行为：新文章生成立即受约束；新骨架合成产出新版本 guide
+
+### 验证方式
+
+- `test_article_generation_prompt.py`、`skeleton/test_skeleton_synthesize_prompts.py`
+
+## 2026-08-25 统一骨架探查脚本阶段入口
+
+### 变更摘要
+
+- 新增 `backend/scripts/geo_generate/skeleton_pipeline_probe.py`，统一骨架信源探查的 Stage A / B / C。
+- 新增 `--stage A|AB|ABC`：A 只聚合引用 URL，AB 追加正文缓存复用/抓取与 URL 分类，ABC 追加组合合成。
+- 统一输出 `summary.json`、`stage_a/`、`stage_b/`、`stage_c/`；数据库保持只读，不写正文缓存、分类记录或 guide 表。
+- 删除旧的三个阶段入口及对应测试；统一入口为 `skeleton_pipeline_probe.py`。
+- LLM 配置改为读取项目 Settings / 环境变量，脚本不再保存硬编码凭证；阶段选择即代表执行真实抓取或 LLM 调用，不再提供额外授权开关。
+
+### 验证方式
+
+- `backend/tests/geo_generate/skeleton/test_skeleton_pipeline_probe.py` 覆盖 A、AB、ABC 编排、同批结果传递和部分失败退出码。
+- 运行阶段脚本专项测试、`git diff --check`、旧路径引用扫描和 CodeGraph 同步。
+
+## 2026-08-25 文章生成探查按文章 ID 和类型隔离输出
+
+### 变更摘要
+
+- `article_gen_probe.py` 未传 `--out` 时，默认输出目录按 `--article-id`、一级类型和二级类型编码命名为 `.tmp/article_<article_id>_<article_type_code>_<article_subtype_code>`；无二级类型时省略二级段，不再使用固定目录名。
+- 当 `--skeleton-md` 文件名符合 Stage C 的 `一级类型__二级类型.md` 格式时，输出目录优先使用骨架文件名中的类型；无法解析时回退到文章配置。
+- 显式传入 `--out` 时仍完全使用用户指定的输出目录。
+
+### 验证方式
+
+- `test_article_gen_probe.py` 覆盖不同文章 ID / 类型的默认目录隔离，以及显式 `--out` 保持不变。
+
+## 2026-08-24 骨架抓取新增引文命中闸门（未命中 quoted_texts 不采信正文）
+
+### 变更摘要
+
+- `TieredUrlFetcher.fetch_once` 新增引文闸门：抽取出的正文必须至少命中一条 `quoted_texts` 引用片段，否则判抓取失败，错误码 `quoted_not_matched`。
+- 严格口径：`quoted_texts` 为空列表同样视为未命中——没有引文佐证的 URL 不产出正文。
+- 主路径（httpx）未命中时直接失败，不再触发 Playwright 渲染回退，避免为注定失败的页面白跑 Chromium；Playwright 渲染层抽出正文后走同一闸门，渲染层未命中记 `fallback_error='quoted_not_matched'`。
+- 失败 URL 沿用既有「抓取失败」路径：明细行 `fetch_status='failed'`、不进分类批次、不进 combo 合成，run 计数器计入 `url_fetch_failed`。
+- 新增公开辅助 `body_extract.count_quoted_hits`（与候选评分完全同口径：片段切分 + 归一化子串匹配）；`extract_article_body` / `inspect_article_body_extraction` 纯函数语义不变。
+- 新增不可分析 URL 排除规则（`fetch_tool.EXCLUDED_URL_RULES`）：`tw.trip.com` / `hk.trip.com` 路径含 `/poi-`、`m.ctrip.com` 路径含 `/xranking/cranking` 的 URL 直接判抓取失败（错误码 `url_excluded`），**不发起任何请求**（含 Playwright 渲染）——POI 详情页与榜单页无法产出可分析正文。
+- `skeleton_pipeline_probe.py --stage AB` 复用生产同款链路：Stage A 聚合 `include_evidence=True` 取回引用文本（quoted 前缀去重 / ≤5 条 / ≤300 字符，与生产同口径），Stage B 抓取改走 `fetch_contents` 生产 `TieredUrlFetcher`（引文闸门 + Playwright 回退 + SSRF/DoH 校验），并继续进入分类；不写库。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/clients/fetch_tool.py`、`backend/app/geo_generate/clients/body_extract.py`、`backend/scripts/geo_generate/skeleton_pipeline_probe.py`。
+- 行为变化：骨架 Stage B 抓取失败口径收紧。只有正文能命中平台实际引用句子的 URL 才进入分类与合成；`skeleton_pipeline_probe.py --stage AB` 与生产 fetcher 路径同步，`fetch_url_content.py` 使用自有 Raw fetcher。
+- `skeleton_pipeline_probe.py` 的 Stage AB 参数包含 `--fetch-max-chars`、`--fetch-concurrency`，并将抓取、分类明细统一写入 `stage_b/`。
+- 数据库结构、API 契约、配置项均无变化。
+
+### 验证方式
+
+- Red-Green TDD：`tests/geo_generate/skeleton/test_tiered_fetch_tool.py` 新增 4 个闸门用例（主路径未命中跳过回退、空引文不提取、主路径未命中但渲染层命中放行、渲染层未命中失败），并适配既有默认无引文用例；新增 3 个排除规则用例（tw/hk.trip.com `/poi-`、m.ctrip.com `/xranking/cranking` 不发请求直接失败，同域名非排除 URL 照常抓取）。
+- `test_skeleton_pipeline_probe.py` 覆盖 Stage A/AB/ABC 编排、阶段输出和 Settings 配置读取。
+- 专项：16 passed（tiered fetch）+ 8 passed（probe）；skeleton 全目录 453 passed。
+- 生成域全量回归：1148 passed。
+
 ## 2026-08-24 移除无消费者的报告投影发布
 
 ### 变更摘要
@@ -60,6 +303,132 @@
 
 - Alembic 离线升级 SQL 断言投影表与历史行动项表清理，并验证升级迁移链。
 - 运行生成域、竞争周期报告和订阅专项回归，确保业务生成、报告与订阅调度不受影响。
+
+## 2026-08-22 文章生成探查脚本支持自定义 Markdown 骨架
+
+### 变更摘要
+
+- `backend/scripts/geo_generate/article_gen_probe.py` 新增 `--skeleton-md <path>`，支持将用户指定的 UTF-8 Markdown 文件原样注入「当前信源文章骨架」。
+- 自定义骨架模式不再要求数据库存在当前成功骨架；文章选题、品牌、发布配置、知识、链接与竞品上下文仍按 `article_id` 从数据库只读加载。
+- 不传 `--skeleton-md` 时保持原有数据库骨架精确匹配行为。
+- 自定义骨架文件缺失、不是普通文件、非 UTF-8 或内容为空时，在 LLM / 知识库调用前受控失败。
+- 默认输出目录改为仓库根目录 `.tmp/article_<article_id>_<article_type_code>_<article_subtype_code>`；无二级类型时省略二级段，不再随启动时工作目录漂移或在不同文章配置间共用。
+
+### 影响范围
+
+- 脚本仍复用生产 `build_article_generation_prompts`、`build_article_chat_model`、`HttpKnowledgeBaseClient` 和 `run_article_agent`。
+- 脚本仍为只读探查：不更新文章状态或正文，不写数据库，不投递 broker / Worker。
+- API 契约、数据库结构、Alembic 迁移、生产 Worker 和前端无变化。
+
+### 验证方式
+
+- 新增 `test_article_gen_probe.py`：覆盖 CLI 参数与默认输出、原文保留、四类非法文件、无数据库骨架的自定义注入，以及原数据库骨架回退。
+- 脚本专项：8 passed。
+- 文章生成 context / prompt / agent / pipeline 相关回归：76 passed。
+- 生成域全量回归：1110 passed。
+- Ruff check / format check 通过。
+
+## 2026-08-21 骨架二级分类体系落地（正文抓取缓存 + 叶子类型）
+
+### 变更摘要
+
+在既有 5 类一级分类体系上落地产品两级分类（SPEC：`docs/geo-generate/生成文章工作台/2026-08-20-骨架二级分类/`）：
+
+- 类型常量树形化：一级 5 类下挂 9 个二级 code（攻略 5、榜单 2、资讯 2），`article_types.py` 提供层级解析与叶子遍历。
+- 阶段 B（classification task）改造：逐 URL 查正文缓存（命中免抓并续期）→ 未中真实抓取（复用 combo 抓取设施：UA / 并发 / DNS/SSRF / httpx→playwright 回退）→ 单次 LLM 调用输出 (一级, 二级|null)；分类输入从 url/title/quoted_text 采样升级为 url/title/全量正文。
+- 分类 prompt 升 version 3：两级树清单、层级约束、动态分批（token 预算默认 256000，1 字符 ≈ 1.5 token；单批 URL 数上限为第二道闸门）。
+- 新建正文缓存表 `geo_skeleton_url_content`（project × url_hash 唯一；不做物理/逻辑删除，TTL 默认 7 天仅在读取复用时判定，过期由重抓 upsert 覆盖）。
+- 分类复用与正文缓存绑定（D8）：双命中免抓免分类；仅正文命中用缓存正文重分类；正文未中必抓必分类。
+- combo 建组键改为 (域名, 一级, 二级)，`article_type_name` 取叶子名；无子类一级与二级判不出统一为一级粒度组（`article_subtype_code=''`）。
+- 阶段 C（combo task）不再抓取：按快照 url_hash 读正文缓存合成，正文缺失 URL 不参与合成、全缺 combo failed（新错误码 `combo_content_missing`）；抓取台账改聚合阶段 B 明细行（含 cache 计数）。
+- guide 冗余叶子类型列（article_type_code / article_subtype_code，写入时从 task 推导，与 run_id 冗余同模式）。
+- run 计数器改为 fetch/classified 两段口径：`url_fetch_succeeded` / `url_fetch_failed`（缓存命中计入 succeeded），`url_classified + url_classification_failed <= url_fetch_succeeded`。
+- 发布候选按 guide 叶子类型二元组取最优（契约字段名不变，`article_type_code` 值变细为二级 code）。
+- 文章生成上下文支持用发布候选返回的二级 code 反查 guide，并兼容仅保存一级 code 的历史 guide，避免候选可选但生成阶段报“骨架指南不存在”。
+- 正文抓取最大字符数统一调整为 20000；单 URL 抓取抛出未预期异常时仅将该 URL 标记为 `fetch_failed`，其余 URL 继续抓取和分类。
+- 同一分类任务中抓取成功的正文改为批量 upsert，并将抓取/缓存和内部数据类型从 `classification_execution.py` 拆分，减少主编排模块职责。
+
+### 影响范围
+
+- 代码：`article_types.py`、`services/skeleton/classification*.py`、`combo_execution.py`、`combo_types.py`、`repositories/skeleton.py`、`services/publication_candidates.py`、`geo_generate/models.py`、`core/config.py`、`worker/actors/skeleton_analysis.py`（时间限额默认值下调）。
+- 数据库：Alembic 迁移 `geo_generate_0011`：run/明细/task/guide 加列、正文缓存新表、combo 唯一索引四列版；历史 run 的旧链路没有正文抓取计数，升级时兼容回填 `url_fetch_succeeded=url_total`、`url_fetch_failed=0` 后再创建新约束，且 online 升级存在 `pending/running` 骨架 run 时在 DDL 前拒绝执行。
+- 配置：新增 `GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET`（默认 256000）、`GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS`（默认 7）；`GEO_GENERATE_SKELETON_FETCH_MAX_CHARS` 默认值调整为 20000。
+- 行为变化：分类历史结果仅在与正文缓存双命中且 version 3 时复用（正文重抓必重分类）；combo 建组粒度变细，同一信源按二级出多份骨架；combo 执行不再触网抓取；单 URL 抓取异常不再导致整个 classification task 失败。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate`：1096 passed（无基线失败）。
+- `pytest -q backend/tests/geo_monitoring`（排除环境相关 `test_report_volume_permissions`）：1965 passed。
+- Alembic：`APP_TIMEZONE=UTC alembic heads` 核对目标 revision；`upgrade geo_monitoring_0046:geo_generate_0011 --sql` 人工核查完整 SQL 与回填顺序。
+- 迁移回归：离线 SQL 断言历史 fetch 计数回填位于新增列与替换约束之间；`upgrade()` 断言非终态 run 在 DDL 前被拒绝；`pytest -q backend/tests/test_migrations.py`：55 passed。
+- prompt 文案不加断言测试（既定规则），二级准确率由 `skeleton_pipeline_probe.py` 真实域名实证人工核对（SPEC §13 开放项回填）。
+- 修复专项：`test_skeleton_classification_execution.py` 20 passed；`test_skeleton_config.py` 与 `test_tiered_fetch_tool.py` 11 passed；文章生成叶子类型反查、正文批量 upsert 均有对应回归测试。
+
+## 2026-08-20 信源 URL 分类提示词结构化优化
+
+### 变更摘要
+
+骨架 Stage B 分类的 system / user / 纠错三段提示词重写：
+
+- system 由四句平铺改为「任务 / 输入字段 / 判定规则 / 输出约束 / 类型清单」五节；补充 `quoted_text` 的业务语义（AI 回答引用该页的原文片段）与证据冲突取舍规则（`quoted_text` > `title` > `url`），并明确跨类内容按正文主体主要意图归类。
+- user 标注本批 index 覆盖范围（0 到 N），与 system 的覆盖约束呼应。
+- 纠错 prompt 由一句笼统的「未通过业务校验」改为两项自查清单（条目数与 index 覆盖、code 白名单），并显式给出期望条目数。
+- 类型清单渲染由 `code | name | description` 竖线分隔改为 `code（name）：description`；URL 块空引用标注由 `(none)` 改为「（无）」。
+
+5 类类型体系、code 白名单、业务校验与重试策略不变；`CLASSIFICATION_PROMPT_VERSION` 保持 2（类型体系未变，历史分类结果语义仍有效，继续复用，不触发全量重分类）。
+
+### 影响范围
+
+- 代码：`services/skeleton/classification.py` 三个模板与对应拼装函数（清单渲染格式、user 增传 `last_index`、纠错增传 `expected_n`）。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate`：1065 passed（含既有基线，本次无新增失败）；三段提示词拼装结果人工核对无占位符残留。
+
+## 2026-08-20 信源 URL 分类体系切换为产品一级分类（5 类）
+
+### 变更摘要
+
+骨架 Stage B 信源 URL 分类的文章类型清单由旧 12 类切换为产品定义的一级分类体系 5 类：攻略类 / 游玩体验评价 / 榜单排名类 / 景区与服务问答 / 资讯类。二级分类（单日游、多日游、单点、目的地综合、特色主题、区域属地榜单等）后续独立讨论，本次不落库、不进 Prompt。
+
+code 沿用语义最近似的旧值（`form_howto` / `form_review` / `form_ranked_list` / `form_faq` / `form_news`），仍作为骨架表业务键，name 与 description 按新体系更新；删除 `form_explainer` / `form_roundup` / `form_compare` / `form_notice` / `form_product_spec` / `form_case` / `form_opinion` 共 7 类。
+
+`classification_prompt_version` 由 1 升为 2：该版本号是分类结果复用键的一部分，升级后旧 12 类体系下的历史分类结果不再被复用，新 run 全部按 5 类重新分类。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/article_types.py`（常量 12→5，code 沿用）；`services/skeleton/classification.py`（prompt version 1→2，system 与修正 prompt 中的类型数量由写死「12 类」改为随常量动态渲染）。
+- 下游 combo 合成、发布候选、文章生成均以 code 透传或查常量表，无改动。
+- 历史数据：已删除的 7 个旧 code 分类明细不再被复用（版本号隔离）；对应 combo 任务若被重跑会按 unknown code 报错，但 run 不可重跑，无实际触发路径；文章生成读取名称快照，不受影响。
+- 测试：`tests/geo_generate/skeleton/test_article_types.py` 目录快照更新为 5 类；`test_skeleton_classification_execution.py`、`test_skeleton_combo_execution.py` 中对 FAQ 类型的索引引用改为按 code 查找。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q backend/tests/geo_generate`：1055 passed，9 failed 均为既有基线失败（`test_skeleton_preparation.py` 7 个、`test_skeleton_manual_trigger_api.py` 2 个，stash 还原改动后同样失败），本次改动未引入回归。
+
+## 2026-08-20 骨架引用文本采样去重口径改为「前缀判重取最长」
+
+### 变更摘要
+
+骨架 Stage A 引用聚合（`CitedUrl.quoted_texts`）的引用文本去重口径由「strip 后精确去重」改为「**去掉首尾空白后，前 10 字相同视为同源重复，重复组内保留完整文本最长的一份**」。
+
+背景：同一 URL 被平台多次引用时，返回的引用片段常是同一段正文的不同截断版本（如 `AAAABBBCCCC` 与 `AAAABBBCCCCCCC`），旧精确去重会把它们判为不同而全部保留，产生大量同源短片段；新口径将它们合并为一份信息最全的长版本，提升下游分类 prompt 输入质量。实测（`tw.trip.com` 近 30 天 Top 10 URL，237 条原始引用）从精确去重 71 条收敛到前缀判重 49 条。
+
+保留既有约束：**最多采样 5 条**（自 `_QUOTED_TEXT_MAX_SAMPLES` 3 提至 5）、每条存储截断 300 字；**比长用未截断的完整长度**，避免截断后误判。
+
+### 影响范围
+
+- 代码：`services/skeleton/citations.py` `_UrlAcc`——新增 `_QUOTED_TEXT_PREFIX_LEN = 10`，`_seen_quotes`（精确去重 set）替换为 `_by_prefix`（前缀 → 下标）与 `_raw_lens`（平行完整长度）；`quoted_texts` 输出契约变为最多 5 条、每条 ≤300 字。
+- 脚本：`scripts/geo_generate/skeleton_pipeline_probe.py` 复刻的 `_UrlAcc` 同步该口径，避免与生产漂移。
+- 测试：`tests/geo_generate/skeleton/test_skeleton_citations.py` 新增 `test_quoted_text_prefix_dedup_keeps_longest`（长版替换短版、短版后到不替换、不同前缀各自保留、最多 5 条）与 `test_quoted_text_prefix_dedup_truncates_longest_to_300`（按完整长度比长、存储截断 300）。
+- API 契约、数据库结构、迁移、前端无变化。
+
+### 验证方式
+
+- `pytest -q tests/geo_generate/skeleton/test_skeleton_citations.py`：新增 2 个。
+- `tests/geo_generate/skeleton` 全量：9 个失败均为既有基线失败（`test_skeleton_preparation.py` 7 个、`test_skeleton_manual_trigger_api.py` 2 个，stash 还原后同样失败），本次改动未引入回归。
 
 ## 2026-08-19 文章列表接口返回文章类型 article_type
 
@@ -127,7 +496,7 @@
 ### 验证方式
 
 - 提示词文案变更不新增测试；以既有回归兜底：骨架专项 + 文章生成 prompt / context 专项共 397 passed / 9 既有基线失败（`test_skeleton_preparation.py` 7 个与 `test_skeleton_manual_trigger_api.py` 2 个，stash 验证与本改动无关）。
-- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑对比（真实 LLM 调用，需显式授权）。
+- 实证验证：可用 `backend/scripts/geo_generate/skeleton_pipeline_probe.py --stage ABC` 重跑对比（真实 LLM 调用）。
 - 文档：骨架 JSON 结构精简 SPEC §11 已补 v7 版本记录。
 
 ## 2026-08-18 文章生成不再消费 guide_json，仅注入骨架 Markdown
@@ -183,7 +552,7 @@
 ### 验证方式
 
 - 提示词文案变更不新增测试；以既有回归兜底：骨架专项 378 passed / 1 既有基线失败（`test_skeleton_preparation.py` URL 计数，与本改动无关）。
-- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑对比（真实 LLM 调用，需显式授权）。
+- 实证验证：可用 `backend/scripts/geo_generate/skeleton_pipeline_probe.py --stage ABC` 重跑对比（真实 LLM 调用）。
 - 文档：骨架 JSON 结构精简 SPEC §11 已补 v6 版本记录。
 
 ## 2026-08-18 骨架合成提示词抽象化（prompt 升 v5）
@@ -204,7 +573,7 @@
 ### 验证方式
 
 - 提示词文案变更不新增测试；以既有回归兜底：骨架专项 378 passed / 1 既有基线失败（`test_skeleton_preparation.py` URL 计数，干净工作树同样失败，与本改动无关）。
-- 实证验证：可用 `backend/scripts/skeleton_combo_probe.py` 重跑同一 run 对比 v4/v5 骨架（真实 LLM 调用，需显式授权）。
+- 实证验证：可用 `backend/scripts/geo_generate/skeleton_pipeline_probe.py --stage ABC` 重跑同一 run 对比 v4/v5 骨架（真实 LLM 调用）。
 - 文档：骨架 JSON 结构精简 SPEC §11 已补 v5 版本记录与归纳原则说明。
 
 ## 2026-08-18 骨架合成单阶段化（不再产出 guide_json，prompt 升 v4）
@@ -667,7 +1036,7 @@ backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/skeleton/test_s
 
 ### 影响范围
 
-- 代码：`geo_generate/services/optimization/reason.py`（不再传 `max_tokens`）；`geo_generate/services/optimization/reason_prompt.py`（删除常量与 `__all__` 条目）；`scripts/evaluate_optimization_reason.py`（同步移除 `max_tokens` 传参）
+- 代码：`geo_generate/services/optimization/reason.py`（不再传 `max_tokens`）；`geo_generate/services/optimization/reason_prompt.py`（删除常量与 `__all__` 条目）；`scripts/geo_generate/evaluate_optimization_reason.py`（同步移除 `max_tokens` 传参）
 - 测试：`test_optimization_reason_generator.py`（断言调用不再限制输出 token）、`test_optimization_reason_prompt.py`（删除常量值断言）
 - 配置：无新增/删除配置项
 - 文档：本文件
@@ -1056,7 +1425,7 @@ backend/.venv/bin/python -m pytest -q --timeout=60 \
 
 ### 影响范围
 
-- 代码：`core/llm_failure_log.py`；`services/article_generation.py`、`optimization_reason.py`、`skeleton_pipeline.py`；`scripts/evaluate_optimization_reason.py`
+- 代码：`core/llm_failure_log.py`；`services/article_generation.py`、`optimization_reason.py`、`skeleton_pipeline.py`；`scripts/geo_generate/evaluate_optimization_reason.py`
 - 测试：`test_article_generation_pipeline.py`、`test_optimization_reason_generator.py`、`skeleton/test_skeleton_classify_llm_factory.py`
 - 文档：本文件
 
@@ -1274,7 +1643,7 @@ backend/.venv/bin/python -m pytest -q \
 
 ### 影响范围
 
-- 代码：`services/skeleton_pipeline.py`、`scripts/run_skeleton_analysis_project.py`
+- 代码：`services/skeleton_pipeline.py`、`scripts/geo_generate/run_skeleton_analysis_project.py`
 - 测试：`skeleton/test_skeleton_pipeline.py`
 - 文档：本文件
 - API / 迁移 / 前端：无
@@ -1537,7 +1906,7 @@ backend/.venv/bin/python -m pytest -v \
 ```
 
 - 局部目录检查；`git diff --check`
-- **真实模型评测**（`backend/scripts/evaluate_optimization_reason.py --allow-real-llm`）会产生费用，须用户另行明确授权后执行；未授权不得运行
+- **真实模型评测**（`backend/scripts/geo_generate/evaluate_optimization_reason.py --allow-real-llm`）会产生费用，须用户另行明确授权后执行；未授权不得运行
 
 ## 2026-08-08 生成文章工作台创作闭环 API 落地（骨架 + 软删）
 

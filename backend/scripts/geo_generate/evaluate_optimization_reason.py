@@ -5,12 +5,12 @@
 
 用法（仓库根目录）::
 
-    backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \\
+    backend/.venv/bin/python backend/scripts/geo_generate/evaluate_optimization_reason.py \\
       --cases backend/scripts/fixtures/optimization_reason_eval_cases.jsonl \\
       --allow-real-llm \\
       --report /tmp/optimization-reason-eval-report.jsonl
 
-    backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \\
+    backend/.venv/bin/python backend/scripts/geo_generate/evaluate_optimization_reason.py \\
       --score-report /tmp/optimization-reason-eval-report.jsonl \\
       --manual-review /tmp/optimization-reason-eval-review.jsonl
 """
@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 

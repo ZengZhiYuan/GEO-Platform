@@ -5,7 +5,7 @@
 
 用法（仓库根目录）::
 
-    backend/.venv/bin/python backend/scripts/run_optimization_analysis_one_prompt.py \\
+    backend/.venv/bin/python backend/scripts/geo_generate/run_optimization_analysis_one_prompt.py \\
       --project-id 1 \\
       --allow-real-llm
 """
@@ -19,7 +19,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Sequence
 
-_BACKEND_ROOT = Path(__file__).resolve().parents[1]
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
 if str(_BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(_BACKEND_ROOT))
 

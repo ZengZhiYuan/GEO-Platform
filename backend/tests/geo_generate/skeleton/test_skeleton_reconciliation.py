@@ -86,6 +86,8 @@ def _url_row(
     url: str,
     *,
     article_type_code: str | None,
+    fetch_status: str = "succeeded",
+    fetch_method: str | None = "trafilatura",
 ) -> dict:
     domain = url.split("/")[2]
     return {
@@ -99,6 +101,8 @@ def _url_row(
         "article_type_code": article_type_code,
         "citation_count": 1,
         "classification_prompt_version": 1,
+        "fetch_status": fetch_status,
+        "fetch_method": fetch_method,
     }
 
 
@@ -235,7 +239,8 @@ def test_expired_classification_at_max_attempts_writes_null_rows_no_combo(
 ):
     urls = ["https://max.example/a", "https://max.example/b"]
     run = _seed_run(
-        db, status="running", url_total=2, url_classified=0, url_classification_failed=0
+        db, status="running", url_total=2, url_fetch_succeeded=0,
+        url_classified=0, url_classification_failed=0
     )
     (task,) = tasks_repo.create_classification_tasks(
         db,
@@ -286,13 +291,15 @@ def test_expired_classification_at_max_attempts_writes_null_rows_no_combo(
     )
     refreshed_run = _refresh_run(db, run.id)
     assert combos == []
-    assert refreshed_run.url_classification_failed == 2
+    # lease 耗尽且未抓取：全部 URL 计 fetch_failed 占位，分类计数为 0
+    assert refreshed_run.url_fetch_failed == 2
+    assert refreshed_run.url_classification_failed == 0
     assert refreshed_run.url_classified == 0
     assert refreshed_run.combo_total == 0
     assert dispatched == []
     assert result.failed_expired == 1
     assert again.failed_expired == 0
-    assert refreshed_run.url_classification_failed == 2
+    assert refreshed_run.url_classification_failed == 0
 
 
 def test_expired_combo_at_max_attempts_increments_combo_failed_once(
@@ -302,6 +309,7 @@ def test_expired_combo_at_max_attempts_increments_combo_failed_once(
         db,
         status="running",
         url_total=1,
+        url_fetch_succeeded=1,
         url_classified=1,
         combo_total=1,
         combo_failed=0,
@@ -385,6 +393,7 @@ def test_repairs_drifted_parent_counters_from_terminal_tasks(db, session_factory
         db,
         status="running",
         url_total=3,
+        url_fetch_succeeded=0,
         url_classified=0,
         url_classification_failed=0,
         combo_total=0,
@@ -443,6 +452,7 @@ def test_does_not_rewrite_historical_terminal_parent_counters(db, session_factor
         db,
         status="succeeded",
         url_total=10,
+        url_fetch_succeeded=10,
         url_classified=9,
         url_classification_failed=1,
         combo_total=5,
@@ -471,6 +481,7 @@ def test_finalizes_running_parent_when_all_tasks_terminal(db, session_factory):
         db,
         status="running",
         url_total=2,
+        url_fetch_succeeded=2,
         url_classified=2,
         url_classification_failed=0,
         combo_total=2,
@@ -606,6 +617,7 @@ def test_repair_skips_when_parent_counters_change_concurrently(
         db,
         status="running",
         url_total=1,
+        url_fetch_succeeded=1,
         url_classified=1,
         url_classification_failed=0,
         combo_total=1,
@@ -670,6 +682,7 @@ def test_young_planners_do_not_starve_running_finalize(db, session_factory):
         status="running",
         project_id=200,
         url_total=1,
+        url_fetch_succeeded=1,
         url_classified=1,
         url_classification_failed=0,
         combo_total=1,
@@ -707,8 +720,9 @@ def test_compute_counters_joins_task_for_combo_guides(db):
         db,
         status="running",
         url_total=3,
-        url_classified=2,
-        url_classification_failed=1,
+        url_fetch_succeeded=0,
+        url_classified=0,
+        url_classification_failed=0,
         combo_total=3,
         combo_succeeded=0,
         combo_skipped=0,
@@ -759,6 +773,7 @@ def test_validate_run_integrity_detects_logical_issues(db):
         db,
         status="running",
         url_total=4,
+        url_fetch_succeeded=4,
         url_classified=4,
         url_classification_failed=0,
         combo_total=4,
@@ -819,6 +834,7 @@ def test_orphan_scans_find_dangling_guides_and_tasks(db):
         skeleton_task_id=999999,
         run_id=888888,  # 占位批次 id；孤儿语义由 skeleton_task_id 无匹配 task 表达
         tenant_id=9,
+        article_type_code=CODE_HOWTO,
         status="succeeded",
         citation_count=1,
     )
