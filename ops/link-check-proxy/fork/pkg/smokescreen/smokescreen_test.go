@@ -2161,6 +2161,11 @@ func TestMaxConcurrentConnectTunnels(t *testing.T) {
 			resp.Body.Close()
 			r.Equal(200, resp.StatusCode, "Request %d should return 200", i)
 
+			// Go 1.26+ 的 Transport 在响应体读完后把隧道连接留在空闲池
+			// （不主动关闭），服务端 ConnTracker 等不到 Close；显式关闭
+			// 空闲连接以驱动「连接关闭 → 槽位释放」路径。
+			client.CloseIdleConnections()
+
 			// Wait for connection to fully close
 			cfg.ConnTracker.Wg().Wait()
 		}

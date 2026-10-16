@@ -98,6 +98,16 @@ archive_sha256 `c79a7ee3…e57850`），由 `../scripts/import-upstream.ps1` 导
 
 ---
 
+## 依赖升级（2026-10-16，Go 10 月安全批）
+
+- **背景**：2026-10-07/08 Go 官方集中发布 14 条安全告警（13 条标准库 + `x/net` 5 条 + `x/text` 1 条），`govulncheck` 联网门禁实时拉新漏洞库后报 709 affecting，测试环境发布流水线在「Link Check Proxy Image」阶段阻断。
+- **变更范围**：`fork/go.mod`（`go 1.25.0` → `1.26.0`（`x/net` v0.60.0 的最低语言版本）；`golang.org/x/net` v0.56.0 → v0.60.0；`golang.org/x/text` v0.39.0 → **v0.42.0**（非修复公告的 v0.41.0——`x/net` v0.60.0 强制依赖 v0.42.0，已覆盖 precis panic 修复）；间接依赖 `x/mod` v0.41.0、`x/sync` v0.23.0、`x/sys` v0.48.0、`x/tools` v0.49.0）、`fork/go.sum`、`fork/vendor/` 重生成；`images.lock.json` builder 升 `golang:1.27.2`（digest `820153096fda…`，manifest-list，Docker Hub 2026-10-14；runtime distroless 与本批漏洞无关，未动）。
+- **重放清单执行**：`go mod vendor` 覆盖后已按上条目重放 goproxy `ConnectClientConnHandler` 钩子与 versioninfo `DirtyBuild=false`（两模块版本未变，重放后 `git diff` 与 HEAD 逐字节一致）。
+- **测试适配（Go 1.26+ Transport 行为）**：`TestMaxConcurrentConnectTunnels/tunnel_slots_released_on_close` 原依赖「`resp.Body.Close()` 后客户端隧道连接随即关闭」的隐式行为；Go 1.26+ 的 `http.Transport` 把隧道连接留在空闲池不主动关闭，服务端 `ConnTracker.Wg().Wait()` 永久阻塞（二分实证：旧代码 + go1.25.13 通过 0.54s，旧代码 + go1.27.2 同样挂起，与依赖升级无关）。改为每次请求断言后显式 `client.CloseIdleConnections()` 驱动「连接关闭 → 槽位释放」路径（go1.27.2 下 0.56s 通过）。
+- **验证**：go1.27.2（darwin/arm64 本地）`go vet ./...` 通过、race 全量与 cmd 四项除 `TestInvalidHost` / `TestInvalidUpstreamProxyConfiguration` 外全绿——两者为本机 fake-ip DNS（198.18.0.0/15）环境失败（`notarealhost.test` 被解析为假地址、期待 DNS 错误的路径变成 EOF；go1.25.13 下同样失败），Jenkins 真实 DNS 已于 2026-10-16 验证通过；govulncheck v1.7.0 输出 "No vulnerabilities found"。Linux amd64 权威门禁（race/vet → govulncheck → 构建 → SBOM → trivy）由 Jenkins `build.sh` 全链复跑确认。
+
+---
+
 ## 说明
 
 - 基线一致性：任何重新执行 `../scripts/import-upstream.ps1` 都会将 `fork/` 重置回上游基线（仅保留本 PATCHES.md）；实施补丁后重跑导入会丢失补丁，需先导出补丁再重放。
