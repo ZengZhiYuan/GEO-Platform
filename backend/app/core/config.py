@@ -617,6 +617,17 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
 
+    # 骨架周配置推送中台（文案生成系统）；加密登录复用 core.oss_login_crypto。
+    # 前 5 项任一为空 = 功能关闭：run 收尾跳过推送，只记 info 日志（不报错）。
+    GEO_GENERATE_COPYWRITING_BASE_URL: str = ""
+    GEO_GENERATE_COPYWRITING_CLIENT_ID: str = ""
+    GEO_GENERATE_COPYWRITING_USERNAME: str = ""
+    GEO_GENERATE_COPYWRITING_PASSWORD: SecretStr = SecretStr("")
+    GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY: str = ""
+    GEO_GENERATE_COPYWRITING_TENANT_ID: str = "000000"
+    GEO_GENERATE_COPYWRITING_PROJECT_ID: int = Field(default=1, gt=0)
+    GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
+
     # 生成文章工作台（LangGraph agentic RAG；凭证复用 GEO_GENERATE_LLM_*）
     # agent 循环预算（映射 recursion_limit）；Actor 墙钟为兜底，两者职责不混用
     GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS: int = Field(default=25, ge=1)

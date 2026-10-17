@@ -1,5 +1,52 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-17 骨架周配置自动推送中台（文案生成系统）
+
+### 变更摘要
+
+骨架分析 run 收尾（`try_finalize_run` 转为 `succeeded` / `partial_success`）且事务提交后，自动把本轮骨架产出组装为周写作配置并推送到中台（文案生成系统）：加密登录拿 token → `PUT /copywriting/internal/geoGeneration/projects/{projectId}/weeks`。`failed` 的 run 不推；中台凭据未配置时整体跳过（功能默认关闭）。
+
+- **推送内容**：`platforms[].domain` = 信源白名单 6 域名（按白名单序）；`genres` = 一级大类、`structures` = 二级分类（无二级的一级用一级自身充当 structure，同名同描述）；`writingOutline` = `guide_json` v4 `sections` 原文、`buzzwords` = 网感词以「、」拼接（空列表传空串）、`wordCountLevel` 固定 5；`weekStart` = 触发当天（Asia/Shanghai 自然日）；`generationConfigs.domain` 恒传全 6 域名。仅 `status='succeeded'` 且 `schema_version=4` 的 guide 参与组装；某域名无可推数据时不进 `platforms`。
+- **可追溯**：新表 `geo_skeleton_week_config_push`，一次推送尝试一行（含登录失败），存实际发出的完整 payload、HTTP 状态、业务码、脱敏响应摘要 / 错误。幂等：同 run 已有 `succeeded` 记录则跳过；`failed` 记录不阻断后续路径重试（reconciliation 兜底即天然重试）。
+- **失败隔离**：推送全程异常自吞，不影响 run 终态与调用方返回值；客户端无重试、无 token 缓存（一次尝试 = 一次登录 + 一次 PUT）。
+- **登录加密**：与监测侧 OSS 网关同源，直接复用 `app/core/oss_login_crypto`，零新加密代码；`encrypt-key` 请求头（OpenAPI 未写、以中台加密脚本为真实契约）。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/copywriting_client.py`（新，中台客户端）、`week_push.py`（新，payload 组装 + 推送编排 + 落库）、`combo_execution.py` / `classification_execution.py` / `reconciliation.py`（6 个 `try_finalize_run` 调用点接线：接住终态，`db.commit()` 后触发钩子；`_apply_failure_rows` 返回值由 `bool` 改为终态 `str | None`）、`backend/app/core/config.py`（新配置）。
+- 配置：`GEO_GENERATE_COPYWRITING_*` 8 项（`BASE_URL` / `CLIENT_ID` / `USERNAME` / `PASSWORD` / `RSA_PUBLIC_KEY` / `TENANT_ID=000000` / `PROJECT_ID=1` / `TIMEOUT_SECONDS=30`）；前 5 项任一为空 = 功能关闭。`.env.example` 同步占位；真实凭据由中台方提供，只进 `.env` / Nacos。
+- 数据库：迁移 `geo_generate_0012`（down `geo_generate_0011`）新建 `geo_skeleton_week_config_push`，仅建表无回填。
+- 分类体系适配：组装按 `article_types.py` 常量树数据驱动，树怎么改推送自动跟随（当前工作树分类收敛中的增删不影响本功能映射逻辑）。
+- 不修改监测侧 `OSSClient` 与报告上传链路；不做重试队列、补推 API、推送记录查询 API；不改前端。
+
+### 验证方式
+
+- TDD 先红后绿，新增 5 个测试文件 34 用例全绿：`test_week_config_push_model.py`（表结构 / ck / 无外键）、`test_copywriting_client.py`（MockTransport 登录头与密文体、code 判定、工厂未配齐返回 None）、`test_week_push_payload.py`（映射 / 排序 / 一级兜底 / v3 跳过 / 零数据域名剔除）、`test_week_push_execution.py`（成功与失败落库、幂等、failed 不阻断、全异常自吞）、`test_week_push_trigger.py`（combo 成功路径触发、失败路径不触发、reconciliation 兜底触发）。
+- 迁移：`alembic heads` 单头 `geo_generate_0012`；`upgrade geo_generate_0011:geo_generate_0012 --sql` 人工核对 DDL（JSONB / ck / 索引 / 审计字段）。
+- 待联调（需中台凭据）：真实环境跑通登录 + PUT，验证 PUT 成功响应契约（推定 HTTP 2xx 且 `code==200`）。
+
+## 2026-10-17 骨架抓取修复：头条移动 UA 分流与引文命中救援
+
+### 变更摘要
+
+修复头条信源在骨架 Stage B「全部 URL 抓取失败 → 零分类 → 零 combo」的问题（run 38 实测：m.toutiao.com 6 条 URL 全部 `quoted_not_matched`、zhuanlan.zhihu.com 85 条全部 `playwright_http_error`）。两处修复 + 一项不可修结论：
+
+- **根因一（UA 分流缺失）**：`m.toutiao.com` 不在移动 UA 分流名单（原仅 ctrip/trip），桌面 UA 被 302 跳 `www.toutiao.com` PC 端 JS 空壳（「您需要允许该网站执行 JavaScript」，21 字符非空文本）→ 引文闸门 0 命中 → `quoted_not_matched` 直接失败，Playwright 回退不触发。修复：`DEFAULT_MOBILE_UA_DOMAIN_SUFFIXES` 增加 `toutiao.com`，移动 UA 直取 m 站 SSR 全文（run38 全部 5 条 URL 实测 200，含微头条 `/w/`）。
+- **根因二（候选选错）**：即使拿到 SSR 全文，正文候选评分也会让约 118 字的结构化短片段（og:description 类，+80 结构化加分）压过含 3 处引文命中的千字 DOM 正文候选，闸门必然失败。修复：`body_extract._select_best_index` 新增**引文命中救援**——评分最优候选零命中而存在命中候选时，改选（命中数, 评分）最高者；仅在本来会因未命中失败的路径上改变选择，不影响已命中结果的既有排序；置于社交帖救援块之前，保留社交帖 JSON 对 DOM 噪声的最终权威。
+- **知乎结论（不修，接受降级）**：`zhuanlan.zhihu.com` 实测 httpx 任意 UA 均 403（风控码 40362）；headless Playwright 默认 UA 403；加固对抗（真实 Chrome UA + `disable-blink-features=AutomationControlled` + 移除 `navigator.webdriver` + locale/viewport）仍 403 落「安全验证-知乎」登录墙；内容 API `v4/articles` 403（需签名参数）。代码层无解，知乎信源继续按抓取失败降级（不出骨架）；如需突破须登录 Cookie 或代理池基础设施专项。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/clients/fetch_tool.py`（移动 UA 分流常量）、`backend/app/geo_generate/clients/body_extract.py`（候选选择救援）。
+- 测试：`test_skeleton_classification_fetch.py`（头条域名移动 UA 断言）、`test_skeleton_body_extract.py`（救援正反用例 4 条）。
+- 无新配置、无迁移；对既有信源（trip/ctrip 等）零影响——救援仅在原失败路径激活，主路径成功页面的选择结果不变。
+
+### 验证方式
+
+- TDD 先红后绿：修复前 3 红（2 救援 + 1 UA 分流），修复后 `test_skeleton_body_extract.py` + `test_skeleton_classification_fetch.py` + `test_tiered_fetch_tool.py` 共 62 passed。
+- `pytest tests/geo_generate`：1191 passed / 1 failed（`test_article_generation_prompt` 既有基线失败，与本次无关）。
+- run38 真实 URL 端到端离线冒烟（`fetch_contents` 生产链路、真实网络）：5 条头条 URL 5/5 成功且全部走 httpx 主路径（零 Playwright 渲染开销），知乎 URL 按预期干净降级（`http_error/playwright_http_error`）。
+
 ## 2026-10-16 骨架分析信源选择改为固定白名单 × 非目标导向引用
 
 ### 变更摘要

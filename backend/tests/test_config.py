@@ -234,6 +234,14 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_COPYWRITING_BASE_URL",
+        "GEO_GENERATE_COPYWRITING_CLIENT_ID",
+        "GEO_GENERATE_COPYWRITING_USERNAME",
+        "GEO_GENERATE_COPYWRITING_PASSWORD",
+        "GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY",
+        "GEO_GENERATE_COPYWRITING_TENANT_ID",
+        "GEO_GENERATE_COPYWRITING_PROJECT_ID",
+        "GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
         "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_AGENT_TRACE_ENABLED",
@@ -996,6 +1004,31 @@ def test_skeleton_classify_lease_must_exceed_actor_time_limit(tmp_path):
             GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS=900,
             GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS=900,
         )
+
+
+# ---------------------------------------------------------------------------
+# 骨架周配置推送中台：前 5 项任一为空 = 功能关闭（跳过推送）；
+# 默认值见 SPEC「2026-10-17-骨架周配置推送中台」§6。
+# ---------------------------------------------------------------------------
+
+
+def test_copywriting_push_defaults_disable_feature(tmp_path):
+    settings = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+
+    assert settings.GEO_GENERATE_COPYWRITING_BASE_URL == ""
+    assert settings.GEO_GENERATE_COPYWRITING_CLIENT_ID == ""
+    assert settings.GEO_GENERATE_COPYWRITING_USERNAME == ""
+    assert settings.GEO_GENERATE_COPYWRITING_PASSWORD.get_secret_value() == ""
+    assert settings.GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY == ""
+    assert settings.GEO_GENERATE_COPYWRITING_TENANT_ID == "000000"
+    assert settings.GEO_GENERATE_COPYWRITING_PROJECT_ID == 1
+    assert settings.GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS == 30
+
+
+@pytest.mark.parametrize("field_name", ["GEO_GENERATE_COPYWRITING_PROJECT_ID", "GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS"])
+def test_copywriting_positive_int_settings_reject_non_positive(tmp_path, field_name):
+    with pytest.raises(ValidationError, match=field_name):
+        make_settings(REPORT_STORAGE_DIR=str(tmp_path), **{field_name: 0})
 
 
 def test_skeleton_combo_lease_must_exceed_actor_time_limit(tmp_path):

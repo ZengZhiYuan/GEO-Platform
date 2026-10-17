@@ -50,7 +50,12 @@ MOBILE_FETCH_HEADERS: dict[str, str] = {
     "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
 }
 # 移动端站点（如 m.ctrip.com）对桌面 UA 返回验证页；实测移动 UA 可直取正文。
-DEFAULT_MOBILE_UA_DOMAIN_SUFFIXES: tuple[str, ...] = ("ctrip.com", "trip.com")
+# m.toutiao.com 对桌面 UA 302 跳 PC 端 JS 空壳，移动 UA 直取 SSR 全文。
+DEFAULT_MOBILE_UA_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    "ctrip.com",
+    "trip.com",
+    "toutiao.com",
+)
 
 # 不可分析 URL 排除规则：(域名精确匹配, 路径包含子串)。命中即失败
 # （错误码 url_excluded），不发起任何请求（含 Playwright 渲染）——

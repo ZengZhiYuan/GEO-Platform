@@ -18,11 +18,14 @@ def test_select_fetch_headers_desktop_by_default() -> None:
     assert "Macintosh" in headers["User-Agent"]
 
 
-def test_select_fetch_headers_mobile_for_ctrip_and_trip() -> None:
+def test_select_fetch_headers_mobile_for_ctrip_trip_and_toutiao() -> None:
     for url in [
         "https://m.ctrip.com/webapp/you/community/detail?articleId=1",
         "https://you.ctrip.com/community/detail?articleId=1",
         "https://tw.trip.com/moments/detail/hangzhou-14-144866668/",
+        # m.toutiao.com 对桌面 UA 302 跳 PC 端 JS 空壳；移动 UA 直取 SSR 全文
+        "https://m.toutiao.com/article/7578743021614481972/",
+        "https://www.toutiao.com/article/7578743021614481972/",
     ]:
         headers = select_fetch_headers(url)
         ua = headers["User-Agent"]
