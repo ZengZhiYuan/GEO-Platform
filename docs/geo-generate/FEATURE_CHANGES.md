@@ -6,7 +6,7 @@
 
 骨架分析 run 收尾（`try_finalize_run` 转为 `succeeded` / `partial_success`）且事务提交后，自动把本轮骨架产出组装为周写作配置并推送到中台（文案生成系统）：加密登录拿 token → `PUT /copywriting/internal/geoGeneration/projects/{projectId}/weeks`。`failed` 的 run 不推；中台凭据未配置时整体跳过（功能默认关闭）。
 
-- **推送内容**：`platforms[].domain` = 信源白名单 6 域名（按白名单序）；`genres` = 一级大类、`structures` = 二级分类（无二级的一级用一级自身充当 structure，同名同描述）；`writingOutline` = `guide_json` v4 `sections` 原文、`buzzwords` = 网感词以「、」拼接（空列表传空串）、`wordCountLevel` 固定 5；`weekStart` = 触发当天（Asia/Shanghai 自然日）；`generationConfigs.domain` 恒传全 6 域名，`generationConfigs.customerSegmentId` 恒传 `[""]`（通用客群——中台硬校验必填，2026-10-17 联调实测；structure 级客群字段未校验仍不传）。仅 `status='succeeded'` 且 `schema_version=4` 的 guide 参与组装；某域名无可推数据时不进 `platforms`。
+- **推送内容**：`platforms[].domain` = 信源白名单 6 域名（按白名单序）；`genres` = 一级大类、`structures` = 二级分类（无二级的一级用一级自身充当 structure，同名同描述）；`writingOutline` = `guide_json` v4 `sections` 原文、`buzzwords` = 网感词以「、」拼接（空列表传空串）、`wordCountLevel` 固定 5；`weekStart` = 触发当天（Asia/Shanghai 自然日）；`generationConfigs` 只含 `customerSegmentId: [""]`（通用客群——中台硬校验必填，2026-10-17 联调实测；不携带 domain，2026-10-17 用户拍板；structure 级客群字段未校验仍不传）。仅 `status='succeeded'` 且 `schema_version=4` 的 guide 参与组装；某域名无可推数据时不进 `platforms`。
 - **可追溯**：新表 `geo_skeleton_week_config_push`，一次推送尝试一行（含登录失败），存实际发出的完整 payload、HTTP 状态、业务码、脱敏响应摘要 / 错误。失败路径同样落上游 msg（`response_summary`，对账事实源，不只进日志）。幂等：同 run 已有 `succeeded` 记录则跳过；`failed` 记录不阻断后续路径重试（reconciliation 兜底即天然重试）。
 - **失败隔离**：推送全程异常自吞，不影响 run 终态与调用方返回值；客户端无重试、无 token 缓存（一次尝试 = 一次登录 + 一次 PUT）。
 - **登录加密**：与监测侧 OSS 网关同源，直接复用 `app/core/oss_login_crypto`，零新加密代码；`encrypt-key` 请求头（OpenAPI 未写、以中台加密脚本为真实契约）。

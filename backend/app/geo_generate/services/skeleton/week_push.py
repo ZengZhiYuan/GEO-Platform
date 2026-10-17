@@ -162,9 +162,9 @@ def build_week_config_payload(
     return {
         "weekStart": week_start,
         "writingSnapshot": {"platforms": platforms},
-        # 中台硬校验：客群 ID 数组必填，通用客群传 [""]（2026-10-17 联调实测；
-        # structure 级 customerSegmentIds 未被校验，仍不传）
-        "generationConfigs": {"domain": whitelist, "customerSegmentId": [""]},
+        # 中台硬校验：客群 ID 数组必填，通用客群传 [""]（2026-10-17 联调实测）；
+        # 用户拍板 generationConfigs 不再携带 domain（2026-10-17）
+        "generationConfigs": {"customerSegmentId": [""]},
     }
 
 

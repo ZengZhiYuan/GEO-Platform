@@ -97,7 +97,7 @@ def test_payload_full_mapping_and_ordering(db):
     # 域名按白名单序：tw.trip.com 在 m.toutiao.com 前
     domains = [p["domain"] for p in payload["writingSnapshot"]["platforms"]]
     assert domains == ["tw.trip.com", "m.toutiao.com"]
-    assert payload["generationConfigs"]["domain"] == WHITELIST
+    assert payload["generationConfigs"] == {"customerSegmentId": [""]}
 
     trip = payload["writingSnapshot"]["platforms"][0]
     # tw.trip.com 只有攻略类（form_howto）三个 structure
@@ -180,7 +180,7 @@ def test_payload_drops_domain_without_usable_guide_keeps_generation_domains(db):
     domains = [p["domain"] for p in payload["writingSnapshot"]["platforms"]]
 
     assert domains == ["tw.trip.com"]
-    assert payload["generationConfigs"]["domain"] == WHITELIST
+    assert payload["generationConfigs"] == {"customerSegmentId": [""]}
 
 
 def test_payload_returns_none_for_missing_run(db):

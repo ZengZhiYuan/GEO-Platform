@@ -26,7 +26,7 @@
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
 | D6 | `writingOutline` = `guide_json` v4 `sections` 原文透传；`buzzwords` = v4 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5` |
-| D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version = 4` 的 guide；某域名本轮无任何可推数据则不进 `platforms`，但 `generationConfigs.domain` 恒传全 6 白名单域名 |
+| D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version = 4` 的 guide；某域名本轮无任何可推数据则不进 `platforms`；`generationConfigs` 只含 `customerSegmentId: [""]`，不携带 domain（2026-10-17 用户拍板） |
 | D8 | 登录加密复用 `app/core/oss_login_crypto.encrypt_oss_login_request`（协议与中台加密脚本同源）；不重构、不复用 `OSSClient`，在生成域新建轻量客户端 |
 | D9 | 失败隔离：推送任何异常不影响 run 终态；不做重试队列 |
 | D10 | 配置未配齐（`base_url` / `client_id` / `username` / `password` / `rsa_public_key` 任一为空）→ 跳过推送并记 info 日志，不报错 |
@@ -62,8 +62,7 @@
 | `structures[].writingOutline` | `guide_json.sections`（v4 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
 | `structures[].wordCountLevel` | 固定 `5` |
-| `generationConfigs.customerSegmentId` | 恒 `[""]`（通用客群；中台硬校验必填，2026-10-17 联调实测） |
-| `generationConfigs.domain` | 全 6 白名单域名（恒定，与 platforms 实际内容无关） |
+| `generationConfigs.customerSegmentId` | 恒 `[""]`（通用客群；中台硬校验必填，2026-10-17 联调实测）；**不携带 `domain`**（2026-10-17 用户拍板去除） |
 
 ### 4.1 示例 payload
 
@@ -106,15 +105,7 @@
     ]
   },
   "generationConfigs": {
-    "customerSegmentId": [""],
-    "domain": [
-      "tw.trip.com",
-      "m.toutiao.com",
-      "m.dianping.com",
-      "iesdouyin.com",
-      "m.ctrip.com",
-      "zhuanlan.zhihu.com"
-    ]
+    "customerSegmentId": [""]
   }
 }
 ```
@@ -192,7 +183,7 @@
 
 | 类别 | 覆盖点 |
 | --- | --- |
-| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；generationConfigs 恒全 6 域名 |
+| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；generationConfigs 仅 customerSegmentId=[""] |
 | 客户端单测 | mock httpx：登录头（clientid / encrypt-key）、code 判定（200 / 非 200）、token 提取、超时异常 |
 | 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏）；同一 run 已有 `succeeded` 记录时跳过且不落新行；未配齐凭据不落行 |
 | 触发集成测试 | finalize 转终态后调用推送；推送抛异常不影响 run 终态；未配置跳过；failed 不推；多路径重复 finalize 幂等（至多一次成功推送） |
