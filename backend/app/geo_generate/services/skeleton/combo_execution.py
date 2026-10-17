@@ -26,6 +26,7 @@ from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
 from app.geo_generate.services.llm import GenerateLlm, GenerateLlmError
+from app.geo_generate.services.skeleton import week_push
 from app.geo_generate.services.skeleton.combo_types import (
     ComboInput,
     ComboResult,
@@ -457,8 +458,12 @@ def _persist_success(
         if not increment_ok:
             db.rollback()
             return "skipped"
-        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
+        terminal = skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
         db.commit()
+        # 推送在事务提交后执行（外部 HTTP 不进事务）；异常自吞不影响返回值
+        week_push.maybe_push_after_finalize(
+            db, run_id=ctx.run_id, terminal=terminal, now=now
+        )
         return "succeeded"
     except Exception:
         db.rollback()
@@ -495,8 +500,11 @@ def _persist_failure(
         ):
             db.rollback()
             return "skipped"
-        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
+        terminal = skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
         db.commit()
+        week_push.maybe_push_after_finalize(
+            db, run_id=ctx.run_id, terminal=terminal, now=now
+        )
         return "failed"
     except Exception:
         db.rollback()
@@ -535,8 +543,14 @@ def persist_lease_exhausted_failure(
             db.rollback()
             return False
         if parent_running:
-            skeleton_repo.try_finalize_run(db, run_id=int(task.run_id), now=now)
+            terminal = skeleton_repo.try_finalize_run(
+                db, run_id=int(task.run_id), now=now
+            )
         db.commit()
+        if parent_running:
+            week_push.maybe_push_after_finalize(
+                db, run_id=int(task.run_id), terminal=terminal, now=now
+            )
         return True
     except Exception:
         db.rollback()

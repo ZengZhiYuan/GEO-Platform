@@ -13,12 +13,13 @@ docs/geo-generate/生成文章工作台/2026-08-07-生成文章工作台数据�
 relationship，不依赖数据库级联；引用完整性和归属校验由仓储/服务层负责。
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Index,
     Integer,
@@ -740,3 +741,32 @@ class SkeletonTask(BaseModel):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+# 骨架周配置推送中台的追溯记录：一次推送尝试一行（含登录失败）。
+# run_id 逻辑关联（无外键，沿用 guide↔task 模式）；request_payload 存实际
+# 发出的完整 payload，供与中台对账复现。同 run 幂等查询走 (run_id, status) 索引。
+class SkeletonWeekConfigPush(BaseModel):
+    __tablename__ = "geo_skeleton_week_config_push"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('succeeded','failed')",
+            name="ck_geo_skeleton_week_config_push_status",
+        ),
+        Index("ix_geo_skeleton_week_config_push_run", "run_id", "status"),
+    )
+
+    run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 推送给中台的 weekStart（触发当天）
+    week_start: Mapped[date] = mapped_column(Date, nullable=False)
+    # 中台侧项目 id（配置项，默认 1）；本项目归属经 run_id → run.project_id 追溯
+    project_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # 实际发出的完整请求体（对账事实源）
+    request_payload: Mapped[dict] = mapped_column(JSON_VALUE, nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    business_code: Mapped[int | None] = mapped_column(Integer)
+    # 脱敏后的上游 msg / trace id（存在时）
+    response_summary: Mapped[str | None] = mapped_column(Text)
+    # 脱敏后的异常摘要（网络错误 / 登录失败等，此时 http_status 为空）
+    error_message: Mapped[str | None] = mapped_column(Text)
