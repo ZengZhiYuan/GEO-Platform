@@ -807,6 +807,22 @@ def _select_best_index(
         for index, (candidate, _, _) in enumerate(scored)
         if _is_social_json_candidate(candidate)
     ]
+
+    # 引文命中救援：评分最优候选零命中而存在命中候选时，改选命中最高者。
+    # 结构化加分可能让 og:description 类短片段胜出（如头条移动 SSR 页），
+    # 而引文命中是「该候选即被引正文」的直接证据；仅在本来会因未命中而
+    # 失败的路径上改变选择，不影响已命中候选的既有排序。置于社交块之前，
+    # 保留社交帖 JSON 对 DOM 噪声的最终权威。
+    if segments:
+        if best_index is None or scored[best_index][2] <= 0:
+            hit_indices = [
+                index for index, (_c, _s, hits) in enumerate(scored) if hits > 0
+            ]
+            if hit_indices:
+                best_index = max(
+                    hit_indices, key=lambda item: (scored[item][2], scored[item][1])
+                )
+
     if social_indices:
         matched = [index for index in social_indices if scored[index][2] > 0]
         if matched:

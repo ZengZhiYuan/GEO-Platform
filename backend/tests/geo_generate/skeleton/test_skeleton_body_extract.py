@@ -317,6 +317,75 @@ class TestQuotedWeighting:
         assert selected.preview == "正文包含 平台引"
 
 
+class TestQuotedHitRescue:
+    """引文命中救援：评分最优候选零命中而存在命中候选时，改选命中最优。
+
+    真实形态（头条移动 SSR 页）：短结构化片段（og:description 类，
+    +80 结构化加分）以评分压过含引文命中的 DOM 正文候选，导致抓取层
+    引文闸门误杀（quoted_not_matched）。救援以引文命中为「该候选即被引
+    正文」的直接证据，仅在评分最优候选零命中时改变选择。
+    """
+
+    def test_rescue_picks_quoted_hit_candidate_over_short_json(self):
+        quoted = ["被引用的关键句子内容甲"]
+        body = "开篇导语补充。" * 40 + quoted[0] + "结尾说明文字。" * 40
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"短结构化摘要。"}'
+            "</script></head>"
+            f'<body><article><p>{body}</p></article></body></html>'
+        )
+        # 无 quoted 时结构化片段按评分胜出（既有行为不变）
+        assert extract_article_body(html) == "短结构化摘要。"
+        result = extract_article_body(html, quoted_texts=quoted)
+        assert result is not None
+        assert quoted[0] in result
+        assert result != "短结构化摘要。"
+
+    def test_no_rescue_when_best_candidate_already_hits(self):
+        """评分最优候选已命中引文时，救援不改变选择。"""
+        quoted = ["结构化正文包含被引用句子。"]
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"结构化正文包含被引用句子。"}'
+            "</script></head>"
+            "<body><article><p>普通长正文段落，不含引文内容。" * 50
+            + "</p></article></body></html>"
+        )
+        assert extract_article_body(html, quoted_texts=quoted) == quoted[0]
+
+    def test_no_rescue_when_no_candidate_hits(self):
+        """全部候选零命中时保持评分选择（救援不制造幻觉命中）。"""
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"短结构化摘要。"}'
+            "</script></head>"
+            "<body><article><p>正文内容完全不相关。</p></article></body></html>"
+        )
+        assert (
+            extract_article_body(html, quoted_texts=["完全不存在的引用句子"])
+            == "短结构化摘要。"
+        )
+
+    def test_rescue_prefers_more_hits_then_score(self):
+        """多个命中候选时取（命中数, 评分）最高者。"""
+        quoted = ["命中句子甲", "命中句子乙", "命中句子丙"]
+        long_body = "铺垫内容。" * 30 + "".join(quoted)  # 命中 3 条的长正文
+        short_body = "另一段正文。" * 5 + quoted[0]  # 命中 1 条的短正文
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"短结构化摘要。"}'
+            "</script></head>"
+            "<body>"
+            f'<div class="short"><p>{short_body}</p></div>'
+            f'<article><p>{long_body}</p></article>'
+            "</body></html>"
+        )
+        result = extract_article_body(html, quoted_texts=quoted)
+        assert result is not None
+        assert all(q in result for q in quoted)
+
+
 class TestEmptyInput:
     @pytest.mark.parametrize(
         "empty",
