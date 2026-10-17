@@ -28,6 +28,7 @@ from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.skeleton import week_push
 from app.geo_generate.services.skeleton.citations import CitedUrl, SourceGroup
 from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
@@ -394,8 +395,12 @@ def _persist_success(
         ):
             db.rollback()
             return "skipped", []
-        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
+        terminal = skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
         db.commit()
+        # 推送在事务提交后执行（外部 HTTP 不进事务）；异常自吞不影响返回值
+        week_push.maybe_push_after_finalize(
+            db, run_id=ctx.run_id, terminal=terminal, now=now
+        )
         return "succeeded", [int(row.id) for row in created_combos]
     except Exception:
         db.rollback()
@@ -447,10 +452,16 @@ def _persist_failure(
         ):
             db.rollback()
             return "skipped"
-        if not _apply_failure_rows(db, ctx=ctx, source=source, url_results=url_results, now=now):
+        terminal = _apply_failure_rows(
+            db, ctx=ctx, source=source, url_results=url_results, now=now
+        )
+        if terminal is None:
             db.rollback()
             return "skipped"
         db.commit()
+        week_push.maybe_push_after_finalize(
+            db, run_id=ctx.run_id, terminal=terminal, now=now
+        )
         return "failed"
     except Exception:
         db.rollback()
@@ -466,7 +477,7 @@ def _apply_failure_rows(
     source: SourceGroup,
     url_results: dict[str, _UrlResult] | None,
     now: datetime,
-) -> bool:
+) -> str | None:
     """失败路径写 NULL 分类行（fetch 状态随 url_results 保留）并计 fetch/分类计数。
 
     - ``url_results`` 为 None（context 阶段失败，未抓取）：全部 URL 计 fetch_failed
@@ -547,9 +558,9 @@ def _apply_failure_rows(
         fetch_failed_delta=fetch_failed_delta,
         failed_delta=failed_delta,
     ):
-        return False
-    skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
-    return True
+        return None
+    # 返回终态供调用方在 commit 后触发推送钩子（None = 计数冲突未落）
+    return skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
 
 
 def persist_lease_exhausted_failure(
@@ -579,12 +590,19 @@ def persist_lease_exhausted_failure(
             and not bool(parent.is_deleted)
             and parent.status == "running"
         )
-        if parent_running and not _apply_failure_rows(
-            db, ctx=ctx, source=source, url_results=None, now=now
-        ):
-            db.rollback()
-            return False
+        terminal: str | None = None
+        if parent_running:
+            terminal = _apply_failure_rows(
+                db, ctx=ctx, source=source, url_results=None, now=now
+            )
+            if terminal is None:
+                db.rollback()
+                return False
         db.commit()
+        if parent_running:
+            week_push.maybe_push_after_finalize(
+                db, run_id=ctx.run_id, terminal=terminal, now=now
+            )
         return True
     except Exception:
         db.rollback()

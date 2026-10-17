@@ -1,0 +1,198 @@
+"""build_week_config_payload 组装测试（SPEC「2026-10-17-骨架周配置推送中台」§4）。"""
+
+from datetime import datetime
+
+from app.geo_generate.models import SkeletonArticleGuide, SkeletonTask
+from app.geo_generate.services.skeleton.week_push import build_week_config_payload
+from tests.geo_generate.skeleton.conftest import _seed_run
+
+
+def _v4_guide_json(sections: str = "## 大纲\n要点：写什么。", buzzwords=None) -> dict:
+    return {
+        "schema_version": 4,
+        "sections": sections,
+        "buzzwords": buzzwords if buzzwords is not None else [],
+    }
+
+
+def _seed_combo_with_guide(
+    db,
+    run,
+    *,
+    domain: str,
+    type_code: str,
+    subtype_code: str = "",
+    status: str = "succeeded",
+    guide_json: dict | None = None,
+) -> None:
+    task = SkeletonTask(
+        run_id=run.id,
+        tenant_id=run.tenant_id,
+        kind="combo",
+        normalized_domain=domain,
+        article_type_code=type_code,
+        article_subtype_code=subtype_code,
+        article_type_name=type_code,
+        input_snapshot={"urls": []},
+        status="succeeded",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    db.add(
+        SkeletonArticleGuide(
+            skeleton_task_id=task.id,
+            run_id=run.id,
+            tenant_id=run.tenant_id,
+            article_type_code=type_code,
+            article_subtype_code=subtype_code,
+            status=status,
+            guide_json=guide_json,
+        )
+    )
+    db.commit()
+
+
+def _now() -> datetime:
+    return datetime(2026, 10, 17, 12, 0, 0)
+
+
+WHITELIST = [
+    "tw.trip.com",
+    "m.toutiao.com",
+    "m.dianping.com",
+    "iesdouyin.com",
+    "m.ctrip.com",
+    "zhuanlan.zhihu.com",
+]
+
+
+def test_payload_full_mapping_and_ordering(db):
+    run = _seed_run(db, status="succeeded")
+    # 故意乱序插入，验证输出按白名单序 / 一级声明序 / 叶子声明序排列
+    # （article_type_code 恒为一级 code，叶子 code 放 article_subtype_code）
+    _seed_combo_with_guide(
+        db, run, domain="m.toutiao.com", type_code="form_review",
+        guide_json=_v4_guide_json(buzzwords=["亲测", "避雷"]),
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_multi_day",
+        guide_json=_v4_guide_json(buzzwords=["抄作业"]),
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        guide_json=_v4_guide_json(),  # 一级粒度组（subtype=''）
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+
+    assert payload is not None
+    assert payload["weekStart"] == "2026-10-17"
+    # 域名按白名单序：tw.trip.com 在 m.toutiao.com 前
+    domains = [p["domain"] for p in payload["writingSnapshot"]["platforms"]]
+    assert domains == ["tw.trip.com", "m.toutiao.com"]
+    assert payload["generationConfigs"]["domain"] == WHITELIST
+
+    trip = payload["writingSnapshot"]["platforms"][0]
+    # tw.trip.com 只有攻略类（form_howto）三个 structure
+    assert [g["name"] for g in trip["genres"]] == ["攻略类"]
+    howto = trip["genres"][0]
+    # structure 按叶子声明序：单日游在多日游前；一级粒度组排最前（一级自身序）
+    assert [s["name"] for s in howto["structures"]] == [
+        "攻略类",
+        "单日游攻略",
+        "多日游攻略",
+    ]
+    single_day = howto["structures"][1]
+    assert single_day["description"] == "以一天为周期的行程安排,支持多个景点，当天往返，如「一日游路线」「一天怎么玩」"
+    assert single_day["writingOutline"] == "## 大纲\n要点：写什么。"
+    assert single_day["buzzwords"] == ""
+    assert single_day["wordCountLevel"] == 5
+
+    review = payload["writingSnapshot"]["platforms"][1]["genres"][0]
+    assert review["name"] == "游玩体验评价"
+    assert [s["name"] for s in review["structures"]] == ["游玩体验评价"]
+    review_structure = review["structures"][0]
+    # buzzwords 以「、」拼接
+    assert review_structure["buzzwords"] == "亲测、避雷"
+
+
+def test_payload_genre_and_structure_share_name_for_childless_type(db):
+    run = _seed_run(db, status="succeeded")
+    # form_review 无二级：guide 挂一级粒度，structure 用一级自身（同名同描述）
+    _seed_combo_with_guide(
+        db, run, domain="m.dianping.com", type_code="form_review",
+        guide_json=_v4_guide_json(),
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    platform = payload["writingSnapshot"]["platforms"][0]
+    genre = platform["genres"][0]
+    structure = genre["structures"][0]
+
+    assert genre["name"] == "游玩体验评价"
+    assert structure["name"] == genre["name"]
+    assert structure["description"] == genre["description"]
+
+
+def test_payload_skips_non_v4_and_non_succeeded_guides(db):
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json={"schema_version": 3, "title_pattern": "x", "sections": []},
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_multi_day",
+        guide_json=None,
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_theme", status="skipped",
+        guide_json=_v4_guide_json(),
+    )
+
+    assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
+
+
+def test_payload_drops_domain_without_usable_guide_keeps_generation_domains(db):
+    run = _seed_run(db, status="succeeded")
+    # iesdouyin.com 只有一个 v3 guide（不可推）→ 域名整体不进 platforms
+    _seed_combo_with_guide(
+        db, run, domain="iesdouyin.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json={"schema_version": 3, "title_pattern": "x", "sections": []},
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(buzzwords=["避雷"]),
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    domains = [p["domain"] for p in payload["writingSnapshot"]["platforms"]]
+
+    assert domains == ["tw.trip.com"]
+    assert payload["generationConfigs"]["domain"] == WHITELIST
+
+
+def test_payload_returns_none_for_missing_run(db):
+    assert build_week_config_payload(db, run_id=999999, now=_now()) is None
+
+
+def test_payload_returns_none_for_pending_run(db):
+    run = _seed_run(db, status="pending")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+
+    assert build_week_config_payload(db, run_id=run.id, now=_now()) is None

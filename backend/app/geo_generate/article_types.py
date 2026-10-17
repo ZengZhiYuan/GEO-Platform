@@ -24,7 +24,7 @@ SKELETON_ARTICLE_TYPES: tuple[SkeletonArticleType, ...] = (
         children=(
             SkeletonArticleType("guide_single_day", "单日游攻略", "以一天为周期的行程安排,支持多个景点，当天往返，如「一日游路线」「一天怎么玩」"),
             SkeletonArticleType("guide_multi_day", "多日游攻略", "2-5 日行程，按天分块的多日路线与住宿衔接"),
-            SkeletonArticleType("guide_single_spot", "单点攻略", "围绕单个景区/景点的深度游玩指南：怎么玩、值不值、避坑"),
+            # SkeletonArticleType("guide_single_spot", "单点攻略", "围绕单个景区/景点的深度游玩指南：怎么玩、值不值、避坑"),
             SkeletonArticleType("guide_destination", "目的地综合攻略", "以城市/目的地为单位的综合指引，吃住行游购全覆盖"),
             SkeletonArticleType("guide_theme", "特色主题攻略", "围绕特定主题玩法的攻略，如亲子、夜游、情侣、研学"),
         ),
@@ -39,16 +39,16 @@ SKELETON_ARTICLE_TYPES: tuple[SkeletonArticleType, ...] = (
             SkeletonArticleType("ranking_theme", "特色主题榜单", "按主题/玩法组织的榜单，如「亲子游 Top10」「最佳赏秋地」"),
         ),
     ),
-    SkeletonArticleType("form_faq", "景区与服务问答", "围绕景区、服务设施等的问答内容，一问一答或 FAQ 汇总"),
-    SkeletonArticleType(
-        "form_news",
-        "资讯类",
-        "城市文旅新闻与景区 / 品牌信息介绍，含行业动态、官方公告、活动信息与品牌介绍页",
-        children=(
-            SkeletonArticleType("news_city", "城市文旅新闻", "城市文旅动态、政策、节庆活动新闻"),
-            SkeletonArticleType("news_brand", "景区与品牌信息介绍", "景区/品牌的官方信息、公告、介绍页"),
-        ),
-    ),
+    # SkeletonArticleType("form_faq", "景区与服务问答", "围绕景区、服务设施等的问答内容，一问一答或 FAQ 汇总"),
+    # SkeletonArticleType(
+    #     "form_news",
+    #     "资讯类",
+    #     "城市文旅新闻与景区 / 品牌信息介绍，含行业动态、官方公告、活动信息与品牌介绍页",
+    #     children=(
+    #         SkeletonArticleType("news_city", "城市文旅新闻", "城市文旅动态、政策、节庆活动新闻"),
+    #         SkeletonArticleType("news_brand", "景区与品牌信息介绍", "景区/品牌的官方信息、公告、介绍页"),
+    #     ),
+    # ),
 )
 SKELETON_ARTICLE_TYPE_CODES = frozenset(item.code for item in SKELETON_ARTICLE_TYPES)
 SKELETON_ARTICLE_SUBTYPE_CODES = frozenset(

@@ -19,6 +19,7 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.services.skeleton import week_push
 from app.geo_generate.services.skeleton.classification_execution import (
     persist_lease_exhausted_failure as persist_expired_classification,
 )
@@ -422,6 +423,8 @@ def _repair_and_finalize(
             repaired = True
         terminal = skeleton_repo.try_finalize_run(db, run_id=run_id, now=now)
         db.commit()
+        # 兜底路径同样触发周配置推送（commit 后；failed 记录不阻断重试）
+        week_push.maybe_push_after_finalize(db, run_id=run_id, terminal=terminal, now=now)
         return repaired, terminal is not None
     except Exception:
         db.rollback()

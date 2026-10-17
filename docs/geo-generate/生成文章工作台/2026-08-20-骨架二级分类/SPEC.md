@@ -83,7 +83,7 @@ Stage C（改造）：combo task 执行：
 
 ### 6.1 抓取
 
-- 复用 combo 现有抓取设施（fetch_tool、浏览器 UA、并发信号量、DNS/SSRF 校验），默认并发沿用现值（3）。
+- 复用 combo 现有抓取设施（fetch_tool、浏览器 UA、并发信号量、DNS/SSRF 校验），默认并发沿用现值（3）。浏览器 UA 按域名分流移动/桌面（2026-10-17 起 `toutiao.com` 加入移动名单：m 站移动 UA 直取 SSR 全文，桌面 UA 被 302 跳 PC 端 JS 空壳）；正文候选选择含引文命中救援（评分最优候选零命中而存在命中候选时改选命中最优，2026-10-17，详见 FEATURE_CHANGES）。知乎 `zhuanlan.zhihu.com` 实测受登录墙风控（40362），按抓取失败降级，属已知接受项。
 - 每个 URL 先查正文缓存：命中且未过期 → 直接使用，`fetch_method='cache'`，并续期（更新 `fetched_at` 与 `source_run_id`）；未命中或过期 → 真实抓取，成功后 upsert 缓存行。
 - 抓取失败：明细行 `fetch_status='failed'` + `fetch_error`，两类型列 NULL，`content_id` NULL；该 URL 不进分类批次、不进任何 combo。
 - 全部 URL 抓取失败的域名：classification task 不失败，按 0 分类成功收尾（沿用全链路 partial_success 容错哲学），combo 数相应为 0。
