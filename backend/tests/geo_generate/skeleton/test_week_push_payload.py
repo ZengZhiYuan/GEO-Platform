@@ -196,3 +196,17 @@ def test_payload_returns_none_for_pending_run(db):
     )
 
     assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
+
+
+def test_payload_generation_configs_carries_customer_segment_id(db):
+    # 中台硬校验：generationConfigs.customerSegmentId 必填，通用客群传 [""]
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+
+    assert payload["generationConfigs"]["customerSegmentId"] == [""]

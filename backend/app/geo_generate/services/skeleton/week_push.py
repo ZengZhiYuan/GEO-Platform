@@ -162,7 +162,9 @@ def build_week_config_payload(
     return {
         "weekStart": week_start,
         "writingSnapshot": {"platforms": platforms},
-        "generationConfigs": {"domain": whitelist},
+        # 中台硬校验：客群 ID 数组必填，通用客群传 [""]（2026-10-17 联调实测；
+        # structure 级 customerSegmentIds 未被校验，仍不传）
+        "generationConfigs": {"domain": whitelist, "customerSegmentId": [""]},
     }
 
 
@@ -254,13 +256,15 @@ def push_week_config_for_run(
         record.status = "failed"
         record.http_status = exc.http_status
         record.business_code = exc.business_code
+        # 失败同样落上游 msg（对账事实源）；error_message 保留异常链路摘要
+        record.response_summary = exc.upstream_message
         record.error_message = _truncate(str(exc))
         logger.warning(
-            "week push failed run_id=%s http=%s business_code=%s error=%s",
+            "week push failed run_id=%s http=%s business_code=%s upstream=%s",
             run_id,
             exc.http_status,
             exc.business_code,
-            record.error_message,
+            exc.upstream_message,
         )
     except Exception as exc:  # noqa: BLE001 — 旁路功能绝不向上抛
         record.status = "failed"

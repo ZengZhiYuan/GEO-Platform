@@ -22,7 +22,7 @@
 | --- | --- |
 | D1 | 触发：run 经 `try_finalize_run` CAS 转终态（`succeeded` / `partial_success`，即 `combo_succeeded > 0`）后自动触发；`failed` 不推 |
 | D2 | `weekStart` = 触发当天日期（`YYYY-MM-DD`）；`projectId` 为配置项，默认 `1` |
-| D3 | 不调用客群接口；请求不含 `customerSegmentIds` / `customerSegmentId` 字段 |
+| D3 | ~~不调用客群接口、请求不含客群字段~~（**2026-10-17 联调修订**：中台硬校验「客群ID数组必须填写且至少包含一项，通用客群请传[\\"\\"]」，`generationConfigs.customerSegmentId` 恒传 `[""]`；structure 级 `customerSegmentIds` 未被校验，仍不传；不调用客群查询接口不变） |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
 | D6 | `writingOutline` = `guide_json` v4 `sections` 原文透传；`buzzwords` = v4 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5` |
@@ -62,6 +62,7 @@
 | `structures[].writingOutline` | `guide_json.sections`（v4 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
 | `structures[].wordCountLevel` | 固定 `5` |
+| `generationConfigs.customerSegmentId` | 恒 `[""]`（通用客群；中台硬校验必填，2026-10-17 联调实测） |
 | `generationConfigs.domain` | 全 6 白名单域名（恒定，与 platforms 实际内容无关） |
 
 ### 4.1 示例 payload
@@ -105,6 +106,7 @@
     ]
   },
   "generationConfigs": {
+    "customerSegmentId": [""],
     "domain": [
       "tw.trip.com",
       "m.toutiao.com",
@@ -170,7 +172,7 @@
 | `request_payload` | JSON | 实际发出的完整 payload（追溯与对账的事实源） |
 | `http_status` | Integer，可空 | PUT 响应 HTTP 状态码 |
 | `business_code` | Integer，可空 | PUT 响应业务 `code` |
-| `response_summary` | Text，可空 | 脱敏后的 `msg`、trace id（`x-request-id` 等响应头，存在时记录） |
+| `response_summary` | Text，可空 | 脱敏后的上游 `msg` + trace id（响应头存在时记录）；**成功与业务失败路径都落**（失败经 `CopywritingPushError.upstream_message` 传递，2026-10-17 补） |
 | `error_message` | Text，可空 | 脱敏后的异常摘要（网络错误 / 登录失败等，此时 http_status 为空） |
 | 基类时间戳 | | `created_at` 即推送时间 |
 

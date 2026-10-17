@@ -100,9 +100,10 @@ def test_push_failure_writes_failed_record_and_swallows(db):
     run = _seed_run_with_v4_guide(db)
     client = FakeClient(
         exc=CopywritingPushError(
-            "copywriting step=put_week_config business_code=40301",
+            "copywriting step=put_week_config business_code=500",
             http_status=200,
-            business_code=40301,
+            business_code=500,
+            upstream_message="客群ID数组必须填写且至少包含一项，通用客群请传[\"\"]",
         )
     )
 
@@ -115,8 +116,10 @@ def test_push_failure_writes_failed_record_and_swallows(db):
     )
     assert record.status == "failed"
     assert record.http_status == 200
-    assert record.business_code == 40301
-    assert "business_code=40301" in record.error_message
+    assert record.business_code == 500
+    assert "business_code=500" in record.error_message
+    # 失败路径同样落上游 msg（对账事实源，此前只进日志不进库）
+    assert "客群ID数组必须填写" in record.response_summary
     # run 终态不受影响
     db.refresh(run)
     assert run.status == "succeeded"
