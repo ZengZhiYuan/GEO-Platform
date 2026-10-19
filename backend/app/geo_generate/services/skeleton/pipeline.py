@@ -43,6 +43,10 @@ DEFAULT_SOURCE_DOMAIN_WHITELIST = (
     "tw.trip.com,m.toutiao.com,m.dianping.com,iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
 )
 
+# 周级调度在整点触发，run 创建时刻会比计划时刻晚数秒；
+# 判定近期 run 时留出容差，避免上周同一时刻的 run 被误判为「间隔内」而隔周跳过。
+_RECENT_RUN_BOUNDARY_GRACE = timedelta(minutes=10)
+
 
 def _settings_csv_list(settings: Any, name: str, default: str) -> list[str]:
     """读取逗号分隔配置为去空白、去重、保序的列表；兼容已解析的列表值。"""
@@ -248,7 +252,9 @@ def enqueue_skeleton_batch(
     interval_days = _settings_int(
         cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
     )
-    since = moment - timedelta(days=interval_days)
+    since = (
+        moment - timedelta(days=interval_days) + _RECENT_RUN_BOUNDARY_GRACE
+    )
     result = SkeletonBatchEnqueueResult()
 
     projects = list(
