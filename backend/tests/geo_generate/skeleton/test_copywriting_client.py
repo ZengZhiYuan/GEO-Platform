@@ -141,15 +141,17 @@ def test_put_week_config_put_business_code_rejected(credentials):
     client = _client(
         credentials,
         _login_capture_put(
-            _LOGIN_OK, {"code": 40301, "msg": "无权限"}, requests
+            _LOGIN_OK, {"code": 500, "msg": "客群ID数组必须填写且至少包含一项，通用客群请传[\"\"]"}, requests
         ),
     )
 
     with pytest.raises(CopywritingPushError) as exc_info:
         client.put_week_config(project_id=1, payload={})
 
-    assert exc_info.value.business_code == 40301
+    assert exc_info.value.business_code == 500
     assert exc_info.value.http_status == 200
+    # 上游 msg 随异常带出，供推送记录落 response_summary（对账事实源）
+    assert "客群ID数组必须填写" in exc_info.value.upstream_message
     assert [r.method for r in requests] == ["POST", "PUT"]
 
 

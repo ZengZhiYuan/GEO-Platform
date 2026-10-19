@@ -271,6 +271,7 @@ def _persist(
     result: Any,
     llm_url_hashes: list[str],
     model_name: str = "skeleton-agent-model",
+    analysis_evidence: dict | None = None,
 ) -> str:
     ctx = _TaskContext(
         task_id=task.id,
@@ -296,6 +297,7 @@ def _persist(
         llm_url_hashes=llm_url_hashes,
         model_name=model_name,
         now=NOW,
+        analysis_evidence=analysis_evidence,
     )
 
 
@@ -333,7 +335,7 @@ def test_unselected_url_not_in_final_set(db, session_factory, project, run):
     combo, snapshot = _combo_and_snapshot(urls)
     llm = FakeLlm()
 
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=2, llm=llm, run_id=run.id
     )
 
@@ -346,7 +348,9 @@ def test_unselected_url_not_in_final_set(db, session_factory, project, run):
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
@@ -374,7 +378,7 @@ def test_budget_evicted_url_not_in_final_set_or_ids(
         return [u for u in selected if u.url in (URL_A, URL_B)]
 
     monkeypatch.setattr(combo_mod, "fit_urls_to_context_budget", _fit)
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm, run_id=run.id
     )
 
@@ -386,7 +390,9 @@ def test_budget_evicted_url_not_in_final_set_or_ids(
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
@@ -420,7 +426,7 @@ def test_missing_single_content_excluded_from_final_set(
     )
     llm = FakeLlm()
 
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm, run_id=run.id
     )
 
@@ -433,7 +439,9 @@ def test_missing_single_content_excluded_from_final_set(
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
@@ -479,7 +487,7 @@ def test_zero_usable_skipped(db, session_factory, project, run):
     combo, snapshot = _combo_and_snapshot(urls)
     llm = FakeLlm()
 
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm, run_id=run.id,
         fetch_summary=FetchSummary(
             total=1, attempted=1, succeeded=0, skipped=1, method_counts={}
@@ -502,7 +510,7 @@ def test_invalid_output_skipped(db, session_factory, project, run):
         ]
     )
 
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm,
         run_id=run.id, max_attempts=3,
     )
@@ -514,7 +522,9 @@ def test_invalid_output_skipped(db, session_factory, project, run):
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
@@ -534,7 +544,7 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
     combo, snapshot = _combo_and_snapshot(urls)
     llm = FakeLlm()
 
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm, run_id=run.id
     )
 
@@ -552,7 +562,9 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
@@ -593,7 +605,7 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
         ]
     )
 
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm, run_id=run.id
     )
 
@@ -605,7 +617,9 @@ def test_non_retryable_llm_error_maps_skipped_llm_error_and_persists(
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
@@ -647,7 +661,7 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
         ],
     )
     llm = FakeLlm()
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=3, llm=llm,
         run_id=run.id, max_prompt_chars=60_000,
     )
@@ -663,9 +677,108 @@ def test_real_budget_fit_evicts_low_priority_url(db, session_factory, project, r
     task = _seed_combo_task(db, run=run, snapshot=snapshot)
     _persist(
         db, session_factory, run=run, task=task, combo=combo, snapshot=snapshot,
-        result=result, llm_url_hashes=llm_url_hashes,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
     db.expire_all()
     guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert set(guide.llm_input_url_ids) == {rows[_url_hash(URL_A)].id}
+
+
+def test_execute_returns_frozen_evidence_for_final_urls(
+    db, session_factory, project, run
+):
+    """succeeded 时返回冻结证据：只含最终 URL，正文摘要对应实际输入。"""
+    import hashlib
+
+    urls = [_cited(URL_A, citation_count=5), _cited(URL_B, citation_count=3)]
+    _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
+    llm = FakeLlm()
+
+    result, llm_url_hashes, evidence = _run_execute(
+        combo, snapshot, select_k=2, llm=llm, run_id=run.id
+    )
+
+    assert result.status == "succeeded"
+    assert evidence is not None
+    assert evidence["schema_version"] == 1
+    sample_urls = {s["url"] for s in evidence["samples"]}
+    assert sample_urls == {URL_A, URL_B}
+    by_url = {s["url"]: s for s in evidence["samples"]}
+    expected_body = f"这是 {URL_A} 的文章正文。\n\n包含实际内容。"
+    assert by_url[URL_A]["body_sha256"] == hashlib.sha256(
+        expected_body.encode("utf-8")
+    ).hexdigest()
+    assert by_url[URL_A]["citation_count"] == 5
+
+
+def test_persist_success_saves_evidence_with_guide(
+    db, session_factory, project, run
+):
+    """evidence 与 guide 同一短事务保存：guide.analysis_evidence 落库可读。"""
+    urls = [_cited(URL_A, citation_count=5), _cited(URL_B, citation_count=3)]
+    _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
+    llm = FakeLlm()
+
+    result, llm_url_hashes, evidence = _run_execute(
+        combo, snapshot, select_k=2, llm=llm, run_id=run.id
+    )
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    outcome = _persist(
+        db,
+        session_factory,
+        run=run,
+        task=task,
+        combo=combo,
+        snapshot=snapshot,
+        result=result,
+        llm_url_hashes=llm_url_hashes,
+        analysis_evidence=evidence,
+    )
+    assert outcome == "succeeded"
+    db.expire_all()
+    guide = _load_only_guide(db, task.id)
+    assert guide.analysis_evidence is not None
+    assert guide.analysis_evidence["schema_version"] == 1
+    assert {s["url"] for s in guide.analysis_evidence["samples"]} == {URL_A, URL_B}
+
+
+def test_persist_skipped_guide_has_no_evidence(
+    db, session_factory, project, run
+):
+    """skipped 组合不携带证据（evidence=None）。"""
+    urls = [_cited(URL_A, citation_count=5)]
+    _insert_classifications(db, run_id=run.id, project_id=project.id, urls=urls)
+    combo, snapshot = _combo_and_snapshot(urls)
+    llm = FakeLlm(
+        parsed_outcomes=[
+            GenerateLlmError("boom", retryable=False, code="server_error"),
+        ]
+    )
+    result, _hashes, evidence = _run_execute(
+        combo, snapshot, select_k=1, llm=llm, run_id=run.id
+    )
+    assert result.status == "skipped"
+    assert evidence is None
+
+    task = _seed_combo_task(db, run=run, snapshot=snapshot)
+    outcome = _persist(
+        db,
+        session_factory,
+        run=run,
+        task=task,
+        combo=combo,
+        snapshot=snapshot,
+        result=result,
+        llm_url_hashes=[],
+        analysis_evidence=evidence,
+    )
+    assert outcome == "succeeded"  # skipped 也是任务成功收尾
+    db.expire_all()
+    guide = _load_only_guide(db, task.id)
+    assert guide.status == "skipped"
+    assert guide.analysis_evidence is None

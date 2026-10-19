@@ -13,7 +13,7 @@ from typing import Any, Literal
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.geo_generate.models import SkeletonTask
+from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 
 _TERMINAL_TASK_STATUSES = ("succeeded", "failed")
 _NON_TERMINAL_TASK_STATUSES = ("pending", "running")
@@ -23,7 +23,7 @@ _NON_TERMINAL_TASK_STATUSES = ("pending", "running")
 class ClaimedSkeletonTask:
     task_id: int
     run_id: int
-    kind: Literal["classification", "combo"]
+    kind: Literal["classification", "combo", "run_analysis"]
     attempt_count: int
 
 
@@ -119,6 +119,142 @@ def insert_combo_tasks(db: Session, rows: Sequence[dict]) -> list[SkeletonTask]:
     db.add_all(created)
     db.flush()
     return created
+
+
+def insert_run_analysis_task(
+    db: Session, *, run_id: int, tenant_id: int | None, now: datetime
+) -> SkeletonTask:
+    """创建 run 级整体分析 task（每 run 唯一）；flush 不 commit。
+
+    重复插入由部分唯一索引 ``uq_geo_skeleton_task_run_analysis`` 拒绝；
+    调用方须在自身事务内处理 IntegrityError 并整体回滚。
+    """
+    row = SkeletonTask(
+        run_id=run_id,
+        tenant_id=tenant_id,
+        kind="run_analysis",
+        normalized_domain="",
+        article_type_code=None,
+        article_subtype_code="",
+        input_snapshot={
+            "schema_version": 1,
+            "run_id": run_id,
+            "prompt_version": 1,
+        },
+        status="pending",
+        # 对齐 combo：创建即可见 due 扫描（finalize 无首轮 dispatch 回调，
+        # 补投完全依赖 reconciliation 的 due 扫描）
+        next_dispatch_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def claim_run_analysis_task(
+    db: Session,
+    task_id: int,
+    *,
+    now: datetime,
+    lease_expires_at: datetime,
+    max_attempts: int,
+) -> ClaimedSkeletonTask | None:
+    """认领 run_analysis task：理由为空受模型阶段次数限制，理由非空不受限。
+
+    SPEC §7.3：理由已保存后，过期 task 仍可认领以完成推送收尾；
+    attempt_count 单调递增不归零。复用现有 CAS 字段与 fencing 语义。
+    """
+    task = db.get(SkeletonTask, task_id)
+    if task is None or task.is_deleted or task.kind != "run_analysis":
+        db.rollback()
+        return None
+    run = db.get(SkeletonAnalysisRun, int(task.run_id))
+    reason_saved = bool(run is not None and not run.is_deleted
+                        and (run.analysis_reason or "").strip())
+
+    conditions = [
+        SkeletonTask.id == task_id,
+        SkeletonTask.kind == "run_analysis",
+        SkeletonTask.status == "pending",
+        SkeletonTask.is_deleted.is_(False),
+    ]
+    if not reason_saved:
+        conditions.append(SkeletonTask.attempt_count < max_attempts)
+    result = db.execute(
+        update(SkeletonTask)
+        .where(*conditions)
+        .values(
+            status="running",
+            attempt_count=SkeletonTask.attempt_count + 1,
+            lease_expires_at=lease_expires_at,
+            next_dispatch_at=None,
+            error_summary=None,
+            started_at=func.coalesce(SkeletonTask.started_at, now),
+        )
+    )
+    if int(result.rowcount or 0) != 1:
+        db.rollback()
+        return None
+    db.flush()
+    row = db.get(SkeletonTask, task_id)
+    if row is None:
+        return None
+    db.refresh(row)
+    return ClaimedSkeletonTask(
+        task_id=task_id,
+        run_id=int(row.run_id),
+        kind="run_analysis",
+        attempt_count=int(row.attempt_count),
+    )
+
+
+def is_current_run_analysis_attempt(
+    db: Session, *, task_id: int, claimed_attempt: int, now: datetime
+) -> bool:
+    """fencing 检查：当前 running attempt 且 lease 未过期（推送/完成前短事务调用）。"""
+    row = db.execute(
+        select(SkeletonTask.id)
+        .where(
+            SkeletonTask.id == task_id,
+            SkeletonTask.kind == "run_analysis",
+            SkeletonTask.status == "running",
+            SkeletonTask.attempt_count == claimed_attempt,
+            SkeletonTask.lease_expires_at.is_not(None),
+            SkeletonTask.lease_expires_at > now,
+            SkeletonTask.is_deleted.is_(False),
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    return row is not None
+
+
+def save_run_analysis_input(
+    db: Session,
+    *,
+    task_id: int,
+    claimed_attempt: int,
+    snapshot: dict,
+    now: datetime,
+) -> bool:
+    """fencing 保存不可变整体输入快照：当前 running attempt + 有效 lease 才写入。
+
+    已有同类型快照时直接视为成功（恢复路径复用，不重写）。仅 flush 不 commit。
+    """
+    task = db.get(SkeletonTask, task_id)
+    if task is None or task.is_deleted:
+        return False
+    existing = dict(task.input_snapshot or {})
+    if existing.get("type") == "run_analysis_input" and "payload" in existing:
+        return True
+    if not is_current_run_analysis_attempt(
+        db, task_id=task_id, claimed_attempt=claimed_attempt, now=now
+    ):
+        return False
+    task.input_snapshot = snapshot
+    db.flush()
+    return True
 
 
 def list_due_dispatch(

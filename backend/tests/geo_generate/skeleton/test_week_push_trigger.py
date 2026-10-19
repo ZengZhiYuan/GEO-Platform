@@ -106,7 +106,7 @@ def _prepare_executable_combo(db, run, project):
 
 def test_persist_success_finalizes_and_triggers_push(db, project, run, push_spy, monkeypatch):
     combo, snapshot, task = _prepare_executable_combo(db, run, project)
-    result, llm_url_hashes = _run_execute(
+    result, llm_url_hashes, analysis_evidence = _run_execute(
         combo, snapshot, select_k=5, llm=FakeLlm(), run_id=run.id
     )
     assert result.status == "succeeded"
@@ -120,6 +120,7 @@ def test_persist_success_finalizes_and_triggers_push(db, project, run, push_spy,
         snapshot=snapshot,
         result=result,
         llm_url_hashes=llm_url_hashes,
+        analysis_evidence=analysis_evidence,
     )
 
     assert outcome == "succeeded"

@@ -441,6 +441,153 @@ def test_skeleton_url_content_upsert_semantics(db):
         db.commit()
 
 
+def test_run_and_guide_carry_analysis_columns_default_null(db, skeleton_run):
+    """run.analysis_reason 与 guide.analysis_evidence 可空、默认 NULL（历史行不回填）。"""
+    from sqlalchemy import Text as SAText
+
+    assert "analysis_reason" in SkeletonAnalysisRun.__table__.c
+    assert SkeletonAnalysisRun.__table__.c.analysis_reason.nullable is True
+    assert isinstance(SkeletonAnalysisRun.__table__.c.analysis_reason.type, SAText)
+
+    assert "analysis_evidence" in SkeletonArticleGuide.__table__.c
+    assert SkeletonArticleGuide.__table__.c.analysis_evidence.nullable is True
+
+    task = _seed_combo_task(db, skeleton_run)
+    guide = SkeletonArticleGuide(
+        skeleton_task_id=task.id,
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        article_type_code="form_howto",
+        status="succeeded",
+    )
+    db.add(guide)
+    db.commit()
+    db.refresh(guide)
+    assert guide.analysis_evidence is None
+    assert skeleton_run.analysis_reason is None
+
+
+def test_skeleton_task_kind_allows_run_analysis(db, skeleton_run):
+    """run_analysis task：domain 空串、一级 NULL、二级空串，可正常插入。"""
+    row = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="run_analysis",
+        normalized_domain="",
+        article_type_code=None,
+        article_subtype_code="",
+        input_snapshot={"schema_version": 1},
+        status="pending",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    assert row.kind == "run_analysis"
+    assert row.normalized_domain == ""
+    assert row.article_type_code is None
+    assert row.article_subtype_code == ""
+
+
+def test_run_analysis_task_requires_empty_domain_and_null_type(db, skeleton_run):
+    """run_analysis 违反 domain 空串 / 一级 NULL / 二级空串约束时拒绝。"""
+    bad_domain = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="run_analysis",
+        normalized_domain="example.com",
+        article_type_code=None,
+        article_subtype_code="",
+        input_snapshot={},
+        status="pending",
+    )
+    db.add(bad_domain)
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+    bad_type = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="run_analysis",
+        normalized_domain="",
+        article_type_code="form_howto",
+        article_subtype_code="",
+        input_snapshot={},
+        status="pending",
+    )
+    db.add(bad_type)
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def _seed_run_analysis_task(db, skeleton_run) -> SkeletonTask:
+    row = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="run_analysis",
+        normalized_domain="",
+        article_type_code=None,
+        article_subtype_code="",
+        input_snapshot={"schema_version": 1},
+        status="pending",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_run_analysis_task_unique_per_run(db, skeleton_run):
+    """同 run 只允许一条未软删 run_analysis task；软删后可再插。"""
+    _seed_run_analysis_task(db, skeleton_run)
+    db.add(
+        SkeletonTask(
+            run_id=skeleton_run.id,
+            tenant_id=skeleton_run.tenant_id,
+            kind="run_analysis",
+            normalized_domain="",
+            article_type_code=None,
+            article_subtype_code="",
+            input_snapshot={},
+            status="pending",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.commit()
+
+    db.rollback()
+    existing = (
+        db.query(SkeletonTask)
+        .filter(
+            SkeletonTask.run_id == skeleton_run.id,
+            SkeletonTask.kind == "run_analysis",
+        )
+        .one()
+    )
+    existing.is_deleted = True
+    db.commit()
+
+    replacement = SkeletonTask(
+        run_id=skeleton_run.id,
+        tenant_id=skeleton_run.tenant_id,
+        kind="run_analysis",
+        normalized_domain="",
+        article_type_code=None,
+        article_subtype_code="",
+        input_snapshot={},
+        status="pending",
+    )
+    db.add(replacement)
+    db.commit()
+    db.refresh(replacement)
+    assert replacement.id != existing.id
+
+
+def test_run_analysis_task_partial_unique_index_exists():
+    index_names = {idx.name for idx in SkeletonTask.__table__.indexes}
+    assert "uq_geo_skeleton_task_run_analysis" in index_names
+
+
 def test_guide_second_insert_same_task_rejected_by_unique(db, skeleton_run):
     task = SkeletonTask(
         run_id=skeleton_run.id,

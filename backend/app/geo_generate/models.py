@@ -509,6 +509,9 @@ class SkeletonAnalysisRun(BaseModel):
     error_summary: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # run 级整体分析理由（Markdown）：由 run_analysis task 一次整体 LLM 生成，
+    # 成功后不可自动覆盖；历史 run 保持 NULL 不回填
+    analysis_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # URL 分类明细：每 URL 一行，含抓取台账字段。
@@ -660,6 +663,9 @@ class SkeletonArticleGuide(BaseModel):
     llm_input_url_ids: Mapped[list[int] | None] = mapped_column(
         JSON_VALUE, nullable=True
     )
+    # 组合成功时冻结的实际输入证据（schema_version=1：原始摘录 + 来源 + 引用
+    # 元数据）；供 run 级整体分析读取，与可变正文缓存解耦。历史行 NULL 不回填
+    analysis_evidence: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     model_name: Mapped[str | None] = mapped_column(String(128))
     prompt_version: Mapped[int] = mapped_column(
         Integer, default=1, server_default="1", nullable=False
@@ -671,13 +677,15 @@ class SkeletonTask(BaseModel):
     __tablename__ = "geo_skeleton_task"
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('classification','combo')",
+            "kind IN ('classification','combo','run_analysis')",
             name="ck_geo_skeleton_task_kind",
         ),
         CheckConstraint(
             "(kind = 'classification' AND article_type_code IS NULL AND"
             " article_subtype_code = '')"
-            " OR (kind = 'combo' AND article_type_code IS NOT NULL)",
+            " OR (kind = 'combo' AND article_type_code IS NOT NULL)"
+            " OR (kind = 'run_analysis' AND normalized_domain = '' AND"
+            " article_type_code IS NULL AND article_subtype_code = '')",
             name="ck_geo_skeleton_task_article_type_by_kind",
         ),
         CheckConstraint(
@@ -697,6 +705,13 @@ class SkeletonTask(BaseModel):
             unique=True,
             postgresql_where=text("kind = 'combo' AND is_deleted = false"),
             sqlite_where=text("kind = 'combo' AND is_deleted = 0"),
+        ),
+        Index(
+            "uq_geo_skeleton_task_run_analysis",
+            "run_id",
+            unique=True,
+            postgresql_where=text("kind = 'run_analysis' AND is_deleted = false"),
+            sqlite_where=text("kind = 'run_analysis' AND is_deleted = 0"),
         ),
         Index("ix_geo_skeleton_task_run_kind_status", "run_id", "kind", "status", "id"),
         Index("ix_geo_skeleton_task_dispatch_due", "status", "next_dispatch_at", "id"),
@@ -757,7 +772,7 @@ class SkeletonWeekConfigPush(BaseModel):
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # 推送给中台的 weekStart（触发当天）
+    # 推送给中台的 weekStart（触发当周周一，上海自然周口径）
     week_start: Mapped[date] = mapped_column(Date, nullable=False)
     # 中台侧项目 id（配置项，默认 1）；本项目归属经 run_id → run.project_id 追溯
     project_id: Mapped[int] = mapped_column(Integer, nullable=False)

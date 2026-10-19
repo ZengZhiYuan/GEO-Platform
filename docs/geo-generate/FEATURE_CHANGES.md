@@ -1,13 +1,116 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-19 周配置推送按中台真实契约收敛请求字段（真实联调）
+
+### 变更摘要
+
+骨架周配置推送的请求体按中台真实契约收敛为三个顶层字段：`weekStart`、`writingSnapshot`、`analysisReason`。
+
+- 删除 `generationConfigs`（含 `customerSegmentId`）。2026-10-17 的「客群 ID 必填」结论被真实联调推翻：中台对多余顶层字段直接 400，返回「请求参数格式错误：周配置仅支持weekStart、writingSnapshot和analysisReason，请移除其他字段」。
+- run 级整体分析理由 `analysisReason` 从 `writingSnapshot.analysisReason` 上移到请求体顶层；历史 run 仍不带该键。
+- `weekStart`、`platforms` / `genres` / `structures` 映射与 `wordCountLevel` 不变。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/week_push.py`（`build_week_config_payload` 的顶层字段集合）。
+- 测试：`test_week_push_payload.py` 改为断言顶层字段集合；`test_run_analysis_execution.py` 端到端断言顶层理由。
+- 文档：本文件与《2026-10-19-骨架运行整体分析理由》SPEC §9 / §10、《2026-10-17-骨架周配置推送中台》SPEC D3 / D7 / §4 / §9 同步。
+- 无新配置、无迁移、无公共 API 变化。
+
+### 验证方式
+
+- 真实中台联调（用户显式授权，2026-10-19）：用 run 41 真实数据构建可推送数据集（14 套 v4 骨架、3 域名、468 字符 run 级理由），走生产 `build_week_config_payload` + `CopywritingClient` 一次登录 + 一次 PUT：
+  - 首次按旧字段形态发送 → HTTP 200 / code=400（中台指出多余字段）。
+  - 收敛字段后重发 → HTTP 200 / code=200 / msg=`操作成功`，推送记录落 `succeeded`。
+- 回归：`test_week_push_payload.py` 11 passed；`test_week_push_execution.py` + `test_week_push_trigger.py` 13 passed；`test_run_analysis_execution.py` 19 passed。
+- 未验证：理由长度上限、理由内来源链接、历史 run 缺该字段时的中台行为。
+
+## 2026-10-19 整体分析理由精简输入（Prompt v3）
+
+### 变更摘要
+
+整体分析保留全部成功骨架、大纲原文、网感词、分类定义和覆盖统计。每组按冻结顺序只提供一篇精简证据：标题、一个公共 URL、引用次数、首段引文前 150 字符、正文摘录前 500 字符。不再用剩余预算补齐所有证据。
+
+### 影响范围
+
+- 模型输入使用紧凑 JSON 和 E1 / E2 短号关联，去掉内部 ID、hash、重复链接、原文位置和平台引用明细。完整证据仍保存在 guide，所选原始证据及审计信息保留在 task 快照。
+- 默认 system+user 预算从 120000 降为 30000 字符，同步配置、run 创建、执行回退和 probe 默认值；既有显式配置与 run 冻结预算不覆盖。必需内容放不下时仍明确失败，不删骨架、不拆为多次汇总。
+- 预算拟合与实际调用共用同一业务投影和渲染。旧全量快照恢复时也精简发送，原快照和已保存理由不重写；新建最终快照记录实际 Prompt v3。
+- 输入区分冻结证据总数与实际提供数，并明确抽样、摘录及长度限制。输出仍由模型自由组织 Markdown；run 级存储、中台映射和组合合成 Prompt 不变。
+
+### 验证方式
+
+- Red-Green TDD 覆盖每组固定一篇、完整骨架保留、证据关联、内部字段剔除、原文裁剪、冻结总数保留、旧大快照和预算精确边界。六个专项文件 77 passed，含两条既有依赖弃用警告。
+- 离线重放现有 v1～v5 输入：system+user 均由 118997 降为 25446 字符，减少约 78.6%；14 套骨架与网感词完整，实际提供 14 篇精简证据。仅验证输入体积与完整性，不代表已验证模型效果。
+- 加入配置与推送回归后，十文件共 276 passed，含两条既有依赖弃用警告。独立审查未发现本轮实质问题；Python AST、文档局部检查、`git diff --check` 和 CodeGraph 同步通过。Ruff 无新增问题（修改前 16 条，当前 15 条既有问题）。
+- 补入当前全部分类定义后，离线输入 26352 字符，仍在默认预算内。未调用真实模型、中台或数据库。
+
+## 2026-10-19 整体分析理由放开表达结构（Prompt v2）
+
+### 变更摘要
+
+run 级整体分析理由由固定四个三级标题、固定顺序和 400～600 字目标，改为模型根据实际骨架与证据自主选择分析角度、标题、段落和顺序。要求结论有依据、内容简短完整、重要限制清楚；JSON `analysis_reason` 字段及事实约束保持不变。
+
+### 影响范围
+
+- `services/skeleton/prompts.py` 的 `SKELETON_RUN_ANALYSIS_PROMPT_VERSION` 由 1 升至 2，只调整 run 级 system Prompt；组合合成 Prompt、整体输入、预算、存储和中台映射不变。
+- 同步本主题 SPEC / PLAN 与相关测试。取消固定四段和字数的测试断言；调用与解析回归使用自由组织的 Markdown。已保存理由不重写。
+
+### 验证方式
+
+- 提示词文案调整，沿用输入渲染、结构化解析、重试和执行链路回归，不通过关键词断言模拟模型语义效果。`test_run_analysis_prompts.py`、`test_run_analysis.py`、`test_run_analysis_input.py`、`test_run_analysis_execution.py` 共 57 passed，含两条既有依赖弃用警告。
+- 未调用真实模型或中台。整体输入体积另做离线诊断，本条不表示已实现输入压缩。
+
+## 2026-10-19 骨架运行整体分析理由（run 级 analysisReason）
+
+### 变更摘要
+
+新版骨架 run（创建时冻结 `params.run_analysis_version=1`）在全部组合结束后，由一次独立的无工具 LLM 整体分析生成唯一一份 Markdown 理由（`analysis_reason`），概括本轮内容观察、骨架选择依据、写作策略与适用边界；并随中台周快照以请求体顶层 `analysisReason` 透传（2026-10-19 真实联调确认字段位置，见上方条目）。
+
+- **生成时机**：父 run 终态（`succeeded` / `partial_success` 且有成功骨架）与唯一 `run_analysis` task 同事务落库；组合成功时从实际输入 URL 冻结原始证据（`guide.analysis_evidence`，含正文摘录、标题、引用元数据）供整体分析读取，不依赖可变正文缓存。
+- **输入与预算**：整体输入 = run 范围与窗口、覆盖统计（含失败分布）、全部成功 v4 骨架、按组轮询抽样的冻结证据；`GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS`（默认 120000 字符，run 创建时快照）超预算明确失败，不静默丢组。
+- **任务化**：`SkeletonTask` 新增 `kind=run_analysis`（每 run 唯一部分唯一索引），复用 skeleton_task 队列、分发、lease 与 fencing；LLM 调用、broker send、中台 HTTP 均在数据库事务外；理由已保存后恢复零 LLM 直接收尾推送。
+- **失败隔离**：汇总失败只影响 `run_analysis` task（理由保持 NULL、不推送新版周快照）；父 run 终态、combo 计数、既有骨架均不变。历史 run 不回填、不新增模型请求、推送行为不变。
+- **推送**：新版 run 收尾钩子不再立即推送（等理由）；理由就绪后由 `run_analysis` task 完成一次携带理由的推送；中台未配置时理由照常生成。历史 run 旧 payload 形态不变。
+
+### 影响范围
+
+- 代码：`models.py`（`run.analysis_reason`、`guide.analysis_evidence`、`run_analysis` kind 与唯一索引）、`repositories/skeleton.py`（finalize 同事务建汇总任务）、`repositories/skeleton_tasks.py`（run_analysis 认领/快照/fencing）、`services/skeleton/` 新增 `run_analysis_input.py`、`run_analysis.py`、`run_analysis_execution.py`（`prompts.py` 新增 run 级 Prompt v1）、`combo_execution.py`（证据冻结透传）、`dispatch.py` / `reconciliation.py` / `week_push.py`、`worker/actors/skeleton_analysis.py`（新 Actor）、`core/config.py`（新配置）与 `core/llm_failure_log.py`（新失败来源）。
+- 配置：`GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS=120000`（正整数）；`.env.example` 同步。
+- 数据库：迁移 `geo_generate_0013`（down `geo_generate_0012`）——两列可空新增、`geo_skeleton_task` 两个 check 扩展与部分唯一索引；不回填。
+- 中台契约：`analysisReason` 已确认位于请求体顶层（2026-10-19 联调）；字段长度 / 链接 / 旧版缺字段行为仍未验证。请求体同时不再发送 `generationConfigs`。
+- 不新增查询 / 补跑 API，不改前端，不把理由注入文章生成。
+
+### 验证方式
+
+- TDD 先红后绿：新增 `test_run_analysis_input.py`（21）、`test_run_analysis.py`（7）、`test_run_analysis_prompts.py`（8）、`test_run_analysis_execution.py`（19）专项 + 任务 1 模型 / 仓储 / pipeline / 迁移基线 13 例；骨架全目录回归 590+ 通过，失败仅剩 11 个与本次无关的既有基线失败（article_types / classification_execution / synthesize，HEAD 基线 worktree 复现确认）。
+- 迁移：`alembic heads` 单头 `geo_generate_0013`；`upgrade geo_generate_0012:geo_generate_0013 --sql` 人工核对 DDL。
+- 端到端：partial_success 场景「多组合 → 唯一整体任务 → 一次 LLM → 理由落库 → 一次携带理由的推送」，覆盖推送失败保留理由、中台未配置照常生成、理由保存后零 LLM 恢复、迟到 attempt 隔离、lease 耗尽只影响汇总 task。
+- 待联调（需中台确认字段位置与真实凭据）：真实模型效果评估与中台 PUT 验证。
+
+## 2026-10-19 骨架周配置推送 weekStart 改为当周周一
+
+### 变更摘要
+
+骨架分析收尾后推送中台周配置的 `weekStart` 字段，从「触发当天日期」改为「触发当周的周一日期」（`YYYY-MM-DD`）。周口径与优化分析对齐：Asia/Shanghai 自然周、周一为一周之始（周日晚触发仍归上周一，周一凌晨触发即新一周）。落库字段 `geo_skeleton_week_config_push.week_start` 同步改为当周周一，与 payload 保持一致。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/week_push.py`（新增 `_week_start_date`，payload `weekStart` 与落库 `week_start` 两处统一取用）；`backend/app/geo_generate/models.py` 仅注释同步，无结构变化。
+- 对中台契约无字段增删，仅取值口径变化；无新配置、无迁移、无前端改动。
+
+### 验证方式
+
+- TDD 先红后绿：新增「周六 / 周日晚 / 周一凌晨三边界取周一」专项测试并调整既有断言（2026-10-17 周六触发 → `2026-10-12`）；week_push 相关 3 个测试文件 24 用例全部通过。
+
 ## 2026-10-17 骨架周配置自动推送中台（文案生成系统）
 
 ### 变更摘要
 
 骨架分析 run 收尾（`try_finalize_run` 转为 `succeeded` / `partial_success`）且事务提交后，自动把本轮骨架产出组装为周写作配置并推送到中台（文案生成系统）：加密登录拿 token → `PUT /copywriting/internal/geoGeneration/projects/{projectId}/weeks`。`failed` 的 run 不推；中台凭据未配置时整体跳过（功能默认关闭）。
 
-- **推送内容**：`platforms[].domain` = 信源白名单 6 域名（按白名单序）；`genres` = 一级大类、`structures` = 二级分类（无二级的一级用一级自身充当 structure，同名同描述）；`writingOutline` = `guide_json` v4 `sections` 原文、`buzzwords` = 网感词以「、」拼接（空列表传空串）、`wordCountLevel` 固定 5；`weekStart` = 触发当天（Asia/Shanghai 自然日）；`generationConfigs.domain` 恒传全 6 域名。仅 `status='succeeded'` 且 `schema_version=4` 的 guide 参与组装；某域名无可推数据时不进 `platforms`。
-- **可追溯**：新表 `geo_skeleton_week_config_push`，一次推送尝试一行（含登录失败），存实际发出的完整 payload、HTTP 状态、业务码、脱敏响应摘要 / 错误。幂等：同 run 已有 `succeeded` 记录则跳过；`failed` 记录不阻断后续路径重试（reconciliation 兜底即天然重试）。
+- **推送内容**：`platforms[].domain` = 信源白名单 6 域名（按白名单序）；`genres` = 一级大类、`structures` = 二级分类（无二级的一级用一级自身充当 structure，同名同描述）；`writingOutline` = `guide_json` v4 `sections` 原文、`buzzwords` = 网感词以「、」拼接（空列表传空串）、`wordCountLevel` 固定 5；`weekStart` = 触发当天（Asia/Shanghai 自然日，2026-10-19 起改为当周周一）；~~`generationConfigs` 只含 `customerSegmentId: [""]`~~（2026-10-19 真实联调后已整块移除，中台只接受三个顶层字段，见上方条目）。仅 `status='succeeded'` 且 `schema_version=4` 的 guide 参与组装；某域名无可推数据时不进 `platforms`。
+- **可追溯**：新表 `geo_skeleton_week_config_push`，一次推送尝试一行（含登录失败），存实际发出的完整 payload、HTTP 状态、业务码、脱敏响应摘要 / 错误。失败路径同样落上游 msg（`response_summary`，对账事实源，不只进日志）。幂等：同 run 已有 `succeeded` 记录则跳过；`failed` 记录不阻断后续路径重试（reconciliation 兜底即天然重试）。
 - **失败隔离**：推送全程异常自吞，不影响 run 终态与调用方返回值；客户端无重试、无 token 缓存（一次尝试 = 一次登录 + 一次 PUT）。
 - **登录加密**：与监测侧 OSS 网关同源，直接复用 `app/core/oss_login_crypto`，零新加密代码；`encrypt-key` 请求头（OpenAPI 未写、以中台加密脚本为真实契约）。
 

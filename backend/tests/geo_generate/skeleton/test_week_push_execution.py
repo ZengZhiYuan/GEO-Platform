@@ -6,7 +6,7 @@ SPEC「2026-10-17-骨架周配置推送中台」§5 / §7：
 - 客户端任何异常 → 落 failed 记录且不向上抛；落库失败也不向上抛。
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 
@@ -88,9 +88,10 @@ def test_push_success_writes_succeeded_record(db):
     assert record.business_code == 200
     assert record.response_summary == "success"
     assert record.error_message is None
-    assert record.week_start == _NOW.date()
+    # _NOW=2026-10-17（周六）→ week_start 取当周周一 2026-10-12
+    assert record.week_start == date(2026, 10, 12)
     assert record.project_id == 1  # 中台 projectId（配置默认）
-    assert record.request_payload["weekStart"] == "2026-10-17"
+    assert record.request_payload["weekStart"] == "2026-10-12"
     # 发出的 payload 与落库一致
     assert client.calls[0]["payload"] == record.request_payload
     assert client.calls[0]["project_id"] == 1
@@ -100,9 +101,10 @@ def test_push_failure_writes_failed_record_and_swallows(db):
     run = _seed_run_with_v4_guide(db)
     client = FakeClient(
         exc=CopywritingPushError(
-            "copywriting step=put_week_config business_code=40301",
+            "copywriting step=put_week_config business_code=500",
             http_status=200,
-            business_code=40301,
+            business_code=500,
+            upstream_message="客群ID数组必须填写且至少包含一项，通用客群请传[\"\"]",
         )
     )
 
@@ -115,8 +117,10 @@ def test_push_failure_writes_failed_record_and_swallows(db):
     )
     assert record.status == "failed"
     assert record.http_status == 200
-    assert record.business_code == 40301
-    assert "business_code=40301" in record.error_message
+    assert record.business_code == 500
+    assert "business_code=500" in record.error_message
+    # 失败路径同样落上游 msg（对账事实源，此前只进日志不进库）
+    assert "客群ID数组必须填写" in record.response_summary
     # run 终态不受影响
     db.refresh(run)
     assert run.status == "succeeded"

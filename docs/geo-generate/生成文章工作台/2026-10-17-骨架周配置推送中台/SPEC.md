@@ -1,7 +1,8 @@
 # 骨架周配置推送中台 SPEC
 
 > 日期：2026-10-17
-> 状态：待评审
+> 状态：已实施；2026-10-19 真实联调修订请求体字段（见 D3 / §4）
+> 修订：2026-10-19 联调确认请求体只接受 `weekStart` / `writingSnapshot` / `analysisReason`，`generationConfigs` 已移除，`analysisReason` 位于顶层
 > 关联文档：
 >
 > - [信源文章骨架分析 SPEC](../2026-08-09-信源文章骨架分析/SPEC.md)（run / guide 事实源）
@@ -21,12 +22,12 @@
 | # | 决策 |
 | --- | --- |
 | D1 | 触发：run 经 `try_finalize_run` CAS 转终态（`succeeded` / `partial_success`，即 `combo_succeeded > 0`）后自动触发；`failed` 不推 |
-| D2 | `weekStart` = 触发当天日期（`YYYY-MM-DD`）；`projectId` 为配置项，默认 `1` |
-| D3 | 不调用客群接口；请求不含 `customerSegmentIds` / `customerSegmentId` 字段 |
+| D2 | `weekStart` = ~~触发当天日期~~ **触发当周周一日期**（`YYYY-MM-DD`，上海自然周口径、周一为一周之始，与优化分析 `_week_start_store` 对齐；**2026-10-19 修订**）；`projectId` 为配置项，默认 `1` |
+| D3 | ~~不调用客群接口、请求不含客群字段~~ → ~~`generationConfigs.customerSegmentId` 恒传 `[""]`（2026-10-17）~~ → **2026-10-19 联调修订：请求体不传 `generationConfigs`**。真实中台返回 code=400「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」。不调用客群查询接口不变 |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
 | D6 | `writingOutline` = `guide_json` v4 `sections` 原文透传；`buzzwords` = v4 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5` |
-| D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version = 4` 的 guide；某域名本轮无任何可推数据则不进 `platforms`，但 `generationConfigs.domain` 恒传全 6 白名单域名 |
+| D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version = 4` 的 guide；某域名本轮无任何可推数据则不进 `platforms`；请求体顶层只保留中台允许的字段（2026-10-19 联调修订，见 D3） |
 | D8 | 登录加密复用 `app/core/oss_login_crypto.encrypt_oss_login_request`（协议与中台加密脚本同源）；不重构、不复用 `OSSClient`，在生成域新建轻量客户端 |
 | D9 | 失败隔离：推送任何异常不影响 run 终态；不做重试队列 |
 | D10 | 配置未配齐（`base_url` / `client_id` / `username` / `password` / `rsa_public_key` 任一为空）→ 跳过推送并记 info 日志，不报错 |
@@ -49,26 +50,28 @@
 
 - 请求头：`Authorization: Bearer <access_token>`、`clientid`。
 - 请求体：见 §4 示例。
-- 成功判定：HTTP 2xx 且业务 `code == 200`。openapi 未给响应示例，此为按网关家族惯例的推定，**联调时验证**。
+- 请求体顶层只允许 `weekStart` / `writingSnapshot` / `analysisReason`；其他字段返回 code=400。
+- 成功判定：HTTP 2xx 且业务 `code == 200`（`msg` = `操作成功`）。**2026-10-19 真实联调已验证**。
 
 ## 4. 请求体字段映射
 
 | 中台字段 | 来源 |
 | --- | --- |
-| `weekStart` | 触发当天（`YYYY-MM-DD`） |
+| `weekStart` | 触发当周周一（`YYYY-MM-DD`，上海自然周；2026-10-19 起，此前为触发当天） |
 | `writingSnapshot.platforms[].domain` | guide 归属 `normalized_domain`（经 task 关联），限白名单 6 域名 |
 | `platforms[].genres[].name` / `description` | 一级大类 name / description |
 | `genres[].structures[].name` / `description` | 二级分类 name / description；无二级的一级用自身 |
 | `structures[].writingOutline` | `guide_json.sections`（v4 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
 | `structures[].wordCountLevel` | 固定 `5` |
-| `generationConfigs.domain` | 全 6 白名单域名（恒定，与 platforms 实际内容无关） |
+| `analysisReason`（2026-10-19 新增，**顶层字段**） | 新版 run（`params.run_analysis_version=1`）的 run 级整体分析理由 `geo_skeleton_analysis_run.analysis_reason`，Markdown 原文透传，整个请求只出现一次，不写入 `structures`；理由未生成时本次不推送（由 `run_analysis` task 在理由落库后触发）。**2026-10-19 真实联调确认：字段位于请求体顶层（不在 `writingSnapshot` 内）**；468 字符 Markdown 实测通过（HTTP 200 / code 200）。长度上限、是否接受来源链接、旧版缺该字段时中台行为仍未验证；历史 run 旧 payload 不含该字段 |
+| ~~`generationConfigs.customerSegmentId`~~ | **2026-10-19 删除**：中台只接受 `weekStart` / `writingSnapshot` / `analysisReason`，其他顶层字段直接 400。2026-10-17 的「客群 ID 必填」结论已被本次实测推翻 |
 
 ### 4.1 示例 payload
 
 ```json
 {
-  "weekStart": "2026-10-17",
+  "weekStart": "2026-10-12",
   "writingSnapshot": {
     "platforms": [
       {
@@ -104,16 +107,7 @@
       }
     ]
   },
-  "generationConfigs": {
-    "domain": [
-      "tw.trip.com",
-      "m.toutiao.com",
-      "m.dianping.com",
-      "iesdouyin.com",
-      "m.ctrip.com",
-      "zhuanlan.zhihu.com"
-    ]
-  }
+  "analysisReason": "### 1. 情绪定调\n样本普遍以……（Markdown 原文；仅新版 run 携带，历史 run 无此键）"
 }
 ```
 
@@ -170,7 +164,7 @@
 | `request_payload` | JSON | 实际发出的完整 payload（追溯与对账的事实源） |
 | `http_status` | Integer，可空 | PUT 响应 HTTP 状态码 |
 | `business_code` | Integer，可空 | PUT 响应业务 `code` |
-| `response_summary` | Text，可空 | 脱敏后的 `msg`、trace id（`x-request-id` 等响应头，存在时记录） |
+| `response_summary` | Text，可空 | 脱敏后的上游 `msg` + trace id（响应头存在时记录）；**成功与业务失败路径都落**（失败经 `CopywritingPushError.upstream_message` 传递，2026-10-17 补） |
 | `error_message` | Text，可空 | 脱敏后的异常摘要（网络错误 / 登录失败等，此时 http_status 为空） |
 | 基类时间戳 | | `created_at` 即推送时间 |
 
@@ -190,12 +184,12 @@
 
 | 类别 | 覆盖点 |
 | --- | --- |
-| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；generationConfigs 恒全 6 域名 |
+| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 取触发当周周一（周六 / 周日晚 / 周一凌晨三个边界时刻） |
 | 客户端单测 | mock httpx：登录头（clientid / encrypt-key）、code 判定（200 / 非 200）、token 提取、超时异常 |
 | 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏）；同一 run 已有 `succeeded` 记录时跳过且不落新行；未配齐凭据不落行 |
 | 触发集成测试 | finalize 转终态后调用推送；推送抛异常不影响 run 终态；未配置跳过；failed 不推；多路径重复 finalize 幂等（至多一次成功推送） |
 | 迁移验证 | `alembic heads` 单头、`upgrade head --sql` 可生成（按仓库最小验证命令） |
-| 联调验证 | 真实中台环境跑通登录 + PUT；确认 PUT 成功响应契约（§3.2 推定项）；由用户提供凭据并显式授权后执行 |
+| 联调验证 | 2026-10-19 已完成：run 41 真实数据（14 套 v4 骨架、3 域名、468 字符 run 级理由）→ HTTP 200 / code 200 / `操作成功`；同次联调确认 `generationConfigs` 必须移除、`analysisReason` 为顶层字段 |
 
 ## 10. 明确不做
 
