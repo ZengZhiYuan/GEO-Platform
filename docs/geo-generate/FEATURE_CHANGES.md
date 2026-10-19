@@ -1,5 +1,80 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-19 周配置推送 projectId 改为取 run 的本平台项目 ID
+
+### 变更摘要
+
+周配置推送中台的 PUT 路径参数 `projectId` 改取 run 的 `SkeletonAnalysisRun.project_id`（本平台监测项目 ID），不再读取配置项 `GEO_GENERATE_COPYWRITING_PROJECT_ID`，该配置项已删除。
+
+背景：生产环境推送发出 `projectId=1`，中台返回 `code=500 GEO项目未绑定当前租户的有效景区`。该 `1` 只是配置默认值——线上从未显式配置该项，而中台按本平台项目编号建立对应 GEO 项目。取 run 的 `project_id` 可消除配置与 run 不一致导致推错项目的风险。
+
+同时修正 run 不存在时的行为：`push_week_config_for_run` 现在先加载 run，缺失时记日志后直接返回，不落推送记录（此前会绕过取不到项目 ID 的问题，落一条无意义的跳过记录）。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/week_push.py`（`push_week_config_for_run` 与 `_record_skip` 的 projectId 来源）、`backend/app/geo_generate/models.py`（`SkeletonWeekConfigPush.project_id` 注释）、`backend/app/core/config.py`（删除 `GEO_GENERATE_COPYWRITING_PROJECT_ID`）。
+- 联调脚本：`backend/scripts/geo_generate/push_week_config_to_copywriting.py` 的 `--force` 分支与配置状态输出改用 `run.project_id`；未传 `--run-id` / `--project-id` 时取全局最新终态 run。
+- 配置：`GEO_GENERATE_COPYWRITING_*` 由 8 项减为 7 项；`.env.example` 同步删除。线上残留该键会被 Settings 的 `extra="ignore"` 忽略，不影响启动。
+- 数据库：零迁移。`geo_skeleton_week_config_push.project_id` 保持 `INTEGER`，仅语义改为本平台项目 ID。
+- 无公共 API 变化。
+
+### 验证方式
+
+- Red-Green TDD：`test_week_push_execution.py` 用 `project_id=200` 造 run，断言 `client.calls[0]["project_id"] == 200` 与推送记录 `project_id == 200`；新增 run 不存在不落记录用例。修改前 4 例失败，修改后 10 例通过。
+- 配置测试：`test_config.py` 删除该键的默认值与正数校验参数，`.env.example` 键集合测试同步。
+- 待线上验证：部署后重跑推送，PUT 路径应为 `.../projects/{run.project_id}/weeks`。
+
+## 2026-10-19 周配置推送跳过与失败保留完整原始信息
+
+### 变更摘要
+
+周配置推送的可追溯性补齐三项：
+
+- 跳过分支不再只打一行日志。凭据未配齐与无可用 payload 时各落一行 `failed` 推送记录，`error_message` 以 `skipped:` 前缀写明原因；凭据未配齐额外列出缺失的配置键名，无可用 payload 额外记录 run 状态、`run_analysis_version` 与理由是否已生成。
+- 已成功推送的幂等跳过只记日志，不新增记录；日志带出原成功记录的 `id`、HTTP 状态、业务码与上游 msg。
+- 业务失败保留完整响应。`CopywritingPushError` 新增 `response_body`；HTTP 非 2xx、非 JSON、业务码非 200 与登录缺 token 四类失败都携带脱敏后的响应原文。推送记录 `error_message` 写入完整异常摘要与 `upstream_response`，`response_summary` 写入不截断的上游 msg。日志同步输出完整原文。
+
+同 run 最近一条 `failed` 记录的 `error_message` 完全相同时不再重复落行，避免多路径收尾反复触发刷表。
+
+### 影响范围
+
+- 代码：`backend/app/geo_generate/services/skeleton/week_push.py`（跳过落库、完整响应落库、幂等查询复用）、`backend/app/geo_generate/services/skeleton/copywriting_client.py`（`response_body`、`missing_copywriting_config_keys`）。
+- 测试：`test_week_push_execution.py`、`test_copywriting_client.py`。
+- 数据库：零迁移。跳过记录复用 `status='failed'` 与既有 `error_message` / `request_payload` 列。副作用是 `failed` 记录不再等同于「真实推送失败」，需按 `error_message` 是否以 `skipped:` 开头区分。
+- 无配置变化、无公共 API 变化、无表结构变化。
+
+### 验证方式
+
+- Red-Green TDD：新增跳过与原始信息用例在修改前失败（跳过分支无记录、响应被截断、缺键名不可见），修改后通过。
+- 专项回归：`test_copywriting_client.py`、`test_week_push_execution.py`、`test_week_push_payload.py`、`test_week_push_trigger.py`、`test_run_analysis_execution.py` 共 55 passed。
+- Ruff 对改动文件无新增问题。
+- 未验证：中台失败响应超长文本的真实落库体积；本次改动前已发生的 `failed` 记录无法回溯补全。
+
+## 2026-10-19 骨架分析改为每周一 07:00 调度
+
+### 变更摘要
+
+骨架分析的平台调度行从每日 03:00 改为每周一 07:00（Asia/Shanghai）。显示名同步改为「骨架分析（每周）」；稳定 code `skeleton_analysis.daily` 保留不变。
+
+项目级触发间隔建议同步改为 7 天。该配置同时决定数据窗口，因此每次分析取最近 7 天引用。若环境仍显式配置 30 天，周扫描仍会被间隔判定拦住。
+
+间隔判定增加 10 分钟边界容差。周级调度在整点触发，run 创建时刻会比计划时刻晚数秒；没有容差时，上周同一时刻的 run 会被判为「间隔内」，导致隔周跳过。
+
+### 影响范围
+
+- 代码：`backend/app/scheduler/platform_schedules.py`（默认 cron 与显示名）、`backend/app/geo_generate/services/skeleton/pipeline.py`（近期 run 判定容差）。
+- 测试：`backend/tests/scheduler/test_platform_schedule_migration.py`、`backend/tests/geo_generate/skeleton/test_skeleton_batch.py`。
+- 配置：`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 应设为 7；Nacos 显式配置优先于 `.env`，改后需重启 `worker-geo-generate`。
+- 数据库：代码默认只影响新环境初始化；存量 `geo_schedule` 平台行需单独更新 `cron_expr` / `name`，Scheduler 下一轮同步会重算 `next_run_at`。
+- 无 API 变化、无数据库迁移；「窗口 = 间隔」语义不变。
+
+### 验证方式
+
+- Red-Green TDD：新增周级边界用例在修改前失败（上周同刻 run 被误判为近期）；修改后 `test_skeleton_batch.py` 11 passed。
+- `test_platform_schedule_migration.py` 17 passed，默认 cron 断言已同步为 `0 7 * * mon`。
+- 测试库核对：`skeleton_analysis.daily` 行为 `cron_expr=0 7 * * mon`、`timezone=Asia/Shanghai`、`next_run_at=2026-10-26 07:00 +08:00`。
+- 未验证：Scheduler 与 Worker 重启后的真实定时触发；Nacos 配置与部署环境需按上述影响范围同步。
+
 ## 2026-10-19 周配置推送按中台真实契约收敛请求字段（真实联调）
 
 ### 变更摘要
