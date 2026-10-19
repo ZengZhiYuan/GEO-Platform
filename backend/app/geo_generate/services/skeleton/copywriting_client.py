@@ -27,14 +27,14 @@ from app.core.oss_login_crypto import encrypt_oss_login_request
 
 logger = logging.getLogger(__name__)
 
-_MAX_MESSAGE_CHARS = 160
-
 
 class CopywritingPushError(Exception):
     """推送失败：登录失败、网络/超时、HTTP 非 2xx 或业务 code != 200。
 
     ``upstream_message`` 携带脱敏后的上游 msg（业务失败时存在），供推送
     记录落 ``response_summary``——完整响应对账进数据库而非只进日志。
+    ``response_body`` 携带脱敏后的完整响应原文（HTTP 非 2xx / 非 JSON /
+    业务失败时存在），定位问题时无需再去翻中台日志。
     """
 
     def __init__(
@@ -44,11 +44,13 @@ class CopywritingPushError(Exception):
         http_status: int | None = None,
         business_code: int | None = None,
         upstream_message: str | None = None,
+        response_body: str | None = None,
     ) -> None:
         super().__init__(message)
         self.http_status = http_status
         self.business_code = business_code
         self.upstream_message = upstream_message
+        self.response_body = response_body
 
 
 class CopywritingClient:
@@ -108,7 +110,9 @@ class CopywritingClient:
         token = (body.get("data") or {}).get("access_token")
         if not token:
             raise CopywritingPushError(
-                "login response missing access_token", http_status=200
+                "login response missing access_token",
+                http_status=200,
+                response_body=redact_sensitive_text(str(body)),
             )
         return str(token)
 
@@ -144,9 +148,17 @@ class CopywritingClient:
             ) from exc
 
         if not (200 <= resp.status_code < 300):
+            raw_body = redact_sensitive_text(resp.text)
+            logger.info(
+                "copywriting step=%s http=%s response_body=%s",
+                step,
+                resp.status_code,
+                raw_body,
+            )
             raise CopywritingPushError(
                 f"copywriting step={step} http={resp.status_code}",
                 http_status=resp.status_code,
+                response_body=raw_body,
             )
 
         body = self._parse_json(resp, step)
@@ -155,17 +167,21 @@ class CopywritingClient:
             upstream = redact_sensitive_text(
                 str(body.get("msg") or body.get("message") or "")
             )
+            raw_body = redact_sensitive_text(resp.text)
             logger.info(
-                "copywriting step=%s business_code=%s upstream_message=%s",
+                "copywriting step=%s business_code=%s upstream_message=%s"
+                " response_body=%s",
                 step,
                 code,
-                upstream[:_MAX_MESSAGE_CHARS],
+                upstream,
+                raw_body,
             )
             raise CopywritingPushError(
                 f"copywriting step={step} business_code={code}",
                 http_status=resp.status_code,
                 business_code=code if isinstance(code, int) else None,
-                upstream_message=upstream[:_MAX_MESSAGE_CHARS] or None,
+                upstream_message=upstream or None,
+                response_body=raw_body,
             )
         return resp.status_code, body
 
@@ -176,31 +192,47 @@ class CopywritingClient:
             raise CopywritingPushError(
                 f"copywriting step={step} non_json http={resp.status_code}",
                 http_status=resp.status_code,
+                response_body=redact_sensitive_text(resp.text),
             ) from exc
         if not isinstance(parsed, dict):
             raise CopywritingPushError(
                 f"copywriting step={step} malformed_body",
                 http_status=resp.status_code,
+                response_body=redact_sensitive_text(resp.text),
             )
         return parsed
 
 
+def missing_copywriting_config_keys() -> list[str]:
+    """返回当前进程中为空的必配项键名（按声明顺序，供日志与推送记录定位）。"""
+    s = get_settings()
+    checks = (
+        ("GEO_GENERATE_COPYWRITING_BASE_URL", s.GEO_GENERATE_COPYWRITING_BASE_URL.strip()),
+        ("GEO_GENERATE_COPYWRITING_CLIENT_ID", s.GEO_GENERATE_COPYWRITING_CLIENT_ID.strip()),
+        ("GEO_GENERATE_COPYWRITING_USERNAME", s.GEO_GENERATE_COPYWRITING_USERNAME.strip()),
+        (
+            "GEO_GENERATE_COPYWRITING_PASSWORD",
+            s.GEO_GENERATE_COPYWRITING_PASSWORD.get_secret_value(),
+        ),
+        (
+            "GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY",
+            s.GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY.strip(),
+        ),
+    )
+    return [name for name, value in checks if not value]
+
+
 def build_copywriting_client_from_settings() -> CopywritingClient | None:
     """按配置构建客户端；5 项必配任一为空返回 None（功能关闭，D10）。"""
-    s = get_settings()
-    base_url = s.GEO_GENERATE_COPYWRITING_BASE_URL.strip()
-    client_id = s.GEO_GENERATE_COPYWRITING_CLIENT_ID.strip()
-    username = s.GEO_GENERATE_COPYWRITING_USERNAME.strip()
-    password = s.GEO_GENERATE_COPYWRITING_PASSWORD.get_secret_value()
-    rsa_public_key = s.GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY.strip()
-    if not (base_url and client_id and username and password and rsa_public_key):
+    if missing_copywriting_config_keys():
         return None
+    s = get_settings()
     return CopywritingClient(
-        base_url=base_url,
-        client_id=client_id,
-        username=username,
-        password=password,
-        rsa_public_key=rsa_public_key,
+        base_url=s.GEO_GENERATE_COPYWRITING_BASE_URL.strip(),
+        client_id=s.GEO_GENERATE_COPYWRITING_CLIENT_ID.strip(),
+        username=s.GEO_GENERATE_COPYWRITING_USERNAME.strip(),
+        password=s.GEO_GENERATE_COPYWRITING_PASSWORD.get_secret_value(),
+        rsa_public_key=s.GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY.strip(),
         tenant_id=s.GEO_GENERATE_COPYWRITING_TENANT_ID,
         timeout_seconds=s.GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS,
     )
