@@ -1,5 +1,30 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-19 骨架分析改为每周一 07:00 调度
+
+### 变更摘要
+
+骨架分析的平台调度行从每日 03:00 改为每周一 07:00（Asia/Shanghai）。显示名同步改为「骨架分析（每周）」；稳定 code `skeleton_analysis.daily` 保留不变。
+
+项目级触发间隔建议同步改为 7 天。该配置同时决定数据窗口，因此每次分析取最近 7 天引用。若环境仍显式配置 30 天，周扫描仍会被间隔判定拦住。
+
+间隔判定增加 10 分钟边界容差。周级调度在整点触发，run 创建时刻会比计划时刻晚数秒；没有容差时，上周同一时刻的 run 会被判为「间隔内」，导致隔周跳过。
+
+### 影响范围
+
+- 代码：`backend/app/scheduler/platform_schedules.py`（默认 cron 与显示名）、`backend/app/geo_generate/services/skeleton/pipeline.py`（近期 run 判定容差）。
+- 测试：`backend/tests/scheduler/test_platform_schedule_migration.py`、`backend/tests/geo_generate/skeleton/test_skeleton_batch.py`。
+- 配置：`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 应设为 7；Nacos 显式配置优先于 `.env`，改后需重启 `worker-geo-generate`。
+- 数据库：代码默认只影响新环境初始化；存量 `geo_schedule` 平台行需单独更新 `cron_expr` / `name`，Scheduler 下一轮同步会重算 `next_run_at`。
+- 无 API 变化、无数据库迁移；「窗口 = 间隔」语义不变。
+
+### 验证方式
+
+- Red-Green TDD：新增周级边界用例在修改前失败（上周同刻 run 被误判为近期）；修改后 `test_skeleton_batch.py` 11 passed。
+- `test_platform_schedule_migration.py` 17 passed，默认 cron 断言已同步为 `0 7 * * mon`。
+- 测试库核对：`skeleton_analysis.daily` 行为 `cron_expr=0 7 * * mon`、`timezone=Asia/Shanghai`、`next_run_at=2026-10-26 07:00 +08:00`。
+- 未验证：Scheduler 与 Worker 重启后的真实定时触发；Nacos 配置与部署环境需按上述影响范围同步。
+
 ## 2026-10-19 周配置推送按中台真实契约收敛请求字段（真实联调）
 
 ### 变更摘要
