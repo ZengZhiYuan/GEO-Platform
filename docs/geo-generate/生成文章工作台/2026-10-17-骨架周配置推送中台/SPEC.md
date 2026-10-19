@@ -62,6 +62,7 @@
 | `structures[].writingOutline` | `guide_json.sections`（v4 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
 | `structures[].wordCountLevel` | 固定 `5` |
+| `writingSnapshot.analysisReason`（2026-10-19 新增） | 新版 run（`params.run_analysis_version=1`）的 run 级整体分析理由 `geo_skeleton_analysis_run.analysis_reason`，Markdown 原文透传，整个请求只出现一次，不写入 `structures`；理由未生成时本次不推送（由 `run_analysis` task 在理由落库后触发）。**字段位置 / 长度限制 / 是否接受来源链接 / 旧版缺字段行为待中台确认（当前为建议位置实现）；历史 run 旧 payload 不含该字段** |
 | `generationConfigs.customerSegmentId` | 恒 `[""]`（通用客群；中台硬校验必填，2026-10-17 联调实测）；**不携带 `domain`**（2026-10-17 用户拍板去除） |
 
 ### 4.1 示例 payload

@@ -255,6 +255,10 @@ EXPECTED_MIGRATIONS = [
     # 周期报告跨格式逻辑版本唯一键 + 周期报告允许 html（二期周报新建首选 html）
     # 同步 origin/test 时原 0063 与「域名规范站点名」撞号，顺延为 0064
     PERIODIC_HTML_NAME,
+    # 骨架周配置推送中台追溯记录表（geo_generate 链自 0011 顺延）
+    "20261017_0065-geo_generate_0012_geo_skeleton_week_config_push.py",
+    # 骨架 run 级整体分析理由（run_analysis task 与证据存储）
+    "20261019_0066-geo_generate_0013_skeleton_run_analysis.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -270,7 +274,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0011"]
+    assert script_directory.get_heads() == ["geo_generate_0013"]
 
 
 def test_periodic_html_migration_extends_current_head():
@@ -487,6 +491,8 @@ def test_only_utc_migration_creates_timestamptz_columns():
             DOMAIN_CANONICAL_SITE_NAME_NAME,
             # geo_generate_0011 骨架正文缓存表：审计/抓取时间列沿用 TIMESTAMPTZ 约定
             "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py",
+            # geo_generate_0012 周配置推送追溯表：审计时间列与 0011 同约定
+            "20261017_0065-geo_generate_0012_geo_skeleton_week_config_push.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")

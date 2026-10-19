@@ -123,6 +123,8 @@ def test_payload_full_mapping_and_ordering(db):
     assert review_structure["buzzwords"] == "亲测、避雷"
 
 
+
+
 def test_payload_genre_and_structure_share_name_for_childless_type(db):
     run = _seed_run(db, status="succeeded")
     # form_review 无二级：guide 挂一级粒度，structure 用一级自身（同名同描述）
@@ -210,3 +212,77 @@ def test_payload_generation_configs_carries_customer_segment_id(db):
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
 
     assert payload["generationConfigs"]["customerSegmentId"] == [""]
+
+
+# ---------------------------------------------------------------------------
+# run 级 analysisReason 映射（骨架运行整体分析理由 SPEC §9；字段位置待中台确认，
+# 当前按建议位置 writingSnapshot.analysisReason 实现）
+# ---------------------------------------------------------------------------
+
+REASON = (
+    "### 本轮结论\n结论先行，含换行。\n\n"
+    "### 写作建议与依据\n依据见 https://tw.trip.com/p1 。"
+)
+
+
+def _seed_new_version_run(db, *, status: str = "succeeded", reason: str | None = REASON):
+    run = _seed_run(
+        db,
+        status=status,
+        params={"run_analysis_version": 1, "project_name": "项目"},
+    )
+    run.analysis_reason = reason
+    db.commit()
+    return run
+
+
+def test_payload_new_version_without_reason_returns_none(db):
+    """新版 run 理由未就绪：不可推（None），推送入口自然不登录不 PUT。"""
+    run = _seed_new_version_run(db, reason=None)
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+    assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
+
+
+def test_payload_new_version_with_reason_single_run_level_field(db):
+    """多 domain / 多 genre 只出现一个 run 级 analysisReason，Markdown 原文透传。"""
+    run = _seed_new_version_run(db)
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_multi_day",
+        guide_json=_v4_guide_json(),
+    )
+    _seed_combo_with_guide(
+        db, run, domain="m.toutiao.com", type_code="form_review",
+        guide_json=_v4_guide_json(),
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    assert payload is not None
+    snapshot = payload["writingSnapshot"]
+    assert snapshot["analysisReason"] == REASON
+    assert len(snapshot["platforms"]) == 2
+    # 理由只出现一次：platforms/structures 内不出现该字段
+    structures_text = repr(snapshot["platforms"])
+    assert "analysisReason" not in structures_text
+
+
+def test_payload_historical_run_has_no_reason_field(db):
+    """历史 run（无 run_analysis_version）：旧 payload 形态不变。"""
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    assert payload is not None
+    assert "analysisReason" not in payload["writingSnapshot"]

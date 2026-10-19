@@ -38,7 +38,8 @@ from tests.geo_generate.skeleton.conftest import (
 )
 
 CODE_HOWTO = SKELETON_ARTICLE_TYPES[0].code
-CODE_FAQ = next(item.code for item in SKELETON_ARTICLE_TYPES if item.code == "form_faq")
+# form_faq 已随 133d0c42 收敛移除；改用同为无二级一级的 form_review 承担同语义
+CODE_FAQ = next(item.code for item in SKELETON_ARTICLE_TYPES if item.code == "form_review")
 SUBTYPE_SINGLE_DAY = "guide_single_day"
 FROZEN_AGENT = "frozen-agent"
 MD_OK = "# 骨架分析\n\n- 共同特征：示例\n"
@@ -233,7 +234,7 @@ def test_execute_combo_task_success_reads_cache_writes_guide_and_finalizes(
 
     async def _fake_logic(**kwargs):
         captured["kwargs"] = kwargs
-        return _success_result(), []
+        return _success_result(), [], None
 
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.combo_execution._execute_combo_logic",
@@ -286,7 +287,7 @@ def test_execute_combo_task_business_skip_succeeds_task(db, session_factory, mon
     )
 
     async def _fake_logic(**kwargs):
-        return _skipped_result("all_urls_fetch_failed"), []
+        return _skipped_result("all_urls_fetch_failed"), [], None
 
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.combo_execution._execute_combo_logic",
@@ -409,7 +410,7 @@ def test_execute_combo_task_missing_single_content_skips_synthesis(
 
     async def _fake_logic(**kwargs):
         seen_bodies.append(kwargs["combo"])
-        return _success_result(), []
+        return _success_result(), [], None
 
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.combo_execution._execute_combo_logic",
@@ -437,7 +438,7 @@ def test_late_combo_attempt_fenced_does_not_duplicate_guide(
     nested_outcome: list[str] = []
 
     async def _fake_logic(**kwargs):
-        return _success_result(), []
+        return _success_result(), [], None
 
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.combo_execution._execute_combo_logic",
@@ -524,7 +525,7 @@ def test_duplicate_terminal_soft_deleted_combo_returns_skipped(
     db.commit()
 
     async def _fake_logic(**kwargs):
-        return _success_result(), []
+        return _success_result(), [], None
 
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.combo_execution._execute_combo_logic",
@@ -577,7 +578,7 @@ def test_two_combos_success_and_failure_are_independent(
     ).scalar_one()
 
     async def _ok_logic(**kwargs):
-        return _success_result(), []
+        return _success_result(), [], None
 
     async def _fail_logic(**kwargs):
         raise RuntimeError("lease-exhausted")
@@ -628,7 +629,7 @@ def test_combo_task_without_settings_builds_llm_from_global_config(
     captured_cfg: dict[str, Any] = {}
 
     async def _fake_logic(**kwargs):
-        return _success_result(), []
+        return _success_result(), [], None
 
     monkeypatch.setattr(
         "app.geo_generate.services.skeleton.combo_execution._execute_combo_logic",

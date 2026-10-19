@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.timezone import now_store
 from app.geo_generate.models import (
@@ -1771,3 +1772,155 @@ def test_touch_content_missing_hash_is_ignored(db, pending_skeleton_run):
         db, project_id=1, url_hashes=["missing" * 16], run_id=2, now=now
     )
     assert touched == set()
+
+
+def _list_run_analysis_tasks(db, run_id: int) -> list[SkeletonTask]:
+    stmt = select(SkeletonTask).where(
+        SkeletonTask.run_id == run_id,
+        SkeletonTask.kind == "run_analysis",
+        SkeletonTask.is_deleted.is_(False),
+    )
+    return list(db.execute(stmt).scalars().all())
+
+
+def test_finalize_creates_one_run_analysis_task(db):
+    """新版 run 收尾成功时同事务创建唯一 run_analysis task；重复收尾不新建。"""
+    run = _seed_run(
+        db,
+        status="running",
+        params={"run_analysis_version": 1},
+        combo_total=2,
+        combo_succeeded=2,
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [_classification_task_row(run, "a.example", status="succeeded")],
+    )
+    terminal = repo.try_finalize_run(db, run_id=run.id, now=NOW)
+    db.commit()
+    db.refresh(run)
+    assert terminal == "succeeded"
+
+    created = _list_run_analysis_tasks(db, run.id)
+    assert len(created) == 1
+    task = created[0]
+    assert task.status == "pending"
+    assert task.normalized_domain == ""
+    assert task.article_type_code is None
+    assert task.article_subtype_code == ""
+    assert task.input_snapshot == {
+        "schema_version": 1,
+        "run_id": run.id,
+        "prompt_version": 1,
+    }
+
+    second = repo.try_finalize_run(db, run_id=run.id, now=NOW)
+    db.commit()
+    assert second is None
+    assert len(_list_run_analysis_tasks(db, run.id)) == 1
+
+
+def test_finalize_partial_success_new_version_also_creates_task(db):
+    """partial_success 且有成功组合的新版 run 同样生成汇总任务。"""
+    run = _seed_run(
+        db,
+        status="running",
+        params={"run_analysis_version": 1},
+        combo_total=2,
+        combo_succeeded=1,
+        combo_failed=1,
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [_classification_task_row(run, "a.example", status="succeeded")],
+    )
+    terminal = repo.try_finalize_run(db, run_id=run.id, now=NOW)
+    db.commit()
+    assert terminal == "partial_success"
+    assert len(_list_run_analysis_tasks(db, run.id)) == 1
+
+
+def test_summary_insert_failure_rolls_back_finalize(db):
+    """task 插入失败时整体回滚：父 run 保持 running，未落终态。"""
+    run = _seed_run(
+        db,
+        status="running",
+        params={"run_analysis_version": 1},
+        combo_total=1,
+        combo_succeeded=1,
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [_classification_task_row(run, "a.example", status="succeeded")],
+    )
+    # 预置同 run 的有效 run_analysis task，使收尾插入违反部分唯一索引
+    tasks_repo.insert_run_analysis_task(
+        db, run_id=run.id, tenant_id=run.tenant_id, now=NOW
+    )
+    db.commit()
+
+    with pytest.raises(IntegrityError):
+        repo.try_finalize_run(db, run_id=run.id, now=NOW)
+        db.commit()
+    db.rollback()
+
+    db.refresh(run)
+    assert run.status == "running"
+    assert run.completed_at is None
+
+
+def test_historical_and_zero_success_runs_create_no_summary_task(db):
+    """历史 run 与零成功组合的新版 run 收尾不创建汇总任务。"""
+    historical = _seed_run(
+        db,
+        status="running",
+        params={"classification_prompt_version": 3},
+        combo_total=1,
+        combo_succeeded=1,
+    )
+    zero_success = _seed_run(
+        db,
+        project_id=2,
+        tenant_id=8,
+        status="running",
+        params={"run_analysis_version": 1},
+        combo_total=1,
+        combo_succeeded=0,
+        combo_failed=1,
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [
+            _classification_task_row(historical, "a.example", status="succeeded"),
+            _classification_task_row(zero_success, "b.example", status="succeeded"),
+        ],
+    )
+    assert repo.try_finalize_run(db, run_id=historical.id, now=NOW) == "succeeded"
+    assert repo.try_finalize_run(db, run_id=zero_success.id, now=NOW) == "failed"
+    db.commit()
+
+    assert _list_run_analysis_tasks(db, historical.id) == []
+    assert _list_run_analysis_tasks(db, zero_success.id) == []
+
+
+def test_finalized_run_analysis_task_dispatchable_via_due_scan(db):
+    """finalize 创建的汇总 task 自带 next_dispatch_at：due 扫描无需人工赋值即可补投。"""
+    run = _seed_run(
+        db,
+        status="running",
+        params={"run_analysis_version": 1},
+        combo_total=1,
+        combo_succeeded=1,
+    )
+    tasks_repo.create_classification_tasks(
+        db,
+        [_classification_task_row(run, "a.example", status="succeeded")],
+    )
+    terminal = repo.try_finalize_run(db, run_id=run.id, now=NOW)
+    db.commit()
+    assert terminal == "succeeded"
+
+    created = _list_run_analysis_tasks(db, run.id)[0]
+    assert created.next_dispatch_at is not None
+    due = tasks_repo.list_due_dispatch(db, now=NOW, limit=10)
+    assert created.id in [t.id for t in due]

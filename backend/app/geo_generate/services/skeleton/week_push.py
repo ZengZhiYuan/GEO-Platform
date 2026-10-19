@@ -93,10 +93,27 @@ def _structure_name_and_description(
 def build_week_config_payload(
     db: Session, *, run_id: int, now: datetime
 ) -> dict | None:
-    """组装中台周配置 payload；run 不存在 / 非终态 / 零可推数据返回 None。"""
+    """组装中台周配置 payload；run 不存在 / 非终态 / 零可推数据返回 None。
+
+    新版 run（run_analysis_version=1）必须已生成 run 级整体分析理由：
+    未就绪返回 None（推送入口不登录不 PUT），就绪后以 Markdown 原文映射到
+    ``writingSnapshot.analysisReason``（字段位置待中台契约最终确认，SPEC §10）。
+    历史 run 沿用旧 payload 形态，不添加该字段。
+    """
     run = db.get(SkeletonAnalysisRun, run_id)
     if run is None or run.status not in ("succeeded", "partial_success"):
         return None
+    params = dict(run.params or {})
+    is_new_version = int(params.get("run_analysis_version") or 0) == 1
+    analysis_reason: str | None = None
+    if is_new_version:
+        analysis_reason = (run.analysis_reason or "").strip()
+        if not analysis_reason:
+            logger.info(
+                "week push payload waiting for run analysis reason run_id=%s",
+                run_id,
+            )
+            return None
 
     rows = db.execute(
         select(SkeletonArticleGuide, SkeletonTask.normalized_domain)
@@ -159,9 +176,13 @@ def build_week_config_payload(
         platforms.append({"domain": domain, "genres": genres})
 
     week_start = to_store(now).astimezone(_BUSINESS_ZONE).date().isoformat()
+    snapshot: dict = {"platforms": platforms}
+    if analysis_reason is not None:
+        # run 级唯一理由：Markdown 原文透传，不写入 structures
+        snapshot["analysisReason"] = analysis_reason
     return {
         "weekStart": week_start,
-        "writingSnapshot": {"platforms": platforms},
+        "writingSnapshot": snapshot,
         # 中台硬校验：客群 ID 数组必填，通用客群传 [""]（2026-10-17 联调实测）；
         # 用户拍板 generationConfigs 不再携带 domain（2026-10-17）
         "generationConfigs": {"customerSegmentId": [""]},
@@ -190,8 +211,18 @@ def maybe_push_after_finalize(
 
     ``failed`` 与未转终态（None）不推；调用方必须在 ``db.commit()`` 之后调用，
     保证外部 HTTP 不进入数据库事务。
+
+    新版 run（params.run_analysis_version=1）不在此立即推送：周快照需携带
+    run 级 analysisReason，推送改由 run_analysis task 在理由保存后触发；
+    历史 run 沿用原路径立即推送。
     """
     if terminal not in ("succeeded", "partial_success"):
+        return
+    run = db.get(SkeletonAnalysisRun, run_id)
+    if run is not None and int((run.params or {}).get("run_analysis_version") or 0) == 1:
+        logger.info(
+            "week push deferred to run_analysis task run_id=%s", run_id
+        )
         return
     push_week_config_for_run(db, run_id=run_id, now=now)
 

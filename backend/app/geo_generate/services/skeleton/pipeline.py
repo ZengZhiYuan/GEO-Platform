@@ -61,6 +61,28 @@ def _resolve_settings(settings: Any | None) -> Any:
     return get_settings()
 
 
+def _freeze_article_types() -> list[dict[str, Any]]:
+    """冻结当前分类定义（一级/二级 code、名称、定义）供整体分析输入使用。"""
+    from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
+
+    return [
+        {
+            "code": item.code,
+            "name": item.name,
+            "description": item.description,
+            "children": [
+                {
+                    "code": child.code,
+                    "name": child.name,
+                    "description": child.description,
+                }
+                for child in item.children
+            ],
+        }
+        for item in SKELETON_ARTICLE_TYPES
+    ]
+
+
 def create_skeleton_run(
     db: Session,
     *,
@@ -109,6 +131,14 @@ def create_skeleton_run(
         "window_days": window_days,
         # Stage A 信源域名白名单（快照冻结，preparation 只读）
         "source_domain_whitelist": source_domain_whitelist,
+        # run 级整体分析（骨架运行整体分析理由）：新版 run 标记与创建时快照，
+        # 历史 run 无此标记走兼容路径
+        "run_analysis_version": 1,
+        "project_name": project.project_name,
+        "article_types": _freeze_article_types(),
+        "run_analysis_max_prompt_chars": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 30_000
+        ),
     }
 
     return skeleton_repo.create_run(

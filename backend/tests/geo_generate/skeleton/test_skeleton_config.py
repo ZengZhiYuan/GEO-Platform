@@ -39,6 +39,13 @@ def test_skeleton_settings_defaults():
     # 调和触发时间由 geo_schedule 平台行 skeleton.reconciliation 控制
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE == 200
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE == 50
+    # run 级整体分析输入字符预算（run 创建时快照冻结）
+    assert settings.GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS == 30_000
+
+
+def test_skeleton_run_analysis_prompt_chars_rejects_non_positive():
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS=0)
 
 
 def test_skeleton_settings_select_k_accepts_boundaries():
