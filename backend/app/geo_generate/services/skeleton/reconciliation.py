@@ -26,6 +26,9 @@ from app.geo_generate.services.skeleton.classification_execution import (
 from app.geo_generate.services.skeleton.combo_execution import (
     persist_lease_exhausted_failure as persist_expired_combo,
 )
+from app.geo_generate.services.skeleton.run_analysis_execution import (
+    persist_lease_exhausted_failure as persist_expired_run_analysis,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +68,26 @@ def _scan_expired(
     try:
         rows = tasks_repo.list_expired_running(db, now=now, limit=limit)
         return [(int(row.id), str(row.kind), int(row.attempt_count)) for row in rows]
+    finally:
+        db.close()
+
+
+def _run_analysis_reason_saved(
+    session_factory: Callable[[], Session], task_id: int
+) -> bool:
+    """run_analysis 过期恢复分支前置检查：run 上理由已保存时禁止按次数失败。"""
+    db = _open(session_factory)
+    try:
+        row = db.execute(
+            select(SkeletonAnalysisRun.analysis_reason)
+            .join(
+                SkeletonTask,
+                SkeletonTask.run_id == SkeletonAnalysisRun.id,
+            )
+            .where(SkeletonTask.id == task_id)
+            .limit(1)
+        ).scalar_one_or_none()
+        return bool((row or "").strip())
     finally:
         db.close()
 
@@ -458,12 +481,22 @@ def reconcile_skeleton_tasks(
                 if _reset_expired(session_factory, task_id, now=now):
                     reset_expired += 1
                 continue
+            if kind == "run_analysis" and _run_analysis_reason_saved(
+                session_factory, task_id
+            ):
+                # 理由已保存：恢复收尾路径不受模型阶段次数限制，
+                # 回 pending 由 due 扫描补投完成推送，禁止按次数耗尽失败
+                if _reset_expired(session_factory, task_id, now=now):
+                    reset_expired += 1
+                continue
             if kind == "classification":
                 ok = persist_expired_classification(
                     session_factory, task_id, now=now
                 )
             elif kind == "combo":
                 ok = persist_expired_combo(session_factory, task_id, now=now)
+            elif kind == "run_analysis":
+                ok = persist_expired_run_analysis(session_factory, task_id, now=now)
             else:
                 ok = False
             if ok:

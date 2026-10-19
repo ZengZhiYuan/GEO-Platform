@@ -42,7 +42,8 @@ from tests.geo_generate.skeleton.conftest import (
     valid_response_for,
 )
 
-CODE_FAQ = next(item.code for item in SKELETON_ARTICLE_TYPES if item.code == "form_faq")
+# form_faq 已随 133d0c42 收敛移除；改用同为无二级一级的 form_review 承担同语义
+CODE_FAQ = next(item.code for item in SKELETON_ARTICLE_TYPES if item.code == "form_review")
 SUBTYPE_SINGLE_DAY = "guide_single_day"
 SUBTYPE_MULTI_DAY = "guide_multi_day"
 FROZEN_MODEL = "frozen-classify"
@@ -277,7 +278,7 @@ def test_execute_classification_task_success_creates_leaf_combo_tasks(
     }
     by_key = {(c.article_type_code, c.article_subtype_code): c for c in combos}
     assert by_key[(CODE_A, SUBTYPE_SINGLE_DAY)].article_type_name == "单日游攻略"
-    assert by_key[(CODE_FAQ, "")].article_type_name == "景区与服务问答"
+    assert by_key[(CODE_FAQ, "")].article_type_name == "游玩体验评价"
     assert all(c.status == "pending" for c in combos)
     assert all(set(c.input_snapshot) == {"urls"} for c in combos)
     assert all(c.input_snapshot["urls"] for c in combos)

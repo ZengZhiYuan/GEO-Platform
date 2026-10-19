@@ -18,6 +18,9 @@ from app.geo_generate.services.skeleton.classification_execution import (
 )
 from app.geo_generate.services.skeleton.combo_execution import execute_combo_task
 from app.geo_generate.services.skeleton.dispatch import dispatch_task_ids
+from app.geo_generate.services.skeleton.run_analysis_execution import (
+    execute_run_analysis_task,
+)
 from app.geo_generate.services.skeleton.pipeline import enqueue_skeleton_batch
 from app.geo_generate.services.skeleton.preparation import (
     prepare_skeleton_run as _prepare_skeleton_run_service,
@@ -79,6 +82,7 @@ def _dispatch_bound_tasks(task_ids: Sequence[int]) -> None:
         task_ids,
         send_classification=classify_skeleton_source.send,
         send_combo=analyze_skeleton_combo.send,
+        send_run_analysis=analyze_skeleton_run.send,
     )
 
 
@@ -174,6 +178,26 @@ def analyze_skeleton_combo(task_id: int) -> None:
 
     def _invoke() -> str:
         return execute_combo_task(_open_session, parsed)
+
+    _consume_outcome("skeleton_task", parsed, _invoke)
+
+
+@dramatiq.actor(
+    queue_name="skeleton_task",
+    max_retries=0,
+    time_limit=skeleton_combo_actor_time_limit_ms(),
+)
+def analyze_skeleton_run(task_id: int) -> None:
+    """消费 run 级整体分析 task：冻结输入 → 一次 LLM → 保存理由 → 推送收尾。
+
+    复用组合 Actor 时限与 lease 配置；不重试，状态收尾由执行函数负责。
+    """
+    parsed = _positive_int(task_id)
+    if parsed is None:
+        return
+
+    def _invoke() -> str:
+        return execute_run_analysis_task(_open_session, parsed)
 
     _consume_outcome("skeleton_task", parsed, _invoke)
 

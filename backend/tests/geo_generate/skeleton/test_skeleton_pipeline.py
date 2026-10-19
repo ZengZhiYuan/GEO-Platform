@@ -192,3 +192,66 @@ def test_pipeline_still_exports_batch_enqueue():
     assert result.enqueued == 0
     assert result.skipped_recent == 0
     assert result.failed == 0
+
+
+def test_new_run_freezes_run_analysis_parameters(db):
+    """新版 run 冻结整体分析参数：版本、项目名、分类定义、上下文预算。"""
+    from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
+
+    project = _project(db, name="宋城千古情")
+    run = create_skeleton_run(
+        db,
+        project_id=project.id,
+        now=NOW,
+        settings=_settings(),
+    )
+    db.commit()
+    db.refresh(run)
+
+    assert run.params["run_analysis_version"] == 1
+    assert run.params["project_name"] == "宋城千古情"
+    assert run.params["run_analysis_max_prompt_chars"] == 30000
+
+    frozen_types = run.params["article_types"]
+    assert [item["code"] for item in frozen_types] == [
+        item.code for item in SKELETON_ARTICLE_TYPES
+    ]
+    first = frozen_types[0]
+    source_first = SKELETON_ARTICLE_TYPES[0]
+    assert first["name"] == source_first.name
+    assert first["description"] == source_first.description
+    assert [child["code"] for child in first["children"]] == [
+        child.code for child in source_first.children
+    ]
+    for child in first["children"]:
+        assert set(child) == {"code", "name", "description"}
+
+
+def test_new_run_freezes_run_analysis_budget_from_settings(db):
+    """上下文预算在创建时快照：后续配置变化不影响已创建 run。"""
+    project_id = _project(db).id
+    run = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS=5000,
+        ),
+    )
+    assert run.params["run_analysis_max_prompt_chars"] == 5000
+
+    later = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS=90000,
+        ),
+    )
+    assert later.params["run_analysis_max_prompt_chars"] == 90000
+
+    db.expire_all()
+    assert (
+        db.get(SkeletonAnalysisRun, run.id).params["run_analysis_max_prompt_chars"]
+        == 5000
+    )

@@ -548,6 +548,17 @@ def try_finalize_run(db: Session, *, run_id: int, now: datetime) -> str | None:
     db.flush()
     if int(result.rowcount or 0) != 1:
         return None
+
+    # 新版 run（run_analysis_version=1）且有成功骨架时，同一事务创建唯一
+    # run_analysis task：插入失败抛 IntegrityError 使整个事务（含父终态
+    # 转换）回滚，不允许"父已终态但汇总任务未落库"的提交路径。
+    if (
+        (run.params or {}).get("run_analysis_version") == 1
+        and run.combo_succeeded > 0
+    ):
+        skeleton_tasks_repo.insert_run_analysis_task(
+            db, run_id=run_id, tenant_id=run.tenant_id, now=now
+        )
     return terminal
 
 

@@ -616,6 +616,11 @@ class Settings(BaseSettings):
     # skeleton.reconciliation 控制（Task 16 已删除旧间隔 Settings 键）。
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
+    # run 级整体分析理由的 system+user 输入字符上限（run 创建时快照冻结）；
+    # 部署应匹配实际模型窗口并预留输出空间
+    GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS: int = Field(
+        default=30_000, gt=0
+    )
 
     # 骨架周配置推送中台（文案生成系统）；加密登录复用 core.oss_login_crypto。
     # 前 5 项任一为空 = 功能关闭：run 收尾跳过推送，只记 info 日志（不报错）。
@@ -854,6 +859,7 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
         "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",

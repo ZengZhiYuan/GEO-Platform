@@ -13,7 +13,7 @@ schema_version=4），经 ``skeleton_task_id`` join task 取 ``normalized_domain
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_MESSAGE_CHARS = 160
 
-# 业务日期口径与优化分析一致：按上海自然日（analysis.py _week_start_store 同款）
+# 业务周口径与优化分析一致：按上海自然周、周一为一周之始（analysis.py _week_start_store 同款）
 _BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 # 一级粒度组（subtype 为空的一级自身）在 structure 排序中置于其 children 之前
@@ -51,6 +51,12 @@ _PRIMARY_STRUCTURE_ORDER = -1
 
 def _word_count_level() -> int:
     return 5
+
+
+def _week_start_date(now: datetime) -> date:
+    """触发当周周一（上海自然周口径，与优化分析 _week_start_store 对齐）。"""
+    local = to_store(now).astimezone(_BUSINESS_ZONE)
+    return (local - timedelta(days=local.weekday())).date()
 
 
 def _whitelist_domains() -> list[str]:
@@ -93,10 +99,27 @@ def _structure_name_and_description(
 def build_week_config_payload(
     db: Session, *, run_id: int, now: datetime
 ) -> dict | None:
-    """组装中台周配置 payload；run 不存在 / 非终态 / 零可推数据返回 None。"""
+    """组装中台周配置 payload；run 不存在 / 非终态 / 零可推数据返回 None。
+
+    新版 run（run_analysis_version=1）必须已生成 run 级整体分析理由：
+    未就绪返回 None（推送入口不登录不 PUT），就绪后以 Markdown 原文映射到
+    请求体顶层 ``analysisReason``（2026-10-19 真实联调确认，SPEC §10）。
+    历史 run 沿用旧 payload 形态，不添加该字段。
+    """
     run = db.get(SkeletonAnalysisRun, run_id)
     if run is None or run.status not in ("succeeded", "partial_success"):
         return None
+    params = dict(run.params or {})
+    is_new_version = int(params.get("run_analysis_version") or 0) == 1
+    analysis_reason: str | None = None
+    if is_new_version:
+        analysis_reason = (run.analysis_reason or "").strip()
+        if not analysis_reason:
+            logger.info(
+                "week push payload waiting for run analysis reason run_id=%s",
+                run_id,
+            )
+            return None
 
     rows = db.execute(
         select(SkeletonArticleGuide, SkeletonTask.normalized_domain)
@@ -158,12 +181,17 @@ def build_week_config_payload(
             )
         platforms.append({"domain": domain, "genres": genres})
 
-    week_start = to_store(now).astimezone(_BUSINESS_ZONE).date().isoformat()
-    return {
+    week_start = _week_start_date(now).isoformat()
+    # 中台契约（2026-10-19 联调实测）：请求体只接受 weekStart / writingSnapshot /
+    # analysisReason 三个字段，其余字段（含 generationConfigs）直接 400 拒绝
+    payload: dict = {
         "weekStart": week_start,
         "writingSnapshot": {"platforms": platforms},
-        "generationConfigs": {"domain": whitelist},
     }
+    if analysis_reason is not None:
+        # run 级唯一理由：Markdown 原文透传，顶层字段，不写入 structures
+        payload["analysisReason"] = analysis_reason
+    return payload
 
 
 def has_successful_push(db: Session, *, run_id: int) -> bool:
@@ -188,8 +216,18 @@ def maybe_push_after_finalize(
 
     ``failed`` 与未转终态（None）不推；调用方必须在 ``db.commit()`` 之后调用，
     保证外部 HTTP 不进入数据库事务。
+
+    新版 run（params.run_analysis_version=1）不在此立即推送：周快照需携带
+    run 级 analysisReason，推送改由 run_analysis task 在理由保存后触发；
+    历史 run 沿用原路径立即推送。
     """
     if terminal not in ("succeeded", "partial_success"):
+        return
+    run = db.get(SkeletonAnalysisRun, run_id)
+    if run is not None and int((run.params or {}).get("run_analysis_version") or 0) == 1:
+        logger.info(
+            "week push deferred to run_analysis task run_id=%s", run_id
+        )
         return
     push_week_config_for_run(db, run_id=run_id, now=now)
 
@@ -227,7 +265,7 @@ def push_week_config_for_run(
     record = SkeletonWeekConfigPush(
         run_id=run_id,
         tenant_id=run.tenant_id if run is not None else None,
-        week_start=to_store(now).astimezone(_BUSINESS_ZONE).date(),
+        week_start=_week_start_date(now),
         project_id=settings.GEO_GENERATE_COPYWRITING_PROJECT_ID,
         status="failed",
         request_payload=payload,
@@ -254,13 +292,15 @@ def push_week_config_for_run(
         record.status = "failed"
         record.http_status = exc.http_status
         record.business_code = exc.business_code
+        # 失败同样落上游 msg（对账事实源）；error_message 保留异常链路摘要
+        record.response_summary = exc.upstream_message
         record.error_message = _truncate(str(exc))
         logger.warning(
-            "week push failed run_id=%s http=%s business_code=%s error=%s",
+            "week push failed run_id=%s http=%s business_code=%s upstream=%s",
             run_id,
             exc.http_status,
             exc.business_code,
-            record.error_message,
+            exc.upstream_message,
         )
     except Exception as exc:  # noqa: BLE001 — 旁路功能绝不向上抛
         record.status = "failed"

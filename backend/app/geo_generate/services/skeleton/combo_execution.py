@@ -37,6 +37,9 @@ from app.geo_generate.services.skeleton.prompts import (
     SKELETON_SYNTHESIZE_PROMPT_VERSION,
     build_skeleton_synthesize_markdown_user_prompt,
 )
+from app.geo_generate.services.skeleton.run_analysis_input import (
+    build_combo_analysis_evidence,
+)
 from app.geo_generate.services.skeleton.context_budget import (
     fit_urls_to_context_budget,
 )
@@ -365,11 +368,13 @@ def _guide_row(
     model_name: str | None,
     llm_url_hashes: list[str],
     url_id_by_hash: Mapping[str, int] | None = None,
+    analysis_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """组装 guide 行；guide_json / llm_input_url_ids 仅 succeeded 时有值。"""
+    """组装 guide 行；guide_json / llm_input_url_ids / analysis_evidence 仅 succeeded 有值。"""
     summary = result.fetch_summary
     guide_markdown = result.markdown if result.status == "succeeded" else None
     guide_json = result.guide_json if result.status == "succeeded" else None
+    evidence = analysis_evidence if result.status == "succeeded" else None
     llm_input_url_ids: list[int] | None = None
     if result.status == "succeeded" and url_id_by_hash:
         llm_input_url_ids = [
@@ -393,6 +398,7 @@ def _guide_row(
         "guide_markdown": guide_markdown,
         "guide_json": guide_json,
         "llm_input_url_ids": llm_input_url_ids,
+        "analysis_evidence": evidence,
         "model_name": model_name,
         "prompt_version": SKELETON_SYNTHESIZE_PROMPT_VERSION,
     }
@@ -408,6 +414,7 @@ def _persist_success(
     llm_url_hashes: list[str],
     model_name: str | None,
     now: datetime,
+    analysis_evidence: dict[str, Any] | None = None,
 ) -> Literal["succeeded", "skipped"]:
     skipped = result.status != "succeeded"
     db = session_factory()
@@ -446,6 +453,7 @@ def _persist_success(
                     model_name=model_name,
                     llm_url_hashes=llm_url_hashes,
                     url_id_by_hash=url_id_by_hash,
+                    analysis_evidence=analysis_evidence,
                 )
             ],
         )
@@ -593,15 +601,16 @@ async def _execute_combo_logic(
     fetch_summary: FetchSummary,
     run_id: int,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> tuple[ComboResult, list[str]]:
+) -> tuple[ComboResult, list[str], dict[str, Any] | None]:
     """组合事务外执行：选 N → 读缓存正文 → 预算淘汰 → 单阶段合成。
 
     可测中间层：Stage C worker 调用本函数，测试直接注入 Fake LLM。
     - 正文来自 combo.urls[].content（Stage B 缓存落库，Stage C 不再抓取）；
     - 缓存缺失的 URL 不参与合成；全部缺失 → ComboContentMissing（combo failed）；
     - 预算淘汰从低优先级尾部剔除，被淘汰 URL 不标失败；
-    - 返回 (result, llm_url_hashes)；llm_url_hashes 为最终参与合成 LLM 输入的
-      URL 的 SHA-256(normalized_url)，供落库反查 id。
+    - 返回 (result, llm_url_hashes, analysis_evidence)；llm_url_hashes 为最终
+      参与合成 LLM 输入的 URL 的 SHA-256(normalized_url)，供落库反查 id；
+      analysis_evidence 为冻结的实际输入证据，仅 succeeded 非 None。
     """
     normalized_by_url = {
         str(item["url"]): str(item.get("normalized_url") or item["url"])
@@ -667,14 +676,22 @@ async def _execute_combo_logic(
             fetch_summary=fetch_summary,
         )
     llm_url_hashes: list[str] = []
+    analysis_evidence: dict[str, Any] | None = None
     if result.status == "succeeded":
         llm_url_hashes = [
             _url_hash(normalized_by_url.get(u.url, u.url))
             for u in final_urls
             if bodies.get(u.url)
         ]
+        # 冻结实际输入证据（纯函数）：与 guide 同事务保存，供 run 级整体分析
+        analysis_evidence = build_combo_analysis_evidence(
+            combo=combo,
+            final_urls=[u for u in final_urls if bodies.get(u.url)],
+            bodies=bodies,
+            normalized_by_url=normalized_by_url,
+        )
 
-    return result, llm_url_hashes
+    return result, llm_url_hashes, analysis_evidence
 
 
 def _load_combo_inputs(
@@ -770,7 +787,7 @@ def execute_combo_task(
             project_id=ctx.project_id,
             tenant_id=ctx.tenant_id,
         )
-        result, llm_hashes = run_on_process_loop(
+        result, llm_hashes, analysis_evidence = run_on_process_loop(
             _execute_combo_logic(
                 snapshot=ctx.snapshot,
                 combo=combo,
@@ -831,6 +848,7 @@ def execute_combo_task(
             llm_url_hashes=llm_hashes,
             model_name=llm.model,
             now=now,
+            analysis_evidence=analysis_evidence,
         )
     except Exception as exc:
         logger.exception(

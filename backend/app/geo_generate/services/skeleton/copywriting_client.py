@@ -31,7 +31,11 @@ _MAX_MESSAGE_CHARS = 160
 
 
 class CopywritingPushError(Exception):
-    """推送失败：登录失败、网络/超时、HTTP 非 2xx 或业务 code != 200。"""
+    """推送失败：登录失败、网络/超时、HTTP 非 2xx 或业务 code != 200。
+
+    ``upstream_message`` 携带脱敏后的上游 msg（业务失败时存在），供推送
+    记录落 ``response_summary``——完整响应对账进数据库而非只进日志。
+    """
 
     def __init__(
         self,
@@ -39,10 +43,12 @@ class CopywritingPushError(Exception):
         *,
         http_status: int | None = None,
         business_code: int | None = None,
+        upstream_message: str | None = None,
     ) -> None:
         super().__init__(message)
         self.http_status = http_status
         self.business_code = business_code
+        self.upstream_message = upstream_message
 
 
 class CopywritingClient:
@@ -146,17 +152,20 @@ class CopywritingClient:
         body = self._parse_json(resp, step)
         code = body.get("code")
         if code != 200:
-            message = redact_sensitive_text(str(body.get("msg") or body.get("message") or ""))
+            upstream = redact_sensitive_text(
+                str(body.get("msg") or body.get("message") or "")
+            )
             logger.info(
                 "copywriting step=%s business_code=%s upstream_message=%s",
                 step,
                 code,
-                message[:_MAX_MESSAGE_CHARS],
+                upstream[:_MAX_MESSAGE_CHARS],
             )
             raise CopywritingPushError(
                 f"copywriting step={step} business_code={code}",
                 http_status=resp.status_code,
                 business_code=code if isinstance(code, int) else None,
+                upstream_message=upstream[:_MAX_MESSAGE_CHARS] or None,
             )
         return resp.status_code, body
 
