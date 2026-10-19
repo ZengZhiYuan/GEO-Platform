@@ -6,7 +6,7 @@ SPEC「2026-10-17-骨架周配置推送中台」§5 / §7：
 - 客户端任何异常 → 落 failed 记录且不向上抛；落库失败也不向上抛。
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 
@@ -88,9 +88,10 @@ def test_push_success_writes_succeeded_record(db):
     assert record.business_code == 200
     assert record.response_summary == "success"
     assert record.error_message is None
-    assert record.week_start == _NOW.date()
+    # _NOW=2026-10-17（周六）→ week_start 取当周周一 2026-10-12
+    assert record.week_start == date(2026, 10, 12)
     assert record.project_id == 1  # 中台 projectId（配置默认）
-    assert record.request_payload["weekStart"] == "2026-10-17"
+    assert record.request_payload["weekStart"] == "2026-10-12"
     # 发出的 payload 与落库一致
     assert client.calls[0]["payload"] == record.request_payload
     assert client.calls[0]["project_id"] == 1

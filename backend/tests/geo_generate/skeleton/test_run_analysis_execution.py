@@ -750,10 +750,11 @@ def test_end_to_end_partial_success_single_reason_single_push(
     # 推送一次，payload 携带 run 级理由，且与实际请求一致
     assert len(client.put_calls) == 1
     payload = client.put_calls[0]
-    assert payload["writingSnapshot"]["analysisReason"] == VALID_REASON
+    # 中台 2026-10-19 联调确认：analysisReason 为顶层字段，且不接受 generationConfigs
+    assert payload["analysisReason"] == VALID_REASON
     assert len(payload["writingSnapshot"]["platforms"]) == 2
     assert payload["weekStart"]
-    assert payload["generationConfigs"] == {"customerSegmentId": [""]}
+    assert set(payload) == {"weekStart", "writingSnapshot", "analysisReason"}
 
 
 def test_end_to_end_push_failure_keeps_reason_and_summary_success(

@@ -8,7 +8,7 @@
 
 **技术栈：** Python、SQLAlchemy 2.0、Pydantic、Alembic、Dramatiq、现有 GenerateLlm、PostgreSQL / SQLite、pytest。
 
-**规格：** [SPEC.md](./SPEC.md)。本计划已于 2026-10-19 执行完成（任务 1-5 与验证记录见 SDD ledger / git 工作树）；中台字段位置按 SPEC 第 10 节取得确认后再联调，当前 `writingSnapshot.analysisReason` 为建议位置实现。
+**规格：** [SPEC.md](./SPEC.md)。本计划已于 2026-10-19 执行完成（任务 1-5 与验证记录见 SDD ledger / git 工作树）；中台字段位置已于 2026-10-19 真实联调确认：`analysisReason` 为请求体顶层字段，`generationConfigs` 已移除（见 SPEC 第 10 节）。
 
 ## 1. 全局约束
 

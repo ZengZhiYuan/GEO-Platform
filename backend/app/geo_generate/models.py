@@ -772,7 +772,7 @@ class SkeletonWeekConfigPush(BaseModel):
     )
 
     run_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # 推送给中台的 weekStart（触发当天）
+    # 推送给中台的 weekStart（触发当周周一，上海自然周口径）
     week_start: Mapped[date] = mapped_column(Date, nullable=False)
     # 中台侧项目 id（配置项，默认 1）；本项目归属经 run_id → run.project_id 追溯
     project_id: Mapped[int] = mapped_column(Integer, nullable=False)

@@ -93,11 +93,13 @@ def test_payload_full_mapping_and_ordering(db):
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
 
     assert payload is not None
-    assert payload["weekStart"] == "2026-10-17"
+    # 触发时刻 2026-10-17（周六）→ 当周周一 2026-10-12
+    assert payload["weekStart"] == "2026-10-12"
     # 域名按白名单序：tw.trip.com 在 m.toutiao.com 前
     domains = [p["domain"] for p in payload["writingSnapshot"]["platforms"]]
     assert domains == ["tw.trip.com", "m.toutiao.com"]
-    assert payload["generationConfigs"] == {"customerSegmentId": [""]}
+    # 中台白名单：仅 weekStart / writingSnapshot（新版 run 才多一个顶层 analysisReason）
+    assert set(payload) == {"weekStart", "writingSnapshot"}
 
     trip = payload["writingSnapshot"]["platforms"][0]
     # tw.trip.com 只有攻略类（form_howto）三个 structure
@@ -123,6 +125,31 @@ def test_payload_full_mapping_and_ordering(db):
     assert review_structure["buzzwords"] == "亲测、避雷"
 
 
+def test_payload_week_start_is_monday_of_trigger_week(db):
+    # weekStart 取触发当周周一（上海自然周口径）；周日晚触发仍属同一自然周
+    from zoneinfo import ZoneInfo
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json=_v4_guide_json(),
+    )
+
+    saturday = build_week_config_payload(
+        db, run_id=run.id, now=datetime(2026, 10, 17, 12, 0, 0, tzinfo=shanghai)
+    )
+    sunday_night = build_week_config_payload(
+        db, run_id=run.id, now=datetime(2026, 10, 18, 23, 30, 0, tzinfo=shanghai)
+    )
+    monday_early = build_week_config_payload(
+        db, run_id=run.id, now=datetime(2026, 10, 19, 0, 30, 0, tzinfo=shanghai)
+    )
+
+    assert saturday["weekStart"] == "2026-10-12"
+    assert sunday_night["weekStart"] == "2026-10-12"
+    assert monday_early["weekStart"] == "2026-10-19"
 
 
 def test_payload_genre_and_structure_share_name_for_childless_type(db):
@@ -182,7 +209,7 @@ def test_payload_drops_domain_without_usable_guide_keeps_generation_domains(db):
     domains = [p["domain"] for p in payload["writingSnapshot"]["platforms"]]
 
     assert domains == ["tw.trip.com"]
-    assert payload["generationConfigs"] == {"customerSegmentId": [""]}
+    assert set(payload) == {"weekStart", "writingSnapshot"}
 
 
 def test_payload_returns_none_for_missing_run(db):
@@ -200,8 +227,9 @@ def test_payload_returns_none_for_pending_run(db):
     assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
 
 
-def test_payload_generation_configs_carries_customer_segment_id(db):
-    # 中台硬校验：generationConfigs.customerSegmentId 必填，通用客群传 [""]
+def test_payload_has_no_generation_configs(db):
+    # 2026-10-19 联调实测：中台只接受 weekStart / writingSnapshot / analysisReason，
+    # 传入 generationConfigs 会被拒（code=400「请移除其他字段」）
     run = _seed_run(db, status="succeeded")
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
@@ -211,12 +239,13 @@ def test_payload_generation_configs_carries_customer_segment_id(db):
 
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
 
-    assert payload["generationConfigs"]["customerSegmentId"] == [""]
+    assert "generationConfigs" not in payload
+    assert "customerSegmentId" not in repr(payload)
 
 
 # ---------------------------------------------------------------------------
-# run 级 analysisReason 映射（骨架运行整体分析理由 SPEC §9；字段位置待中台确认，
-# 当前按建议位置 writingSnapshot.analysisReason 实现）
+# run 级 analysisReason 映射（骨架运行整体分析理由 SPEC §9；2026-10-19 中台联调
+# 确认：analysisReason 是请求体顶层字段，不在 writingSnapshot 内）
 # ---------------------------------------------------------------------------
 
 REASON = (
@@ -268,11 +297,12 @@ def test_payload_new_version_with_reason_single_run_level_field(db):
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
     assert payload is not None
     snapshot = payload["writingSnapshot"]
-    assert snapshot["analysisReason"] == REASON
+    assert payload["analysisReason"] == REASON
+    assert set(payload) == {"weekStart", "writingSnapshot", "analysisReason"}
     assert len(snapshot["platforms"]) == 2
-    # 理由只出现一次：platforms/structures 内不出现该字段
-    structures_text = repr(snapshot["platforms"])
-    assert "analysisReason" not in structures_text
+    # 理由只出现一次且只在顶层：snapshot / platforms / structures 内不出现该字段
+    assert "analysisReason" not in snapshot
+    assert "analysisReason" not in repr(snapshot["platforms"])
 
 
 def test_payload_historical_run_has_no_reason_field(db):
@@ -285,4 +315,5 @@ def test_payload_historical_run_has_no_reason_field(db):
     )
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
     assert payload is not None
-    assert "analysisReason" not in payload["writingSnapshot"]
+    assert "analysisReason" not in payload
+    assert set(payload) == {"weekStart", "writingSnapshot"}

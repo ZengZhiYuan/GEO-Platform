@@ -1,7 +1,7 @@
 # 骨架运行整体分析理由 SPEC
 
 > 日期：2026-10-19
-> 状态：已实施（2026-10-19；内部链路与按建议位置的推送映射完成；中台字段位置 / 长度 / 链接 / 旧版缺字段行为仍按第 10 节待确认，阻塞最终联调验收）
+> 状态：已实施并完成真实联调（2026-10-19）；中台确认 `analysisReason` 为请求体顶层字段，run 41 真实数据推送返回 HTTP 200 / code 200。长度上限、来源链接与旧版缺字段行为仍待确认（见第 10 节）
 > 实施计划：[PLAN.md](./PLAN.md)
 > 关联文档：[骨架周配置推送中台](../2026-10-17-骨架周配置推送中台/SPEC.md)、[工作台 API](../API接口文档.md)、[生成域功能变更](../../FEATURE_CHANGES.md)
 
@@ -52,7 +52,7 @@
 | 生成条件 | 新版 run，父状态为 `succeeded` / `partial_success`，且有成功 v4 骨架；即使未配置中台也生成理由 |
 | 失败隔离 | 汇总失败保留已完成骨架、父 run 状态和计数；新版 run 不推送缺少理由的周快照 |
 | 历史兼容 | 历史 run 不回填、不自动新增 LLM 请求；已有推送记录不修改 |
-| 中台字段 | 建议 `writingSnapshot.analysisReason`；字段确切层级及是否必填须由中台契约确认，见第 10 节 |
+| 中台字段 | 请求体顶层 `analysisReason`（2026-10-19 真实联调确认，见第 10 节） |
 
 ## 4. 输出内容与协议
 
@@ -200,28 +200,34 @@ URL + hash 长证据键、`normalized_url` 重复链接、正文 hash / 长度�
 
 ## 9. 中台与内部 API 契约
 
-建议请求体形态如下，字段位置仍需第 10 节确认：
+中台真实契约（2026-10-19 联调确认）请求体只接受三个顶层字段，`analysisReason` 位于**顶层**，且不接受 `generationConfigs`：
 
 ```json
 {
   "weekStart": "2026-10-19",
-  "writingSnapshot": {
-    "analysisReason": "本轮最有价值的发现及样本依据。\n\n- 与骨架选择相关的观察。\n- 影响结论的重要限制。",
-    "platforms": []
-  },
-  "generationConfigs": { "customerSegmentId": [""] }
+  "writingSnapshot": { "platforms": [] },
+  "analysisReason": "本轮最有价值的发现及样本依据。\n\n- 与骨架选择相关的观察。\n- 影响结论的重要限制。"
 }
 ```
 
-示例省略实际 platforms。理由只出现一次，不写入 `structures[]`。值来自 run.analysis_reason，Markdown 原文透传，并进入现有完整推送记录。其他映射、登录、凭据、wordCountLevel、失败隔离与成功幂等保持原契约。
+示例省略实际 platforms。理由只出现一次，不写入 `structures[]`。值来自 run.analysis_reason，Markdown 原文透传，并进入现有完整推送记录。其他映射、登录、凭据、wordCountLevel、失败隔离与成功幂等保持原契约。历史 run 的 payload 不含 `analysisReason`，也不再发送 `generationConfigs`。
 
 本期不把理由加入人工触发 POST 的响应，不新增 run 查询接口，也不将理由注入文章生成的 guide_markdown。后续若需要 UI 或文章生成消费，另立契约变更。
 
-## 10. 待确认的外部契约
+## 10. 中台契约确认结果
 
-本地当前中台规格没有 analysisReason 字段依据。上线前必须取得中台确认：字段位于 `writingSnapshot.analysisReason` 还是请求体其他位置、Markdown 字符串长度限制、是否接受来源链接、旧版缺字段行为。
+2026-10-19 真实联调结论：
 
-以上不阻塞内部模型、证据与任务实现，但阻塞最终推送字段适配及联调验收。不得把本稿建议位置写成已验证事实。若仅字段位置不同，只调整 payload 映射及其测试，不更改 run 级粒度。
+| 事项 | 结果 |
+| --- | --- |
+| 字段位置 | **已确认：请求体顶层 `analysisReason`**，不在 `writingSnapshot` 内。首次按建议位置发送（`writingSnapshot.analysisReason` + `generationConfigs`）返回 code=400：「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」 |
+| 顶层字段白名单 | 仅 `weekStart` / `writingSnapshot` / `analysisReason`；`generationConfigs` 必须移除（2026-10-17 的「客群 ID 必填」结论被推翻） |
+| 实际验证 | run 41 真实数据（14 套 v4 骨架、3 域名、468 字符 Markdown 理由）→ HTTP 200 / code=200 / msg=`操作成功` |
+| 长度限制 | 未确认（本次 468 字符通过，上限未知） |
+| 来源链接 | 未确认（本次理由未含链接） |
+| 旧版缺 `analysisReason` 的行为 | 未确认；历史 run 仍按三字段白名单发送但不含该键 |
+
+若后续确认长度上限或链接策略，只调整理由生成约束或 payload 映射及其测试，不更改 run 级粒度。
 
 ## 11. 验收与文档
 
