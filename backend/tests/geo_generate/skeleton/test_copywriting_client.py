@@ -15,6 +15,7 @@ from app.geo_generate.services.skeleton.copywriting_client import (
     CopywritingClient,
     CopywritingPushError,
     build_copywriting_client_from_settings,
+    missing_copywriting_config_keys,
 )
 
 _CREDENTIALS = dict(
@@ -152,7 +153,32 @@ def test_put_week_config_put_business_code_rejected(credentials):
     assert exc_info.value.http_status == 200
     # 上游 msg 随异常带出，供推送记录落 response_summary（对账事实源）
     assert "客群ID数组必须填写" in exc_info.value.upstream_message
+    # 完整响应原文随异常带出，供推送记录落 error_message（不截断）
+    assert exc_info.value.response_body is not None
+    assert "客群ID数组必须填写" in exc_info.value.response_body
     assert [r.method for r in requests] == ["POST", "PUT"]
+
+
+def test_put_week_config_business_failure_keeps_full_response_body(credentials):
+    """业务失败必须保留完整响应原文，不能只留截断摘要。"""
+
+    long_detail = "景区绑定明细-" + "x" * 500
+    put_response = {
+        "code": 500,
+        "msg": "GEO项目未绑定当前租户的有效景区",
+        "data": {"detail": long_detail},
+    }
+    client = _client(
+        credentials, _login_capture_put(_LOGIN_OK, put_response, [])
+    )
+
+    with pytest.raises(CopywritingPushError) as exc_info:
+        client.put_week_config(project_id=1, payload={})
+
+    body = exc_info.value.response_body
+    assert body is not None
+    assert long_detail in body
+    assert "GEO项目未绑定当前租户的有效景区" in body
 
 
 def test_put_week_config_put_http_5xx_rejected(credentials):
@@ -168,6 +194,8 @@ def test_put_week_config_put_http_5xx_rejected(credentials):
 
     assert exc_info.value.http_status == 502
     assert exc_info.value.business_code is None
+    # 非 2xx 同样保留原始响应文本
+    assert exc_info.value.response_body == "bad gateway"
 
 
 def test_put_week_config_network_error_wrapped(credentials):
@@ -198,6 +226,36 @@ def test_build_from_settings_returns_none_when_incomplete(monkeypatch):
     get_settings.cache_clear()
 
     assert build_copywriting_client_from_settings() is None
+
+
+def test_build_from_settings_reports_missing_keys(monkeypatch):
+    """未配齐时必须能说出缺哪个键，供跳过日志与推送记录定位。"""
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_BASE_URL", "https://mid.test")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_CLIENT_ID", "cid")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_USERNAME", "u")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_PASSWORD", "")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY", "")
+    get_settings.cache_clear()
+
+    assert missing_copywriting_config_keys() == [
+        "GEO_GENERATE_COPYWRITING_PASSWORD",
+        "GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY",
+    ]
+
+
+def test_build_from_settings_reports_no_missing_keys_when_complete(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_BASE_URL", "https://mid.test")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_CLIENT_ID", "cid")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_USERNAME", "u")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_PASSWORD", "p")
+    monkeypatch.setenv("GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY", "key")
+    get_settings.cache_clear()
+
+    assert missing_copywriting_config_keys() == []
 
 
 def test_build_from_settings_returns_client_when_complete(monkeypatch):

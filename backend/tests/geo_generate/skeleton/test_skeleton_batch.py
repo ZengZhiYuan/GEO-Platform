@@ -86,6 +86,46 @@ def test_enqueue_skips_project_with_recent_non_failed_run(db, recent_status):
     assert len(_project_runs(db, project.id)) == 1
 
 
+def test_enqueue_weekly_slot_not_blocked_by_previous_slot_run(db):
+    """周级调度：上周同一时刻晚几秒创建的 run 不拦住本周批次。"""
+    project = _create_project(db, name="骨架批次-周级边界")
+    _seed_run(
+        db,
+        project_id=project.id,
+        status="succeeded",
+        created_at=NOW - timedelta(days=7) + timedelta(seconds=20),
+    )
+
+    sent: list[int] = []
+    result = enqueue_skeleton_batch(
+        db, dispatch=sent.append, now=NOW, settings=_settings(interval_days=7)
+    )
+
+    assert result.enqueued == 1
+    assert result.skipped_recent == 0
+    assert sent == [_project_runs(db, project.id)[-1].id]
+
+
+def test_enqueue_weekly_slot_still_skips_run_within_interval(db):
+    """周级调度：距上次 run 不足 7 天时仍按时长幂等跳过。"""
+    project = _create_project(db, name="骨架批次-周级近期")
+    _seed_run(
+        db,
+        project_id=project.id,
+        status="succeeded",
+        created_at=NOW - timedelta(days=6),
+    )
+
+    sent: list[int] = []
+    result = enqueue_skeleton_batch(
+        db, dispatch=sent.append, now=NOW, settings=_settings(interval_days=7)
+    )
+
+    assert result.enqueued == 0
+    assert result.skipped_recent == 1
+    assert sent == []
+
+
 def test_enqueue_retries_after_recent_failed_run(db):
     """近期仅有 failed run：不阻塞，建新 run 重试。"""
     project = _create_project(db, name="骨架批次-失败重试")

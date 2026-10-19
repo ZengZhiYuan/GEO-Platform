@@ -22,7 +22,7 @@
 | # | 决策 |
 | --- | --- |
 | D1 | 触发：run 经 `try_finalize_run` CAS 转终态（`succeeded` / `partial_success`，即 `combo_succeeded > 0`）后自动触发；`failed` 不推 |
-| D2 | `weekStart` = ~~触发当天日期~~ **触发当周周一日期**（`YYYY-MM-DD`，上海自然周口径、周一为一周之始，与优化分析 `_week_start_store` 对齐；**2026-10-19 修订**）；`projectId` 为配置项，默认 `1` |
+| D2 | `weekStart` = ~~触发当天日期~~ **触发当周周一日期**（`YYYY-MM-DD`，上海自然周口径、周一为一周之始，与优化分析 `_week_start_store` 对齐；**2026-10-19 修订**）；`projectId` = **run 的本平台监测项目 ID（`SkeletonAnalysisRun.project_id`）**，不再作为配置项（**2026-10-19 修订**，原 D2 为「配置项，默认 `1`」） |
 | D3 | ~~不调用客群接口、请求不含客群字段~~ → ~~`generationConfigs.customerSegmentId` 恒传 `[""]`（2026-10-17）~~ → **2026-10-19 联调修订：请求体不传 `generationConfigs`**。真实中台返回 code=400「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」。不调用客群查询接口不变 |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
@@ -49,6 +49,7 @@
 ### 3.2 同步周配置 `PUT /copywriting/internal/geoGeneration/projects/{projectId}/weeks`
 
 - 请求头：`Authorization: Bearer <access_token>`、`clientid`。
+- 路径参数：`projectId` = run 的本平台监测项目 ID（`SkeletonAnalysisRun.project_id`，2026-10-19 修订；原为配置项 `GEO_GENERATE_COPYWRITING_PROJECT_ID`，已删除）。
 - 请求体：见 §4 示例。
 - 请求体顶层只允许 `weekStart` / `writingSnapshot` / `analysisReason`；其他字段返回 code=400。
 - 成功判定：HTTP 2xx 且业务 `code == 200`（`msg` = `操作成功`）。**2026-10-19 真实联调已验证**。
@@ -145,8 +146,9 @@
 | `GEO_GENERATE_COPYWRITING_PASSWORD` | 空 | 登录密码（SecretStr） |
 | `GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY` | 空 | 中台 RSA 公钥（PEM / Base64 DER / 字面量 `\n` 均兼容） |
 | `GEO_GENERATE_COPYWRITING_TENANT_ID` | `000000` | 租户 |
-| `GEO_GENERATE_COPYWRITING_PROJECT_ID` | `1` | PUT 路径参数 |
 | `GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS` | `30` | 登录与推送的 HTTP 超时 |
+
+PUT 路径参数 `projectId` 不在配置表中：取 run 的 `project_id`（2026-10-19 修订，原 `GEO_GENERATE_COPYWRITING_PROJECT_ID` 已删除）。线上残留该键会被 `extra="ignore"` 忽略，不影响启动。
 
 同步更新 `.env.example`（占位值，不写真实凭据）。
 
@@ -159,17 +161,18 @@
 | `id` | 基类主键 | |
 | `run_id` | BigInteger，索引 | 逻辑关联骨架 run（沿用 guide 对 task 的无外键冗余模式，run 软删不丢归属） |
 | `week_start` | Date | 本次 `weekStart` |
-| `project_id` | Integer | 中台 projectId |
-| `status` | String(16) | `succeeded` / `failed` |
-| `request_payload` | JSON | 实际发出的完整 payload（追溯与对账的事实源） |
+| `project_id` | Integer | 推送目标的本平台监测项目 ID（取自 `run.project_id`，与 PUT 路径参数一致） |
+| `status` | String(16) | `succeeded` / `failed`；`failed` 含真实推送失败与跳过两类 |
+| `request_payload` | JSON | 实际发出的完整 payload（追溯与对账的事实源）；跳过时为组装结果或 `{}` |
 | `http_status` | Integer，可空 | PUT 响应 HTTP 状态码 |
 | `business_code` | Integer，可空 | PUT 响应业务 `code` |
-| `response_summary` | Text，可空 | 脱敏后的上游 `msg` + trace id（响应头存在时记录）；**成功与业务失败路径都落**（失败经 `CopywritingPushError.upstream_message` 传递，2026-10-17 补） |
-| `error_message` | Text，可空 | 脱敏后的异常摘要（网络错误 / 登录失败等，此时 http_status 为空） |
+| `response_summary` | Text，可空 | 脱敏后的上游 `msg`（不截断）；**成功与业务失败路径都落**（失败经 `CopywritingPushError.upstream_message` 传递，2026-10-17 补） |
+| `error_message` | Text，可空 | 脱敏后的异常摘要（网络错误 / 登录失败 / 非 2xx / 业务失败）；业务失败追加完整 `upstream_response`。跳过分支固定以 `skipped:` 开头并写明原因与细节（2026-10-19 补） |
 | 基类时间戳 | | `created_at` 即推送时间 |
 
 - 存**完整 payload** 而非摘要：与中台对账时能复现当时发出的每个字段的原文，成本是每周每项目一行的 JSONB，可接受。
-- 登录阶段失败同样落一行（`status='failed'`、`error_message` 记录原因，`request_payload` 仍存组装结果），保证「组装了但没送出去」也有痕。
+- 登录阶段失败、HTTP 非 2xx、非 JSON、业务码非 200 同样落一行（`status='failed'`，`error_message` 保留完整异常与响应原文，`request_payload` 仍存组装结果），保证「组装了但没送出去」也有痕。
+- 跳过分支（凭据未配齐 / 无可用 payload）也落 `failed` 行，`error_message` = `skipped: <reason>; <detail>`：配置缺失列键名，无 payload 列 run 状态 / `run_analysis_version` / 理由是否已生成。同 run 最近一条 `failed` 记录 `error_message` 完全相同时去重，不重复落行。已成功推送的幂等跳过只记日志，日志带原记录 `id` 与上游 msg。
 - 无清理策略：每周每项目一行，量级可忽略（YAGNI）。
 - 追溯入口为数据库查询与结构化日志；不提供查询 API / 页面（后续有需要另立主题）。
 
@@ -186,7 +189,7 @@
 | --- | --- |
 | 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 取触发当周周一（周六 / 周日晚 / 周一凌晨三个边界时刻） |
 | 客户端单测 | mock httpx：登录头（clientid / encrypt-key）、code 判定（200 / 非 200）、token 提取、超时异常 |
-| 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏）；同一 run 已有 `succeeded` 记录时跳过且不落新行；未配齐凭据不落行 |
+| 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏且含完整上游响应原文）；同一 run 已有 `succeeded` 记录时跳过且不落新行；凭据未配齐落 `failed` 行并写明缺失键名（同原因去重）；无可用 payload 落 `failed` 行并写明 run 状态与理由就绪情况 |
 | 触发集成测试 | finalize 转终态后调用推送；推送抛异常不影响 run 终态；未配置跳过；failed 不推；多路径重复 finalize 幂等（至多一次成功推送） |
 | 迁移验证 | `alembic heads` 单头、`upgrade head --sql` 可生成（按仓库最小验证命令） |
 | 联调验证 | 2026-10-19 已完成：run 41 真实数据（14 套 v4 骨架、3 域名、468 字符 run 级理由）→ HTTP 200 / code 200 / `操作成功`；同次联调确认 `generationConfigs` 必须移除、`analysisReason` 为顶层字段 |

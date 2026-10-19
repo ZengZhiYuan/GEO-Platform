@@ -4,6 +4,9 @@
 按生产同一代码路径执行：选 run → 组装 payload → 加密登录 → PUT 周配置 →
 落推送记录（``geo_skeleton_week_config_push``）。
 
+PUT 路径参数 ``projectId`` 取所选 run 的本平台监测项目 ID（``run.project_id``），
+与生产推送完全一致；不再有中台项目 ID 配置项。
+
 用法（仓库根目录）::
 
     # 只组装并打印 payload，不发请求、不落库
@@ -12,8 +15,9 @@
     # 用指定 run 走完整流程（登录 + 推送 + 落记录）
     backend/.venv/bin/python backend/scripts/geo_generate/push_week_config_to_copywriting.py --run-id 38
 
-    # 不指定 run 时取项目最新终态 run（succeeded / partial_success）
-    backend/.venv/bin/python backend/scripts/geo_generate/push_week_config_to_copywriting.py --project-id 1
+    # 不指定 run 时取最新终态 run（succeeded / partial_success）；
+    # 可用 --project-id 限定本平台监测项目
+    backend/.venv/bin/python backend/scripts/geo_generate/push_week_config_to_copywriting.py --project-id 200
 
     # 联调重测：跳过「同 run 已成功推送」幂等检查再推一次（联调专用旁路，仍落记录）
     backend/.venv/bin/python backend/scripts/geo_generate/push_week_config_to_copywriting.py --run-id 38 --force
@@ -66,7 +70,6 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 logger = logging.getLogger("push_week_config_script")
 
 _TERMINAL_STATUSES = ("succeeded", "partial_success")
-_MESSAGE_CHARS = 160
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -91,7 +94,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _pick_run(db, *, run_id: int | None, project_id: int):
+def _pick_run(db, *, run_id: int | None, project_id: int | None):
     if run_id is not None:
         run = db.get(SkeletonAnalysisRun, run_id)
         if run is None:
@@ -102,24 +105,23 @@ def _pick_run(db, *, run_id: int | None, project_id: int):
                 f"只有 {'/'.join(_TERMINAL_STATUSES)} 会推送"
             )
         return run
-    project = project_id if project_id is not None else get_settings().GEO_GENERATE_COPYWRITING_PROJECT_ID
+    stmt = select(SkeletonAnalysisRun).where(
+        SkeletonAnalysisRun.status.in_(_TERMINAL_STATUSES)
+    )
+    if project_id is not None:
+        stmt = stmt.where(SkeletonAnalysisRun.project_id == project_id)
     run = db.execute(
-        select(SkeletonAnalysisRun)
-        .where(
-            SkeletonAnalysisRun.project_id == project,
-            SkeletonAnalysisRun.status.in_(_TERMINAL_STATUSES),
-        )
-        .order_by(SkeletonAnalysisRun.id.desc())
-        .limit(1)
+        stmt.order_by(SkeletonAnalysisRun.id.desc()).limit(1)
     ).scalar_one_or_none()
     if run is None:
+        scope = f"项目 {project_id} " if project_id is not None else ""
         raise SystemExit(
-            f"[错误] 项目 {project} 没有终态为 {'/'.join(_TERMINAL_STATUSES)} 的骨架 run"
+            f"[错误] {scope}没有终态为 {'/'.join(_TERMINAL_STATUSES)} 的骨架 run"
         )
     return run
 
 
-def _print_config_status() -> None:
+def _print_config_status(run: SkeletonAnalysisRun) -> None:
     s = get_settings()
     items = [
         ("BASE_URL", s.GEO_GENERATE_COPYWRITING_BASE_URL),
@@ -133,8 +135,9 @@ def _print_config_status() -> None:
         state = "已配置" if (value or "").strip() else "未配置"
         print(f"  {name}: {state}")
     print(f"  TENANT_ID: {s.GEO_GENERATE_COPYWRITING_TENANT_ID}")
-    print(f"  PROJECT_ID(中台): {s.GEO_GENERATE_COPYWRITING_PROJECT_ID}")
     print(f"  TIMEOUT_SECONDS: {s.GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS}")
+    # projectId 取 run 的本平台监测项目 ID，不再有配置项
+    print(f"  PROJECT_ID(取 run.project_id): {int(run.project_id)}")
     if build_copywriting_client_from_settings() is None:
         raise SystemExit("[错误] 前 5 项配置未配齐，无法推送；请先补齐 .env 后重试")
 
@@ -166,11 +169,19 @@ def _write_record_force(
         record.business_code = code if isinstance(code, int) else None
         record.response_summary = redact_sensitive_text(
             str(body.get("msg") or body.get("message") or "")
-        )[:_MESSAGE_CHARS]
+        )
     elif exc is not None:
         record.http_status = getattr(exc, "http_status", None)
         record.business_code = getattr(exc, "business_code", None)
-        record.error_message = redact_sensitive_text(str(exc))[:_MESSAGE_CHARS]
+        upstream = getattr(exc, "upstream_message", None)
+        if upstream:
+            record.response_summary = redact_sensitive_text(upstream)
+        # 完整响应原文随异常带出，联调时不需要再翻中台日志
+        error_text = redact_sensitive_text(str(exc))
+        response_body = getattr(exc, "response_body", None)
+        if response_body:
+            error_text = f"{error_text}\nupstream_response={response_body}"
+        record.error_message = error_text
     db.add(record)
     db.commit()
     db.refresh(record)
@@ -190,16 +201,16 @@ def _print_record(record: SkeletonWeekConfigPush) -> None:
 
 def main() -> int:
     args = _build_parser().parse_args()
-    settings = get_settings()
-
-    if args.dry_run:
-        print("== DRY RUN：只组装 payload，不发请求、不落库 ==")
-    else:
-        _print_config_status()
 
     db = SessionLocal()
     try:
         run = _pick_run(db, run_id=args.run_id, project_id=args.project_id)
+
+        if args.dry_run:
+            print("== DRY RUN：只组装 payload，不发请求、不落库 ==")
+        else:
+            _print_config_status(run)
+
         print(f"选中 run_id={run.id} project_id={run.project_id} status={run.status}")
 
         payload = build_week_config_payload(
@@ -225,7 +236,8 @@ def main() -> int:
                   f"重测请加 --force（联调旁路）或改用其他 run。")
             return 0
 
-        project_id = settings.GEO_GENERATE_COPYWRITING_PROJECT_ID
+        # 中台 projectId 统一取 run 的本平台监测项目 ID（生产路径同口径）
+        project_id = int(run.project_id)
         if args.force:
             print("== --force 联调旁路：跳过幂等检查，直接登录推送并落记录 ==")
             try:
