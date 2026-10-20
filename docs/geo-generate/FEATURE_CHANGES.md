@@ -1,5 +1,83 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-20 骨架分析新增表达特征 perspective / emotion / emoji（Prompt v18 / guide_json v6）
+
+### 变更摘要
+
+Stage C 在 `sections`、`buzzwords`、`maxDestinationCount` 之外，新增三项结构化表达特征，随每套骨架输出：
+
+- `perspective`：`first` 第一人称、`second` 第二人称、`third` 客观视角。按有效样本的主要人称选择；样本没有稳定共性时输出 `third`。
+- `emotion`：`low` 低、`medium` 中、`high` 高。按有效样本的主要情绪强度选择；样本没有稳定共性时输出 `low`。
+- `emoji`：`none` 无、`medium` 中、`many` 多。按有效样本的主要使用密度选择；样本没有稳定模式时输出 `none`。
+
+`SkeletonGuide` 契约从 v5 升级为 v6（`schema_version=6`），三项字段必填并限定枚举。合成提示词从 v17 升级为 v18：新增 emoji 观察项、三项字段的输出规则和输出前自检。`guide_markdown` 仍只渲染 sections 与网感词，不写入这些结构化字段。
+
+### 影响范围
+
+- 代码：[guide_schema.py](../../backend/app/geo_generate/services/skeleton/guide_schema.py)（v6 枚举契约）、[prompts.py](../../backend/app/geo_generate/services/skeleton/prompts.py)（v18 提示词）、[week_push.py](../../backend/app/geo_generate/services/skeleton/week_push.py)（三字段透传）、[run_analysis_input.py](../../backend/app/geo_generate/services/skeleton/run_analysis_input.py)（继续接受 v4/v5/v6 成功 guide）。
+- 周配置推送：`structures[]` 新增 `perspective`、`emotion`、`emoji`；v6 guide 透传，历史 v4/v5 guide 缺省时省略对应键。`maxDestinationCount` 对 v5/v6 透传，原 `writingOutline`、`buzzwords`、`wordCountLevel` 不变。
+- 数据库：无迁移；历史 guide 不回填；新 guide 的 `prompt_version` 落 `18`。
+- 无公共 API、配置、部署或前端变化；未执行真实推送联调。
+
+### 验证方式
+
+- 新增 v6 契约测试：3 × 3 × 3 组合法枚举组合通过；缺失字段、非法枚举值、其他 `schema_version` 均拒绝；JSON Schema 导出三项 enum 与 required。
+- 合成与落库测试：`guide_json` 含三项表达特征，`guide_markdown` 不额外渲染这些字段；周推送对 v6 透传三字段，对历史 v5 省略三字段且保留 `maxDestinationCount`，对历史 v4 全部省略。
+- 专项 9 个测试文件：193 passed / 4 failed；4 条失败为既有提示词文案断言，与本次改动无关。
+- 全量 skeleton 专项：651 passed / 11 failed；其中 7 条（`test_article_types.py` 4 条、`test_skeleton_classification_execution.py` 3 条）已在 HEAD 临时工作树复跑确认同样失败，其余 4 条为上述既有提示词断言。
+- Ruff 应用代码检查通过，`git diff --check` 通过。
+- 未执行真实 LLM 重合成与中台真实推送；枚举取值效果需在下次骨架 run 或 probe 时人工核验。
+
+## 2026-10-20 骨架目的地计数口径修正为按景区计（Prompt v17）
+
+### 变更摘要
+
+修正 `maxDestinationCount` 的计数口径：目的地按景区计，一个景区算一个目的地，不再按城市或区域计。同一景区内的多个景点或单日站点不分别计数。骨架只围绕单一景区展开时输出 `0`；多个景区时输出允许的最大数量且不小于 `2`。
+
+字段名、`guide_json` v5 契约、持久化与周配置推送映射不变。合成提示词从 v16 升级为 v17（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 17`），同步修改分析步骤、字段规则和输出前自检中的口径描述。
+
+### 影响范围
+
+- 代码：[prompts.py](../../backend/app/geo_generate/services/skeleton/prompts.py)（v17 口径文案）、[guide_schema.py](../../backend/app/geo_generate/services/skeleton/guide_schema.py)（字段说明）。
+- 已落库 v5 guide 的 `maxDestinationCount` 不回填、不重算；后续新合成请求按 v17 口径产出。
+- 周配置推送继续透传该整数，中台按「景区数量」解释；无数据库结构、公共 API、配置、部署或前端变化。
+
+### 验证方式
+
+- 提示词版本断言更新为 17；专项断言覆盖「按景区计」「单一景区为 0」「同一景区内的多个景点」。
+- `test_skeleton_synthesize_prompts.py`、`test_skeleton_guide_schema.py`、`test_skeleton_synthesize.py`：59 passed / 4 failed；4 条为既有提示词文案断言，与本次口径修正无关。
+- Ruff 应用代码检查通过，`git diff --check` 通过。
+- 未执行真实 LLM 重合成；新口径下的实际产出需在下次骨架 run 或 probe 时人工核验。
+
+## 2026-10-20 骨架分析新增目的地最大数量 maxDestinationCount（Prompt v16 / guide_json v5）
+
+### 变更摘要
+
+Stage C 骨架合成在 `sections`（写作大纲）和 `buzzwords`（网感词）之外，新增结构化字段 `maxDestinationCount`（目的地最大数量），随每套骨架单独输出：
+
+- 骨架只围绕单一目的地展开时输出 `0`。
+- 骨架允许跨多个目的地组合时，输出该骨架允许的目的地最大数量，且不小于 `2`。
+- 目的地按城市、区域或独立游览地计；同一目的地内的多个景区、景点和单日站点不分别计数。
+- 该字段只描述骨架允许的范围，不要求下游写满，也不改变骨架结构。
+
+系统提示词从 v15 升级为 v16（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 16`）：新增「判断目的地范围」分析步骤、字段规则、输出前自检和 JSON 输出格式约束。`SkeletonGuide` 契约从 v4 升级为 v5，`schema_version` 固定 `5`，新字段必填且不允许负数。服务端渲染 `guide_markdown` 仍只包含 sections 与网感词，不写入该字段。
+
+### 影响范围
+
+- 代码：[guide_schema.py](../../backend/app/geo_generate/services/skeleton/guide_schema.py)（v5 契约与字段）、[prompts.py](../../backend/app/geo_generate/services/skeleton/prompts.py)（v16 提示词）、[week_push.py](../../backend/app/geo_generate/services/skeleton/week_push.py)（v5 guide 透传字段）、[run_analysis_input.py](../../backend/app/geo_generate/services/skeleton/run_analysis_input.py)（继续接受 v4/v5 成功 guide）。
+- 周配置推送：`structures[]` 新增 `maxDestinationCount`；历史 v4 guide 缺该字段时省略该键，不补 `0`。原 `writingOutline`、`buzzwords`、`wordCountLevel` 不变。
+- 数据库：无迁移；`guide_json` 为 JSON 列，历史 v4 行不回填；新 guide 的 `prompt_version` 落 `16`。
+- 无公共 API、配置、部署或前端变化；未执行真实推送联调。
+
+### 验证方式
+
+- 新增 v5 契约测试：0 / 3 合法，缺失字段、负数、其他 `schema_version` 拒绝；JSON Schema 导出包含必填 `maxDestinationCount` 且 `minimum=0`。
+- 合成与落库测试：`guide_json` 含 `maxDestinationCount`，`guide_markdown` 不额外渲染该字段；周推送对 v5 透传该值，对历史 v4 省略该键。
+- 专项 9 个测试文件：153 passed / 4 failed；4 条失败为既有提示词文案断言（`test_markdown_prompt_includes_bodies_and_skeleton_instructions`、`..._contrast_vs_list_consistency`、`..._has_downstream_hard_constraints`、`test_user_prompt_single_spot_and_destination_and_default_constraints`），与本次改动无关。
+- 全量 skeleton 专项：611 passed / 11 failed；其中 7 条（`test_article_types.py` 4 条、`test_skeleton_classification_execution.py` 3 条）已在 HEAD 临时工作树复跑确认同样失败，其余 4 条为上述既有提示词断言。
+- Ruff 检查本次修改的应用代码无新增问题；变更文件集合中的 17 条既有问题（未使用导入、脚本 E402）与本次无关，未一并修改。`git diff --check` 通过。
+- 未执行真实 LLM 重合成与中台真实推送（外部调用需单独授权）；字段效果需在下次骨架 run 或 probe 重合成时人工核验。
+
 ## 2026-10-20 骨架提取补充语气人称与句法观察（Prompt v15）
 
 ### 变更摘要
