@@ -235,10 +235,13 @@ def _seed_success_guide(
         status="succeeded",
         url_count=3,
         guide_json={
-            "schema_version": 5,
+            "schema_version": 6,
             "sections": f"## {task.normalized_domain} 大纲\n要点：结论先行。",
             "buzzwords": [f"网感词-{task.normalized_domain}"],
             "maxDestinationCount": 0,
+            "perspective": "third",
+            "emotion": "low",
+            "emoji": "none",
         },
         llm_input_url_ids=llm_input_url_ids,
         analysis_evidence=evidence,
@@ -749,7 +752,7 @@ def test_fit_never_exceeds_budget_or_raises_named_error():
 
 
 def test_load_input_legacy_v3_success_guide_flags_integrity_error(db):
-    """成功但非 v4/v5 的 guide：不计入 groups（与周快照可推集合一致），
+    """成功但非 v4/v5/v6 的 guide：不计入 groups（与周快照可推集合一致），
     计数不一致时报 input_integrity_error，不静默以空骨架充数。"""
     run = _seed_run(
         db, status="succeeded", params={"run_analysis_version": 1},

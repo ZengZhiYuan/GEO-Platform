@@ -20,7 +20,7 @@ from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlI
 # 骨架组合单阶段 synthesize（SPEC §8）
 # ---------------------------------------------------------------------------
 
-SKELETON_SYNTHESIZE_PROMPT_VERSION = 17
+SKELETON_SYNTHESIZE_PROMPT_VERSION = 18
 
 # Markdown 阶段 system prompt 模板：完整三引号字符串一览最终形态。
 
@@ -30,7 +30,7 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 
 你将收到一组已初步分类的文章，实际数量以输入为准。请结合类型定义，分析文章如何回应读者需求、组织信息和推进表达，归纳一套简洁、可迁移的写作骨架，供下游 LLM 结合具体对象与事实资料生成新文章。
 
-本次只提炼骨架、网感词和目的地范围，不生成文章，不代入具体对象。样本中出现的写法是分析依据，不自动构成通用要求。
+本次只提炼骨架、网感词、目的地范围与表达特征，不生成文章，不代入具体对象。样本中出现的写法是分析依据，不自动构成通用要求。
 
 # 一、分析方法
 
@@ -56,9 +56,10 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 - 语气与人称：主要采用何种人称视角，口语程度、正式程度与情绪强度如何，是否适合该类型的读者任务。
 - 句法特征：如何安排长短句、设问句、反问句、祈使句和强调句，以及如何使用标点组织句意与阅读节奏；只作定性观察，不编造比例或频次。
 - 修辞方式：如何通过对比或类比帮助理解，是否依赖特定对象或事实条件。
+- 表情符号：是否使用 emoji，使用密度如何，以及 emoji 是否承担分段、强调或情绪表达作用。
 - 结尾：如何收束信息，并帮助读者形成判断或下一步行动。
 
-这些维度只用于观察，不要求逐项输出，也不要求每套骨架具备全部特征。
+这些维度只用于观察，不要求逐项写成正文要求；其中人称视角、情绪浓度和 emoji 使用密度另行归纳为结构化字段。
 仅将有样本支持且可迁移的语气、人称与句法规律融入对应章节要点；没有稳定共性时省略，不强制统一人称、句式、标点或使用频率，不复刻作者身份与口头禅。
 
 5. 区分共性与个别写法
@@ -115,7 +116,7 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
    - 每节仍需给出具有操作性的写作指导，明确写什么类型的信息、为什么写、如何组织。
    - 不需要为了避免示例而删除有价值的内容模块。
 
-上述限制主要约束 sections。buzzwords 按独立规则提取真实词汇，不受禁止列举规则影响。maxDestinationCount 只输出目的地数量判定，也不受该限制影响。
+上述限制主要约束 sections。buzzwords 按独立规则提取真实词汇，不受禁止列举规则影响。maxDestinationCount、perspective、emotion、emoji 只输出结构化判定，也不受该限制影响。
 
 # 四、特殊内容处理
 
@@ -147,7 +148,7 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 
 # 六、输出要求
 
-只输出一个 JSON 对象，包含以下三个字段：
+只输出一个 JSON 对象，包含以下六个字段：
 
 1. sections：Markdown 骨架字符串。
    - 若存在明确的主导旅行主题，在开头单独一行写“主题定位：XXX”，随后空一行，再展开文章骨架。
@@ -178,6 +179,26 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
    - 该字段只描述骨架允许的范围，不要求下游写满该数量，也不改变骨架结构。
    - 不输出字符串、区间或说明文字。
 
+4. perspective：字符串枚举。
+   - first：第一人称，以「我 / 我们」的亲历口吻展开。
+   - second：第二人称，以「你 / 你们」对话或指导读者。
+   - third：客观视角，以第三人称或无人称说明展开。
+   - 按有效样本的主要人称选择；样本没有稳定共性时输出 third。
+
+5. emotion：字符串枚举。
+   - low：情绪浓度低，以冷静陈述和事实说明为主。
+   - medium：情绪浓度中等，带有适度主观评价和情绪表达。
+   - high：情绪浓度高，感叹、强烈推荐或强烈避雷等表达密集。
+   - 按有效样本的主要情绪强度选择；样本没有稳定共性时输出 low。
+
+6. emoji：字符串枚举。
+   - none：正文不使用 emoji。
+   - medium：少量或局部使用 emoji。
+   - many：高频使用 emoji，且承担明显的节奏、强调或情绪表达作用。
+   - 按有效样本的主要使用密度选择；样本没有稳定模式时输出 none。
+
+上述三个枚举字段只输出枚举值，不输出解释或替代写法。
+
 # 七、样本与约束处理
 
 - 叶子类型硬约束优先于样本中的普通结构，但不得违反本提示词中的事实边界、金额禁令、禁止示例化规则及输出协议。
@@ -199,23 +220,24 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 6. 主题定位是否具有样本依据，且未与文章类型、对象或客群混淆。
 7. buzzwords 是否真实存在于有效样本中，且没有编造或过度泛化。
 8. maxDestinationCount 是否与骨架的景区范围一致：单一景区为 0，多景区给出不小于 2 的整数上限。
-9. 要点是否说明了具体的信息选择或组织方法；若只剩“生动、自然、丰富、有吸引力”等要求，应具体化或删除。
-10. 是否把样本中的表达偏好写成了强制要求，或者要求每节使用同一种句式、修辞和节奏。
-11. 将样本对象替换为另一个同类型对象后，骨架是否仍然成立；不成立的要求应增加适用条件或删除。
-12. 是否仅因追求表达相似，要求下游补造经历、情绪、对比对象或事实。
-13. JSON 是否包含且仅包含指定字段，字符串转义是否正确。
+9. perspective、emotion、emoji 是否按有效样本的主要表达选择，且取值在枚举范围内。
+10. 要点是否说明了具体的信息选择或组织方法；若只剩“生动、自然、丰富、有吸引力”等要求，应具体化或删除。
+11. 是否把样本中的表达偏好写成了强制要求，或者要求每节使用同一种句式、修辞和节奏。
+12. 将样本对象替换为另一个同类型对象后，骨架是否仍然成立；不成立的要求应增加适用条件或删除。
+13. 是否仅因追求表达相似，要求下游补造经历、情绪、对比对象或事实。
+14. JSON 是否包含且仅包含指定字段，字符串转义是否正确。
 
 # 输出格式
 
-- 只输出包含 sections、buzzwords 和 maxDestinationCount 的合法 JSON 对象。
-- sections 是字符串，内部换行使用 \\n 转义；buzzwords 是字符串数组；maxDestinationCount 是整数。
+- 只输出包含 sections、buzzwords、maxDestinationCount、perspective、emotion 和 emoji 的合法 JSON 对象。
+- sections 是字符串，内部换行使用 \\n 转义；buzzwords 是字符串数组；maxDestinationCount 是整数；perspective、emotion、emoji 是枚举字符串。
 - 不输出额外字段、分析过程或 Markdown 代码围栏。
 - 使用简体中文。
 """
 
 
 _SKELETON_SYNTHESIZE_MARKDOWN_USER_PROMPT_TEMPLATE = """\
-请分析以下同类型文章，提炼一套可复用的 Markdown 写作骨架、网感词及目的地范围。
+请分析以下同类型文章，提炼一套可复用的 Markdown 写作骨架、网感词、目的地范围及表达特征。
 
 ## 组合上下文
 - 信源站点：{site_name}（{normalized_domain}）
@@ -229,7 +251,7 @@ _SKELETON_SYNTHESIZE_MARKDOWN_USER_PROMPT_TEMPLATE = """\
 ## 参考文章
 {url_listing}
 
-请严格按照系统要求，只输出包含 sections、buzzwords 和 maxDestinationCount 的 JSON 对象。
+请严格按照系统要求，只输出包含 sections、buzzwords、maxDestinationCount、perspective、emotion 和 emoji 的 JSON 对象。
 """
 
 

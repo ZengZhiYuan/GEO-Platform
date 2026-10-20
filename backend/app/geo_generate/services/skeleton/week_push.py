@@ -7,8 +7,9 @@ SPEC「2026-10-17-骨架周配置推送中台」：
   全异常自吞，绝不影响 run 终态（失败隔离，§5）。
 
 数据源为 ``geo_skeleton_article_guide``（status='succeeded' 且 guide_json
-schema_version=4/5），经 ``skeleton_task_id`` join task 取 ``normalized_domain``。
-v5 起结构新增 ``maxDestinationCount``；历史 v4 无该字段，payload 中省略。
+schema_version=4/5/6），经 ``skeleton_task_id`` join task 取 ``normalized_domain``。
+v5 起结构新增 ``maxDestinationCount``，v6 起新增 ``perspective`` / ``emotion`` /
+``emoji``；历史 v4/v5 无对应字段时，payload 中省略。
 """
 
 from __future__ import annotations
@@ -48,6 +49,13 @@ _BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 # 一级粒度组（subtype 为空的一级自身）在 structure 排序中置于其 children 之前
 _PRIMARY_STRUCTURE_ORDER = -1
+
+# v6 表达特征枚举：只透传合法取值，异常结构不把未知值推给中台
+_STYLE_FIELD_VALUES: dict[str, frozenset[str]] = {
+    "perspective": frozenset({"first", "second", "third"}),
+    "emotion": frozenset({"low", "medium", "high"}),
+    "emoji": frozenset({"none", "medium", "many"}),
+}
 
 
 def _word_count_level() -> int:
@@ -148,13 +156,13 @@ def build_week_config_payload(
         )
     ).all()
 
-    # (domain, 一级) → [structure, ...]；structure = 一次 v4/v5 guide
+    # (domain, 一级) → [structure, ...]；structure = 一次 v4/v5/v6 guide
     grouped: dict[tuple[str, str], list[tuple[int, dict]]] = {}
     for guide, domain in rows:
         guide_json = guide.guide_json
         if not isinstance(guide_json, dict):
             continue
-        if guide_json.get("schema_version") not in (4, 5):
+        if guide_json.get("schema_version") not in (4, 5, 6):
             continue  # 历史 v3 / 异常结构不推
         type_code = guide.article_type_code
         subtype_code = guide.article_subtype_code or ""
@@ -173,6 +181,11 @@ def build_week_config_payload(
             max_destination_count, bool
         ):
             structure["maxDestinationCount"] = max_destination_count
+        # v6 表达特征：只传合法枚举值；历史 v4/v5 缺省时省略对应键
+        for field, allowed in _STYLE_FIELD_VALUES.items():
+            value = guide_json.get(field)
+            if isinstance(value, str) and value in allowed:
+                structure[field] = value
         grouped.setdefault((domain, type_code), []).append(
             (_structure_order(type_code, subtype_code), structure)
         )

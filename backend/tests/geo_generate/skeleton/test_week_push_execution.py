@@ -20,10 +20,13 @@ from tests.geo_generate.skeleton.conftest import _seed_run
 _NOW = datetime(2026, 10, 17, 12, 0, 0)
 
 _GUIDE = {
-    "schema_version": 5,
+    "schema_version": 6,
     "sections": "## 大纲\n要点：写什么。",
     "buzzwords": ["避雷"],
     "maxDestinationCount": 0,
+    "perspective": "third",
+    "emotion": "low",
+    "emoji": "none",
 }
 
 
@@ -279,7 +282,7 @@ def test_push_skip_record_is_deduplicated(db, monkeypatch):
 
 
 def test_push_records_skip_without_payload(db):
-    # run 无 v5 guide → payload None → 不调客户端，但落 failed 记录写明原因
+    # run 无 v6 guide → payload None → 不调客户端，但落 failed 记录写明原因
     run = _seed_run(db, project_id=200, status="succeeded")
     client = FakeClient()
 

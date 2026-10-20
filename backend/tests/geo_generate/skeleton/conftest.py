@@ -131,13 +131,16 @@ def valid_guide() -> GuideJson:
 
 
 def valid_skeleton_guide() -> SkeletonGuide:
-    """合法 v5 Stage C JSON 产出（synthesize 测试的默认 parsed 产出）。"""
+    """合法 v6 Stage C JSON 产出（synthesize 测试的默认 parsed 产出）。"""
     return SkeletonGuide.model_validate(
         {
-            "schema_version": 5,
+            "schema_version": 6,
             "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
             "buzzwords": ["特种兵式遛娃"],
             "maxDestinationCount": 0,
+            "perspective": "third",
+            "emotion": "low",
+            "emoji": "none",
         }
     )
 

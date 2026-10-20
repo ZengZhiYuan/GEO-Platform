@@ -217,7 +217,7 @@ def main() -> int:
             db, run_id=run.id, now=to_store(datetime.now().astimezone())
         )
         if payload is None:
-            print("[结果] 无可推数据（该 run 没有 status=succeeded 且 schema_version=4/5 "
+            print("[结果] 无可推数据（该 run 没有 status=succeeded 且 schema_version=4/5/6 "
                   "的 guide），生产链路同样会跳过。")
             return 0
         print("== 组装 payload ==")

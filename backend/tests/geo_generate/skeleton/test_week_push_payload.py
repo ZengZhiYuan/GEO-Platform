@@ -11,12 +11,18 @@ def _guide_json(
     sections: str = "## 大纲\n要点：写什么。",
     buzzwords=None,
     max_destination_count: int = 0,
+    perspective: str = "third",
+    emotion: str = "low",
+    emoji: str = "none",
 ) -> dict:
     return {
-        "schema_version": 5,
+        "schema_version": 6,
         "sections": sections,
         "buzzwords": buzzwords if buzzwords is not None else [],
         "maxDestinationCount": max_destination_count,
+        "perspective": perspective,
+        "emotion": emotion,
+        "emoji": emoji,
     }
 
 
@@ -126,6 +132,9 @@ def test_payload_full_mapping_and_ordering(db):
     assert single_day["buzzwords"] == ""
     assert single_day["wordCountLevel"] == 5
     assert single_day["maxDestinationCount"] == 0
+    assert single_day["perspective"] == "third"
+    assert single_day["emotion"] == "low"
+    assert single_day["emoji"] == "none"
 
     review = payload["writingSnapshot"]["platforms"][1]["genres"][0]
     assert review["name"] == "游玩体验评价"
@@ -149,6 +158,48 @@ def test_payload_includes_max_destination_count_for_multi_destination_guide(db):
     assert structure["maxDestinationCount"] == 3
 
 
+def test_payload_includes_style_fields(db):
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_multi_day",
+        guide_json=_guide_json(
+            perspective="first",
+            emotion="high",
+            emoji="many",
+        ),
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+
+    assert structure["perspective"] == "first"
+    assert structure["emotion"] == "high"
+    assert structure["emoji"] == "many"
+
+
+def test_payload_accepts_legacy_v5_without_style_fields(db):
+    """历史 v5 仍可推送：只带 maxDestinationCount，不补表达特征默认值。"""
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_multi_day",
+        guide_json={
+            "schema_version": 5,
+            "sections": "## 大纲",
+            "buzzwords": ["避雷"],
+            "maxDestinationCount": 2,
+        },
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+
+    assert structure["maxDestinationCount"] == 2
+    for field in ("perspective", "emotion", "emoji"):
+        assert field not in structure
+
+
 def test_payload_accepts_legacy_v4_without_max_destination_count(db):
     """历史 v4 仍可推送；缺新字段时不补 0，避免误判为单一目的地。"""
     run = _seed_run(db, status="succeeded")
@@ -162,6 +213,8 @@ def test_payload_accepts_legacy_v4_without_max_destination_count(db):
     structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
 
     assert "maxDestinationCount" not in structure
+    for field in ("perspective", "emotion", "emoji"):
+        assert field not in structure
 
 
 def test_payload_week_start_uses_frozen_run_value_for_delayed_push(db):

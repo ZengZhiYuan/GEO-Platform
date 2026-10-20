@@ -1,5 +1,33 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-20 骨架分析新增表达特征 perspective / emotion / emoji（Prompt v18 / guide_json v6）
+
+### 变更摘要
+
+Stage C 在 `sections`、`buzzwords`、`maxDestinationCount` 之外，新增三项结构化表达特征，随每套骨架输出：
+
+- `perspective`：`first` 第一人称、`second` 第二人称、`third` 客观视角。按有效样本的主要人称选择；样本没有稳定共性时输出 `third`。
+- `emotion`：`low` 低、`medium` 中、`high` 高。按有效样本的主要情绪强度选择；样本没有稳定共性时输出 `low`。
+- `emoji`：`none` 无、`medium` 中、`many` 多。按有效样本的主要使用密度选择；样本没有稳定模式时输出 `none`。
+
+`SkeletonGuide` 契约从 v5 升级为 v6（`schema_version=6`），三项字段必填并限定枚举。合成提示词从 v17 升级为 v18：新增 emoji 观察项、三项字段的输出规则和输出前自检。`guide_markdown` 仍只渲染 sections 与网感词，不写入这些结构化字段。
+
+### 影响范围
+
+- 代码：[guide_schema.py](../../backend/app/geo_generate/services/skeleton/guide_schema.py)（v6 枚举契约）、[prompts.py](../../backend/app/geo_generate/services/skeleton/prompts.py)（v18 提示词）、[week_push.py](../../backend/app/geo_generate/services/skeleton/week_push.py)（三字段透传）、[run_analysis_input.py](../../backend/app/geo_generate/services/skeleton/run_analysis_input.py)（继续接受 v4/v5/v6 成功 guide）。
+- 周配置推送：`structures[]` 新增 `perspective`、`emotion`、`emoji`；v6 guide 透传，历史 v4/v5 guide 缺省时省略对应键。`maxDestinationCount` 对 v5/v6 透传，原 `writingOutline`、`buzzwords`、`wordCountLevel` 不变。
+- 数据库：无迁移；历史 guide 不回填；新 guide 的 `prompt_version` 落 `18`。
+- 无公共 API、配置、部署或前端变化；未执行真实推送联调。
+
+### 验证方式
+
+- 新增 v6 契约测试：3 × 3 × 3 组合法枚举组合通过；缺失字段、非法枚举值、其他 `schema_version` 均拒绝；JSON Schema 导出三项 enum 与 required。
+- 合成与落库测试：`guide_json` 含三项表达特征，`guide_markdown` 不额外渲染这些字段；周推送对 v6 透传三字段，对历史 v5 省略三字段且保留 `maxDestinationCount`，对历史 v4 全部省略。
+- 专项 9 个测试文件：193 passed / 4 failed；4 条失败为既有提示词文案断言，与本次改动无关。
+- 全量 skeleton 专项：651 passed / 11 failed；其中 7 条（`test_article_types.py` 4 条、`test_skeleton_classification_execution.py` 3 条）已在 HEAD 临时工作树复跑确认同样失败，其余 4 条为上述既有提示词断言。
+- Ruff 应用代码检查通过，`git diff --check` 通过。
+- 未执行真实 LLM 重合成与中台真实推送；枚举取值效果需在下次骨架 run 或 probe 时人工核验。
+
 ## 2026-10-20 骨架目的地计数口径修正为按景区计（Prompt v17）
 
 ### 变更摘要

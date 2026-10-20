@@ -70,12 +70,12 @@ def guide_json_schema_for_prompt() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Stage C JSON 输出契约 v5（synthesize 单阶段）
+# Stage C JSON 输出契约 v6（synthesize 单阶段）
 # ---------------------------------------------------------------------------
 
 
 class SkeletonGuide(BaseModel):
-    """骨架合成单阶段 LLM 输出契约（guide_json v5）。
+    """骨架合成单阶段 LLM 输出契约（guide_json v6）。
 
     - ``sections``：骨架写作大纲原文（Markdown 文本，``##``/``###`` 章节 +
       每节「要点：」行）。结构不做逐字段约束，由 LLM 按 prompt 写法产出。
@@ -83,22 +83,29 @@ class SkeletonGuide(BaseModel):
     - ``maxDestinationCount``：骨架允许的目的地最大数量。单一景区（单一
       目的地）为 0，多景区为不小于 2 的整数上限；目的地按景区计，同一
       景区内的多个景点或单日站点不分别计数。
+    - ``perspective``：主要人称视角。``first`` 第一人称、``second`` 第二人称、
+      ``third`` 客观视角。
+    - ``emotion``：情绪浓度。``low`` 低、``medium`` 中、``high`` 高。
+    - ``emoji``：表情符号使用密度。``none`` 无、``medium`` 中、``many`` 多。
     - ``title_pattern`` / 字数档位 / 适用客群等字段不在本契约内。
 
     服务端 ``render_skeleton_markdown`` 负责把该结构确定性渲染为
-    guide_markdown，供下游文章生成消费；``maxDestinationCount`` 只保留在
-    结构化 JSON 中，不渲染进 Markdown。
+    guide_markdown，供下游文章生成消费；其余结构化字段只保留在 JSON 中，
+    不渲染进 Markdown。
     """
 
     model_config = ConfigDict(extra="forbid")
-    schema_version: Literal[5]
+    schema_version: Literal[6]
     sections: NonEmptyStr
     buzzwords: Annotated[list[NonEmptyStr], Field(max_length=8)]
     maxDestinationCount: Annotated[int, Field(ge=0)]
+    perspective: Literal["first", "second", "third"]
+    emotion: Literal["low", "medium", "high"]
+    emoji: Literal["none", "medium", "many"]
 
 
 def render_skeleton_markdown(guide: SkeletonGuide) -> str:
-    """把 v5 JSON 契约确定性渲染为 guide_markdown。
+    """把 v6 JSON 契约确定性渲染为 guide_markdown。
 
     sections 原样置于开头（不做任何改写）；buzzwords 非空时追加
     「## 网感词」小节，为空时不输出空标题。
@@ -111,7 +118,7 @@ def render_skeleton_markdown(guide: SkeletonGuide) -> str:
 
 
 def dump_skeleton_guide(guide: SkeletonGuide) -> dict[str, Any]:
-    """v5 契约的持久化序列化（JSON mode）。"""
+    """v6 契约的持久化序列化（JSON mode）。"""
     return guide.model_dump(mode="json")
 
 
