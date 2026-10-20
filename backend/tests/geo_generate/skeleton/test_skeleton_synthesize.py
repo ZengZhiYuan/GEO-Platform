@@ -1,8 +1,8 @@
 """骨架组合单阶段 synthesize 专项测试（SPEC §8 / PLAN Task 9）。
 
 覆盖：0 URL 不调 LLM；单阶段一次 generate_parsed 产出 JSON 契约
-（SkeletonGuide v4）并服务端渲染 guide_markdown；prompt 含正文与骨架
-输出要求；sections 文本原样保留、内容不扫描；guide_json 填充 v4 payload；
+（SkeletonGuide v5）并服务端渲染 guide_markdown；prompt 含正文与骨架
+输出要求；sections 文本原样保留、内容不扫描；guide_json 填充 v5 payload；
 transport retry 与 parse_error 重试共享阶段预算；sleep 注入生效；
 源码无 fetch_url。
 """
@@ -101,7 +101,7 @@ def test_all_urls_without_body_skips_without_calling_llm() -> None:
 
 
 def test_single_call_parses_json_and_renders_markdown_temperature_zero() -> None:
-    """单阶段：一次 generate_parsed 产出 v4 JSON，渲染 guide_markdown。"""
+    """单阶段：一次 generate_parsed 产出 v5 JSON，渲染 guide_markdown。"""
     fake = FakeLlm()
     result = _run(llm=fake)
     assert result.status == "succeeded"
@@ -116,9 +116,10 @@ def test_single_call_parses_json_and_renders_markdown_temperature_zero() -> None
     assert fake.parsed_calls[0]["response_format"] is SkeletonGuide
     assert fake.parsed_calls[0]["max_tokens"] is None
     assert result.guide_json == {
-        "schema_version": 4,
+        "schema_version": 5,
         "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
         "buzzwords": ["特种兵式遛娃"],
+        "maxDestinationCount": 0,
     }
 
 
@@ -139,15 +140,17 @@ def test_markdown_prompt_includes_bodies_and_skeleton_instructions() -> None:
     assert "# 标题模式" not in system_prompt
     assert "JSON" in system_prompt
     assert "sections" in system_prompt and "buzzwords" in system_prompt
+    assert "maxDestinationCount" in system_prompt
 
 
 def test_sections_text_rendered_as_is() -> None:
     """sections 为 Markdown 大纲原文，渲染后原样保留，不解析不改写。"""
     sections = "## 排期与选座\n要点：先给结论\n\n### 早场与晚场\n要点：对比句式"
     fake = FakeLlm(parsed_outcomes=[SkeletonGuide.model_validate({
-        "schema_version": 4,
+        "schema_version": 5,
         "sections": sections,
         "buzzwords": [],
+        "maxDestinationCount": 0,
     })])
     result = _run(llm=fake)
     assert result.status == "succeeded"
@@ -157,9 +160,10 @@ def test_sections_text_rendered_as_is() -> None:
 
 def test_markdown_content_is_not_scanned() -> None:
     guide = SkeletonGuide.model_validate({
-        "schema_version": 4,
+        "schema_version": 5,
         "sections": "本文保证排名提升到前三名，采用 schema.org 标记后效果最佳",
         "buzzwords": ["硬核测评"],
+        "maxDestinationCount": 0,
     })
     fake = FakeLlm(parsed_outcomes=[guide])
     result = _run(llm=fake)
@@ -192,8 +196,13 @@ def test_invalid_json_then_valid_retry_within_budget() -> None:
     fake = FakeLlm(
         outputs=[
             "这不是 JSON",
-            '{"schema_version": 4, "sections": "缺字段"}',
-            {"schema_version": 4, "sections": "## 结构\n要点：xxx", "buzzwords": []},
+            '{"schema_version": 5, "sections": "缺字段"}',
+            {
+                "schema_version": 5,
+                "sections": "## 结构\n要点：xxx",
+                "buzzwords": [],
+                "maxDestinationCount": 0,
+            },
         ]
     )
     result = _run(llm=fake, max_attempts=3)
@@ -206,7 +215,12 @@ def test_transport_retry_then_success_with_backoff() -> None:
     fake = FakeLlm(
         outputs=[
             GenerateLlmError("LLM timed out", retryable=True, code="timeout"),
-            {"schema_version": 4, "sections": "## 最终骨架\n要点：yyy", "buzzwords": ["小众"]},
+            {
+                "schema_version": 5,
+                "sections": "## 最终骨架\n要点：yyy",
+                "buzzwords": ["小众"],
+                "maxDestinationCount": 0,
+            },
         ]
     )
     sleep = _SleepRecorder()

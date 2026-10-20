@@ -7,11 +7,16 @@ from app.geo_generate.services.skeleton.week_push import build_week_config_paylo
 from tests.geo_generate.skeleton.conftest import _seed_run
 
 
-def _v4_guide_json(sections: str = "## 大纲\n要点：写什么。", buzzwords=None) -> dict:
+def _guide_json(
+    sections: str = "## 大纲\n要点：写什么。",
+    buzzwords=None,
+    max_destination_count: int = 0,
+) -> dict:
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "sections": sections,
         "buzzwords": buzzwords if buzzwords is not None else [],
+        "maxDestinationCount": max_destination_count,
     }
 
 
@@ -77,21 +82,21 @@ def test_payload_full_mapping_and_ordering(db):
     # （article_type_code 恒为一级 code，叶子 code 放 article_subtype_code）
     _seed_combo_with_guide(
         db, run, domain="m.toutiao.com", type_code="form_review",
-        guide_json=_v4_guide_json(buzzwords=["亲测", "避雷"]),
+        guide_json=_guide_json(buzzwords=["亲测", "避雷"]),
     )
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_multi_day",
-        guide_json=_v4_guide_json(buzzwords=["抄作业"]),
+        guide_json=_guide_json(buzzwords=["抄作业"]),
     )
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
-        guide_json=_v4_guide_json(),  # 一级粒度组（subtype=''）
+        guide_json=_guide_json(),  # 一级粒度组（subtype=''）
     )
 
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
@@ -120,6 +125,7 @@ def test_payload_full_mapping_and_ordering(db):
     assert single_day["writingOutline"] == "## 大纲\n要点：写什么。"
     assert single_day["buzzwords"] == ""
     assert single_day["wordCountLevel"] == 5
+    assert single_day["maxDestinationCount"] == 0
 
     review = payload["writingSnapshot"]["platforms"][1]["genres"][0]
     assert review["name"] == "游玩体验评价"
@@ -127,6 +133,35 @@ def test_payload_full_mapping_and_ordering(db):
     review_structure = review["structures"][0]
     # buzzwords 以「、」拼接
     assert review_structure["buzzwords"] == "亲测、避雷"
+
+
+def test_payload_includes_max_destination_count_for_multi_destination_guide(db):
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_multi_day",
+        guide_json=_guide_json(max_destination_count=3),
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+
+    assert structure["maxDestinationCount"] == 3
+
+
+def test_payload_accepts_legacy_v4_without_max_destination_count(db):
+    """历史 v4 仍可推送；缺新字段时不补 0，避免误判为单一目的地。"""
+    run = _seed_run(db, status="succeeded")
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto",
+        subtype_code="guide_single_day",
+        guide_json={"schema_version": 4, "sections": "## 大纲", "buzzwords": []},
+    )
+
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+
+    assert "maxDestinationCount" not in structure
 
 
 def test_payload_week_start_uses_frozen_run_value_for_delayed_push(db):
@@ -142,7 +177,7 @@ def test_payload_week_start_uses_frozen_run_value_for_delayed_push(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
 
     delayed = build_week_config_payload(
@@ -157,7 +192,7 @@ def test_payload_genre_and_structure_share_name_for_childless_type(db):
     # form_review 无二级：guide 挂一级粒度，structure 用一级自身（同名同描述）
     _seed_combo_with_guide(
         db, run, domain="m.dianping.com", type_code="form_review",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
 
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
@@ -170,7 +205,7 @@ def test_payload_genre_and_structure_share_name_for_childless_type(db):
     assert structure["description"] == genre["description"]
 
 
-def test_payload_skips_non_v4_and_non_succeeded_guides(db):
+def test_payload_skips_legacy_v3_and_non_succeeded_guides(db):
     run = _seed_run(db, status="succeeded")
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
@@ -185,7 +220,7 @@ def test_payload_skips_non_v4_and_non_succeeded_guides(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_theme", status="skipped",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
 
     assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
@@ -202,7 +237,7 @@ def test_payload_drops_domain_without_usable_guide_keeps_generation_domains(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(buzzwords=["避雷"]),
+        guide_json=_guide_json(buzzwords=["避雷"]),
     )
 
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
@@ -221,7 +256,7 @@ def test_payload_returns_none_for_pending_run(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
 
     assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
@@ -234,7 +269,7 @@ def test_payload_has_no_generation_configs(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
 
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
@@ -271,7 +306,7 @@ def test_payload_new_version_without_reason_returns_none(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
     assert build_week_config_payload(db, run_id=run.id, now=_now()) is None
 
@@ -282,16 +317,16 @@ def test_payload_new_version_with_reason_single_run_level_field(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_multi_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
     _seed_combo_with_guide(
         db, run, domain="m.toutiao.com", type_code="form_review",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
 
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
@@ -311,7 +346,7 @@ def test_payload_historical_run_has_no_reason_field(db):
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
-        guide_json=_v4_guide_json(),
+        guide_json=_guide_json(),
     )
     payload = build_week_config_payload(db, run_id=run.id, now=_now())
     assert payload is not None

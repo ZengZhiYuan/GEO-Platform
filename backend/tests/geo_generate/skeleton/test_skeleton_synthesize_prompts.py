@@ -11,12 +11,12 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_15():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 15
+def test_skeleton_synthesize_prompt_version_is_16():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 16
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():
-    """v13：输出契约为单个 JSON 对象（sections 文本 + buzzwords 数组）。"""
+    """v16：输出契约为单个 JSON 对象（sections + buzzwords + maxDestinationCount）。"""
     system = build_skeleton_synthesize_markdown_system_prompt(
         site_name="示例站",
         domain="example.com",
@@ -26,6 +26,19 @@ def test_skeleton_synthesize_system_prompt_requires_json_output():
     assert "sections" in system
     assert "buzzwords" in system
     assert "网感词" in system
+    assert "maxDestinationCount" in system
+
+
+def test_skeleton_synthesize_system_prompt_defines_max_destination_count():
+    """单一目的地输出 0；多目的地输出不小于 2 的最大数量。"""
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="特色主题攻略",
+    )
+    assert "单一目的地" in system and "输出 0" in system
+    assert "不小于 2" in system
+    assert "同一目的地内的多个景区" in system
 
 
 def test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency():
@@ -122,3 +135,12 @@ def test_user_prompt_single_spot_and_destination_and_default_constraints():
     assert "类型定义：" in review
     assert "本叶子类型硬约束" in review
     assert "类型为准" in review or "类型定义" in review
+
+
+def test_user_prompt_requests_max_destination_count():
+    user = build_skeleton_synthesize_markdown_user_prompt(
+        combo=_combo(subtype="guide_multi_day"),
+        urls=_combo(subtype="guide_multi_day").urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    assert "maxDestinationCount" in user

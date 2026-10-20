@@ -535,7 +535,7 @@ def test_invalid_output_skipped(db, session_factory, project, run):
 
 
 def test_success_persists_markdown_and_url_ids(db, session_factory, project, run):
-    """成功时渲染 markdown 与 v4 guide_json、llm_input_url_ids 落库。"""
+    """成功时渲染 markdown 与 v5 guide_json、llm_input_url_ids 落库。"""
     urls = [
         _cited(URL_A, citation_count=5),
         _cited(URL_B, citation_count=3),
@@ -550,9 +550,10 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
 
     assert result.status == "succeeded"
     assert result.guide_json == {
-        "schema_version": 4,
+        "schema_version": 5,
         "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
         "buzzwords": ["特种兵式遛娃"],
+        "maxDestinationCount": 0,
     }
     assert result.markdown == (
         "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。\n\n"
@@ -570,9 +571,10 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
     guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert guide.guide_json == {
-        "schema_version": 4,
+        "schema_version": 5,
         "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
         "buzzwords": ["特种兵式遛娃"],
+        "maxDestinationCount": 0,
     }
     assert guide.guide_markdown == (
         "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。\n\n"

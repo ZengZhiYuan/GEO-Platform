@@ -7,7 +7,8 @@ SPEC「2026-10-17-骨架周配置推送中台」：
   全异常自吞，绝不影响 run 终态（失败隔离，§5）。
 
 数据源为 ``geo_skeleton_article_guide``（status='succeeded' 且 guide_json
-schema_version=4），经 ``skeleton_task_id`` join task 取 ``normalized_domain``。
+schema_version=4/5），经 ``skeleton_task_id`` join task 取 ``normalized_domain``。
+v5 起结构新增 ``maxDestinationCount``；历史 v4 无该字段，payload 中省略。
 """
 
 from __future__ import annotations
@@ -147,13 +148,13 @@ def build_week_config_payload(
         )
     ).all()
 
-    # (domain, 一级) → [structure, ...]；structure = 一次 v4 guide
+    # (domain, 一级) → [structure, ...]；structure = 一次 v4/v5 guide
     grouped: dict[tuple[str, str], list[tuple[int, dict]]] = {}
     for guide, domain in rows:
         guide_json = guide.guide_json
         if not isinstance(guide_json, dict):
             continue
-        if guide_json.get("schema_version") != 4:
+        if guide_json.get("schema_version") not in (4, 5):
             continue  # 历史 v3 / 异常结构不推
         type_code = guide.article_type_code
         subtype_code = guide.article_subtype_code or ""
@@ -166,6 +167,12 @@ def build_week_config_payload(
             "buzzwords": "、".join(buzzwords),
             "wordCountLevel": _word_count_level(),
         }
+        # v5 才产出该字段；历史 v4 缺省时不传，避免把未知范围写成 0（单一目的地）
+        max_destination_count = guide_json.get("maxDestinationCount")
+        if isinstance(max_destination_count, int) and not isinstance(
+            max_destination_count, bool
+        ):
+            structure["maxDestinationCount"] = max_destination_count
         grouped.setdefault((domain, type_code), []).append(
             (_structure_order(type_code, subtype_code), structure)
         )

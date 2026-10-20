@@ -128,9 +128,10 @@ def _seed_full_run(
         status="succeeded",
         url_count=1,
         guide_json={
-            "schema_version": 4,
+            "schema_version": 5,
             "sections": "## 大纲",
             "buzzwords": ["词"],
+            "maxDestinationCount": 0,
         },
         llm_input_url_ids=[1],
         analysis_evidence=_evidence([_sample("https://example.com/a")]),
@@ -683,9 +684,10 @@ def _seed_partial_success_run(
                 status="succeeded",
                 url_count=1,
                 guide_json={
-                    "schema_version": 4,
+                    "schema_version": 5,
                     "sections": f"## {domain} 大纲",
                     "buzzwords": [f"词{index}"],
+                    "maxDestinationCount": 0,
                 },
                 llm_input_url_ids=[index + 1],
                 analysis_evidence=_evidence(

@@ -590,9 +590,10 @@ def test_stage_c_keeps_guide_when_combo_logic_returns_three_values(
 
         def generate_parsed(self, **kwargs) -> SkeletonGuide:
             return SkeletonGuide(
-                schema_version=4,
+                schema_version=5,
                 sections="## 行前决策\n要点：先说明适合人群与关键取舍。",
                 buzzwords=[],
+                maxDestinationCount=0,
             )
 
     monkeypatch.setattr(

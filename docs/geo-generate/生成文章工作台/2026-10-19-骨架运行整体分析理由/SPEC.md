@@ -11,7 +11,7 @@
 
 本轮全部分类、组合结束后，一次独立的无工具 LLM 逻辑调用读取整体输入，生成完整 Markdown。不得先生成各组合的理由再拼接，也不得用程序模板代替 AI 分析。正常执行增加一次模型请求；异常重试不代表新增业务结果。
 
-本主题只扩展后端整体分析与周快照推送。不改前端，不新增查询或补跑 API，不改变 Stage A/B、组合选择、组合骨架 v4、文章生成或确定性指标。
+本主题只扩展后端整体分析与周快照推送。不改前端，不新增查询或补跑 API，不改变 Stage A/B、组合选择、组合骨架 v4/v5、文章生成或确定性指标。
 
 ## 2. 当前实现事实
 
@@ -19,12 +19,12 @@
 
 | 当前能力 | 位置与事实 |
 | --- | --- |
-| 组合合成 | `services/skeleton/synthesize.py`：一次 `generate_parsed` 产出 `SkeletonGuide` v4；业务字段只有 `sections`、`buzzwords` |
+| 组合合成 | `services/skeleton/synthesize.py`：一次 `generate_parsed` 产出 `SkeletonGuide` v5；业务字段为 `sections`、`buzzwords`、`maxDestinationCount`（整体分析输入仅使用前两者） |
 | 组合输入 | `combo_execution.py`：选样、读取 Stage B 缓存、预算裁剪后调用 LLM，不再抓取网页 |
 | 样本关联 | `SkeletonArticleGuide.llm_input_url_ids` 保存实际输入 URL 的分类明细主键；`url_count` 是组合候选数，不能冒充实际输入数 |
 | 正文缓存 | `SkeletonUrlContent` 按项目与 URL 复用，后续抓取可覆盖同一行；不能视为不可变的历史证据 |
 | 父 run 收尾 | `repositories/skeleton.py::try_finalize_run` 通过 CAS 写终态；组合、分类、reconciliation 均有调用路径 |
-| 中台推送 | `week_push.py` 在父终态提交后推送；按 run 查询成功 v4 guide，保存完整请求，成功记录用于幂等 |
+| 中台推送 | `week_push.py` 在父终态提交后推送；按 run 查询成功 v4/v5 guide，保存完整请求，成功记录用于幂等 |
 | 子任务机制 | `SkeletonTask` 现有 kind 为 `classification`、`combo`，已有分发、lease、attempt fencing 与补投机制 |
 
 当前没有 run 级分析理由。此前讨论的“每个组合新增 `analysis_reason`”方案已取消。
@@ -49,7 +49,7 @@
 | 任务承载 | 扩展现有 `SkeletonTask.kind=run_analysis`，不新增任务表、队列或独立调度器 |
 | 结果存储 | `SkeletonAnalysisRun.analysis_reason` 可空 TEXT，成功后不可自动覆盖 |
 | 历史证据 | 成功 guide 新增 `analysis_evidence` JSON，冻结实际组合输入的原始摘录与来源，不生成局部分析理由 |
-| 生成条件 | 新版 run，父状态为 `succeeded` / `partial_success`，且有成功 v4 骨架；即使未配置中台也生成理由 |
+| 生成条件 | 新版 run，父状态为 `succeeded` / `partial_success`，且有成功 v4/v5 骨架；即使未配置中台也生成理由 |
 | 失败隔离 | 汇总失败保留已完成骨架、父 run 状态和计数；新版 run 不推送缺少理由的周快照 |
 | 历史兼容 | 历史 run 不回填、不自动新增 LLM 请求；已有推送记录不修改 |
 | 中台字段 | 请求体顶层 `analysisReason`（2026-10-19 真实联调确认，见第 10 节） |
@@ -86,7 +86,7 @@ Prompt 必须区分样本观察、分类硬约束和写作建议。正文摘录�
 
 ### 5.3 全部成功骨架
 
-`groups[]` 与本次周快照拟推送的成功 v4 guide 集合一致。模型输入每项包含站点和域名、分类 code / 名称、完整 `sections`、完整 `buzzwords`、实际输入样本数及短号证据关联。候选与失败数量由覆盖统计提供；`guide_id`、`task_id` 等内部字段留在审计快照。不得重复传 `guide_markdown`，不得截断大纲后宣称已分析全部骨架。
+`groups[]` 与本次周快照拟推送的成功 v4/v5 guide 集合一致。模型输入每项包含站点和域名、分类 code / 名称、完整 `sections`、完整 `buzzwords`、实际输入样本数及短号证据关联。候选与失败数量由覆盖统计提供；`guide_id`、`task_id` 等内部字段留在审计快照。不得重复传 `guide_markdown`，不得截断大纲后宣称已分析全部骨架。
 
 组序与周快照保持一致：run 白名单顺序 → 一级分类顺序 → 叶子分类顺序；同级以 guide_id 稳定排序。成功计数与实际有效 guide 集合不一致时，标记输入完整性错误，不偷偷忽略。
 
@@ -231,7 +231,7 @@ URL + hash 长证据键、`normalized_url` 重复链接、正文 hash / 长度�
 
 ## 11. 验收与文档
 
-- 同一新版 run 的多个成功组合只创建一个整体任务，只保存一份理由；各组合 v4 不新增理由字段。
+- 同一新版 run 的多个成功组合只创建一个整体任务，只保存一份理由；各组合 guide（v4/v5）不新增理由字段。
 - 覆盖统计、失败范围和所有拟推送骨架齐全；证据只来自实际组合输入，并能定位原文。
 - 覆盖缓存被覆盖、重复 URL、重复正文、部分失败、单信源、缺证据和预算不足。
 - 验证重复分发、事务回滚、lease 恢复、迟到 attempt、理由保存后崩溃及中台失败。

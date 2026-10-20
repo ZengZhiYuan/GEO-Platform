@@ -2,7 +2,7 @@
 
 SPEC（骨架运行整体分析理由）：
 - §5.4 组合成功时从实际 final_urls 冻结原始证据（纯函数，不查可变缓存）；
-- §5.1-5.3 批量读取 run 范围、覆盖统计、全部成功 v4 骨架（无 N+1）；
+- §5.1-5.3 批量读取 run 范围、覆盖统计、全部成功 v4/v5 骨架（无 N+1）；
 - §6 固定顺序拟合 system+user 字符预算，超预算抛明确错误，不静默丢组。
 
 所有函数只做确定性计算；LLM 调用与任务编排分属 run_analysis /
@@ -203,7 +203,7 @@ def load_run_analysis_input(db: Session, *, run_id: int) -> dict[str, Any]:
     """批量读取整体分析输入（同 run 范围；无 N+1，不查实时正文缓存）。
 
     返回 fit_run_analysis_input 接受的 payload：范围 + 覆盖统计 + 全部成功
-    v4 组（组内引用证据 key）+ 集中证据样本。只统计本 run 行，天然拒绝跨
+    v4/v5 组（组内引用证据 key）+ 集中证据样本。只统计本 run 行，天然拒绝跨
     run / 跨租户引用。
     """
     run = db.get(SkeletonAnalysisRun, run_id)
@@ -213,7 +213,7 @@ def load_run_analysis_input(db: Session, *, run_id: int) -> dict[str, Any]:
         )
     params = dict(run.params or {})
 
-    # 成功 v4 组（join combo task 取域名/站点/类型快照）；排序键与 SPEC §5.3
+    # 成功 v4/v5 组（join combo task 取域名/站点/类型快照）；排序键与 SPEC §5.3
     # 及周快照一致：冻结白名单序 → 一级声明序 → 叶子声明序，同级 guide_id 稳定
     guide_rows = list(
         db.execute(
@@ -263,11 +263,11 @@ def load_run_analysis_input(db: Session, *, run_id: int) -> dict[str, Any]:
                 refs.append(key)
 
         guide_json = guide.guide_json or {}
-        # 非 v4（历史 v3 / 异常结构）不参与整体分析：groups 必须与周快照
-        # 拟推送的成功 v4 集合一致；计数随之不等 → input_integrity_error
-        if int(guide_json.get("schema_version") or 0) != 4:
+        # 非 v4/v5（历史 v3 / 异常结构）不参与整体分析：groups 必须与周快照
+        # 拟推送的成功 v4/v5 集合一致；计数随之不等 → input_integrity_error
+        if int(guide_json.get("schema_version") or 0) not in (4, 5):
             logger.warning(
-                "骨架整体分析跳过非 v4 成功 guide run_id=%s guide_id=%s "
+                "骨架整体分析跳过非 v4/v5 成功 guide run_id=%s guide_id=%s "
                 "schema_version=%s",
                 run_id,
                 guide.id,
