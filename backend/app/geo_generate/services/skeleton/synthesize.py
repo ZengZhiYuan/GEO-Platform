@@ -1,8 +1,10 @@
 """骨架组合单阶段无工具 LLM 合成（SPEC §8）。
 
 一次 ``generate_parsed`` 调用：输入正文与引用数据，输出 JSON 契约
-（SkeletonGuide v4：sections 大纲文本 + buzzwords 网感词），服务端
-``render_skeleton_markdown`` 确定性渲染 guide_markdown。parse_error
+（SkeletonGuide v6：sections 大纲文本 + buzzwords 网感词 +
+maxDestinationCount 目的地最大数量 + perspective / emotion / emoji
+表达特征），服务端 ``render_skeleton_markdown`` 确定性渲染
+guide_markdown。parse_error
 （空内容 / JSON 解析失败 / schema 校验失败）按剩余预算重试；transport
 retry 与 parse_error 重试共享本阶段实际请求预算（SPEC §8.2 / §8.4：
 默认最多 3 次）。不设置 max_tokens（思考模型下截断风险）。
@@ -100,7 +102,7 @@ async def _guide_stage(
     max_attempts: int,
     sleep: Callable[[float], Awaitable[None]],
 ) -> SkeletonGuide:
-    """单阶段：基于正文与引用数据产出 JSON 契约（SkeletonGuide v4）。
+    """单阶段：基于正文与引用数据产出 JSON 契约（SkeletonGuide v6）。
 
     parse_error 按剩余预算重试，不扫描内容。
     """
@@ -162,7 +164,8 @@ async def synthesize_combo(
     - 超过本阶段预算仍无可用产出：返回 ``skipped / invalid_output``。
     - 非 retryable LLM 调用错误（4xx 等）原样抛出，由上层转 failed。
     - 成功时 ``markdown`` 为服务端确定性渲染结果，``guide_json`` 填充
-      v4 payload（sections + buzzwords）；skipped 时两者均为 None。
+      v6 payload（sections + buzzwords + maxDestinationCount + 表达特征）；
+      skipped 时两者均为 None。
     - ``fetch_summary`` 可由调用方传入（Task 10 用真实抓取台账）；
       缺省时从 ``bodies`` 推导兜底值。
     - ``sleep`` 仅用于测试注入，避免真实等待退避延迟。

@@ -218,7 +218,7 @@ def test_evidence_quote_context_window_captured():
 # ---------------------------------------------------------------------------
 
 
-def _seed_v4_guide(
+def _seed_success_guide(
     db,
     *,
     run: SkeletonAnalysisRun,
@@ -235,9 +235,13 @@ def _seed_v4_guide(
         status="succeeded",
         url_count=3,
         guide_json={
-            "schema_version": 4,
+            "schema_version": 6,
             "sections": f"## {task.normalized_domain} 大纲\n要点：结论先行。",
             "buzzwords": [f"网感词-{task.normalized_domain}"],
+            "maxDestinationCount": 0,
+            "perspective": "third",
+            "emotion": "low",
+            "emoji": "none",
         },
         llm_input_url_ids=llm_input_url_ids,
         analysis_evidence=evidence,
@@ -321,15 +325,15 @@ def _classification_row(db, run: SkeletonAnalysisRun, url: str, *,
     db.commit()
 
 
-def test_load_input_groups_full_v4_outline(db, session_factory=None):
-    """groups 携带完整 v4 sections/buzzwords 与 guide/task 身份、样本计数。"""
+def test_load_input_groups_full_v5_outline(db, session_factory=None):
+    """groups 携带完整 v5 sections/buzzwords 与 guide/task 身份、样本计数。"""
     run = _seed_run(
         db, status="succeeded", params={"run_analysis_version": 1},
         combo_total=1, combo_succeeded=1,
     )
     task = _seed_combo_task_row(db, run, domain=DOMAIN)
     evidence = _evidence([_sample(f"https://{DOMAIN}/a")])
-    _seed_v4_guide(db, run=run, task=task, evidence=evidence, llm_input_url_ids=[11, 22])
+    _seed_success_guide(db, run=run, task=task, evidence=evidence, llm_input_url_ids=[11, 22])
 
     payload = load_run_analysis_input(db, run_id=run.id)
     assert len(payload["groups"]) == 1
@@ -356,7 +360,7 @@ def test_load_input_keeps_failed_sources(db):
         url_classified=1, combo_total=2, combo_succeeded=1, combo_failed=1,
     )
     task = _seed_combo_task_row(db, run, domain=DOMAIN)
-    _seed_v4_guide(db, run=run, task=task, evidence=_evidence([_sample("https://example.com/a")]))
+    _seed_success_guide(db, run=run, task=task, evidence=_evidence([_sample("https://example.com/a")]))
     _classification_row(db, run, "https://example.com/a", domain=DOMAIN)
     _classification_row(
         db, run, "https://bad.example/x", domain="bad.example",
@@ -377,7 +381,7 @@ def test_load_input_unknown_counts_not_zero(db):
         combo_total=1, combo_succeeded=1,
     )
     task = _seed_combo_task_row(db, run, domain=DOMAIN)
-    _seed_v4_guide(
+    _seed_success_guide(
         db, run=run, task=task,
         evidence=_evidence([_sample(f"https://{DOMAIN}/a")]),
         llm_input_url_ids=None,
@@ -398,8 +402,8 @@ def test_load_input_rejects_cross_run_references(db):
     )
     task = _seed_combo_task_row(db, run, domain=DOMAIN)
     other_task = _seed_combo_task_row(db, other, domain="other.example")
-    _seed_v4_guide(db, run=run, task=task, evidence=_evidence([_sample("https://example.com/a")]))
-    _seed_v4_guide(db, run=other, task=other_task, evidence=_evidence([_sample("https://other.example/x")]))
+    _seed_success_guide(db, run=run, task=task, evidence=_evidence([_sample("https://example.com/a")]))
+    _seed_success_guide(db, run=other, task=other_task, evidence=_evidence([_sample("https://other.example/x")]))
 
     payload = load_run_analysis_input(db, run_id=run.id)
     assert [g["normalized_domain"] for g in payload["groups"]] == [DOMAIN]
@@ -693,7 +697,7 @@ def test_load_input_orders_groups_by_frozen_whitelist_and_types(db):
         db, run, domain="beta.example", type_code="form_howto", subtype="guide_single_day"
     )
     for task in (t_beta_multi, t_alpha_review, t_alpha_single, t_beta_single):
-        _seed_v4_guide(
+        _seed_success_guide(
             db, run=run, task=task,
             evidence=_evidence([_sample(f"https://{task.normalized_domain}/x")]),
         )
@@ -747,16 +751,16 @@ def test_fit_never_exceeds_budget_or_raises_named_error():
         assert len(system) + len(user) <= budget, f"budget={budget} 超预算返回"
 
 
-def test_load_input_non_v4_success_guide_flags_integrity_error(db):
-    """成功但非 v4 的 guide：不计入 groups（与周快照可推集合一致），
+def test_load_input_legacy_v3_success_guide_flags_integrity_error(db):
+    """成功但非 v4/v5/v6 的 guide：不计入 groups（与周快照可推集合一致），
     计数不一致时报 input_integrity_error，不静默以空骨架充数。"""
     run = _seed_run(
         db, status="succeeded", params={"run_analysis_version": 1},
         combo_total=2, combo_succeeded=2,
     )
-    v4_task = _seed_combo_task_row(db, run, domain="a.example")
+    current_task = _seed_combo_task_row(db, run, domain="a.example")
     v3_task = _seed_combo_task_row(db, run, domain="b.example")
-    _seed_v4_guide(db, run=run, task=v4_task, evidence=_evidence([_sample("https://a.example/1")]))
+    _seed_success_guide(db, run=run, task=current_task, evidence=_evidence([_sample("https://a.example/1")]))
     legacy = SkeletonArticleGuide(
         skeleton_task_id=v3_task.id,
         run_id=run.id,
