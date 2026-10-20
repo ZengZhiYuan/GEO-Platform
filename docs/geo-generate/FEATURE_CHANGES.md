@@ -1,5 +1,46 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-20 骨架提取补充语气人称与句法观察（Prompt v15）
+
+### 变更摘要
+
+在 v14 的表达观察基础上，明确分析人称视角、口语与正式程度、情绪强度，以及长短句、设问、反问、祈使、强调句和标点的组织方式。句法只作定性观察，不编造比例或频次。仅将有样本支持、可迁移的规律融入对应章节要点，无稳定共性时省略；不强制统一人称、句式、标点或使用频率，不复刻作者身份与口头禅。
+
+### 影响范围
+
+- 代码：[骨架合成提示词](../../backend/app/geo_generate/services/skeleton/prompts.py) 与既有版本标识测试，提示词版本从 14 升为 15。
+- 新执行的 Stage C 合成请求生效；保持单阶段调用和 v4 `sections + buzzwords` 契约。无公共 API、数据库结构、配置或前端变化。
+- 使用现有 `skeleton_pipeline_probe.py --stage C --from-stage-b` 复用最近使用的携程移动站正文快照，重生成全部 7 套骨架到独立 v15 目录；不回填数据库，不推送中台，不覆盖旧产物。
+
+### 验证方式
+
+- 修改前专项基线为 61 passed / 4 failed；失败与 v14 条目记录一致。本次仅调整提示词文案，不新增镜像文案的断言，以既有合成、结构与预算回归及真实重生成检查验证。
+- 修改后相同 4 个专项文件仍为 61 passed / 4 failed（60 秒超时），失败用例与修改前一致，无新增失败；Ruff、`git diff --check`、本条目标题与 UTF-8 / 局部引用检查通过，CodeGraph 已同步。按验证失败不强行提交的约定保留工作区改动。
+- 真实重生成：现有脚本复用 `.tmp/stage_b`，模型 `qwen3.7-plus`，7/7 组合成功，输出 `.tmp/probe-v15-all/`；7 份 JSON 通过 `SkeletonGuide` v4 校验，7 份 Markdown 与服务端渲染结果一致，文件集合与 v14 的 7 套一致。汇总见 `.tmp/probe-v15-all/全部骨架.md`，旧产物保留。
+- 内容检查限制：主题攻略仍出现具体举例，多套攻略仍包含固定避坑栏目，单景区攻略出现预算要求和演出时间表式规划，与现有约束存在冲突。体验评价保留个人视角、主题攻略保留感性表达，但本轮未见明确归纳的句法与标点规律，不能宣称新增两个维度已充分提取。结果仅供人工复核，不写数据库、不推送中台；本次不验证发布后的 AI 引用效果。
+
+## 2026-10-20 骨架提取细化表达观察与要点编写（Prompt v14）
+
+### 变更摘要
+
+骨架合成提示词从 v13 升级为 v14。按实际输入数量分析样本，删除“约 30 篇”的预设；在既有结构归纳中细化开头、节内展开、信息衔接、阅读节奏、语气修辞和结尾的观察维度。这些维度仅供内部分析，不要求逐项输出。
+
+每节要点围绕读者任务说明信息选择、组织顺序与表达重点。类型和业务硬约束、样本表达偏好、条件性写法分别使用明确要求、建议和适用条件，避免将作者习惯或稀疏样本泛化为通用规范。新增空泛要点、机械句式、跨对象迁移与事实补造自检；表达方法融入对应章节，不新增风格分析等正文主章节。
+
+### 影响范围
+
+- 代码：[骨架合成提示词](../../backend/app/geo_generate/services/skeleton/prompts.py) 与既有版本标识测试。单阶段调用、v4 `sections + buzzwords` 输出契约、主题定位、网感词及事实边界规则沿用现有实现。
+- 生效范围：升级后执行的新合成请求；已落库骨架不回填。run 级整体分析、分类、抓取与下游文章生成逻辑不变。
+- 无公共 API、数据库结构、配置、部署或前端变化。
+
+### 验证方式
+
+- 本次为提示词文案调整，采用既有合成、输出结构和上下文预算回归，并人工核对批准文本、硬约束与输出协议；不以提示词字符串断言代替模型效果验证。
+- 修改前专项基线为 61 passed / 4 failed。既有失败涉及反差旧措辞、下游约束旧措辞、已停用的 `guide_single_spot` 类型和“精炼”旧措辞；本次不修改这些断言或分类定义。
+- 修改后对 `test_skeleton_synthesize_prompts.py`、`test_skeleton_synthesize.py`、`test_skeleton_guide_schema.py`、`test_skeleton_context_budget.py` 执行相同专项（60 秒超时），仍为 61 passed / 4 failed，另有 1 条既有依赖弃用警告，无新增失败。既有失败用例为 `test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency`、`test_skeleton_synthesize_system_prompt_has_downstream_hard_constraints`、`test_user_prompt_single_spot_and_destination_and_default_constraints`、`test_markdown_prompt_includes_bodies_and_skeleton_instructions`。
+- Ruff 与 `git diff --check` 通过；静态对照确认骨架编写原则、禁示例规则、特殊内容、主题定位、网感词、叶子硬约束、用户提示词和 run 级整体分析未变。system 提示词由 4167 增至 4911 字符。新增文档引用与 UTF-8 检查通过，CodeGraph 已同步。
+- 未执行真实 LLM 对照，不声称成稿质量已改善。专项仍有既有失败，按验证失败不强行提交的约定保留工作区改动。
+
 ## 2026-10-20 骨架分析改为每周日 22:00，weekStart 按触发类型取值
 
 ### 变更摘要
