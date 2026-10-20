@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-20 骨架目的地计数口径修正为按景区计（Prompt v17）
+
+### 变更摘要
+
+修正 `maxDestinationCount` 的计数口径：目的地按景区计，一个景区算一个目的地，不再按城市或区域计。同一景区内的多个景点或单日站点不分别计数。骨架只围绕单一景区展开时输出 `0`；多个景区时输出允许的最大数量且不小于 `2`。
+
+字段名、`guide_json` v5 契约、持久化与周配置推送映射不变。合成提示词从 v16 升级为 v17（`SKELETON_SYNTHESIZE_PROMPT_VERSION = 17`），同步修改分析步骤、字段规则和输出前自检中的口径描述。
+
+### 影响范围
+
+- 代码：[prompts.py](../../backend/app/geo_generate/services/skeleton/prompts.py)（v17 口径文案）、[guide_schema.py](../../backend/app/geo_generate/services/skeleton/guide_schema.py)（字段说明）。
+- 已落库 v5 guide 的 `maxDestinationCount` 不回填、不重算；后续新合成请求按 v17 口径产出。
+- 周配置推送继续透传该整数，中台按「景区数量」解释；无数据库结构、公共 API、配置、部署或前端变化。
+
+### 验证方式
+
+- 提示词版本断言更新为 17；专项断言覆盖「按景区计」「单一景区为 0」「同一景区内的多个景点」。
+- `test_skeleton_synthesize_prompts.py`、`test_skeleton_guide_schema.py`、`test_skeleton_synthesize.py`：59 passed / 4 failed；4 条为既有提示词文案断言，与本次口径修正无关。
+- Ruff 应用代码检查通过，`git diff --check` 通过。
+- 未执行真实 LLM 重合成；新口径下的实际产出需在下次骨架 run 或 probe 时人工核验。
+
 ## 2026-10-20 骨架分析新增目的地最大数量 maxDestinationCount（Prompt v16 / guide_json v5）
 
 ### 变更摘要

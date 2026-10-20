@@ -26,7 +26,7 @@
 | D3 | ~~不调用客群接口、请求不含客群字段~~ → ~~`generationConfigs.customerSegmentId` 恒传 `[""]`（2026-10-17）~~ → **2026-10-19 联调修订：请求体不传 `generationConfigs`**。真实中台返回 code=400「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」。不调用客群查询接口不变 |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
-| D6 | `writingOutline` = `guide_json` v4/v5 `sections` 原文透传；`buzzwords` = v4/v5 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5`；`maxDestinationCount` = v5 `guide_json.maxDestinationCount` 整数（0 = 单一目的地，≥2 = 多目的地最大数量），历史 v4 无该字段时不传该键 |
+| D6 | `writingOutline` = `guide_json` v4/v5 `sections` 原文透传；`buzzwords` = v4/v5 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5`；`maxDestinationCount` = v5 `guide_json.maxDestinationCount` 整数（按景区计，0 = 单一景区，≥2 = 多景区最大数量），历史 v4 无该字段时不传该键 |
 | D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version` 为 `4` 或 `5` 的 guide；某域名本轮无任何可推数据则不进 `platforms`；请求体顶层只保留中台允许的字段（2026-10-19 联调修订，见 D3） |
 | D8 | 登录加密复用 `app/core/oss_login_crypto.encrypt_oss_login_request`（协议与中台加密脚本同源）；不重构、不复用 `OSSClient`，在生成域新建轻量客户端 |
 | D9 | 失败隔离：推送任何异常不影响 run 终态；不做重试队列 |
@@ -65,7 +65,7 @@
 | `structures[].writingOutline` | `guide_json.sections`（v4/v5 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
 | `structures[].wordCountLevel` | 固定 `5` |
-| `structures[].maxDestinationCount`（2026-10-20 新增） | v5 `guide_json.maxDestinationCount` 整数：`0` = 单一目的地，`≥2` = 多目的地最大数量。历史 v4 guide 无该字段时省略该键，不补 `0` |
+| `structures[].maxDestinationCount`（2026-10-20 新增） | v5 `guide_json.maxDestinationCount` 整数，目的地按景区计：`0` = 单一景区，`≥2` = 多景区最大数量。历史 v4 guide 无该字段时省略该键，不补 `0` |
 | `analysisReason`（2026-10-19 新增，**顶层字段**） | 新版 run（`params.run_analysis_version=1`）的 run 级整体分析理由 `geo_skeleton_analysis_run.analysis_reason`，Markdown 原文透传，整个请求只出现一次，不写入 `structures`；理由未生成时本次不推送（由 `run_analysis` task 在理由落库后触发）。**2026-10-19 真实联调确认：字段位于请求体顶层（不在 `writingSnapshot` 内）**；468 字符 Markdown 实测通过（HTTP 200 / code 200）。长度上限、是否接受来源链接、旧版缺该字段时中台行为仍未验证；历史 run 旧 payload 不含该字段 |
 | ~~`generationConfigs.customerSegmentId`~~ | **2026-10-19 删除**：中台只接受 `weekStart` / `writingSnapshot` / `analysisReason`，其他顶层字段直接 400。2026-10-17 的「客群 ID 必填」结论已被本次实测推翻 |
 
