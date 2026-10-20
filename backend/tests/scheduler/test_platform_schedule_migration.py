@@ -328,8 +328,11 @@ def test_specs_table_matches_design(db, settings):
     assert rows["optimization_analysis.weekly"].timezone == "Asia/Shanghai"
     assert rows["skeleton_analysis.daily"].task_class == "business"
     assert rows["skeleton_analysis.daily"].task_type == "skeleton_analysis"
-    assert rows["skeleton_analysis.daily"].cron_expr == "0 7 * * mon"
+    assert rows["skeleton_analysis.daily"].cron_expr == "0 22 * * sun"
     assert rows["skeleton_analysis.daily"].timezone == "Asia/Shanghai"
+    assert as_utc(rows["skeleton_analysis.daily"].next_run_at) == utc(
+        2026, 8, 30, 14, 0
+    )
     assert rows["competitive_subscription.weekly"].task_type == "competitive_subscription"
     assert rows["competitive_subscription.weekly"].cron_expr == "0 7 * * mon"
     assert rows["competitive_subscription.weekly"].timezone == "Asia/Shanghai"

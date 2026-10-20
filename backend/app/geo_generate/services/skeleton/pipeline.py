@@ -5,14 +5,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.exceptions import BusinessException
-from app.core.timezone import now_store
+from app.core.timezone import now_store, to_store
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.error_summary import build_error_summary
@@ -46,6 +47,8 @@ DEFAULT_SOURCE_DOMAIN_WHITELIST = (
 # 周级调度在整点触发，run 创建时刻会比计划时刻晚数秒；
 # 判定近期 run 时留出容差，避免上周同一时刻的 run 被误判为「间隔内」而隔周跳过。
 _RECENT_RUN_BOUNDARY_GRACE = timedelta(minutes=10)
+
+_BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 
 def _settings_csv_list(settings: Any, name: str, default: str) -> list[str]:
@@ -87,12 +90,23 @@ def _freeze_article_types() -> list[dict[str, Any]]:
     ]
 
 
+def _week_start_for_trigger(
+    moment: datetime, trigger_type: Literal["manual", "scheduled"]
+) -> date:
+    """冻结周配置起点：周日自动触发取次日，其余触发取当周周一。"""
+    local_date = to_store(moment).astimezone(_BUSINESS_ZONE).date()
+    if trigger_type == "scheduled" and local_date.weekday() == 6:
+        return local_date + timedelta(days=1)
+    return local_date - timedelta(days=local_date.weekday())
+
+
 def create_skeleton_run(
     db: Session,
     *,
     project_id: int,
     now: datetime | None = None,
     settings: Any | None = None,
+    trigger_type: Literal["manual", "scheduled"] = "manual",
 ) -> SkeletonAnalysisRun:
     """创建 pending run 并快照参数；flush 不 commit。"""
     project = db.get(MonitorProject, project_id)
@@ -143,6 +157,9 @@ def create_skeleton_run(
         "run_analysis_max_prompt_chars": _settings_int(
             cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 30_000
         ),
+        # 触发来源与周配置起点在创建时冻结，推送重试不再依赖完成或补推时刻
+        "trigger_type": trigger_type,
+        "week_start": _week_start_for_trigger(moment, trigger_type).isoformat(),
     }
 
     return skeleton_repo.create_run(
@@ -277,7 +294,11 @@ def enqueue_skeleton_batch(
                 result.skipped_recent += 1
                 continue
             run = create_skeleton_run(
-                db, project_id=project_id, now=moment, settings=cfg
+                db,
+                project_id=project_id,
+                now=moment,
+                settings=cfg,
+                trigger_type="scheduled",
             )
             db.commit()
             run_id = int(run.id)

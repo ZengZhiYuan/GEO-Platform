@@ -259,6 +259,8 @@ EXPECTED_MIGRATIONS = [
     "20261017_0065-geo_generate_0012_geo_skeleton_week_config_push.py",
     # 骨架 run 级整体分析理由（run_analysis task 与证据存储）
     "20261019_0066-geo_generate_0013_skeleton_run_analysis.py",
+    # 骨架分析改为每周日 22:00，并同步存量平台调度行
+    "20261020_0067-geo_generate_0014_skeleton_weekly_schedule.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -274,7 +276,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0013"]
+    assert script_directory.get_heads() == ["geo_generate_0014"]
 
 
 def test_periodic_html_migration_extends_current_head():
