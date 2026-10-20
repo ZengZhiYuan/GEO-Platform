@@ -1095,7 +1095,8 @@ def _run_stage_c(
             urls=combo_urls,
         )
         try:
-            result, _llm_url_hashes = run_on_process_loop(
+            # 第三项为 run 级证据；离线探查不落库，忽略即可。
+            result, _llm_url_hashes, _analysis_evidence = run_on_process_loop(
                 _execute_combo_logic(
                     snapshot=_combo_snapshot(items),
                     combo=combo,

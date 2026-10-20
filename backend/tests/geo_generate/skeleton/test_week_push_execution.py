@@ -48,6 +48,7 @@ def _seed_run_with_v4_guide(db, *, project_id: int = 1):
         status="succeeded",
         combo_total=1,
         combo_succeeded=1,
+        params={"week_start": "2026-10-19"},
     )
     task = SkeletonTask(
         run_id=run.id,
@@ -96,10 +97,10 @@ def test_push_success_writes_succeeded_record(db):
     assert record.business_code == 200
     assert record.response_summary == "success"
     assert record.error_message is None
-    # _NOW=2026-10-17（周六）→ week_start 取当周周一 2026-10-12
-    assert record.week_start == date(2026, 10, 12)
+    # week_start 使用 run 创建时冻结值，不受推送时刻影响
+    assert record.week_start == date(2026, 10, 19)
     assert record.project_id == 200
-    assert record.request_payload["weekStart"] == "2026-10-12"
+    assert record.request_payload["weekStart"] == "2026-10-19"
     # 发出的 payload 与落库一致
     assert client.calls[0]["payload"] == record.request_payload
     assert client.calls[0]["project_id"] == 200
@@ -246,7 +247,7 @@ def test_push_records_skip_when_client_config_incomplete(db, monkeypatch, caplog
     # 跳过记录同样以 run.project_id 记中台 projectId
     assert record.project_id == 200
     # 已组装出的 payload 一并落库，便于核对当时会推什么
-    assert record.request_payload["weekStart"] == "2026-10-12"
+    assert record.request_payload["weekStart"] == "2026-10-19"
     message = " ".join(r.getMessage() for r in caplog.records)
     assert "copywriting_config_incomplete" in message
     assert "GEO_GENERATE_COPYWRITING_PASSWORD" in message

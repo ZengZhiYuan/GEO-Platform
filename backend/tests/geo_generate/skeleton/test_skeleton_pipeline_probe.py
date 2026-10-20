@@ -24,6 +24,8 @@ probe = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = probe
 _SPEC.loader.exec_module(probe)
 
+from app.geo_generate.services.skeleton.guide_schema import SkeletonGuide  # noqa: E402
+
 
 def test_domain_is_normalized_and_stage_a_uses_all_project_platforms(
     monkeypatch,
@@ -556,6 +558,61 @@ def _pipeline_result() -> object:
         model_name="cached-model",
         reused=True,
     )
+
+
+def test_stage_c_keeps_guide_when_combo_logic_returns_three_values(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """组合逻辑返回结果、URL 哈希和证据三元组时，探查脚本应正常写入骨架。"""
+    result = _pipeline_result()
+    result.article_subtype_code = "guide_destination"
+    group = probe.SourceGroup(
+        normalized_domain="example.com",
+        site_name="示例站",
+        citation_count=result.cited.citation_count,
+        urls=[result.cited],
+    )
+    args = probe.parse_args(
+        [
+            "--stage",
+            "C",
+            "--from-stage-b",
+            ".tmp/stage_b",
+            "--combo",
+            "form_howto__guide_destination",
+        ]
+    )
+    args.domain = "example.com"
+    args.project_id = 0
+
+    class FakeSynthesisLlm:
+        model = "fake"
+
+        def generate_parsed(self, **kwargs) -> SkeletonGuide:
+            return SkeletonGuide(
+                schema_version=4,
+                sections="## 行前决策\n要点：先说明适合人群与关键取舍。",
+                buzzwords=[],
+            )
+
+    monkeypatch.setattr(
+        probe, "_build_llm", lambda *args, **kwargs: FakeSynthesisLlm()
+    )
+
+    rows, summary = probe._run_stage_c(
+        group=group,
+        results=[result],
+        args=args,
+        settings=SimpleNamespace(),
+        out_dir=tmp_path / "stage_c",
+    )
+
+    assert summary == {"total": 1, "status_counts": {"succeeded": 1}}
+    assert rows[0]["status"] == "succeeded"
+    markdown_path = Path(rows[0]["guide_path"])
+    json_path = Path(rows[0]["guide_json_path"])
+    assert "## 行前决策" in markdown_path.read_text(encoding="utf-8")
+    assert json_path.exists()
 
 
 def _patch_pipeline_stage_a(monkeypatch, result: object) -> list[object]:

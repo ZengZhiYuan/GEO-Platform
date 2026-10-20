@@ -68,7 +68,11 @@ WHITELIST = [
 
 
 def test_payload_full_mapping_and_ordering(db):
-    run = _seed_run(db, status="succeeded")
+    run = _seed_run(
+        db,
+        status="succeeded",
+        params={"week_start": "2026-10-12"},
+    )
     # 故意乱序插入，验证输出按白名单序 / 一级声明序 / 叶子声明序排列
     # （article_type_code 恒为一级 code，叶子 code 放 article_subtype_code）
     _seed_combo_with_guide(
@@ -125,31 +129,27 @@ def test_payload_full_mapping_and_ordering(db):
     assert review_structure["buzzwords"] == "亲测、避雷"
 
 
-def test_payload_week_start_is_monday_of_trigger_week(db):
-    # weekStart 取触发当周周一（上海自然周口径）；周日晚触发仍属同一自然周
+def test_payload_week_start_uses_frozen_run_value_for_delayed_push(db):
+    # run 创建时冻结 weekStart；即使延迟到下一周补推，也不重新按推送时间计算
     from zoneinfo import ZoneInfo
 
     shanghai = ZoneInfo("Asia/Shanghai")
-    run = _seed_run(db, status="succeeded")
+    run = _seed_run(
+        db,
+        status="succeeded",
+        params={"week_start": "2026-10-19"},
+    )
     _seed_combo_with_guide(
         db, run, domain="tw.trip.com", type_code="form_howto",
         subtype_code="guide_single_day",
         guide_json=_v4_guide_json(),
     )
 
-    saturday = build_week_config_payload(
-        db, run_id=run.id, now=datetime(2026, 10, 17, 12, 0, 0, tzinfo=shanghai)
-    )
-    sunday_night = build_week_config_payload(
-        db, run_id=run.id, now=datetime(2026, 10, 18, 23, 30, 0, tzinfo=shanghai)
-    )
-    monday_early = build_week_config_payload(
-        db, run_id=run.id, now=datetime(2026, 10, 19, 0, 30, 0, tzinfo=shanghai)
+    delayed = build_week_config_payload(
+        db, run_id=run.id, now=datetime(2026, 10, 26, 0, 30, 0, tzinfo=shanghai)
     )
 
-    assert saturday["weekStart"] == "2026-10-12"
-    assert sunday_night["weekStart"] == "2026-10-12"
-    assert monday_early["weekStart"] == "2026-10-19"
+    assert delayed["weekStart"] == "2026-10-19"
 
 
 def test_payload_genre_and_structure_share_name_for_childless_type(db):

@@ -11,8 +11,8 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_13():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 13
+def test_skeleton_synthesize_prompt_version_is_15():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 15
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():

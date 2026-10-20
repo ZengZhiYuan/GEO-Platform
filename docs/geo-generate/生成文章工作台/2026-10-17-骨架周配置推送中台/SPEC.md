@@ -1,8 +1,8 @@
 # 骨架周配置推送中台 SPEC
 
 > 日期：2026-10-17
-> 状态：已实施；2026-10-19 真实联调修订请求体字段（见 D3 / §4）
-> 修订：2026-10-19 联调确认请求体只接受 `weekStart` / `writingSnapshot` / `analysisReason`，`generationConfigs` 已移除，`analysisReason` 位于顶层
+> 状态：已实施；2026-10-20 修订 `weekStart` 触发日口径（见 D2 / §4）
+> 修订：2026-10-19 联调确认请求体只接受 `weekStart` / `writingSnapshot` / `analysisReason`，`generationConfigs` 已移除，`analysisReason` 位于顶层；2026-10-20 起周日自动触发取次日周一，其他触发取当周周一
 > 关联文档：
 >
 > - [信源文章骨架分析 SPEC](../2026-08-09-信源文章骨架分析/SPEC.md)（run / guide 事实源）
@@ -22,7 +22,7 @@
 | # | 决策 |
 | --- | --- |
 | D1 | 触发：run 经 `try_finalize_run` CAS 转终态（`succeeded` / `partial_success`，即 `combo_succeeded > 0`）后自动触发；`failed` 不推 |
-| D2 | `weekStart` = ~~触发当天日期~~ **触发当周周一日期**（`YYYY-MM-DD`，上海自然周口径、周一为一周之始，与优化分析 `_week_start_store` 对齐；**2026-10-19 修订**）；`projectId` = **run 的本平台监测项目 ID（`SkeletonAnalysisRun.project_id`）**，不再作为配置项（**2026-10-19 修订**，原 D2 为「配置项，默认 `1`」） |
+| D2 | `weekStart` 在 run 创建时冻结：**仅周日自动触发取次日周一；手动触发及非周日自动触发取当周周一**（`YYYY-MM-DD`，上海时区、周一为一周之始）。冻结值用于本次 run 的所有推送尝试，不依赖分析完成或补推时刻（**2026-10-20 修订**）；`projectId` = **run 的本平台监测项目 ID（`SkeletonAnalysisRun.project_id`）**，不再作为配置项（**2026-10-19 修订**，原 D2 为「配置项，默认 `1`」） |
 | D3 | ~~不调用客群接口、请求不含客群字段~~ → ~~`generationConfigs.customerSegmentId` 恒传 `[""]`（2026-10-17）~~ → **2026-10-19 联调修订：请求体不传 `generationConfigs`**。真实中台返回 code=400「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」。不调用客群查询接口不变 |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
@@ -58,7 +58,7 @@
 
 | 中台字段 | 来源 |
 | --- | --- |
-| `weekStart` | 触发当周周一（`YYYY-MM-DD`，上海自然周；2026-10-19 起，此前为触发当天） |
+| `weekStart` | run 创建时冻结（`params.week_start`）：周日自动触发取次日周一；其他触发取当周周一（`YYYY-MM-DD`，上海时区；2026-10-20 起） |
 | `writingSnapshot.platforms[].domain` | guide 归属 `normalized_domain`（经 task 关联），限白名单 6 域名 |
 | `platforms[].genres[].name` / `description` | 一级大类 name / description |
 | `genres[].structures[].name` / `description` | 二级分类 name / description；无二级的一级用自身 |
@@ -72,7 +72,7 @@
 
 ```json
 {
-  "weekStart": "2026-10-12",
+  "weekStart": "2026-10-19",
   "writingSnapshot": {
     "platforms": [
       {
@@ -187,7 +187,7 @@ PUT 路径参数 `projectId` 不在配置表中：取 run 的 `project_id`（202
 
 | 类别 | 覆盖点 |
 | --- | --- |
-| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 取触发当周周一（周六 / 周日晚 / 周一凌晨三个边界时刻） |
+| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 使用 run 冻结值（周日自动触发次日周一，手动周日 / 自动非周日 / 手动周一取当周周一；延迟补推不改变） |
 | 客户端单测 | mock httpx：登录头（clientid / encrypt-key）、code 判定（200 / 非 200）、token 提取、超时异常 |
 | 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏且含完整上游响应原文）；同一 run 已有 `succeeded` 记录时跳过且不落新行；凭据未配齐落 `failed` 行并写明缺失键名（同原因去重）；无可用 payload 落 `failed` 行并写明 run 状态与理由就绪情况 |
 | 触发集成测试 | finalize 转终态后调用推送；推送抛异常不影响 run 终态；未配置跳过；failed 不推；多路径重复 finalize 幂等（至多一次成功推送） |
