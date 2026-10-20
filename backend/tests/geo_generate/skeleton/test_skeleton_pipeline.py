@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.services.skeleton.pipeline import (
@@ -70,6 +72,53 @@ def test_create_skeleton_run_freeze_select_k(db):
         settings=_settings(),
     )
     assert run.params["select_k"] == 30
+
+
+def test_create_skeleton_run_freezes_next_monday_for_scheduled_sunday(db):
+    """周日自动触发的 run 冻结次日周一，作为本次周配置 weekStart。"""
+    shanghai = ZoneInfo("Asia/Shanghai")
+    run = create_skeleton_run(
+        db,
+        project_id=_project(db).id,
+        now=datetime(2026, 10, 18, 22, 0, tzinfo=shanghai),
+        settings=_settings(),
+        trigger_type="scheduled",
+    )
+
+    assert run.params["trigger_type"] == "scheduled"
+    assert run.params["week_start"] == "2026-10-19"
+
+
+def test_create_skeleton_run_uses_current_week_monday_for_other_triggers(db):
+    """手动触发或非周日自动触发均取触发当周的周一。"""
+    shanghai = ZoneInfo("Asia/Shanghai")
+    project_id = _project(db).id
+
+    manual_sunday = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=datetime(2026, 10, 18, 22, 0, tzinfo=shanghai),
+        settings=_settings(),
+        trigger_type="manual",
+    )
+    scheduled_wednesday = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=datetime(2026, 10, 21, 9, 0, tzinfo=shanghai),
+        settings=_settings(),
+        trigger_type="scheduled",
+    )
+    manual_monday = create_skeleton_run(
+        db,
+        project_id=project_id,
+        now=datetime(2026, 10, 19, 9, 0, tzinfo=shanghai),
+        settings=_settings(),
+        trigger_type="manual",
+    )
+
+    assert manual_sunday.params["week_start"] == "2026-10-12"
+    assert scheduled_wednesday.params["week_start"] == "2026-10-19"
+    assert manual_monday.params["week_start"] == "2026-10-19"
 
 
 DEFAULT_WHITELIST = [

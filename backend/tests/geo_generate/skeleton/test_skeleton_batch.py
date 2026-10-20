@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -63,6 +64,21 @@ def test_enqueue_creates_run_and_dispatches_for_due_project(db):
     assert len(stale_runs) == 2
     assert stale_runs[-1].status == "pending"
     assert sorted(sent) == sorted([fresh_runs[0].id, stale_runs[-1].id])
+
+
+def test_enqueue_sunday_scheduled_run_freezes_next_monday_week_start(db):
+    project = _create_project(db, name="骨架批次-周日")
+    sunday = datetime(
+        2026, 10, 18, 22, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+
+    enqueue_skeleton_batch(
+        db, dispatch=lambda _run_id: None, now=sunday, settings=_settings()
+    )
+
+    run = _project_runs(db, project.id)[0]
+    assert run.params["trigger_type"] == "scheduled"
+    assert run.params["week_start"] == "2026-10-19"
 
 
 @pytest.mark.parametrize("recent_status", ["pending", "running", "succeeded", "partial_success"])

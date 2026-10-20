@@ -80,7 +80,7 @@
   4. 分组：域名 → 一级（`get_skeleton_article_type`）→ structure（叶子 `get_skeleton_leaf_type`；`article_subtype_code == ''` 且一级无 children → 一级自身充当 structure，同名同描述）；
   5. `writingOutline = guide_json["sections"]` 原文；`buzzwords = "、".join(guide_json["buzzwords"])`，空列表 → `""`；`wordCountLevel = 5`；
   6. 排序稳定可复现：domains 按白名单序、genres 按一级声明序、structures 按叶子声明序（均来自 `article_types.py` / 配置白名单顺序）；
-  7. `weekStart` = `now` 按上海自然周口径的当周周一日期（2026-10-19 起，此前为当天日期）；`generationConfigs` 仅 `customerSegmentId: [""]`（2026-10-17 拍板去除 domain）；
+  7. `weekStart` 优先使用 run 创建时冻结的 `params.week_start`（周日自动触发为次日周一，其他触发为当周周一；2026-10-20 修订）；历史 run 无冻结值时回退创建时刻所在周周一；请求体只保留 `weekStart` / `writingSnapshot` / `analysisReason`；
   8. 零可推 structure → 返回 None。
 
 **TDD 测试**（`backend/tests/geo_generate/skeleton/test_week_push_payload.py`，conftest 既有 fixture 扩展造 run/task/guide 数据）：

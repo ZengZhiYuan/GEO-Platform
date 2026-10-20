@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -12,7 +13,7 @@ import dramatiq
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.timezone import now_store
+from app.core.timezone import now_store, to_store
 from app.geo_generate.services.skeleton.classification_execution import (
     execute_classification_task,
 )
@@ -74,6 +75,20 @@ def _positive_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
+
+
+def _planned_fire_time(value: str | None) -> datetime:
+    """解析调度计划时刻；旧消息或无值时兼容为当前时刻。"""
+    if not value:
+        return now_store()
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        logger.warning("invalid skeleton batch planned_fire_time; using now")
+        return now_store()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return to_store(parsed)
 
 
 def _dispatch_bound_tasks(task_ids: Sequence[int]) -> None:
@@ -203,11 +218,15 @@ def analyze_skeleton_run(task_id: int) -> None:
 
 
 @dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
-def run_skeleton_analysis_batch() -> dict:
+def run_skeleton_analysis_batch(planned_fire_time: str | None = None) -> dict:
     """扫 active 项目：按间隔天数幂等建 pending run 并投递短 Planner。"""
     db = _open_session()
     try:
-        counts = enqueue_skeleton_batch(db, dispatch=_dispatch_prepare)
+        counts = enqueue_skeleton_batch(
+            db,
+            dispatch=_dispatch_prepare,
+            now=_planned_fire_time(planned_fire_time),
+        )
         payload = asdict(counts)
         logger.info("[骨架分析] 批次调度完成 counts=%s", payload)
         return payload

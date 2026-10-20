@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-20 骨架分析改为每周日 22:00，weekStart 按触发类型取值
+
+### 变更摘要
+
+骨架分析平台调度从每周一 07:00 改为每周日 22:00（Asia/Shanghai）。稳定 code `skeleton_analysis.daily` 与显示名「骨架分析（每周）」保留不变。
+
+Scheduler 将计划触发时刻传给批次 Actor，避免 Worker 排队跨午夜后丢失“周日自动触发”语义。run 创建时冻结 `params.week_start`：仅周日自动触发取次日周一；手动触发及非周日自动触发取所在周周一。后续分析跨午夜、延迟补推或重试均使用冻结值，不再按推送时刻重算。
+
+### 影响范围
+
+- 代码：`backend/app/scheduler/platform_schedules.py`（默认 cron）；`backend/app/scheduler/handlers/geo_generate.py` 与 `backend/app/worker/actors/skeleton_analysis.py`（传递并使用计划触发时刻）；`backend/app/geo_generate/services/skeleton/pipeline.py`（增加触发类型并冻结 `week_start`）；`backend/app/geo_generate/services/skeleton/week_push.py`（优先读取冻结值，历史 run 回退创建时刻所在周周一）。
+- 数据库：新增 `geo_generate_0014` 数据迁移，更新存量 `skeleton_analysis.daily` 平台行的 `cron_expr` 为 `0 22 * * sun`；Scheduler 下一轮同步重算 `next_run_at`。无表结构变化。
+- 文档：README、`.env.example`、本文件及骨架周配置推送主题 SPEC / PLAN 同步。
+- 无公共 API 变化；`GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 仍应保持 7 天。
+
+### 验证方式
+
+- Red-Green TDD：新增周日自动触发、手动周日、自动非周日与手动周一的冻结值测试；新增延迟补推仍使用冻结 `weekStart` 的测试。
+- 迁移测试：SQLite 在线执行升级与回滚，确认只更新未删除的平台行，其他来源行和软删行不变。
+- 专项回归：skeleton pipeline / batch / week_push、平台调度迁移及 Alembic 单一 head 测试。
+
 ## 2026-10-19 周配置推送 projectId 改为取 run 的本平台项目 ID
 
 ### 变更摘要

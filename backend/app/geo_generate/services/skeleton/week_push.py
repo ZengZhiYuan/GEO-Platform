@@ -53,10 +53,27 @@ def _word_count_level() -> int:
     return 5
 
 
-def _week_start_date(now: datetime) -> date:
-    """触发当周周一（上海自然周口径，与优化分析 _week_start_store 对齐）。"""
-    local = to_store(now).astimezone(_BUSINESS_ZONE)
+def _current_week_monday(anchor: datetime) -> date:
+    """历史 run 兼容：取锚点所在上海自然周的周一。"""
+    local = to_store(anchor).astimezone(_BUSINESS_ZONE)
     return (local - timedelta(days=local.weekday())).date()
+
+
+def _run_week_start_date(run: SkeletonAnalysisRun, now: datetime) -> date:
+    """优先使用 run 创建时冻结的 weekStart；历史 run 回退所在周周一。"""
+    raw = dict(run.params or {}).get("week_start")
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            logger.warning(
+                "week push invalid frozen week_start run_id=%s value=%r",
+                run.id,
+                raw,
+            )
+    return _current_week_monday(run.created_at or now)
 
 
 def _whitelist_domains() -> list[str]:
@@ -181,7 +198,7 @@ def build_week_config_payload(
             )
         platforms.append({"domain": domain, "genres": genres})
 
-    week_start = _week_start_date(now).isoformat()
+    week_start = _run_week_start_date(run, now).isoformat()
     # 中台契约（2026-10-19 联调实测）：请求体只接受 weekStart / writingSnapshot /
     # analysisReason 三个字段，其余字段（含 generationConfigs）直接 400 拒绝
     payload: dict = {
@@ -291,7 +308,7 @@ def _record_skip(
     record = SkeletonWeekConfigPush(
         run_id=run_id,
         tenant_id=run.tenant_id,
-        week_start=_week_start_date(now),
+        week_start=_run_week_start_date(run, now),
         # 中台 projectId 与真实请求同口径：取 run 的本平台监测项目 ID
         project_id=int(run.project_id),
         status="failed",
@@ -382,7 +399,7 @@ def push_week_config_for_run(
     record = SkeletonWeekConfigPush(
         run_id=run_id,
         tenant_id=run.tenant_id,
-        week_start=_week_start_date(now),
+        week_start=_run_week_start_date(run, now),
         # 与 PUT 路径参数同口径：本平台监测项目 ID
         project_id=int(run.project_id),
         status="failed",
