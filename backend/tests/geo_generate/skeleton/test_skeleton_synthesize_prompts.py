@@ -11,12 +11,12 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_15():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 15
+def test_skeleton_synthesize_prompt_version_is_18():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 18
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():
-    """v13：输出契约为单个 JSON 对象（sections 文本 + buzzwords 数组）。"""
+    """v18：输出契约为单个 JSON 对象（骨架 + 结构化和表达特征字段）。"""
     system = build_skeleton_synthesize_markdown_system_prompt(
         site_name="示例站",
         domain="example.com",
@@ -26,6 +26,46 @@ def test_skeleton_synthesize_system_prompt_requires_json_output():
     assert "sections" in system
     assert "buzzwords" in system
     assert "网感词" in system
+    assert "maxDestinationCount" in system
+    assert "perspective" in system
+    assert "emotion" in system
+    assert "emoji" in system
+
+
+def test_skeleton_synthesize_system_prompt_defines_max_destination_count():
+    """目的地按景区计：单一景区输出 0；多景区输出不小于 2 的最大数量。"""
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="特色主题攻略",
+    )
+    assert "按景区计" in system
+    assert "单一景区" in system and "输出 0" in system
+    assert "不小于 2" in system
+    assert "同一景区内的多个景点" in system
+
+
+def test_skeleton_synthesize_system_prompt_defines_style_enums():
+    """三项表达特征只输出枚举值，并给出无稳定共性时的中性档。"""
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="特色主题攻略",
+    )
+    for token in (
+        "first",
+        "second",
+        "third",
+        "low",
+        "medium",
+        "high",
+        "none",
+        "many",
+    ):
+        assert token in system
+    assert "样本没有稳定共性时输出 third" in system
+    assert "样本没有稳定共性时输出 low" in system
+    assert "样本没有稳定模式时输出 none" in system
 
 
 def test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency():
@@ -122,3 +162,18 @@ def test_user_prompt_single_spot_and_destination_and_default_constraints():
     assert "类型定义：" in review
     assert "本叶子类型硬约束" in review
     assert "类型为准" in review or "类型定义" in review
+
+
+def test_user_prompt_requests_structured_fields():
+    user = build_skeleton_synthesize_markdown_user_prompt(
+        combo=_combo(subtype="guide_multi_day"),
+        urls=_combo(subtype="guide_multi_day").urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    for field in (
+        "maxDestinationCount",
+        "perspective",
+        "emotion",
+        "emoji",
+    ):
+        assert field in user

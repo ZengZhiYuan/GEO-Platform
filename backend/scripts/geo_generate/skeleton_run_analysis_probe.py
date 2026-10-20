@@ -3,7 +3,7 @@
 
 复用生产实现验证真实链路，只读数据库、不写任何业务表、不推送：
 
-1. 用 Core SQL 只读读取 run / 成功 v4 guide / combo task 快照 / 分类明细；
+1. 用 Core SQL 只读读取 run / 成功 v4/v5/v6 guide / combo task 快照 / 分类明细；
    绕过尚未迁移的 analysis_reason / analysis_evidence 列（历史库无该列）。
 2. 历史 run 无冻结证据，从 guide.llm_input_url_ids 反查分类明细行，
    正文取 geo_skeleton_url_content 当前缓存，用生产纯函数
@@ -164,7 +164,7 @@ def load_groups(conn, run_id: int, whitelist: list[str]) -> list[dict[str, Any]]
         guide_json = row["guide_json"] or {}
         sections = ""
         buzzwords: list[str] = []
-        if int(guide_json.get("schema_version") or 0) == 4:
+        if int(guide_json.get("schema_version") or 0) in (4, 5, 6):
             sections = str(guide_json.get("sections") or "")
             buzzwords = [str(w) for w in guide_json.get("buzzwords") or []]
         llm_ids = row["llm_input_url_ids"]

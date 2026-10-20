@@ -19,10 +19,14 @@ from tests.geo_generate.skeleton.conftest import _seed_run
 
 _NOW = datetime(2026, 10, 17, 12, 0, 0)
 
-_V4_GUIDE = {
-    "schema_version": 4,
+_GUIDE = {
+    "schema_version": 6,
     "sections": "## 大纲\n要点：写什么。",
     "buzzwords": ["避雷"],
+    "maxDestinationCount": 0,
+    "perspective": "third",
+    "emotion": "low",
+    "emoji": "none",
 }
 
 
@@ -41,7 +45,7 @@ class FakeClient:
         return self.result
 
 
-def _seed_run_with_v4_guide(db, *, project_id: int = 1):
+def _seed_run_with_guide(db, *, project_id: int = 1):
     run = _seed_run(
         db,
         project_id=project_id,
@@ -73,7 +77,7 @@ def _seed_run_with_v4_guide(db, *, project_id: int = 1):
             article_type_code="form_howto",
             article_subtype_code="guide_single_day",
             status="succeeded",
-            guide_json=_V4_GUIDE,
+            guide_json=_GUIDE,
         )
     )
     db.commit()
@@ -82,7 +86,7 @@ def _seed_run_with_v4_guide(db, *, project_id: int = 1):
 
 def test_push_success_writes_succeeded_record(db):
     # 2026-10-19 修订：中台 projectId 取 run.project_id（本平台监测项目 ID），200 为工单样例项目号
-    run = _seed_run_with_v4_guide(db, project_id=200)
+    run = _seed_run_with_guide(db, project_id=200)
     client = FakeClient(result=(200, {"code": 200, "msg": "success"}))
 
     push_week_config_for_run(db, run_id=run.id, now=_NOW, client=client)
@@ -107,7 +111,7 @@ def test_push_success_writes_succeeded_record(db):
 
 
 def test_push_failure_writes_failed_record_and_swallows(db):
-    run = _seed_run_with_v4_guide(db)
+    run = _seed_run_with_guide(db)
     long_upstream = "GEO项目未绑定当前租户的有效景区" + "详情" * 200
     client = FakeClient(
         exc=CopywritingPushError(
@@ -139,7 +143,7 @@ def test_push_failure_writes_failed_record_and_swallows(db):
 
 
 def test_push_unexpected_error_writes_failed_record_and_swallows(db):
-    run = _seed_run_with_v4_guide(db)
+    run = _seed_run_with_guide(db)
     client = FakeClient(exc=RuntimeError("boom"))
 
     push_week_config_for_run(db, run_id=run.id, now=_NOW, client=client)
@@ -154,7 +158,7 @@ def test_push_unexpected_error_writes_failed_record_and_swallows(db):
 
 
 def test_push_skips_when_successful_record_exists(db, caplog):
-    run = _seed_run_with_v4_guide(db)
+    run = _seed_run_with_guide(db)
     existing = SkeletonWeekConfigPush(
         run_id=run.id,
         tenant_id=run.tenant_id,
@@ -188,7 +192,7 @@ def test_push_skips_when_successful_record_exists(db, caplog):
 
 
 def test_push_failed_record_does_not_block_retry(db):
-    run = _seed_run_with_v4_guide(db)
+    run = _seed_run_with_guide(db)
     db.add(
         SkeletonWeekConfigPush(
             run_id=run.id,
@@ -216,7 +220,7 @@ def test_push_failed_record_does_not_block_retry(db):
 
 def test_push_records_skip_when_client_config_incomplete(db, monkeypatch, caplog):
     """配置未配齐：必须落 failed 记录并写明缺失的配置键名。"""
-    run = _seed_run_with_v4_guide(db, project_id=200)
+    run = _seed_run_with_guide(db, project_id=200)
 
     monkeypatch.setattr(
         week_push,
@@ -255,7 +259,7 @@ def test_push_records_skip_when_client_config_incomplete(db, monkeypatch, caplog
 
 def test_push_skip_record_is_deduplicated(db, monkeypatch):
     """同一 run 同一跳过原因只落一行，避免 reconciliation 反复触发刷表。"""
-    run = _seed_run_with_v4_guide(db)
+    run = _seed_run_with_guide(db)
     monkeypatch.setattr(
         week_push, "build_copywriting_client_from_settings", lambda: None
     )
@@ -278,7 +282,7 @@ def test_push_skip_record_is_deduplicated(db, monkeypatch):
 
 
 def test_push_records_skip_without_payload(db):
-    # run 无 v4 guide → payload None → 不调客户端，但落 failed 记录写明原因
+    # run 无 v6 guide → payload None → 不调客户端，但落 failed 记录写明原因
     run = _seed_run(db, project_id=200, status="succeeded")
     client = FakeClient()
 
@@ -298,7 +302,7 @@ def test_push_records_skip_without_payload(db):
 
 
 def test_push_record_write_failure_swallows(db, monkeypatch):
-    run = _seed_run_with_v4_guide(db)
+    run = _seed_run_with_guide(db)
     client = FakeClient()
 
     def _broken_add(*args, **kwargs):
