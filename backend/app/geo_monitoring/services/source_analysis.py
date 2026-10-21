@@ -528,7 +528,6 @@ def _build_site_rows(
                 "source_type": display_code,
                 "source_type_label": display_label,
                 "link_count": 0,
-                "citation_count": 0,
                 "urls": set(),
             }
             if include_platform_values:
@@ -536,54 +535,55 @@ def _build_site_rows(
                     code: {
                         "platform_code": code,
                         "link_count": 0,
-                        "citation_count": 0,
                         "urls": set(),
                         "has_citation_data": platform_totals.get(code, 0) > 0,
                     }
                     for code in platform_columns
                 }
             by_site[site_key] = site
-        site["citation_count"] += row.citation_count
+        site["link_count"] += row.citation_count
         site["urls"].update(row.urls)
         if include_platform_values and row.platform_code in site["platform_values"]:
             bucket = site["platform_values"][row.platform_code]
-            bucket["citation_count"] += row.citation_count
+            bucket["link_count"] += row.citation_count
             bucket["urls"].update(row.urls)
 
     site_rows: list[dict[str, Any]] = []
-    # 矩阵排序、展示值与引用率继续按被引次数；链接数单独按 URL 去重。
-    for site in sorted(
-        by_site.values(),
-        key=lambda item: (-item["citation_count"], item["domain"], item["source_name"] or ""),
-    ):
-        citation_count = site.pop("citation_count")
-        site["link_count"] = len(site.pop("urls"))
-        site_rate = _decimal_str(compute_rate(citation_count, total_links))
+    # link_count 保留历史被引次数口径，独立 URL 数由新增字段展示。
+    for site in by_site.values():
+        site["unique_link_count"] = len(site.pop("urls"))
+        site_rate = _decimal_str(compute_rate(site["link_count"], total_links))
         site["citation_rate"] = site_rate
         site["display_value"] = _display_value(
             metric=metric,
-            link_count=citation_count,
+            link_count=site["link_count"],
             citation_rate=site_rate,
         )
         if include_platform_values:
             platform_values = []
             for code in platform_columns:
                 bucket = site["platform_values"][code]
-                platform_citations = bucket.pop("citation_count")
-                bucket["link_count"] = len(bucket.pop("urls"))
+                bucket["unique_link_count"] = len(bucket.pop("urls"))
                 platform_rate = _decimal_str(
-                    compute_rate(platform_citations, platform_totals.get(code, 0))
+                    compute_rate(bucket["link_count"], platform_totals.get(code, 0))
                 )
                 bucket["citation_rate"] = platform_rate
                 bucket["display_value"] = _display_value(
                     metric=metric,
-                    link_count=platform_citations,
+                    link_count=bucket["link_count"],
                     citation_rate=platform_rate,
                 )
                 platform_values.append(bucket)
             site["platform_values"] = platform_values
         site_rows.append(site)
 
+    site_rows.sort(
+        key=lambda item: (
+            -item["link_count"],
+            item["domain"],
+            item["source_name"] or "",
+        )
+    )
     return site_rows
 
 
@@ -922,6 +922,8 @@ def export_source_analysis_rows(
         *[f"{code}_链接数" for code in platform_columns],
         *[f"{code}_引用率" for code in platform_columns],
         *[f"{code}_展示值" for code in platform_columns],
+        "去重链接数",
+        *[f"{code}_去重链接数" for code in platform_columns],
     ]
     rows: list[list[Any]] = []
     for site in site_items:
@@ -946,6 +948,10 @@ def export_source_analysis_rows(
         for code in platform_columns:
             bucket = platform_map.get(code, {})
             row.append(bucket.get("display_value"))
+        row.append(site.get("unique_link_count", 0))
+        for code in platform_columns:
+            bucket = platform_map.get(code, {})
+            row.append(bucket.get("unique_link_count", 0))
         rows.append(row)
     return headers, rows
 

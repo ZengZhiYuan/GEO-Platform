@@ -1568,7 +1568,7 @@ def test_source_observation_url_domain_dedupe_and_frozen_type(session_factory):
         _shutdown_ids()
 
 
-def test_source_site_link_count_deduplicates_urls_without_changing_citations(
+def test_source_site_unique_link_count_preserves_citation_counts(
     client, session_factory
 ):
     seeded = _seed_observation_source_project(session_factory, with_running=False)
@@ -1611,14 +1611,21 @@ def test_source_site_link_count_deduplicates_urls_without_changing_citations(
             data = body["data"]
             site = data["sites"]["items"][0]
             assert site["domain"] == "news.example.com"
-            assert site["link_count"] == 2
+            assert site["link_count"] == 7
+            assert site["unique_link_count"] == 2
             assert site["display_value"] == display_value
             assert site["citation_rate"] == "0.7778"
             assert data["kpi"]["citation_count"] == 9
             platforms = {v["platform_code"]: v for v in site["platform_values"]}
-            assert platforms["qwen"]["link_count"] == 1
+            assert platforms["qwen"]["link_count"] == 5
             assert platforms["deepseek"]["link_count"] == 2
+            assert platforms["qwen"]["unique_link_count"] == 1
+            assert platforms["deepseek"]["unique_link_count"] == 2
+            assert site["link_count"] == sum(v["link_count"] for v in site["platform_values"])
             if metric == "links":
+                assert int(site["display_value"]) == sum(
+                    v["link_count"] for v in site["platform_values"]
+                )
                 assert platforms["qwen"]["display_value"] == "5"
                 assert platforms["deepseek"]["display_value"] == "2"
             assert platforms["qwen"]["citation_rate"] == "0.8333"
@@ -1634,7 +1641,8 @@ def test_source_site_link_count_deduplicates_urls_without_changing_citations(
                 "keyword": "news.example.com",
             },
         ).json()["data"]
-        assert filtered["sites"]["items"][0]["link_count"] == 1
+        assert filtered["sites"]["items"][0]["link_count"] == 5
+        assert filtered["sites"]["items"][0]["unique_link_count"] == 1
         assert filtered["sites"]["items"][0]["display_value"] == "5"
 
         with session_factory() as db:
@@ -1647,13 +1655,16 @@ def test_source_site_link_count_deduplicates_urls_without_changing_citations(
             headers, rows = source_analysis_svc.export_source_analysis_rows(
                 db, seeded["project_id"], run_id=seeded["run_id"]
             )
-        assert preview["sites"]["items"][0]["link_count"] == 2
+        assert preview["sites"]["items"][0]["link_count"] == 7
+        assert preview["sites"]["items"][0]["unique_link_count"] == 2
         assert preview["sites"]["items"][0]["display_value"] == "7"
         exported = dict(zip(headers, rows[0]))
         assert exported["域名"] == "news.example.com"
-        assert exported["链接数"] == 2
+        assert exported["链接数"] == 7
+        assert exported["去重链接数"] == 2
         assert exported["展示值"] == "7"
-        assert exported["qwen_链接数"] == 1
+        assert exported["qwen_链接数"] == 5
+        assert exported["qwen_去重链接数"] == 1
         assert exported["qwen_展示值"] == "5"
     finally:
         _shutdown_ids()
@@ -1792,7 +1803,7 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
         run_id = seeded["run_id"]
         prompt_a, prompt_b = seeded["prompt_ids"]
 
-        # 主接口按 prompt_a 过滤：同一 URL 被引两次，链接数为 1。
+        # 主接口按 prompt_a 过滤：同一 URL 被引两次，独立链接数为 1。
         summary = client.get(
             base,
             params={"run_id": run_id, "prompt_ids": [prompt_a]},
@@ -1801,7 +1812,8 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
         site_by_domain = {
             site["domain"]: site for site in summary["data"]["sites"]["items"]
         }
-        assert site_by_domain["news.example.com"]["link_count"] == 1
+        assert site_by_domain["news.example.com"]["link_count"] == 2
+        assert site_by_domain["news.example.com"]["unique_link_count"] == 1
         assert site_by_domain["news.example.com"]["display_value"] == "2"
 
         urls = client.get(
@@ -2039,7 +2051,8 @@ def test_source_analysis_merges_same_domain_site_names_via_canonical(
         item = after["sites"]["items"][0]
         assert item["domain"] == "news.example.com"
         assert item["source_name"] == "新闻站"
-        assert item["link_count"] == 1
+        assert item["link_count"] == 2
+        assert item["unique_link_count"] == 1
         assert item["display_value"] == "2"
         assert after["kpi"]["site_count"] == 1
         assert after["kpi"]["citation_count"] == 2
@@ -2094,7 +2107,8 @@ def test_source_analysis_falls_back_to_domain_when_site_name_blank(session_facto
         item = data["sites"]["items"][0]
         assert item["domain"] == "blank.example.com"
         assert item["source_name"] == "blank.example.com"
-        assert item["link_count"] == 1
+        assert item["link_count"] == 2
+        assert item["unique_link_count"] == 1
         assert item["display_value"] == "2"
     finally:
         _shutdown_ids()
