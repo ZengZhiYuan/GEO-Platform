@@ -13,6 +13,7 @@ from app.core.id_generator_runtime import next_segment_id
 from app.geo_monitoring.models import (
     MonitorProject,
     MonitorRun,
+    TrackedWork,
     WorkCitationEvent,
     WorkCitationProjectionState,
     WorkCitationWorkProjectionState,
@@ -402,6 +403,13 @@ def test_works_out_of_range_shared_partial_scope_reconciles_across_pages(
     _seed_completed_watermark(
         session_factory, project_id, work_ids=[work["id"] for work in works]
     )
+    with session_factory() as db:
+        for work in works:
+            # 加入追踪在引用水位之后，但在请求区间内，期间作品数仍须包含。
+            db.get(TrackedWork, work["id"]).created_at = datetime(
+                2026, 8, 10, tzinfo=timezone.utc
+            )
+        db.commit()
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -436,6 +444,7 @@ def test_works_out_of_range_shared_partial_scope_reconciles_across_pages(
     assert projection["is_complete"] is False
     assert projection["error_code"] == "projection_range_incomplete"
     assert summary_scope["status"] == "partial"
+    assert summary["data"]["overview"]["period_tracked_work_count"] == 12
     assert works_scope["status"] == "partial"
     assert summary_scope["calculated_period"] == works_scope["calculated_period"]
     assert works_scope["calculated_through"] == "2026-08-07T16:00:00+00:00"
@@ -514,6 +523,11 @@ def test_shared_scope_unavailable_without_watermark_nulls_range_stats(
         status="pending",
         processed_at=None,
     )
+    with session_factory() as db:
+        db.get(TrackedWork, work["id"]).created_at = datetime(
+            2026, 8, 2, tzinfo=timezone.utc
+        )
+        db.commit()
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -540,6 +554,7 @@ def test_shared_scope_unavailable_without_watermark_nulls_range_stats(
         assert scope["reason"] == "projection_unavailable"
     overview = summary["data"]["overview"]
     assert overview["tracked_work_count"] == 1
+    assert overview["period_tracked_work_count"] == 1
     assert overview["cited_work_count"] is None
     assert overview["citation_count"] is None
     assert overview["citing_prompt_count"] is None
