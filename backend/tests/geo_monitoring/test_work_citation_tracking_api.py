@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import inspect
 from io import BytesIO
 from pathlib import Path
@@ -1834,6 +1834,102 @@ def test_list_and_detail_aggregate_without_loading_all_event_rows(
     assert detail["data"]["citation_summary"]["citation_days"] == 2
 
 
+@pytest.mark.parametrize("read_enabled", [False, True])
+@pytest.mark.parametrize("platform_codes", [None, ["molizhishu_doubao_mobile"]])
+def test_summary_period_tracked_work_count_uses_created_at(
+    client, session_factory, project_id, monkeypatch, read_enabled, platform_codes
+) -> None:
+    from app.core.config import get_settings
+
+    other_project_id = _create_project(session_factory, name="其他项目")
+    start = datetime.fromisoformat("2026-10-15T00:00:00+08:00")
+    end = datetime.fromisoformat("2026-10-21T23:59:59.999999+08:00")
+    long_start = datetime.fromisoformat("2026-07-24T00:00:00+08:00")
+    entries = [
+        (project_id, long_start - timedelta(microseconds=1), False),
+        (project_id, long_start, False),
+        (project_id, start, False),
+        (project_id, end - timedelta(microseconds=1), False),
+        (project_id, end, False),
+        (project_id, start, True),
+        (other_project_id, start, False),
+    ]
+    for index, (owner_id, created_at, deleted) in enumerate(entries):
+        work = _create_work(
+            client, owner_id, url=f"https://example.com/period-count/{index}"
+        )
+        with session_factory() as db:
+            stored = db.get(TrackedWork, work["id"])
+            stored.created_at = created_at.astimezone(timezone.utc)
+            # 发布时间刻意与加入追踪时间不同，防止误用 published_at。
+            stored.published_at = start if index == 0 else long_start - timedelta(days=1)
+            stored.is_deleted = deleted
+            db.commit()
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_READ_ENABLED", str(read_enabled).lower())
+    get_settings.cache_clear()
+    try:
+        for period_start, period_end, expected in (
+            (start, end, 2),
+            (long_start, end, 3),
+            (start + timedelta(microseconds=1), end - timedelta(microseconds=1), 0),
+            (end + timedelta(days=1), end + timedelta(days=2), 0),
+        ):
+            params = {"start_at": period_start.isoformat(), "end_at": period_end.isoformat()}
+            if platform_codes:
+                params["platform_codes"] = platform_codes
+            body = client.get(
+                f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+                params=params,
+            ).json()
+            assert body["code"] == 0, body
+            overview = body["data"]["overview"]
+            assert overview["period_tracked_work_count"] == expected
+            assert overview["tracked_work_count"] == 5
+            assert overview["citation_count"] == 0
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("read_enabled", [False, True])
+def test_summary_period_tracked_work_count_uses_default_window(
+    client, session_factory, project_id, monkeypatch, read_enabled
+) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_READ_ENABLED", str(read_enabled).lower())
+    get_settings.cache_clear()
+    try:
+        endpoint = f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary"
+        initial = client.get(endpoint).json()["data"]
+        assert initial["overview"]["period_tracked_work_count"] == 0
+        start = datetime.fromisoformat(initial["period"]["start_at"])
+        end = datetime.fromisoformat(initial["period"]["end_at"])
+        for index, created_at in enumerate((start - timedelta(microseconds=1), start, end)):
+            work = _create_work(
+                client, project_id, url=f"https://example.com/default-period-count/{index}"
+            )
+            with session_factory() as db:
+                db.get(TrackedWork, work["id"]).created_at = created_at
+                db.commit()
+        body = client.get(endpoint).json()
+        assert body["code"] == 0, body
+        assert body["data"]["overview"]["period_tracked_work_count"] == 1
+        assert body["data"]["overview"]["tracked_work_count"] == 3
+    finally:
+        get_settings.cache_clear()
+
+
+def test_summary_openapi_exposes_period_tracked_work_count(client) -> None:
+    schema = client.get("/openapi.json").json()["components"]["schemas"][
+        "CitationTrackingOverview"
+    ]
+    assert "period_tracked_work_count" in schema["required"]
+    assert schema["properties"]["period_tracked_work_count"]["type"] == "integer"
+
+
 def test_summary_list_detail_and_citations_use_observation_facts(
     client, session_factory, project_id
 ) -> None:
@@ -1857,6 +1953,7 @@ def test_summary_list_detail_and_citations_use_observation_facts(
     assert summary["code"] == 0, summary
     assert summary["data"]["overview"] == {
         "tracked_work_count": 1,
+        "period_tracked_work_count": 0,
         "cited_work_count": 1,
         "citation_count": 2,
         "citing_prompt_count": 2,
@@ -3068,6 +3165,7 @@ def test_summary_excludes_same_project_work_owned_by_another_tenant(
             select(TrackedWorkUrlAlias).where(TrackedWorkUrlAlias.work_id == work_id)
         ).scalars()
         work.tenant_id = 200
+        work.created_at = datetime(2026, 8, 2, tzinfo=timezone.utc)
         for alias in aliases:
             alias.tenant_id = 200
         db.commit()
@@ -3083,6 +3181,7 @@ def test_summary_excludes_same_project_work_owned_by_another_tenant(
 
     assert response["code"] == 0, response
     assert response["data"]["overview"]["tracked_work_count"] == 0
+    assert response["data"]["overview"]["period_tracked_work_count"] == 0
     assert response["data"]["overview"]["citation_count"] == 0
     assert response["data"]["overview"]["cited_work_count"] == 0
 

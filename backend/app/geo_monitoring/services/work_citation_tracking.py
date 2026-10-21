@@ -1587,10 +1587,24 @@ def get_summary(
         project, start_at=start_at, end_at=end_at
     )
     work_conditions = _work_conditions(project_id)
-    tracked_work_count = int(
-        db.scalar(select(func.count()).select_from(TrackedWork).where(*work_conditions))
-        or 0
-    )
+    tracked_work_count, period_tracked_work_count = db.execute(
+        select(
+            func.count(),
+            func.count(
+                case(
+                    (
+                        and_(
+                            TrackedWork.created_at >= period_start,
+                            TrackedWork.created_at < period_end,
+                        ),
+                        1,
+                    )
+                )
+            ),
+        )
+        .select_from(TrackedWork)
+        .where(*work_conditions)
+    ).one()
     if _projection_read_enabled():
         from app.geo_monitoring.services.work_citation_projection_read import (
             get_projected_summary,
@@ -1789,7 +1803,8 @@ def get_summary(
         "period": {"start_at": _iso(period_start), "end_at": _iso(period_end)},
         "data_scope": data_scope,
         "overview": {
-            "tracked_work_count": tracked_work_count,
+            "tracked_work_count": int(tracked_work_count),
+            "period_tracked_work_count": int(period_tracked_work_count),
             **overview,
         },
         "source_performance": sources,
