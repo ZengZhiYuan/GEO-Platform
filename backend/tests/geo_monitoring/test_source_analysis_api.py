@@ -1568,6 +1568,97 @@ def test_source_observation_url_domain_dedupe_and_frozen_type(session_factory):
         _shutdown_ids()
 
 
+def test_source_site_link_count_deduplicates_urls_without_changing_citations(
+    client, session_factory
+):
+    seeded = _seed_observation_source_project(session_factory, with_running=False)
+    try:
+        with session_factory() as db:
+            observations = {
+                obs.platform_code: obs
+                for obs in db.scalars(
+                    _select(_Observation).where(_Observation.run_id == seeded["run_id"])
+                )
+            }
+            for platform, citation_no, url, normalized_url in (
+                ("deepseek", 2, "HTTPS://NEWS.EXAMPLE.COM/a#top", None),
+                ("deepseek", 3, "https://news.example.com/b", None),
+                ("qwen", 5, "/invalid", None),
+                ("qwen", 6, None, None),
+                ("qwen", 7, "https://news.example.com/raw", "https://news.example.com/a"),
+            ):
+                db.add(
+                    _ObsCitation(
+                        id=_next_segment_id(),
+                        observation_id=observations[platform].id,
+                        citation_no=citation_no,
+                        url=url,
+                        normalized_url=normalized_url,
+                        domain="news.example.com",
+                        source_type="media",
+                        site_name="新闻站",
+                        is_citation=True,
+                    )
+                )
+            db.commit()
+
+        endpoint = f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis"
+        for metric, display_value in (("links", "7"), ("rate", "0.7778")):
+            body = client.get(
+                endpoint, params={"run_id": seeded["run_id"], "metric": metric}
+            ).json()
+            assert body["code"] == 0, body
+            data = body["data"]
+            site = data["sites"]["items"][0]
+            assert site["domain"] == "news.example.com"
+            assert site["link_count"] == 2
+            assert site["display_value"] == display_value
+            assert site["citation_rate"] == "0.7778"
+            assert data["kpi"]["citation_count"] == 9
+            platforms = {v["platform_code"]: v for v in site["platform_values"]}
+            assert platforms["qwen"]["link_count"] == 1
+            assert platforms["deepseek"]["link_count"] == 2
+            if metric == "links":
+                assert platforms["qwen"]["display_value"] == "5"
+                assert platforms["deepseek"]["display_value"] == "2"
+            assert platforms["qwen"]["citation_rate"] == "0.8333"
+            assert platforms["deepseek"]["citation_rate"] == "0.6667"
+
+        filtered = client.get(
+            endpoint,
+            params={
+                "run_id": seeded["run_id"],
+                "prompt_ids": seeded["prompt_ids"][0],
+                "platform_codes": "qwen",
+                "source_type": "news_media",
+                "keyword": "news.example.com",
+            },
+        ).json()["data"]
+        assert filtered["sites"]["items"][0]["link_count"] == 1
+        assert filtered["sites"]["items"][0]["display_value"] == "5"
+
+        with session_factory() as db:
+            preview = source_analysis_svc.get_source_analysis(
+                db,
+                seeded["project_id"],
+                run_id=seeded["run_id"],
+                include_platform_values=False,
+            )
+            headers, rows = source_analysis_svc.export_source_analysis_rows(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert preview["sites"]["items"][0]["link_count"] == 2
+        assert preview["sites"]["items"][0]["display_value"] == "7"
+        exported = dict(zip(headers, rows[0]))
+        assert exported["域名"] == "news.example.com"
+        assert exported["链接数"] == 2
+        assert exported["展示值"] == "7"
+        assert exported["qwen_链接数"] == 1
+        assert exported["qwen_展示值"] == "5"
+    finally:
+        _shutdown_ids()
+
+
 def test_source_observation_running_run_invisible(session_factory):
     seeded = _seed_observation_source_project(session_factory, with_running=True)
     try:
@@ -1701,7 +1792,7 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
         run_id = seeded["run_id"]
         prompt_a, prompt_b = seeded["prompt_ids"]
 
-        # 主接口按 prompt_a 过滤：news.example.com 站点 link_count=2
+        # 主接口按 prompt_a 过滤：同一 URL 被引两次，链接数为 1。
         summary = client.get(
             base,
             params={"run_id": run_id, "prompt_ids": [prompt_a]},
@@ -1710,7 +1801,8 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
         site_by_domain = {
             site["domain"]: site for site in summary["data"]["sites"]["items"]
         }
-        assert site_by_domain["news.example.com"]["link_count"] == 2
+        assert site_by_domain["news.example.com"]["link_count"] == 1
+        assert site_by_domain["news.example.com"]["display_value"] == "2"
 
         urls = client.get(
             f"{base}/source-urls",
@@ -1947,7 +2039,8 @@ def test_source_analysis_merges_same_domain_site_names_via_canonical(
         item = after["sites"]["items"][0]
         assert item["domain"] == "news.example.com"
         assert item["source_name"] == "新闻站"
-        assert item["link_count"] == 2
+        assert item["link_count"] == 1
+        assert item["display_value"] == "2"
         assert after["kpi"]["site_count"] == 1
         assert after["kpi"]["citation_count"] == 2
     finally:
@@ -2001,7 +2094,8 @@ def test_source_analysis_falls_back_to_domain_when_site_name_blank(session_facto
         item = data["sites"]["items"][0]
         assert item["domain"] == "blank.example.com"
         assert item["source_name"] == "blank.example.com"
-        assert item["link_count"] == 2
+        assert item["link_count"] == 1
+        assert item["display_value"] == "2"
     finally:
         _shutdown_ids()
 
