@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -65,6 +66,21 @@ def test_enqueue_creates_run_and_dispatches_for_due_project(db):
     assert sorted(sent) == sorted([fresh_runs[0].id, stale_runs[-1].id])
 
 
+def test_enqueue_sunday_scheduled_run_freezes_next_monday_week_start(db):
+    project = _create_project(db, name="骨架批次-周日")
+    sunday = datetime(
+        2026, 10, 18, 22, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+    )
+
+    enqueue_skeleton_batch(
+        db, dispatch=lambda _run_id: None, now=sunday, settings=_settings()
+    )
+
+    run = _project_runs(db, project.id)[0]
+    assert run.params["trigger_type"] == "scheduled"
+    assert run.params["week_start"] == "2026-10-19"
+
+
 @pytest.mark.parametrize("recent_status", ["pending", "running", "succeeded", "partial_success"])
 def test_enqueue_skips_project_with_recent_non_failed_run(db, recent_status):
     project = _create_project(db, name=f"骨架批次-近期-{recent_status}")
@@ -84,6 +100,46 @@ def test_enqueue_skips_project_with_recent_non_failed_run(db, recent_status):
     assert result.skipped_recent == 1
     assert sent == []
     assert len(_project_runs(db, project.id)) == 1
+
+
+def test_enqueue_weekly_slot_not_blocked_by_previous_slot_run(db):
+    """周级调度：上周同一时刻晚几秒创建的 run 不拦住本周批次。"""
+    project = _create_project(db, name="骨架批次-周级边界")
+    _seed_run(
+        db,
+        project_id=project.id,
+        status="succeeded",
+        created_at=NOW - timedelta(days=7) + timedelta(seconds=20),
+    )
+
+    sent: list[int] = []
+    result = enqueue_skeleton_batch(
+        db, dispatch=sent.append, now=NOW, settings=_settings(interval_days=7)
+    )
+
+    assert result.enqueued == 1
+    assert result.skipped_recent == 0
+    assert sent == [_project_runs(db, project.id)[-1].id]
+
+
+def test_enqueue_weekly_slot_still_skips_run_within_interval(db):
+    """周级调度：距上次 run 不足 7 天时仍按时长幂等跳过。"""
+    project = _create_project(db, name="骨架批次-周级近期")
+    _seed_run(
+        db,
+        project_id=project.id,
+        status="succeeded",
+        created_at=NOW - timedelta(days=6),
+    )
+
+    sent: list[int] = []
+    result = enqueue_skeleton_batch(
+        db, dispatch=sent.append, now=NOW, settings=_settings(interval_days=7)
+    )
+
+    assert result.enqueued == 0
+    assert result.skipped_recent == 1
+    assert sent == []
 
 
 def test_enqueue_retries_after_recent_failed_run(db):

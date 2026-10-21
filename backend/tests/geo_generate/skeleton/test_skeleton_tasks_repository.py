@@ -534,3 +534,37 @@ def test_aggregate_terminal_counts(db):
     )
     db.commit()
     assert repo.aggregate_terminal_counts(db, run_id=run.id) == (1, 1, 2, 1)
+
+
+def test_insert_run_analysis_task_builds_pending_snapshot(db):
+    """run_analysis task 初始快照与 kind 约束字段；flush 不 commit。"""
+    run = _seed_run(db, status="running")
+    created = repo.insert_run_analysis_task(
+        db, run_id=run.id, tenant_id=run.tenant_id, now=NOW
+    )
+    db.commit()
+    db.refresh(created)
+
+    assert created.kind == "run_analysis"
+    assert created.normalized_domain == ""
+    assert created.article_type_code is None
+    assert created.article_subtype_code == ""
+    assert created.status == "pending"
+    assert created.tenant_id == run.tenant_id
+    assert created.input_snapshot == {
+        "schema_version": 1,
+        "run_id": run.id,
+        "prompt_version": 1,
+    }
+
+
+def test_insert_run_analysis_task_duplicate_rejected_by_unique(db):
+    """同 run 第二条有效 run_analysis 由部分唯一索引拒绝。"""
+    run = _seed_run(db, status="running")
+    repo.insert_run_analysis_task(db, run_id=run.id, tenant_id=run.tenant_id, now=NOW)
+    db.commit()
+    with pytest.raises(IntegrityError):
+        repo.insert_run_analysis_task(
+            db, run_id=run.id, tenant_id=run.tenant_id, now=NOW
+        )
+        db.commit()

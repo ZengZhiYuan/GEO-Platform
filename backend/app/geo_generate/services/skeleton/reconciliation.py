@@ -19,11 +19,15 @@ from app.geo_generate.models import (
 )
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
+from app.geo_generate.services.skeleton import week_push
 from app.geo_generate.services.skeleton.classification_execution import (
     persist_lease_exhausted_failure as persist_expired_classification,
 )
 from app.geo_generate.services.skeleton.combo_execution import (
     persist_lease_exhausted_failure as persist_expired_combo,
+)
+from app.geo_generate.services.skeleton.run_analysis_execution import (
+    persist_lease_exhausted_failure as persist_expired_run_analysis,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +68,26 @@ def _scan_expired(
     try:
         rows = tasks_repo.list_expired_running(db, now=now, limit=limit)
         return [(int(row.id), str(row.kind), int(row.attempt_count)) for row in rows]
+    finally:
+        db.close()
+
+
+def _run_analysis_reason_saved(
+    session_factory: Callable[[], Session], task_id: int
+) -> bool:
+    """run_analysis 过期恢复分支前置检查：run 上理由已保存时禁止按次数失败。"""
+    db = _open(session_factory)
+    try:
+        row = db.execute(
+            select(SkeletonAnalysisRun.analysis_reason)
+            .join(
+                SkeletonTask,
+                SkeletonTask.run_id == SkeletonAnalysisRun.id,
+            )
+            .where(SkeletonTask.id == task_id)
+            .limit(1)
+        ).scalar_one_or_none()
+        return bool((row or "").strip())
     finally:
         db.close()
 
@@ -163,8 +187,26 @@ def _clear_stale_started_at(
 
 
 def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
-    classified, failed = db.execute(
+    fetch_succeeded, fetch_failed, classified, failed = db.execute(
         select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (SkeletonUrlClassification.fetch_status == "succeeded", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (SkeletonUrlClassification.fetch_status == "failed", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
             func.coalesce(
                 func.sum(
                     case(
@@ -238,6 +280,8 @@ def _compute_counters(db: Session, run_id: int) -> dict[str, int]:
         )
     ).one()
     return {
+        "url_fetch_succeeded": int(fetch_succeeded or 0),
+        "url_fetch_failed": int(fetch_failed or 0),
         "url_classified": int(classified or 0),
         "url_classification_failed": int(failed or 0),
         "combo_total": combo_total,
@@ -346,7 +390,9 @@ def _count_orphan_tasks(db: Session) -> int:
 
 def _counters_differ(run: SkeletonAnalysisRun, counters: dict[str, int]) -> bool:
     return (
-        int(run.url_classified) != counters["url_classified"]
+        int(run.url_fetch_succeeded) != counters["url_fetch_succeeded"]
+        or int(run.url_fetch_failed) != counters["url_fetch_failed"]
+        or int(run.url_classified) != counters["url_classified"]
         or int(run.url_classification_failed) != counters["url_classification_failed"]
         or int(run.combo_total) != counters["combo_total"]
         or int(run.combo_succeeded) != counters["combo_succeeded"]
@@ -383,6 +429,8 @@ def _repair_and_finalize(
         repaired = False
         if _counters_differ(run, counters):
             expected = {
+                "url_fetch_succeeded": int(run.url_fetch_succeeded),
+                "url_fetch_failed": int(run.url_fetch_failed),
                 "url_classified": int(run.url_classified),
                 "url_classification_failed": int(run.url_classification_failed),
                 "combo_total": int(run.combo_total),
@@ -398,6 +446,8 @@ def _repair_and_finalize(
             repaired = True
         terminal = skeleton_repo.try_finalize_run(db, run_id=run_id, now=now)
         db.commit()
+        # 兜底路径同样触发周配置推送（commit 后；failed 记录不阻断重试）
+        week_push.maybe_push_after_finalize(db, run_id=run_id, terminal=terminal, now=now)
         return repaired, terminal is not None
     except Exception:
         db.rollback()
@@ -431,12 +481,22 @@ def reconcile_skeleton_tasks(
                 if _reset_expired(session_factory, task_id, now=now):
                     reset_expired += 1
                 continue
+            if kind == "run_analysis" and _run_analysis_reason_saved(
+                session_factory, task_id
+            ):
+                # 理由已保存：恢复收尾路径不受模型阶段次数限制，
+                # 回 pending 由 due 扫描补投完成推送，禁止按次数耗尽失败
+                if _reset_expired(session_factory, task_id, now=now):
+                    reset_expired += 1
+                continue
             if kind == "classification":
                 ok = persist_expired_classification(
                     session_factory, task_id, now=now
                 )
             elif kind == "combo":
                 ok = persist_expired_combo(session_factory, task_id, now=now)
+            elif kind == "run_analysis":
+                ok = persist_expired_run_analysis(session_factory, task_id, now=now)
             else:
                 ok = False
             if ok:

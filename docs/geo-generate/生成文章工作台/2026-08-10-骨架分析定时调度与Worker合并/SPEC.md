@@ -5,6 +5,8 @@
 - 关联主题：`2026-08-09-信源文章骨架分析`(pipeline 与 actor 既有实现)
 
 > **当前行为（2026-08-13 起）**：到期项目不再投递长 Actor `analyze_skeleton_run`。批次扫描建 `pending` run 后投递短 Planner `prepare_skeleton_run`；分类/组合走独立 `skeleton_task` 队列。`worker-geo-generate` 仍消费 `skeleton_analysis`（批次 / Planner / reconciliation），不再用单长 run 占住该队列。见 [骨架分析逐任务化与同步初始化 SPEC](../2026-08-13-骨架分析逐任务化与同步初始化/SPEC.md)。下文保留本主题历史决策。
+>
+> **当前调度（2026-10-20 起）**：平台任务 `skeleton_analysis.daily` 每周日 22:00（Asia/Shanghai）触发，见 `docs/geo-generate/FEATURE_CHANGES.md`。下文每日 03:00 的触发时间为历史方案。
 
 ## 1. 背景与问题
 

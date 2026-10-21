@@ -25,6 +25,7 @@ from app.geo_generate.clients.body_extract import (
     _Candidate,
     _score_candidate,
     extract_article_body,
+    inspect_article_body_extraction,
 )
 
 # 侧栏降权 / quoted 翻转用例用到的固定文本
@@ -82,6 +83,46 @@ class TestJsonLdPriority:
             "<body><article><p>正文内容来自主容器。</p></article></body></html>"
         )
         assert extract_article_body(html) == "正文内容来自主容器。"
+
+    def test_jsonld_discussion_forum_posting_text_returned(self):
+        """Trip Moment 类页面使用 DiscussionForumPosting.text 作为正文。"""
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"DiscussionForumPosting","headline":"宋城攻略",'
+            '"text":"寶子們!春日逛宋城不用瞎做功課啦。核心主秀必看。",'
+            '"comment":[{"@type":"Comment","text":"真美"}]}'
+            "</script></head>"
+            "<body><article>宋城攻略 作者分享的 Trip Moment 30 天前發布 今日天氣</article>"
+            "</body></html>"
+        )
+        assert extract_article_body(html) == "寶子們!春日逛宋城不用瞎做功課啦。核心主秀必看。"
+
+    def test_jsonld_comment_text_does_not_override_article_text(self):
+        """Comment.text 不能作为主正文候选压过文章正文。"""
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"DiscussionForumPosting","text":"文章正文内容。",'
+            '"comment":[{"@type":"Comment","text":"评论内容非常长非常长非常长"}]}'
+            "</script></head><body></body></html>"
+        )
+        assert extract_article_body(html, quoted_texts=["评论内容非常长"]) == "文章正文内容。"
+
+    def test_article_json_preferred_when_quote_matches_outer_dom_noise(self):
+        """quoted_text 混入页面元信息时，详情页仍优先文章型 JSON 正文。"""
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"DiscussionForumPosting","text":"真正的笔记正文，包含游玩路线和避坑建议。"}'
+            "</script></head>"
+            '<body><div class="content">'
+            "作者分享的 Trip Moment 30 天前發布 今日天氣。"
+            "真正的笔记正文，包含游玩路线和避坑建议。"
+            "</div></body></html>"
+        )
+        result = extract_article_body(
+            html,
+            quoted_texts=["作者分享的 Trip Moment 30 天前發布 今日天氣"],
+        )
+        assert result == "真正的笔记正文，包含游玩路线和避坑建议。"
 
     def test_jsonld_entity_unescaped(self):
         """JSON-LD 中的 HTML 实体在解析前被还原。"""
@@ -184,6 +225,18 @@ class TestMainContainer:
         html = "<html><body><div><p>无语义容器的普通页面正文。</p></div></body></html>"
         assert extract_article_body(html) == "无语义容器的普通页面正文。"
 
+    def test_next_data_content_matched_by_quote_returned(self):
+        """前端状态 JSON 中命中 quoted_text 的 content 可作为正文。"""
+        html = (
+            '<html><body><script id="__NEXT_DATA__" type="application/json">'
+            '{"props":{"pageProps":{"items":[{"content":"集合页卡片正文，包含富春桃源游玩路线。"}]}}}'
+            "</script><main>页面标题和导航</main></body></html>"
+        )
+        assert extract_article_body(
+            html,
+            quoted_texts=["富春桃源游玩路线"],
+        ) == "集合页卡片正文，包含富春桃源游玩路线。"
+
 
 class TestSidebarDemotion:
     def test_sidebar_demotion_main_container_wins(self):
@@ -239,6 +292,98 @@ class TestQuotedWeighting:
         assert result is not None
         assert result == body  # 精确返回主容器文本（trafilatura 输出即其超集）
         assert jsonld_text not in result
+
+    def test_inspect_article_body_extraction_reports_scores_and_selection(self):
+        """诊断接口返回候选评分、引用命中与最终选中项。"""
+        html = (
+            "<html><body>"
+            "<article><p>正文包含 平台引用句子。</p></article>"
+            "<aside>侧栏内容</aside>"
+            "</body></html>"
+        )
+        diagnostic = inspect_article_body_extraction(
+            html,
+            quoted_texts=["平台引用句子"],
+            preview_chars=8,
+        )
+
+        assert diagnostic.selected_text == "正文包含 平台引用句子。"
+        assert diagnostic.selected_kind == "dom_anchor"
+        assert diagnostic.selected_index is not None
+        selected = diagnostic.candidates[diagnostic.selected_index]
+        assert selected.kind == "dom_anchor"
+        assert selected.quoted_hits == 1
+        assert selected.selected is True
+        assert selected.preview == "正文包含 平台引"
+
+
+class TestQuotedHitRescue:
+    """引文命中救援：评分最优候选零命中而存在命中候选时，改选命中最优。
+
+    真实形态（头条移动 SSR 页）：短结构化片段（og:description 类，
+    +80 结构化加分）以评分压过含引文命中的 DOM 正文候选，导致抓取层
+    引文闸门误杀（quoted_not_matched）。救援以引文命中为「该候选即被引
+    正文」的直接证据，仅在评分最优候选零命中时改变选择。
+    """
+
+    def test_rescue_picks_quoted_hit_candidate_over_short_json(self):
+        quoted = ["被引用的关键句子内容甲"]
+        body = "开篇导语补充。" * 40 + quoted[0] + "结尾说明文字。" * 40
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"短结构化摘要。"}'
+            "</script></head>"
+            f'<body><article><p>{body}</p></article></body></html>'
+        )
+        # 无 quoted 时结构化片段按评分胜出（既有行为不变）
+        assert extract_article_body(html) == "短结构化摘要。"
+        result = extract_article_body(html, quoted_texts=quoted)
+        assert result is not None
+        assert quoted[0] in result
+        assert result != "短结构化摘要。"
+
+    def test_no_rescue_when_best_candidate_already_hits(self):
+        """评分最优候选已命中引文时，救援不改变选择。"""
+        quoted = ["结构化正文包含被引用句子。"]
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"结构化正文包含被引用句子。"}'
+            "</script></head>"
+            "<body><article><p>普通长正文段落，不含引文内容。" * 50
+            + "</p></article></body></html>"
+        )
+        assert extract_article_body(html, quoted_texts=quoted) == quoted[0]
+
+    def test_no_rescue_when_no_candidate_hits(self):
+        """全部候选零命中时保持评分选择（救援不制造幻觉命中）。"""
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"短结构化摘要。"}'
+            "</script></head>"
+            "<body><article><p>正文内容完全不相关。</p></article></body></html>"
+        )
+        assert (
+            extract_article_body(html, quoted_texts=["完全不存在的引用句子"])
+            == "短结构化摘要。"
+        )
+
+    def test_rescue_prefers_more_hits_then_score(self):
+        """多个命中候选时取（命中数, 评分）最高者。"""
+        quoted = ["命中句子甲", "命中句子乙", "命中句子丙"]
+        long_body = "铺垫内容。" * 30 + "".join(quoted)  # 命中 3 条的长正文
+        short_body = "另一段正文。" * 5 + quoted[0]  # 命中 1 条的短正文
+        html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Article","articleBody":"短结构化摘要。"}'
+            "</script></head>"
+            "<body>"
+            f'<div class="short"><p>{short_body}</p></div>'
+            f'<article><p>{long_body}</p></article>'
+            "</body></html>"
+        )
+        result = extract_article_body(html, quoted_texts=quoted)
+        assert result is not None
+        assert all(q in result for q in quoted)
 
 
 class TestEmptyInput:
