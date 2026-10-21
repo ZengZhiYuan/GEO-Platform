@@ -144,10 +144,11 @@ class CitationTrackingPeriod(BaseModel):
 
 
 class CitationQueryScope(BaseModel):
-    """项目级共享统计范围（设计 §7.1）；所有数值型读接口的唯一范围权威来源。
+    """项目级共享引用统计范围（设计 §7.1）；引用指标的唯一范围权威来源。
 
     ``calculated_period`` 为 ``unavailable`` 时为 ``null``；``reason`` 仅在非完整
     或不可用时非空。``requested_period`` 始终为调用方请求区间。
+    作品库存不受范围影响；期间追踪作品数按 requested_period 的 created_at 统计。
     """
 
     requested_period: CitationTrackingPeriod
@@ -177,6 +178,9 @@ class CitationTrackingDataScope(CitationTrackingPeriod):
 
 class CitationTrackingOverview(BaseModel):
     tracked_work_count: int
+    period_tracked_work_count: int = Field(
+        description="按请求区间 [start_at, end_at) 的 created_at 统计当前未删除追踪作品数；不受平台筛选或引用投影水位影响"
+    )
     # 范围统计：unavailable 时统一为 null，绝不伪装为零；库存计数不受影响
     cited_work_count: int | None
     citation_count: int | None
