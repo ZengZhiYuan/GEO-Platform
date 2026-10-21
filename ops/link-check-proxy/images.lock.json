@@ -1,5 +1,5 @@
 {
-  "builder": "golang@sha256:820153096fda4de6ac1b7194d12e416b7dd8f4e9a33d17e0345b111b945162d8",
+  "builder": "golang@sha256:1896654cfc5c2b5ad74c07f29cb36f5d2d1cbed42e3054070fbfe444e521e83c",
   "runtime": "gcr.io/distroless/static-debian12@sha256:1b7b9f0f0e0a1d2155f531db587cc48ec26aaf97ab64364225f5bf18a054e66a",
-  "resolved_at": "2026-10-16T10:30:00Z"
+  "resolved_at": "2026-10-21T03:04:39Z"
 }
