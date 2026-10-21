@@ -46,6 +46,7 @@ class _SourceAggRow:
     source_name: str | None
     source_type: str | None
     citation_count: int
+    urls: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -305,7 +306,8 @@ def _load_agg_rows_from_observation_citations(
     ).all()
 
     grouped: dict[tuple[str, str, str, str | None], int] = defaultdict(int)
-    resolved_rows: list[tuple[str, str, str | None, str | None]] = []
+    grouped_urls: dict[tuple[str, str, str, str | None], set[str]] = defaultdict(set)
+    resolved_rows: list[tuple[str, str, str | None, str | None, str | None]] = []
     for (
         platform_code,
         domain,
@@ -321,14 +323,20 @@ def _load_agg_rows_from_observation_citations(
         if not resolved_domain:
             continue
         resolved_rows.append(
-            (platform_code or "", resolved_domain, site_name, source_type)
+            (
+                platform_code or "",
+                resolved_domain,
+                site_name,
+                source_type,
+                _normalize_url(normalized_url or url),
+            )
         )
 
     # 一次批量加载本结果涉及的全部 domain 规范名（禁止 N+1）；读路径只读不写。
     canonical_names = load_canonical_site_names(
-        db, {resolved_domain for _, resolved_domain, _, _ in resolved_rows}
+        db, {resolved_domain for _, resolved_domain, _, _, _ in resolved_rows}
     )
-    for platform_code, resolved_domain, site_name, source_type in resolved_rows:
+    for platform_code, resolved_domain, site_name, source_type, url in resolved_rows:
         # 站点展示名优先级：canonical → provider 原始 site_name（trim）→ 规范化 domain。
         # 同一 domain 的不同 provider siteName 由此归并为同一个聚合键，不再拆行。
         source_name = (
@@ -338,6 +346,8 @@ def _load_agg_rows_from_observation_citations(
         )
         key = (platform_code, resolved_domain, source_name, source_type)
         grouped[key] += 1
+        if url is not None:
+            grouped_urls[key].add(url)
 
     return [
         _SourceAggRow(
@@ -346,6 +356,7 @@ def _load_agg_rows_from_observation_citations(
             source_name=source_name or None,
             source_type=source_type,
             citation_count=count,
+            urls=frozenset(grouped_urls[(platform_code, domain, source_name, source_type)]),
         )
         for (platform_code, domain, source_name, source_type), count in grouped.items()
     ]
@@ -517,25 +528,30 @@ def _build_site_rows(
                 "source_type": display_code,
                 "source_type_label": display_label,
                 "link_count": 0,
+                "urls": set(),
             }
             if include_platform_values:
                 site["platform_values"] = {
                     code: {
                         "platform_code": code,
                         "link_count": 0,
+                        "urls": set(),
                         "has_citation_data": platform_totals.get(code, 0) > 0,
                     }
                     for code in platform_columns
                 }
             by_site[site_key] = site
         site["link_count"] += row.citation_count
+        site["urls"].update(row.urls)
         if include_platform_values and row.platform_code in site["platform_values"]:
-            site["platform_values"][row.platform_code]["link_count"] += (
-                row.citation_count
-            )
+            bucket = site["platform_values"][row.platform_code]
+            bucket["link_count"] += row.citation_count
+            bucket["urls"].update(row.urls)
 
     site_rows: list[dict[str, Any]] = []
+    # link_count 保留历史被引次数口径，独立 URL 数由新增字段展示。
     for site in by_site.values():
+        site["unique_link_count"] = len(site.pop("urls"))
         site_rate = _decimal_str(compute_rate(site["link_count"], total_links))
         site["citation_rate"] = site_rate
         site["display_value"] = _display_value(
@@ -547,6 +563,7 @@ def _build_site_rows(
             platform_values = []
             for code in platform_columns:
                 bucket = site["platform_values"][code]
+                bucket["unique_link_count"] = len(bucket.pop("urls"))
                 platform_rate = _decimal_str(
                     compute_rate(bucket["link_count"], platform_totals.get(code, 0))
                 )
@@ -905,6 +922,8 @@ def export_source_analysis_rows(
         *[f"{code}_链接数" for code in platform_columns],
         *[f"{code}_引用率" for code in platform_columns],
         *[f"{code}_展示值" for code in platform_columns],
+        "去重链接数",
+        *[f"{code}_去重链接数" for code in platform_columns],
     ]
     rows: list[list[Any]] = []
     for site in site_items:
@@ -929,6 +948,10 @@ def export_source_analysis_rows(
         for code in platform_columns:
             bucket = platform_map.get(code, {})
             row.append(bucket.get("display_value"))
+        row.append(site.get("unique_link_count", 0))
+        for code in platform_columns:
+            bucket = platform_map.get(code, {})
+            row.append(bucket.get("unique_link_count", 0))
         rows.append(row)
     return headers, rows
 
