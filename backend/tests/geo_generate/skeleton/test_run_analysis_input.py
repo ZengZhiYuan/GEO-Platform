@@ -325,6 +325,26 @@ def _classification_row(db, run: SkeletonAnalysisRun, url: str, *,
     db.commit()
 
 
+@pytest.mark.parametrize("version", [4, 5, 6, 7])
+def test_load_input_accepts_all_supported_guide_versions(db, version):
+    run = _seed_run(
+        db, status="succeeded", params={"run_analysis_version": 1},
+        combo_total=1, combo_succeeded=1,
+    )
+    task = _seed_combo_task_row(db, run, domain=DOMAIN)
+    row = _seed_success_guide(
+        db, run=run, task=task, evidence=_evidence([_sample(f"https://{DOMAIN}/a")]),
+    )
+    row.guide_json = {**row.guide_json, "schema_version": version}
+    if version == 7:
+        row.guide_json = {**row.guide_json, "title": "阅读场景与核心体验结合。"}
+    db.commit()
+    payload = load_run_analysis_input(db, run_id=run.id)
+    assert [group["guide_id"] for group in payload["groups"]] == [row.id]
+    fitted = fit_run_analysis_input(payload, max_prompt_chars=100_000, render=_fake_render)
+    assert len(fitted["groups"]) == 1
+
+
 def test_load_input_groups_full_v5_outline(db, session_factory=None):
     """groups 携带完整 v5 sections/buzzwords 与 guide/task 身份、样本计数。"""
     run = _seed_run(

@@ -1,7 +1,7 @@
 # 骨架周配置推送中台 SPEC
 
 > 日期：2026-10-17
-> 状态：已实施；2026-10-20 修订 `weekStart` 触发日口径（见 D2 / §4）
+> 状态：已实施；2026-10-22 新增手动触发推送接口（按 run_id 强制重推，见 D12 / §5.1）；2026-10-22 新增标题骨架 `title`（guide_json v7）；2026-10-20 修订 `weekStart` 触发日口径（见 D2 / §4）
 > 修订：2026-10-19 联调确认请求体只接受 `weekStart` / `writingSnapshot` / `analysisReason`，`generationConfigs` 已移除，`analysisReason` 位于顶层；2026-10-20 起周日自动触发取次日周一，其他触发取当周周一；2026-10-20 起 `structures` 新增 `maxDestinationCount`（v5 guide 产出，历史 v4 不含该键）；2026-10-20 起 `structures` 再新增 `perspective` / `emotion` / `emoji`（v6 guide 产出，历史 v4/v5 不含这三个键）
 > 关联文档：
 >
@@ -26,12 +26,13 @@
 | D3 | ~~不调用客群接口、请求不含客群字段~~ → ~~`generationConfigs.customerSegmentId` 恒传 `[""]`（2026-10-17）~~ → **2026-10-19 联调修订：请求体不传 `generationConfigs`**。真实中台返回 code=400「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」。不调用客群查询接口不变 |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
-| D6 | `writingOutline` = `guide_json` v4/v5/v6 `sections` 原文透传；`buzzwords` = v4/v5/v6 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5`；`maxDestinationCount` = v5/v6 `guide_json.maxDestinationCount` 整数（按景区计，0 = 单一景区，≥2 = 多景区最大数量），历史 v4 无该字段时不传该键；`perspective` / `emotion` / `emoji` = v6 枚举值原样透传，历史 v4/v5 缺省时不传对应键 |
+| D6 | `writingOutline` = `guide_json` v4/v5/v6/v7 `sections` 原文透传；`buzzwords` = v4/v5/v6/v7 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` 统一 `5`；`maxDestinationCount` = v5/v6/v7 `guide_json.maxDestinationCount` 整数（按景区计，0 = 单一景区，≥2 = 多景区最大数量），历史 v4 无该字段时不传该键；`perspective` / `emotion` / `emoji` = v6 枚举值原样透传，历史 v4/v5 缺省时不传对应键 |
 | D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version` 为 `4`、`5` 或 `6` 的 guide；某域名本轮无任何可推数据则不进 `platforms`；请求体顶层只保留中台允许的字段（2026-10-19 联调修订，见 D3） |
 | D8 | 登录加密复用 `app/core/oss_login_crypto.encrypt_oss_login_request`（协议与中台加密脚本同源）；不重构、不复用 `OSSClient`，在生成域新建轻量客户端 |
 | D9 | 失败隔离：推送任何异常不影响 run 终态；不做重试队列 |
 | D10 | 配置未配齐（`base_url` / `client_id` / `username` / `password` / `rsa_public_key` 任一为空）→ 跳过推送并记 info 日志，不报错 |
-| D11 | 可追溯：每次推送尝试落一行 `geo_skeleton_week_config_push` 记录（完整 payload + 结果），同时记结构化日志；同一 run 已有 `succeeded` 推送记录则跳过（防 reconciliation 等多路径重复触发重复推送） |
+| D11 | 可追溯：每次推送尝试落一行 `geo_skeleton_week_config_push` 记录（完整 payload + 结果），同时记结构化日志；同一 run 已有 `succeeded` 推送记录则跳过（防 reconciliation 等多路径重复触发重复推送）。手动触发接口例外，见 D12 |
+| D12 | 手动补推（2026-10-22 新增）：`POST /api/geo-generate/projects/{project_id}/skeleton-analysis-runs/{run_id}/week-config-push`。按 run_id 指定 run，固定绕过 D11 成功幂等直接重推；每次调用落新推送记录。同步执行（一次登录 + 一次 PUT），返回本次推送记录摘要。仅接受终态 run，且必须存在可推 payload；不重算分析、不回填历史、不改自动链路 |
 
 ## 3. 中台契约（自 openapi + 加密脚本复原）
 
@@ -62,13 +63,14 @@
 | `writingSnapshot.platforms[].domain` | guide 归属 `normalized_domain`（经 task 关联），限白名单 6 域名 |
 | `platforms[].genres[].name` / `description` | 一级大类 name / description |
 | `genres[].structures[].name` / `description` | 二级分类 name / description；无二级的一级用自身 |
-| `structures[].writingOutline` | `guide_json.sections`（v4/v5/v6 原文） |
+| `structures[].title`（2026-10-22 新增） | v7 `guide_json.title` 标题骨架文本，原文透传，与 `emotion` / `emoji` 同层。历史 v4/v5/v6 缺少有效文本时省略，不补空值；不混入正文大纲 |
+| `structures[].writingOutline` | `guide_json.sections`（v4/v5/v6/v7 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
 | `structures[].wordCountLevel` | 固定 `5` |
-| `structures[].maxDestinationCount`（2026-10-20 新增） | v5/v6 `guide_json.maxDestinationCount` 整数，目的地按景区计：`0` = 单一景区，`≥2` = 多景区最大数量。历史 v4 guide 无该字段时省略该键，不补 `0` |
-| `structures[].perspective`（2026-10-20 新增） | v6 `guide_json.perspective`：`first` 第一人称、`second` 第二人称、`third` 客观视角。历史 v4/v5 guide 省略该键 |
-| `structures[].emotion`（2026-10-20 新增） | v6 `guide_json.emotion`：`low` 低、`medium` 中、`high` 高。历史 v4/v5 guide 省略该键 |
-| `structures[].emoji`（2026-10-20 新增） | v6 `guide_json.emoji`：`none` 无、`medium` 中、`many` 多。历史 v4/v5 guide 省略该键 |
+| `structures[].maxDestinationCount`（2026-10-20 新增） | v5/v6/v7 `guide_json.maxDestinationCount` 整数，目的地按景区计：`0` = 单一景区，`≥2` = 多景区最大数量。历史 v4 guide 无该字段时省略该键，不补 `0` |
+| `structures[].perspective`（2026-10-20 新增） | v6/v7 `guide_json.perspective`：`first` 第一人称、`second` 第二人称、`third` 客观视角。历史 v4/v5 guide 省略该键 |
+| `structures[].emotion`（2026-10-20 新增） | v6/v7 `guide_json.emotion`：`low` 低、`medium` 中、`high` 高。历史 v4/v5 guide 省略该键 |
+| `structures[].emoji`（2026-10-20 新增） | v6/v7 `guide_json.emoji`：`none` 无、`medium` 中、`many` 多。历史 v4/v5 guide 省略该键 |
 | `analysisReason`（2026-10-19 新增，**顶层字段**） | 新版 run（`params.run_analysis_version=1`）的 run 级整体分析理由 `geo_skeleton_analysis_run.analysis_reason`，Markdown 原文透传，整个请求只出现一次，不写入 `structures`；理由未生成时本次不推送（由 `run_analysis` task 在理由落库后触发）。**2026-10-19 真实联调确认：字段位于请求体顶层（不在 `writingSnapshot` 内）**；468 字符 Markdown 实测通过（HTTP 200 / code 200）。长度上限、是否接受来源链接、旧版缺该字段时中台行为仍未验证；历史 run 旧 payload 不含该字段 |
 | ~~`generationConfigs.customerSegmentId`~~ | **2026-10-19 删除**：中台只接受 `weekStart` / `writingSnapshot` / `analysisReason`，其他顶层字段直接 400。2026-10-17 的「客群 ID 必填」结论已被本次实测推翻 |
 
@@ -89,6 +91,7 @@
               {
                 "name": "单日游攻略",
                 "description": "以一天为周期的行程安排……",
+                "title": "交代阅读场景与核心体验，突出读者收益。",
                 "writingOutline": "## 行前准备\n要点：……\n## 路线玩法\n要点：……",
                 "buzzwords": "抄作业、避雷、闭眼冲",
                 "wordCountLevel": 5,
@@ -106,6 +109,7 @@
               {
                 "name": "游玩体验评价",
                 "description": "基于亲身游玩经历对景区、项目或服务的评价与体验分享……",
+                "title": "以体验切入，说明评价对象与判断重点。",
                 "writingOutline": "……",
                 "buzzwords": "",
                 "wordCountLevel": 5,
@@ -148,6 +152,19 @@
 - `try_finalize_run` 有多个调用点（combo_execution、classification_execution、reconciliation），
   具体收敛为单一服务层收尾钩子的接线方式在 PLAN 中确定；多路径重复触发由步骤 2 的幂等检查兜底。
 
+### 5.1 手动触发推送（2026-10-22 新增）
+
+`POST /api/geo-generate/projects/{project_id}/skeleton-analysis-runs/{run_id}/week-config-push`
+
+- 无请求体。`project_id` 用于租户与归属校验：run 不属于该项目按不存在处理（`40400`）。
+- 同步执行：复用自动链路同一编排（配置检查 → payload 组装 → 加密登录 → PUT → 落记录）。请求最坏耗时 = 登录超时 + PUT 超时（各 30 秒）。
+- 固定 `force=True`：同 run 已有 `succeeded` 记录仍重推。中台 PUT 按 `weekStart` 覆盖同一周配置，重复推送是覆盖，不新增周配置。
+- 推送内容使用 run 冻结的 `weekStart` 与已落库 guide / `analysisReason`，不重算分析、不触发新 run、不回填历史。
+- 每次调用落新推送记录，与自动路径同表；日志额外标注 `manual`，可按记录时间与接口日志区分来源。
+- 失败映射：`40400` run 不存在或不属于该项目；`40946` run 非终态或无可推 payload（含新版 run 整体分析理由未生成）；`50346` 中台配置未配齐，`data.missing_keys` 列出缺失键名；`50347` 登录或 PUT 失败，`data` 带本次推送记录摘要。
+- 出参 `data`：本次推送记录摘要（`record_id` / `run_id` / `project_id` / `week_start` / `status` / `http_status` / `business_code` / `response_summary` / `error_message`）。
+- 手动触发失败不回滚自动链路已产生的记录，也不改变 run 状态；重试语义由调用方决定（再次调用即再次推送）。
+
 ## 6. 配置项
 
 | 配置 | 默认值 | 说明 |
@@ -185,7 +202,7 @@ PUT 路径参数 `projectId` 不在配置表中：取 run 的 `project_id`（202
 - 存**完整 payload** 而非摘要：与中台对账时能复现当时发出的每个字段的原文，成本是每周每项目一行的 JSONB，可接受。
 - 登录阶段失败、HTTP 非 2xx、非 JSON、业务码非 200 同样落一行（`status='failed'`，`error_message` 保留完整异常与响应原文，`request_payload` 仍存组装结果），保证「组装了但没送出去」也有痕。
 - 跳过分支（凭据未配齐 / 无可用 payload）也落 `failed` 行，`error_message` = `skipped: <reason>; <detail>`：配置缺失列键名，无 payload 列 run 状态 / `run_analysis_version` / 理由是否已生成。同 run 最近一条 `failed` 记录 `error_message` 完全相同时去重，不重复落行。已成功推送的幂等跳过只记日志，日志带原记录 `id` 与上游 msg。
-- 无清理策略：每周每项目一行，量级可忽略（YAGNI）。
+- 无清理策略：每周每项目一行，量级可忽略（YAGNI）。手动触发每次调用各落一行，次数由人工操作决定。
 - 追溯入口为数据库查询与结构化日志；不提供查询 API / 页面（后续有需要另立主题）。
 
 ## 8. 安全
@@ -199,10 +216,11 @@ PUT 路径参数 `projectId` 不在配置表中：取 run 的 `project_id`（202
 
 | 类别 | 覆盖点 |
 | --- | --- |
-| 组装单测 | 一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；`maxDestinationCount` 透传（0 / ≥2）与历史 v4 缺键省略；`perspective` / `emotion` / `emoji` 枚举透传与历史 v4/v5 缺键省略；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 使用 run 冻结值（周日自动触发次日周一，手动周日 / 自动非周日 / 手动周一取当周周一；延迟补推不改变） |
+| 组装单测 | v7 `title` 文本透传（含换行与引号）、缺失或异常文本省略、历史 v4/v5/v6 兼容；一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；`maxDestinationCount` 透传（0 / ≥2）与历史 v4 缺键省略；`perspective` / `emotion` / `emoji` 枚举透传与历史 v4/v5 缺键省略；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 使用 run 冻结值（周日自动触发次日周一，手动周日 / 自动非周日 / 手动周一取当周周一；延迟补推不改变） |
 | 客户端单测 | mock httpx：登录头（clientid / encrypt-key）、code 判定（200 / 非 200）、token 提取、超时异常 |
 | 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏且含完整上游响应原文）；同一 run 已有 `succeeded` 记录时跳过且不落新行；凭据未配齐落 `failed` 行并写明缺失键名（同原因去重）；无可用 payload 落 `failed` 行并写明 run 状态与理由就绪情况 |
 | 触发集成测试 | finalize 转终态后调用推送；推送抛异常不影响 run 终态；未配置跳过；failed 不推；多路径重复 finalize 幂等（至多一次成功推送） |
+| 手动触发接口测试 | 已成功 run 在 `force=True` 下重推并落新记录；自动路径仍幂等跳过；run 不存在 / 跨项目 → `40400`；非终态 / 无 payload / 理由未生成 → `40946`；配置未配齐 → `50346`；客户端失败 → `50347` 且 `data` 带记录摘要；API 成功响应字段与落库一致 |
 | 迁移验证 | `alembic heads` 单头、`upgrade head --sql` 可生成（按仓库最小验证命令） |
 | 联调验证 | 2026-10-19 已完成：run 41 真实数据（14 套 v4 骨架、3 域名、468 字符 run 级理由）→ HTTP 200 / code 200 / `操作成功`；同次联调确认 `generationConfigs` 必须移除、`analysisReason` 为顶层字段 |
 
@@ -210,6 +228,6 @@ PUT 路径参数 `projectId` 不在配置表中：取 run 的 `project_id`（202
 
 - 不调用客群接口、不传客群字段（早期方案的 `customerSegmentIds=[""]`、`customerSegmentId=["<亲子客群id>",""]` 已删）。
 - 不修改监测侧 `OSSClient` 与报告上传链路。
-- 不做重试队列、手动补推 API、推送记录查询 API / 页面；失败需补推时重跑骨架（手动触发入口已有，幂等检查防重复推送）。
+- 不做重试队列、推送记录查询 API / 页面。手动补推使用 §5.1 接口（2026-10-22 新增）；失败不再依赖重跑骨架。
 - 推送记录 `geo_skeleton_week_config_push` 为本主题唯一新增表，除它之外不新增数据库表。
 - 不改前端。
