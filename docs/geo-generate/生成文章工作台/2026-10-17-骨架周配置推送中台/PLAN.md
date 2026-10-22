@@ -1,8 +1,8 @@
 # 骨架周配置推送中台 Implementation Plan
 
-> 对应 SPEC：`docs/geo-generate/生成文章工作台/2026-10-17-骨架周配置推送中台/SPEC.md`（待评审 → 本 PLAN 视为确认中）
+> 对应 SPEC：`docs/geo-generate/生成文章工作台/2026-10-17-骨架周配置推送中台/SPEC.md`
 > 日期：2026-10-17
-> 状态：未开工
+> 状态：已实施；2026-10-22 追加手动触发推送接口（Task 8）
 
 ## Global Constraints
 
@@ -142,6 +142,42 @@
 - `backend/.venv/bin/python -m pytest -q backend/tests/geo_generate`（无新增基线失败）；
 - `APP_TIMEZONE=UTC backend/.venv/bin/alembic -c backend/alembic.ini heads` 单头；
 - `git status` / diff 无无关改动、无敏感信息。
+
+## Task 8: 手动触发推送接口（2026-10-22 追加）
+
+**目标**：SPEC D12 / §5.1。按 run_id 手动补推骨架分析结果到中台，固定强制重推并同步返回推送结果。
+
+**改动**：
+
+- `backend/app/geo_generate/services/skeleton/week_push.py`
+  - `push_week_config_for_run` 新增 `force: bool = False` 参数并返回本次推送记录（`SkeletonWeekConfigPush | None`）；自动路径不传 force，行为与返回值无关，保持原幂等与异常自吞。
+  - `_record_skip` 返回落库记录（去重与落库失败返回 None），供编排层返回。
+  - 新增 `push_week_config_manually(db, *, run_id, now, project_id=None, client=None)`：run 存在性与归属校验 → `ensure_project_tenant_access` → 终态校验 → 客户端构建 / 配置检查 → payload 可推性检查 → `force=True` 推送 → 失败映射为 `BusinessException`（`40400` / `40946` / `50346` / `50347`）。
+  - 新增 `build_push_record_summary(record | None) -> dict`：推送记录摘要，异常 data 与成功响应共用；`week_start` 输出 ISO 字符串，保证 `JSONResponse` 可序列化。
+- `backend/app/geo_generate/api/skeleton_analysis.py`：新增 `POST /projects/{project_id}/skeleton-analysis-runs/{run_id}/week-config-push`，同步调用编排并返回 `success(...)`。
+- `backend/app/geo_generate/schemas/articles.py`：新增 `SkeletonWeekConfigPushResponse`。
+
+**约束**：
+
+- 手动触发不改变自动链路幂等语义；`force=True` 仅由手动接口传入。
+- 无数据库迁移、无新配置项、不改前端。
+- 外部 HTTP 不在数据库事务内：编排只读校验后调用现有推送函数，推送函数自身在提交后独立落记录。
+
+**TDD 测试**（新增 `backend/tests/geo_generate/skeleton/test_week_push_manual_api.py`）：
+
+- 服务层：已成功 run 强制重推并新增 succeeded 记录；缺 run / 跨项目 `40400`；非终态 `40946`；无 payload / 理由未生成 `40946`；配置未配齐 `50346` 且列缺失键名；客户端失败 `50347` 且 data 带记录摘要。
+- API：成功响应字段与落库一致；`40400` / `40946` / `50346` / `50347` HTTP 与业务码符合契约。
+- 回归：`test_week_push_execution.py`、`test_week_push_trigger.py`、`test_skeleton_manual_trigger_api.py`。
+
+**验证**：`backend/.venv/bin/python -m pytest -q backend/tests/geo_generate/skeleton`（单轮 60 秒超时）；Ruff；`git diff --check`；CodeGraph sync。
+
+**执行记录（2026-10-22）**：
+
+- Red：新增 `test_week_push_manual_api.py` 13 项，先确认导入 `push_week_config_manually` 失败；最小实现后 13 passed。
+- 回归：推送 execution / trigger / payload / 人工触发 API 4 文件 49 passed；skeleton 专项 688 passed / 11 failed。
+- 既有失败定向复现：用 `git worktree` 在 HEAD（`6afac044`）跑同 11 条用例，结果同为 11 failed，确认与本次改动无关。其中 4 条 synthesize prompt 失败为此前已记录既有失败；另 4 条 `test_article_types.py`、3 条 `test_skeleton_classification_execution.py` 亦在 HEAD 稳定复现。
+- 静态与结构：Ruff 通过；`git diff --check` 通过；API 文档 §2.28 锚点引用检查通过；CodeGraph status / sync / status 完成。
+- 未执行真实中台推送与真实 LLM 调用。
 
 ## 联调待办（不阻塞开发）
 

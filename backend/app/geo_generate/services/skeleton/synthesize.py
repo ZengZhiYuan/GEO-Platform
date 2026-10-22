@@ -1,7 +1,7 @@
 """骨架组合单阶段无工具 LLM 合成（SPEC §8）。
 
 一次 ``generate_parsed`` 调用：输入正文与引用数据，输出 JSON 契约
-（SkeletonGuide v6：sections 大纲文本 + buzzwords 网感词 +
+（SkeletonGuide v7：title 标题骨架 + sections 大纲文本 + buzzwords 网感词 +
 maxDestinationCount 目的地最大数量 + perspective / emotion / emoji
 表达特征），服务端 ``render_skeleton_markdown`` 确定性渲染
 guide_markdown。parse_error
@@ -102,7 +102,7 @@ async def _guide_stage(
     max_attempts: int,
     sleep: Callable[[float], Awaitable[None]],
 ) -> SkeletonGuide:
-    """单阶段：基于正文与引用数据产出 JSON 契约（SkeletonGuide v6）。
+    """单阶段：基于正文与引用数据产出 JSON 契约（SkeletonGuide v7）。
 
     parse_error 按剩余预算重试，不扫描内容。
     """
@@ -164,7 +164,7 @@ async def synthesize_combo(
     - 超过本阶段预算仍无可用产出：返回 ``skipped / invalid_output``。
     - 非 retryable LLM 调用错误（4xx 等）原样抛出，由上层转 failed。
     - 成功时 ``markdown`` 为服务端确定性渲染结果，``guide_json`` 填充
-      v6 payload（sections + buzzwords + maxDestinationCount + 表达特征）；
+      v7 payload（title + sections + buzzwords + maxDestinationCount + 表达特征）；
       skipped 时两者均为 None。
     - ``fetch_summary`` 可由调用方传入（Task 10 用真实抓取台账）；
       缺省时从 ``bodies`` 推导兜底值。

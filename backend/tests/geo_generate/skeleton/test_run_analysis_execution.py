@@ -128,7 +128,8 @@ def _seed_full_run(
         status="succeeded",
         url_count=1,
         guide_json={
-            "schema_version": 6,
+            "schema_version": 7,
+            "title": "阅读场景与核心体验结合，突出读者收益。",
             "sections": "## 大纲",
             "buzzwords": ["词"],
             "maxDestinationCount": 0,
@@ -687,7 +688,8 @@ def _seed_partial_success_run(
                 status="succeeded",
                 url_count=1,
                 guide_json={
-                    "schema_version": 6,
+                    "schema_version": 7,
+                    "title": "阅读场景与核心体验结合，突出读者收益。",
                     "sections": f"## {domain} 大纲",
                     "buzzwords": [f"词{index}"],
                     "maxDestinationCount": 0,

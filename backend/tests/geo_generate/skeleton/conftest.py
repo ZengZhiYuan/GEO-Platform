@@ -131,10 +131,11 @@ def valid_guide() -> GuideJson:
 
 
 def valid_skeleton_guide() -> SkeletonGuide:
-    """合法 v6 Stage C JSON 产出（synthesize 测试的默认 parsed 产出）。"""
+    """合法 v7 Stage C JSON 产出（synthesize 测试的默认 parsed 产出）。"""
     return SkeletonGuide.model_validate(
         {
-            "schema_version": 6,
+            "schema_version": 7,
+            "title": "阅读场景与核心体验结合，突出读者收益。",
             "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
             "buzzwords": ["特种兵式遛娃"],
             "maxDestinationCount": 0,
@@ -239,7 +240,7 @@ class FakeLlm:
             if isinstance(outcome, response_format):
                 return outcome
             return response_format.model_validate(outcome)
-        # 默认产出按契约分派：synthesize 用 v5 SkeletonGuide，其余用 v3 GuideJson
+        # 默认产出按契约分派：synthesize 用 v7 SkeletonGuide，其余用 v3 GuideJson
         if response_format is SkeletonGuide:
             return valid_skeleton_guide()
         return valid_guide()

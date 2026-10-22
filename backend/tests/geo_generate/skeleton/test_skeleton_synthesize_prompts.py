@@ -11,18 +11,19 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_18():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 18
+def test_skeleton_synthesize_prompt_version_is_21():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 21
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():
-    """v18：输出契约为单个 JSON 对象（骨架 + 结构化和表达特征字段）。"""
+    """v19：输出契约为单个 JSON 对象（骨架 + 结构化和表达特征字段）。"""
     system = build_skeleton_synthesize_markdown_system_prompt(
         site_name="示例站",
         domain="example.com",
         article_type_name="特色主题攻略",
     )
     assert "JSON" in system
+    assert "title" in system
     assert "sections" in system
     assert "buzzwords" in system
     assert "网感词" in system
@@ -171,6 +172,7 @@ def test_user_prompt_requests_structured_fields():
         bodies={"https://example.com/a": "正文"},
     )
     for field in (
+        "title",
         "maxDestinationCount",
         "perspective",
         "emotion",

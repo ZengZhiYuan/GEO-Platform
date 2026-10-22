@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+import pytest
+
 from app.geo_generate.models import SkeletonArticleGuide, SkeletonTask
 from app.geo_generate.services.skeleton.week_push import build_week_config_payload
 from tests.geo_generate.skeleton.conftest import _seed_run
@@ -176,6 +178,54 @@ def test_payload_includes_style_fields(db):
     assert structure["perspective"] == "first"
     assert structure["emotion"] == "high"
     assert structure["emoji"] == "many"
+
+
+def test_payload_v7_sends_title_alongside_emotion_and_emoji(db):
+    run = _seed_run(db, status="succeeded")
+    title = '标题先交代“读者任务”。\n再突出阅读收益。'
+    guide = {
+        **_guide_json(emotion="high", emoji="many"),
+        "schema_version": 7,
+        "title": title,
+    }
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto", guide_json=guide,
+    )
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    assert payload is not None
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+    assert structure["title"] == title
+    assert structure["emotion"] == "high"
+    assert structure["emoji"] == "many"
+    assert structure["writingOutline"] == "## 大纲\n要点：写什么。"
+    assert "title_pattern" not in structure
+
+
+@pytest.mark.parametrize("version", [4, 5, 6])
+def test_payload_legacy_guide_omits_missing_title(db, version):
+    run = _seed_run(db, status="succeeded")
+    guide = {"schema_version": version, "sections": "## 历史大纲", "buzzwords": []}
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto", guide_json=guide,
+    )
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    assert payload is not None
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+    assert "title" not in structure
+    assert structure["writingOutline"] == "## 历史大纲"
+
+
+@pytest.mark.parametrize("bad_title", [None, "", " \n\t", 42, [], {}])
+def test_payload_omits_invalid_title(db, bad_title):
+    run = _seed_run(db, status="succeeded")
+    guide = {**_guide_json(), "schema_version": 7, "title": bad_title}
+    _seed_combo_with_guide(
+        db, run, domain="tw.trip.com", type_code="form_howto", guide_json=guide,
+    )
+    payload = build_week_config_payload(db, run_id=run.id, now=_now())
+    assert payload is not None
+    structure = payload["writingSnapshot"]["platforms"][0]["genres"][0]["structures"][0]
+    assert "title" not in structure
 
 
 def test_payload_accepts_legacy_v5_without_style_fields(db):
