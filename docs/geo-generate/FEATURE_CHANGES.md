@@ -1,5 +1,92 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-22 骨架周配置推送新增手动触发接口
+
+### 变更摘要
+
+新增 `POST /api/geo-generate/projects/{project_id}/skeleton-analysis-runs/{run_id}/week-config-push`，按 run 手动补推骨架分析结果到中台。接口固定绕过「同 run 已成功则跳过」的自动幂等，每次调用落新推送记录并同步返回本次记录摘要。推送内容与自动链路一致：run 冻结的 `weekStart`、已落库 guide、已生成的 `analysisReason`；不重算分析、不回填历史、不改自动推送链路。
+
+失败映射：run 不存在或不属于该项目 `40400`；run 非终态或无可推 payload `40946`；中台配置未配齐 `50346`（`data.missing_keys`）；登录或 PUT 失败新增 `50347`（`data` 为推送记录摘要）。
+
+### 影响范围
+
+- [推送服务与编排](../../backend/app/geo_generate/services/skeleton/week_push.py)：`push_week_config_for_run` 新增 `force` 参数并返回本次记录；新增 `push_week_config_manually` 与 `build_push_record_summary`。
+- [API 路由](../../backend/app/geo_generate/api/skeleton_analysis.py) 与 [响应 Schema](../../backend/app/geo_generate/schemas/articles.py)。
+- [推送主题 SPEC](生成文章工作台/2026-10-17-骨架周配置推送中台/SPEC.md)（D12 / §5.1）、[PLAN](生成文章工作台/2026-10-17-骨架周配置推送中台/PLAN.md) 与 [API 接口文档](API接口文档.md)（§2.28 / §3.8 / §12.4 / 错误码）、[工作台独立 API 文档](生成文章工作台/API接口文档.md)（§2.5b / §4.4 / 附录 A）。
+- 无数据库迁移、无新配置项、不改前端；自动推送触发点、幂等行为与推送记录表结构不变。
+
+### 验证方式
+
+- 新增 `backend/tests/geo_generate/skeleton/test_week_push_manual_api.py`：13 项（服务层 8 + API 5），覆盖强制重推、归属校验、状态校验、配置缺失、payload 不可用与上游失败映射、记录落库。
+- 推送相关回归（execution / trigger / payload / 人工触发 API）49 passed；skeleton 专项 688 passed / 11 failed。11 条失败文件与本次改动无交集，按既有失败定向复现（详见 PLAN 执行记录）。
+- 未执行真实中台推送与真实 LLM 调用；联调需用户显式授权。
+
+## 2026-10-22 标题与正文骨架逻辑一致性（Prompt v21）
+
+### 变更摘要
+
+内部分析先确定正文的时间跨度、目的地范围和内容主轴，再归纳标题。明确要求 `title` 与本次 `sections` 及叶子类型一致：单日正文不得引导多日行程或多日住宿，多日正文不得引导单日游或当日往返；通用标题骨架不写死多日游的具体天数。
+
+标题涉及目的地范围、推荐数量、路线形式或核心体验时，同样不得超出正文。禁止用互斥候选项同时适配单日与多日或备选清单与连续路线；发生冲突时依类型确定正文范围后改写标题，不为标题改变正文任务。输出前自检逐项核对。
+
+### 影响范围
+
+- [骨架合成提示词](../../backend/app/geo_generate/services/skeleton/prompts.py) 与版本标识测试：Prompt v20 → v21。guide_json v7、字段、保存、推送和正文既有约束保持不变；无公共 API、数据库、配置或前端变化。
+- 同步[标题主题 SPEC](生成文章工作台/2026-10-22-骨架标题模式独立输出/SPEC.md) 和 [PLAN](生成文章工作台/2026-10-22-骨架标题模式独立输出/PLAN.md)。不回填历史结果。
+- 延续本轮脚本试跑，使用本地携程正文快照验证单日游与多日游各一套，独立保存 v21 产物，不写库、不推送中台。
+
+### 验证方式
+
+- 本次为提示词文案修订，复用既有合成、结构、预算与 probe 专项，并对真实输出的 title / sections 成对人工核验，不以结构校验证明语义一致性。
+- 5 个专项文件回归：136 passed / 4 failed，60 秒超时；4 条失败与 v20 已记录的既有失败一致，无新增失败。Ruff、`git diff --check` 与局部文档检查通过，CodeGraph 已同步。
+- 真实模型 `qwen3.7-plus`：单日游与多日游 2/2 成功，v7 JSON 校验及 Markdown 渲染一致性通过，输出 `.tmp/probe-v21-title/`，成对原文见 `标题正文一致性对照.md`。人工核对：单日正文为一日行程，标题未引入多日承诺；多日标题明确为多日路线，正文按 Day1 至 DayN 展开并安排住宿衔接，未见单日与多日互斥承诺。
+- 限制：单日标题仍未直接点明单日，表述较宽泛；仍有槽位堆叠与正文既有问题，不声称整体质量已解决或所有后续输出均无冲突。未生成最终成稿标题、不写库、不推送；因既有专项失败不强行提交。
+
+## 2026-10-22 标题提取区分主导写法与阅读承诺（Prompt v20）
+
+### 变更摘要
+
+标题提取先清理站点前后缀、通用导航标题、SEO 堆叠及无关营销内容，再观察阅读收益、信息关系、吸引方式、句式和语气。选择与正文类型一致的主导写法，说明重要变体的适用条件，避免将多个标题模式拼成一条槽位公式。
+
+`title` 输出可执行写作指导，避免单纯排列名词槽位和斜杠候选项；区分对象数量、行程天数与交通耗时，区分备选清单与连续行程。标题承诺需由正文与事实支持，标题情绪不直接由正文 `emotion` 推导。不增加占位符示例。
+
+### 影响范围
+
+- [合成提示词](../../backend/app/geo_generate/services/skeleton/prompts.py) 与版本标识测试：Prompt v19 → v20；guide_json v7、字段、保存、推送和其余骨架规则保持不变。
+- 同步[标题主题 SPEC](生成文章工作台/2026-10-22-骨架标题模式独立输出/SPEC.md) 和 [PLAN](生成文章工作台/2026-10-22-骨架标题模式独立输出/PLAN.md)。无公共 API、数据库、配置或前端变化，不回填历史结果。
+- 按用户授权，用现有 `skeleton_pipeline_probe.py --stage C --from-stage-b` 对本地携程快照的多日游、区域盘点、体验评价各试跑一套；独立保存 v20 产物，不写库、不推送中台。
+
+### 验证方式
+
+- 本次为提示词文案修订，复用既有合成、结构与预算专项及真实模型试跑，不新增镜像文案的断言。
+- 5 个专项文件（提示词、合成、结构、预算、probe）：136 passed / 4 failed，60 秒超时；4 条失败与 v19 已复现的既有失败一致，无新增失败。Ruff 与 `git diff --check` 通过，CodeGraph 已同步。
+- 真实模型 `qwen3.7-plus`：多日游、区域盘点、体验评价各一套，3/3 成功；3 份 JSON 通过 v7 契约校验，Markdown 与服务端渲染一致。输出在 `.tmp/probe-v20-title/`，原始标题对照见其中的 `标题提取试跑对照.md`。候选样本数分别为 26、1、12，实际输入受现有去重、选择和预算控制。
+- 效果限制：输出补充了阅读收益，多日游不再强制加入目的地数量；仍保留模糊斜杠候选项与多种吸引方式，区域盘点提出“零踩雷”承诺且只有单篇候选，体验评价仍倾向极致评价。不能据此宣称标题质量问题已解决。未生成最终成稿标题，未验证发布效果；因既有专项失败保留工作区，不强行提交。
+
+## 2026-10-22 骨架标题模式独立输出 title（Prompt v19 / guide_json v7）
+
+### 变更摘要
+
+恢复 Git 历史中曾有的标题模式提炼，新增非空文本字段 `title`，归纳有效样本中可迁移的标题结构与写法。按用户要求，不提供占位符示例，避免限制模型提取方式。
+
+Stage C 继续单阶段合成，新结果使用 Prompt v19 / guide_json v7，标题骨架保存到 `geo_skeleton_article_guide.guide_json.title`。周配置按同名字段传到 `writingSnapshot.platforms[].genres[].structures[].title`，与 `emotion`、`emoji` 同层；`guide_markdown` 和 `writingOutline` 保持正文大纲，不混入标题骨架。
+
+### 影响范围
+
+- [合成提示词](../../backend/app/geo_generate/services/skeleton/prompts.py)、[结构化契约](../../backend/app/geo_generate/services/skeleton/guide_schema.py)、[周配置推送](../../backend/app/geo_generate/services/skeleton/week_push.py)及相关测试。
+- run 整体分析和探查脚本接受 v7；历史 v4/v5/v6 继续可用，缺少有效 `title` 时省略该键，历史数据不回填。
+- 无数据库结构、公共 API、前端、配置或部署变化，无需迁移。
+- 规格与计划：[标题骨架 SPEC](生成文章工作台/2026-10-22-骨架标题模式独立输出/SPEC.md)、[PLAN](生成文章工作台/2026-10-22-骨架标题模式独立输出/PLAN.md)。
+
+### 验证方式
+
+- 先通过失败测试证明旧契约不接受标题、周配置和整体分析会过滤 v7，再验证最小实现后转绿。
+- 覆盖标题长文本、引号和换行序列化，缺失与非法标题校验及重试，组合落库，中台同名字段透传，历史版本兼容与正文渲染隔离。
+- 新增定向测试先出现 9 项预期失败，最小实现后 18 项全部通过；随后补齐标题缺失的重试和预算耗尽验证。
+- 15 个受影响测试文件回归：341 passed / 4 failed（每轮 60 秒超时）。4 条失败已在独立进程加载 Git HEAD 原 prompt 定向复现，均为既有断言：`test_markdown_prompt_includes_bodies_and_skeleton_instructions`、`test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency`、`test_skeleton_synthesize_system_prompt_has_downstream_hard_constraints`、`test_user_prompt_single_spot_and_destination_and_default_constraints`。本次不修改这些断言或旧分类。
+- 应用代码 Ruff 通过；所有变更 Python 文件合并检查有 17 项既有问题，对照 Git HEAD 同样为 17 项，新增 0 项。`git diff --check`、Python AST 与局部文档检查通过，CodeGraph 已同步。统一审查未发现本轮新增 P0/P1/P2。
+- 未调用真实 LLM，未执行中台真实推送；标题实际提取质量和中台真实接收效果尚未验收。专项仍有既有失败，按仓库约定保留工作区改动，不强行提交。
+
 ## 2026-10-20 骨架分析新增表达特征 perspective / emotion / emoji（Prompt v18 / guide_json v6）
 
 ### 变更摘要

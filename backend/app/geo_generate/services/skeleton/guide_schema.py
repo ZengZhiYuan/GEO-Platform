@@ -1,4 +1,4 @@
-"""guide_json 结构化契约：v3 ``GuideJson`` 与 v5 ``SkeletonGuide``。
+"""guide_json 结构化契约：v3 ``GuideJson`` 与 v7 ``SkeletonGuide``。
 
 GuideJson v3 自包含结构与节级写作要点：``title_pattern`` 对应标题模式，
 ``sections`` 对应正文 H2，``sections[].subsections`` 对应 H3（最大深度固定
@@ -70,13 +70,14 @@ def guide_json_schema_for_prompt() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Stage C JSON 输出契约 v6（synthesize 单阶段）
+# Stage C JSON 输出契约 v7（synthesize 单阶段）
 # ---------------------------------------------------------------------------
 
 
 class SkeletonGuide(BaseModel):
-    """骨架合成单阶段 LLM 输出契约（guide_json v6）。
+    """骨架合成单阶段 LLM 输出契约（guide_json v7）。
 
+    - ``title``：标题骨架文本，归纳可复用的标题结构与写法。
     - ``sections``：骨架写作大纲原文（Markdown 文本，``##``/``###`` 章节 +
       每节「要点：」行）。结构不做逐字段约束，由 LLM 按 prompt 写法产出。
     - ``buzzwords``：从样本归纳的网感词（可为空：样本无稳定网感表达）。
@@ -95,7 +96,8 @@ class SkeletonGuide(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
-    schema_version: Literal[6]
+    schema_version: Literal[7]
+    title: NonEmptyStr
     sections: NonEmptyStr
     buzzwords: Annotated[list[NonEmptyStr], Field(max_length=8)]
     maxDestinationCount: Annotated[int, Field(ge=0)]
@@ -105,7 +107,7 @@ class SkeletonGuide(BaseModel):
 
 
 def render_skeleton_markdown(guide: SkeletonGuide) -> str:
-    """把 v6 JSON 契约确定性渲染为 guide_markdown。
+    """把 v7 JSON 契约确定性渲染为 guide_markdown。
 
     sections 原样置于开头（不做任何改写）；buzzwords 非空时追加
     「## 网感词」小节，为空时不输出空标题。
@@ -118,7 +120,7 @@ def render_skeleton_markdown(guide: SkeletonGuide) -> str:
 
 
 def dump_skeleton_guide(guide: SkeletonGuide) -> dict[str, Any]:
-    """v6 契约的持久化序列化（JSON mode）。"""
+    """v7 契约的持久化序列化（JSON mode）。"""
     return guide.model_dump(mode="json")
 
 
