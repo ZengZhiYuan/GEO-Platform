@@ -238,25 +238,6 @@ def commit_preparation_manifest(
     return run
 
 
-def has_recent_non_failed_run(
-    db: Session,
-    *,
-    project_id: int,
-    since: datetime,
-) -> bool:
-    """项目在 since 之后是否存在非 failed run（pending/running/succeeded/partial_success）。"""
-    stmt = (
-        select(SkeletonAnalysisRun.id)
-        .where(
-            SkeletonAnalysisRun.project_id == project_id,
-            SkeletonAnalysisRun.status != "failed",
-            SkeletonAnalysisRun.created_at >= since,
-        )
-        .limit(1)
-    )
-    return db.execute(stmt).scalar_one_or_none() is not None
-
-
 def get_in_progress_run(
     db: Session,
     *,

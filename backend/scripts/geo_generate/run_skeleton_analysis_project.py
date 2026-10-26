@@ -2,7 +2,7 @@
 
 复用正式 ``create_skeleton_run`` + ``prepare_skeleton_run``，只跑同步 Stage A，
 不在本进程内等待分类/组合完成，也不依赖 Dramatiq Worker 循环。
-每次新建 pending run，不受调度间隔 ``GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`` 影响。
+每次新建 pending run，不受批次在途去重影响。
 
 用法（仓库根目录）::
 

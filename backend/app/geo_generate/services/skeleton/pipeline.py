@@ -44,10 +44,6 @@ DEFAULT_SOURCE_DOMAIN_WHITELIST = (
     "tw.trip.com,m.toutiao.com,m.dianping.com,iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
 )
 
-# 周级调度在整点触发，run 创建时刻会比计划时刻晚数秒；
-# 判定近期 run 时留出容差，避免上周同一时刻的 run 被误判为「间隔内」而隔周跳过。
-_RECENT_RUN_BOUNDARY_GRACE = timedelta(minutes=10)
-
 _BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
 
@@ -120,7 +116,7 @@ def create_skeleton_run(
         "GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST",
         DEFAULT_SOURCE_DOMAIN_WHITELIST,
     )
-    # 数据窗口与定时批次触发间隔共用同一配置：窗口 = 一个调度周期
+    # run 数据窗口：取触发时刻往前 N 天的引用
     window_days = _settings_int(
         cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
     )
@@ -176,10 +172,10 @@ def create_skeleton_run(
 
 @dataclass
 class SkeletonBatchEnqueueResult:
-    """批次投递计数：入队 / 近期已有跳过 / 失败。"""
+    """批次投递计数：入队 / 在途跳过 / 失败。"""
 
     enqueued: int = 0
-    skipped_recent: int = 0
+    skipped_in_progress: int = 0
     failed: int = 0
 
 
@@ -260,18 +256,14 @@ def enqueue_skeleton_batch(
     now: datetime | None = None,
     settings: Any | None = None,
 ) -> SkeletonBatchEnqueueResult:
-    """扫 active 项目：间隔天数内存在非 failed run 则跳过，否则建 pending 并 dispatch。
+    """扫 active 项目逐个建 pending run 并 dispatch。
 
-    幂等以数据判定（created_at + status），调度器重启安全；单项目失败相互隔离。
+    去重只按在途状态：同项目已有 pending/running 时跳过，避免重复投递产生
+    并行 run。已结束的 run（含 succeeded）不阻塞下一批次，使调度触发时刻
+    调整后无需等待固定间隔。单项目失败相互隔离。
     """
     cfg = _resolve_settings(settings)
     moment = now or now_store()
-    interval_days = _settings_int(
-        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
-    )
-    since = (
-        moment - timedelta(days=interval_days) + _RECENT_RUN_BOUNDARY_GRACE
-    )
     result = SkeletonBatchEnqueueResult()
 
     projects = list(
@@ -288,10 +280,11 @@ def enqueue_skeleton_batch(
     for project in projects:
         project_id = int(project.id)
         try:
-            if skeleton_repo.has_recent_non_failed_run(
-                db, project_id=project_id, since=since
+            if (
+                skeleton_repo.get_in_progress_run(db, project_id=project_id)
+                is not None
             ):
-                result.skipped_recent += 1
+                result.skipped_in_progress += 1
                 continue
             run = create_skeleton_run(
                 db,

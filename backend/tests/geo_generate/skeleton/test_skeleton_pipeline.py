@@ -239,7 +239,7 @@ def test_pipeline_still_exports_batch_enqueue():
     assert callable(enqueue_skeleton_batch)
     result = SkeletonBatchEnqueueResult()
     assert result.enqueued == 0
-    assert result.skipped_recent == 0
+    assert result.skipped_in_progress == 0
     assert result.failed == 0
 
 
