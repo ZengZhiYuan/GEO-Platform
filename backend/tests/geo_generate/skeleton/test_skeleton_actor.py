@@ -159,7 +159,7 @@ def test_batch_actor_calls_enqueue_and_dispatches_prepare(monkeypatch, session_f
         captured["dispatch"] = dispatch
         captured["now"] = now
         dispatch(42)
-        return SkeletonBatchEnqueueResult(enqueued=1, skipped_recent=0, failed=0)
+        return SkeletonBatchEnqueueResult(enqueued=1, skipped_in_progress=0, failed=0)
 
     monkeypatch.setattr(actor_module, "enqueue_skeleton_batch", fake_enqueue)
     monkeypatch.setattr(
@@ -179,7 +179,7 @@ def test_batch_actor_calls_enqueue_and_dispatches_prepare(monkeypatch, session_f
     finally:
         actor_module.reset_session_factory()
 
-    assert result == {"enqueued": 1, "skipped_recent": 0, "failed": 0}
+    assert result == {"enqueued": 1, "skipped_in_progress": 0, "failed": 0}
     assert sent == [42]
     assert captured["dispatch"] is actor_module._dispatch_prepare
     assert captured["now"].isoformat() == "2026-10-18T14:00:00+00:00"
