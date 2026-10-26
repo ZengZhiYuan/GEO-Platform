@@ -598,7 +598,7 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=20_000, gt=0)
     # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
     GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
-    # 骨架分析定时批次的项目级触发间隔（天），兼作数据窗口：窗口 = 一个调度周期
+    # 骨架分析每次 run 的数据窗口（天）：取近 N 天引用；不参与批次去重
     GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=7, gt=0)
     # 分类/组合 task Actor 墙钟与 lease；lease 必须严格大于对应 Actor 时限
     GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS: int = Field(

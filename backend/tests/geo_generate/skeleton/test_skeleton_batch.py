@@ -1,4 +1,4 @@
-"""骨架分析批次投递：active 项目扫描 + 30 天数据幂等 + 单项目隔离。"""
+"""骨架分析批次投递：active 项目扫描 + 在途去重 + 单项目隔离。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from tests.geo_generate.skeleton.conftest import (
 
 def _settings(interval_days: int = 30) -> SimpleNamespace:
     # 其余骨架参数经 getattr 默认值兜底，无需全量声明。
+    # interval_days 只决定 run 的数据窗口，不再参与批次去重。
     return SimpleNamespace(
         GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS=interval_days,
         GEO_GENERATE_LLM_MODEL="classify-model",
@@ -38,15 +39,15 @@ def _project_runs(db, project_id: int) -> list[SkeletonAnalysisRun]:
     )
 
 
-def test_enqueue_creates_run_and_dispatches_for_due_project(db):
-    """无近期 run 的 active 项目：建 pending run 并投递；超期 run 不阻塞。"""
+def test_enqueue_creates_run_for_all_active_projects(db):
+    """所有 active 项目都建 run：近期已有 succeeded run 不再阻塞。"""
     fresh = _create_project(db, name="骨架批次-新项目")
-    stale = _create_project(db, name="骨架批次-超期项目")
+    recent = _create_project(db, name="骨架批次-近期已成功")
     _seed_run(
         db,
-        project_id=stale.id,
+        project_id=recent.id,
         status="succeeded",
-        created_at=NOW - timedelta(days=31),
+        created_at=NOW - timedelta(days=1),
     )
 
     sent: list[int] = []
@@ -55,15 +56,15 @@ def test_enqueue_creates_run_and_dispatches_for_due_project(db):
     )
 
     assert result.enqueued == 2
-    assert result.skipped_recent == 0
+    assert result.skipped_in_progress == 0
     assert result.failed == 0
     fresh_runs = _project_runs(db, fresh.id)
-    stale_runs = _project_runs(db, stale.id)
+    recent_runs = _project_runs(db, recent.id)
     assert len(fresh_runs) == 1
     assert fresh_runs[0].status == "pending"
-    assert len(stale_runs) == 2
-    assert stale_runs[-1].status == "pending"
-    assert sorted(sent) == sorted([fresh_runs[0].id, stale_runs[-1].id])
+    assert len(recent_runs) == 2
+    assert recent_runs[-1].status == "pending"
+    assert sorted(sent) == sorted([fresh_runs[0].id, recent_runs[-1].id])
 
 
 def test_enqueue_sunday_scheduled_run_freezes_next_monday_week_start(db):
@@ -81,14 +82,15 @@ def test_enqueue_sunday_scheduled_run_freezes_next_monday_week_start(db):
     assert run.params["week_start"] == "2026-10-19"
 
 
-@pytest.mark.parametrize("recent_status", ["pending", "running", "succeeded", "partial_success"])
-def test_enqueue_skips_project_with_recent_non_failed_run(db, recent_status):
-    project = _create_project(db, name=f"骨架批次-近期-{recent_status}")
+@pytest.mark.parametrize("in_progress_status", ["pending", "running"])
+def test_enqueue_skips_project_with_in_progress_run(db, in_progress_status):
+    """同项目存在 pending/running 时跳过，避免重复投递产生并行 run。"""
+    project = _create_project(db, name=f"骨架批次-在途-{in_progress_status}")
     _seed_run(
         db,
         project_id=project.id,
-        status=recent_status,
-        created_at=NOW - timedelta(days=10),
+        status=in_progress_status,
+        created_at=NOW - timedelta(minutes=5),
     )
 
     sent: list[int] = []
@@ -97,59 +99,22 @@ def test_enqueue_skips_project_with_recent_non_failed_run(db, recent_status):
     )
 
     assert result.enqueued == 0
-    assert result.skipped_recent == 1
+    assert result.skipped_in_progress == 1
     assert sent == []
     assert len(_project_runs(db, project.id)) == 1
 
 
-def test_enqueue_weekly_slot_not_blocked_by_previous_slot_run(db):
-    """周级调度：上周同一时刻晚几秒创建的 run 不拦住本周批次。"""
-    project = _create_project(db, name="骨架批次-周级边界")
+@pytest.mark.parametrize(
+    "finished_status", ["succeeded", "partial_success", "failed"]
+)
+def test_enqueue_creates_run_after_finished_run(db, finished_status):
+    """已结束的 run 不阻塞下一批次，含 succeeded 与 failed 重试。"""
+    project = _create_project(db, name=f"骨架批次-已结束-{finished_status}")
     _seed_run(
         db,
         project_id=project.id,
-        status="succeeded",
-        created_at=NOW - timedelta(days=7) + timedelta(seconds=20),
-    )
-
-    sent: list[int] = []
-    result = enqueue_skeleton_batch(
-        db, dispatch=sent.append, now=NOW, settings=_settings(interval_days=7)
-    )
-
-    assert result.enqueued == 1
-    assert result.skipped_recent == 0
-    assert sent == [_project_runs(db, project.id)[-1].id]
-
-
-def test_enqueue_weekly_slot_still_skips_run_within_interval(db):
-    """周级调度：距上次 run 不足 7 天时仍按时长幂等跳过。"""
-    project = _create_project(db, name="骨架批次-周级近期")
-    _seed_run(
-        db,
-        project_id=project.id,
-        status="succeeded",
-        created_at=NOW - timedelta(days=6),
-    )
-
-    sent: list[int] = []
-    result = enqueue_skeleton_batch(
-        db, dispatch=sent.append, now=NOW, settings=_settings(interval_days=7)
-    )
-
-    assert result.enqueued == 0
-    assert result.skipped_recent == 1
-    assert sent == []
-
-
-def test_enqueue_retries_after_recent_failed_run(db):
-    """近期仅有 failed run：不阻塞，建新 run 重试。"""
-    project = _create_project(db, name="骨架批次-失败重试")
-    _seed_run(
-        db,
-        project_id=project.id,
-        status="failed",
-        created_at=NOW - timedelta(days=1),
+        status=finished_status,
+        created_at=NOW - timedelta(hours=1),
     )
 
     sent: list[int] = []
@@ -158,6 +123,7 @@ def test_enqueue_retries_after_recent_failed_run(db):
     )
 
     assert result.enqueued == 1
+    assert result.skipped_in_progress == 0
     runs = _project_runs(db, project.id)
     assert len(runs) == 2
     assert runs[-1].status == "pending"
@@ -174,7 +140,7 @@ def test_enqueue_ignores_inactive_or_deleted_projects(db):
     )
 
     assert result.enqueued == 0
-    assert result.skipped_recent == 0
+    assert result.skipped_in_progress == 0
     assert result.failed == 0
     assert sent == []
 

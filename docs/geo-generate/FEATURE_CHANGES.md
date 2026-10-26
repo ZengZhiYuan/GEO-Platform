@@ -1,5 +1,26 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-26 骨架批次去除 7 天时长幂等
+
+### 变更摘要
+
+骨架分析定时批次不再按「距上次 run 是否满 N 天」跳过项目。批次改为对每个 active 项目直接建 pending run 并投递，只在同项目已有未删除的 `pending` / `running` run 时跳过。已结束的 run（`succeeded` / `partial_success` / `failed`）不再阻塞下一批次。
+
+变更原因：调度 cron 由 `0 7 * * mon` 改为 `0 22 * * sun` 后，触发时刻提前约 9 小时，超出 10 分钟边界容差。迁移后首次触发时，上一周的 run 仍落在 7 天窗口内，全部项目被跳过，未建任何 run。
+
+### 影响范围
+
+- [批次编排](../../backend/app/geo_generate/services/skeleton/pipeline.py)：`enqueue_skeleton_batch` 的去重判据改为 `get_in_progress_run`；删除 `_RECENT_RUN_BOUNDARY_GRACE`；`SkeletonBatchEnqueueResult.skipped_recent` 改名 `skipped_in_progress`，批次完成日志的字段名同步变化。
+- [仓库层](../../backend/app/geo_generate/repositories/skeleton.py)：删除 `has_recent_non_failed_run`。
+- `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS` 键名保留，但只决定每次 run 的数据窗口（`window_start = 触发时刻 - N 天`），不再参与批次去重。无数据库迁移、无公共 API 变化、无前端变化。
+- 运维影响：触发频率只由 `geo_schedule` 平台行 `skeleton_analysis.daily` 的 cron 决定。手工重投 `run_skeleton_analysis_batch` Actor 时，仅当该项目仍处 `pending` / `running` 才跳过，其余会建新 run。
+
+### 验证方式
+
+- `backend/tests/geo_generate/skeleton/test_skeleton_batch.py`：`test_enqueue_creates_run_for_all_active_projects` 覆盖近期 `succeeded` 不再阻塞；`test_enqueue_skips_project_with_in_progress_run` 参数化覆盖 `pending` / `running` 跳过；`test_enqueue_creates_run_after_finished_run` 参数化覆盖 `succeeded` / `partial_success` / `failed` 均不阻塞。
+- 同步更新 `test_skeleton_actor.py` 与 `test_skeleton_pipeline.py` 的计数字段断言。
+- 未执行真实调度触发与生产库验证；上线后可用 `geo_skeleton_analysis_run` 按 `created_at` 核对下一批次是否按项目建 run。
+
 ## 2026-10-22 骨架周配置推送新增手动触发接口
 
 ### 变更摘要
