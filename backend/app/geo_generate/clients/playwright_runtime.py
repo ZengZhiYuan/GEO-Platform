@@ -78,7 +78,11 @@ class PlaywrightRuntime:
                 raise
 
     async def render_html(
-        self, url: str, *, security_policy: UrlSecurityPolicy
+        self,
+        url: str,
+        *,
+        security_policy: UrlSecurityPolicy,
+        user_agent: str | None = None,
     ) -> RenderedPage:
         await security_policy.validate_allowed_url(url)
         await self._ensure_browser()
@@ -96,7 +100,10 @@ class PlaywrightRuntime:
                     return
                 await route.continue_()
 
-            context = await self._browser.new_context(service_workers="block")
+            context_kwargs: dict[str, Any] = {"service_workers": "block"}
+            if user_agent:
+                context_kwargs["user_agent"] = user_agent
+            context = await self._browser.new_context(**context_kwargs)
             try:
                 await context.route("**/*", route_request)
                 page = await context.new_page()

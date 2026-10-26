@@ -5,14 +5,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.exceptions import BusinessException
-from app.core.timezone import now_store
+from app.core.timezone import now_store, to_store
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.error_summary import build_error_summary
@@ -38,6 +39,27 @@ def _settings_str(settings: Any, name: str, default: str = "") -> str:
     return str(value)
 
 
+# Stage A 信源域名白名单默认值：固定业务信源平台（全取，不做 Top N 截断）
+DEFAULT_SOURCE_DOMAIN_WHITELIST = (
+    "tw.trip.com,m.toutiao.com,m.dianping.com,iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
+)
+
+# 周级调度在整点触发，run 创建时刻会比计划时刻晚数秒；
+# 判定近期 run 时留出容差，避免上周同一时刻的 run 被误判为「间隔内」而隔周跳过。
+_RECENT_RUN_BOUNDARY_GRACE = timedelta(minutes=10)
+
+_BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
+
+
+def _settings_csv_list(settings: Any, name: str, default: str) -> list[str]:
+    """读取逗号分隔配置为去空白、去重、保序的列表；兼容已解析的列表值。"""
+    raw = getattr(settings, name, default)
+    if raw is None:
+        raw = default
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    return list(dict.fromkeys(str(item).strip() for item in items if str(item).strip()))
+
+
 def _resolve_settings(settings: Any | None) -> Any:
     if settings is not None:
         return settings
@@ -46,12 +68,45 @@ def _resolve_settings(settings: Any | None) -> Any:
     return get_settings()
 
 
+def _freeze_article_types() -> list[dict[str, Any]]:
+    """冻结当前分类定义（一级/二级 code、名称、定义）供整体分析输入使用。"""
+    from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
+
+    return [
+        {
+            "code": item.code,
+            "name": item.name,
+            "description": item.description,
+            "children": [
+                {
+                    "code": child.code,
+                    "name": child.name,
+                    "description": child.description,
+                }
+                for child in item.children
+            ],
+        }
+        for item in SKELETON_ARTICLE_TYPES
+    ]
+
+
+def _week_start_for_trigger(
+    moment: datetime, trigger_type: Literal["manual", "scheduled"]
+) -> date:
+    """冻结周配置起点：周日自动触发取次日，其余触发取当周周一。"""
+    local_date = to_store(moment).astimezone(_BUSINESS_ZONE).date()
+    if trigger_type == "scheduled" and local_date.weekday() == 6:
+        return local_date + timedelta(days=1)
+    return local_date - timedelta(days=local_date.weekday())
+
+
 def create_skeleton_run(
     db: Session,
     *,
     project_id: int,
     now: datetime | None = None,
     settings: Any | None = None,
+    trigger_type: Literal["manual", "scheduled"] = "manual",
 ) -> SkeletonAnalysisRun:
     """创建 pending run 并快照参数；flush 不 commit。"""
     project = db.get(MonitorProject, project_id)
@@ -60,10 +115,14 @@ def create_skeleton_run(
 
     cfg = _resolve_settings(settings)
     moment = now or now_store()
-    top_n = _settings_int(cfg, "GEO_GENERATE_SKELETON_TOP_SOURCES", 20)
+    source_domain_whitelist = _settings_csv_list(
+        cfg,
+        "GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST",
+        DEFAULT_SOURCE_DOMAIN_WHITELIST,
+    )
     # 数据窗口与定时批次触发间隔共用同一配置：窗口 = 一个调度周期
     window_days = _settings_int(
-        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
     )
     window_end = moment
     window_start = moment - timedelta(days=window_days)
@@ -84,11 +143,23 @@ def create_skeleton_run(
             cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", 2_000_000
         ),
         "fetch_max_chars": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 8000
+            cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", 20_000
         ),
         "classification_prompt_version": CLASSIFICATION_PROMPT_VERSION,
         "window_days": window_days,
-        "top_n": top_n,
+        # Stage A 信源域名白名单（快照冻结，preparation 只读）
+        "source_domain_whitelist": source_domain_whitelist,
+        # run 级整体分析（骨架运行整体分析理由）：新版 run 标记与创建时快照，
+        # 历史 run 无此标记走兼容路径
+        "run_analysis_version": 1,
+        "project_name": project.project_name,
+        "article_types": _freeze_article_types(),
+        "run_analysis_max_prompt_chars": _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 30_000
+        ),
+        # 触发来源与周配置起点在创建时冻结，推送重试不再依赖完成或补推时刻
+        "trigger_type": trigger_type,
+        "week_start": _week_start_for_trigger(moment, trigger_type).isoformat(),
     }
 
     return skeleton_repo.create_run(
@@ -97,7 +168,8 @@ def create_skeleton_run(
         tenant_id=project.tenant_id,
         window_start=window_start,
         window_end=window_end,
-        top_n=top_n,
+        # top_n 列保留（无迁移），语义改为「本次候选信源数」= 白名单长度
+        top_n=len(source_domain_whitelist),
         params=params,
     )
 
@@ -195,9 +267,11 @@ def enqueue_skeleton_batch(
     cfg = _resolve_settings(settings)
     moment = now or now_store()
     interval_days = _settings_int(
-        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 30
+        cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
     )
-    since = moment - timedelta(days=interval_days)
+    since = (
+        moment - timedelta(days=interval_days) + _RECENT_RUN_BOUNDARY_GRACE
+    )
     result = SkeletonBatchEnqueueResult()
 
     projects = list(
@@ -220,7 +294,11 @@ def enqueue_skeleton_batch(
                 result.skipped_recent += 1
                 continue
             run = create_skeleton_run(
-                db, project_id=project_id, now=moment, settings=cfg
+                db,
+                project_id=project_id,
+                now=moment,
+                settings=cfg,
+                trigger_type="scheduled",
             )
             db.commit()
             run_id = int(run.id)

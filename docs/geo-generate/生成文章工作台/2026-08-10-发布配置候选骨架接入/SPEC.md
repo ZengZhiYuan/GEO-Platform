@@ -75,7 +75,7 @@ POST article-config-candidates
 
 - 全程只读；不写库、不调 LLM、不触网抓取。
 - 不在数据库长事务内做外部调用（本主题无外部调用）。
-- Top N 规模已由骨架分析写入时的 `GEO_GENERATE_SKELETON_TOP_SOURCES` 决定；候选 API **不再截断**，只做平台交集过滤。
+- ~~Top N 规模已由骨架分析写入时的 `GEO_GENERATE_SKELETON_TOP_SOURCES` 决定~~（**2026-10-16 起**：信源规模由 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 白名单决定）；候选 API **不再截断**，只做平台交集过滤。
 
 ## 5. HTTP 契约
 

@@ -331,6 +331,8 @@ def _seed_source_type_trends_run(
     day_specs: list[dict[str, Any]],
     platforms: tuple[str, ...] = ("qwen", "deepseek"),
     with_citations: bool = True,
+    completed_at: datetime | None = None,
+    fact_integrity_status: str = "passed",
 ) -> dict[str, Any]:
     """构造跨天引用数据（Observation 事实口径）。
 
@@ -339,7 +341,14 @@ def _seed_source_type_trends_run(
          "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
          "citations": [("official", 2), ("media", 2)]}
     每个 (platform, date) 建一个 Observation，并按 storage source_type 写多条
-    ObservationCitation 事实。
+    ObservationCitation 事实。citations 项支持两种规格：
+    2 元组 `(storage_source_type, count)`（域名取 `{source_type}.example.com`），
+    4 元组 `(storage_source_type, count, domain, site_name)`（媒体趋势需要域名/站点名维度，
+    site_name 传 `None` 覆盖「无站点名回退域名」场景）。
+
+    `fact_integrity_status` 默认 `passed`、`completed_at` 默认 `None`：趋势接口要求
+    eligible Run（否则 `40910`），因此种子默认按可查询构造；需要按 Run 业务日分桶
+    （无 run_id）时必须显式传 `completed_at`。
 
     注意：geo_observation 上有 UNIQUE(run_id, prompt_id, platform_code) 约束，同一
     platform 在一个 run 内只能出现一次；跨天需用不同 platform（同一 run 内不同
@@ -415,7 +424,8 @@ def _seed_source_type_trends_run(
         fact_schema_version=_CFS,
         normalization_version=_CNV,
         metric_version=_CMV,
-        fact_integrity_status="pending",
+        fact_integrity_status=fact_integrity_status,
+        completed_at=completed_at,
     )
     db.add(run)
     db.flush()
@@ -444,24 +454,39 @@ def _seed_source_type_trends_run(
             db.flush()
 
             citation_no = 1
-            for storage_source_type, count in spec.get("citations", []):
+            for citation_spec in spec.get("citations", []):
+                if len(citation_spec) == 2:
+                    storage_source_type, count = citation_spec
+                    domain, site_name = f"{storage_source_type}.example.com", None
+                else:
+                    storage_source_type, count, domain, site_name = citation_spec
                 for _ in range(count):
+                    url = f"https://{domain}/{citation_no}"
                     db.add(
                         _ObsCitation(
                             id=_next_segment_id(),
                             observation_id=observation.id,
                             citation_no=citation_no,
                             title=f"{storage_source_type} 引用",
-                            url=f"https://{storage_source_type}.example.com/{citation_no}",
-                            domain=f"{storage_source_type}.example.com",
+                            url=url,
+                            domain=domain,
+                            normalized_url=url,
+                            normalized_domain=domain,
                             source_type=storage_source_type,
+                            site_name=site_name,
                             is_citation=True,
                         )
                     )
                     citation_no += 1
 
     db.commit()
-    return {"project_id": project.id, "run_id": run.id, "platforms": platforms}
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "platforms": platforms,
+        "prompt_set_id": prompt_set.id,
+        "prompt_id": prompt.id,
+    }
 
 
 def test_source_type_trends_empty_when_no_run(client, session_factory):
@@ -513,6 +538,522 @@ def test_source_type_trends_run_id_belongs_to_other_project(client, session_fact
     )
     body = response.json()
     assert body["code"] == 40400
+
+
+# ---------------------------------------------------------------------------
+# 信源媒体分布趋势（按天占比）GET /source-analysis/media-trends
+# ---------------------------------------------------------------------------
+
+
+def _media_trends_url(project_id: int) -> str:
+    return f"/api/geo-monitoring/projects/{project_id}/source-analysis/media-trends"
+
+
+def _media_trend_rows(body: dict[str, Any]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            item["date"],
+            item["run_id"],
+            item["domain"],
+            item["source_name"],
+            item["link_count"],
+            item["citation_rate"],
+        )
+        for item in body["data"]["items"]
+    ]
+
+
+def _seed_second_run_same_business_date(db, *, seeded: dict[str, Any]) -> dict[str, Any]:
+    """在同一项目 / Prompt 集追加第二个 Run，引用事实落在同一业务日。"""
+    db.add(
+        AIPlatform(
+            platform_code="doubao",
+            platform_name="doubao",
+            model_name="doubao-model",
+            enabled=True,
+        )
+    )
+    business_day = datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc)
+    run = MonitorRun(
+        run_no="RUN-MEDIA-TRENDS-2",
+        project_id=seeded["project_id"],
+        prompt_set_id=seeded["prompt_set_id"],
+        prompt_set_version="v1",
+        platform_codes=["doubao"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+        collection_source="official",
+        fact_schema_version=_CFS,
+        normalization_version=_CNV,
+        metric_version=_CMV,
+        fact_integrity_status="passed",
+        completed_at=business_day,
+    )
+    db.add(run)
+    db.flush()
+
+    text = "doubao 推荐目标品牌。"
+    observation = _Observation(
+        id=_next_segment_id(),
+        project_id=seeded["project_id"],
+        run_id=run.id,
+        prompt_id=seeded["prompt_id"],
+        platform_code="doubao",
+        status="success",
+        is_valid=True,
+        contains_brand=True,
+        raw_text=text,
+        normalized_text=text,
+        model_name="doubao-model",
+        collected_at=datetime(2026, 6, 20, 12, 0, tzinfo=timezone.utc),
+        normalization_version=_CNV,
+    )
+    db.add(observation)
+    db.flush()
+
+    for citation_no in range(1, 3):
+        url = f"https://news.example.com/{citation_no}"
+        db.add(
+            _ObsCitation(
+                id=_next_segment_id(),
+                observation_id=observation.id,
+                citation_no=citation_no,
+                title="新闻站 引用",
+                url=url,
+                domain="news.example.com",
+                normalized_url=url,
+                normalized_domain="news.example.com",
+                source_type="news_media",
+                site_name="新闻站",
+                is_citation=True,
+            )
+        )
+    db.commit()
+    return {"run_id": run.id}
+
+
+def test_source_media_trends_daily_rates_and_item_run_id(client, session_factory):
+    """按「日期 + 媒体」聚合：run_id 下移到 items，顶层不再有 run_id / has_citation_data / date_granularity。"""
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 2, "news.example.com", "新闻站"),
+                        ("content_social", 1, "blog.example.com", "博客站"),
+                    ],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 1, "news.example.com", "新闻站"),
+                        ("government_official", 1, "gov.example.cn", "政务站"),
+                    ],
+                },
+                {
+                    "platform": "doubao",
+                    "date": datetime(2026, 6, 24, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("news_media", 3, "news.example.com", "新闻站")],
+                },
+            ],
+            platforms=("qwen", "deepseek", "doubao"),
+            completed_at=datetime(2026, 6, 24, 12, 0, tzinfo=timezone.utc),
+        )
+        project_id, run_id = seeded["project_id"], seeded["run_id"]
+
+    try:
+        body = client.get(
+            _media_trends_url(project_id), params={"run_id": run_id}
+        ).json()
+        assert body["code"] == 0, body
+        data = body["data"]
+        assert "has_citation_data" not in data
+        assert "date_granularity" not in data
+        assert "run_id" not in data
+        assert data["items"] == [
+            {
+                "date": "2026-06-22",
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "source_name": "新闻站",
+                "link_count": 2,
+                "citation_rate": "0.6667",
+            },
+            {
+                "date": "2026-06-22",
+                "run_id": run_id,
+                "domain": "blog.example.com",
+                "source_name": "博客站",
+                "link_count": 1,
+                "citation_rate": "0.3333",
+            },
+            {
+                "date": "2026-06-23",
+                "run_id": run_id,
+                "domain": "gov.example.cn",
+                "source_name": "政务站",
+                "link_count": 1,
+                "citation_rate": "0.5000",
+            },
+            {
+                "date": "2026-06-23",
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "source_name": "新闻站",
+                "link_count": 1,
+                "citation_rate": "0.5000",
+            },
+            {
+                "date": "2026-06-24",
+                "run_id": run_id,
+                "domain": "news.example.com",
+                "source_name": "新闻站",
+                "link_count": 3,
+                "citation_rate": "1.0000",
+            },
+        ]
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_source_names_filter_keeps_full_denominator(
+    client, session_factory
+):
+    """source_names 多值精确匹配展示名：只收窄输出序列，分母仍为当天全量引用。"""
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 2, "news.example.com", "新闻站"),
+                        ("content_social", 1, "blog.example.com", None),
+                        ("other", 1, "ref.example.com", "参考站"),
+                    ],
+                }
+            ],
+            platforms=("qwen",),
+            completed_at=datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+        )
+        project_id, run_id = seeded["project_id"], seeded["run_id"]
+
+    try:
+        filtered = client.get(
+            _media_trends_url(project_id),
+            params={"run_id": run_id, "source_names": ["新闻站", "参考站"]},
+        ).json()
+        assert filtered["code"] == 0, filtered
+        assert _media_trend_rows(filtered) == [
+            ("2026-06-22", run_id, "news.example.com", "新闻站", 2, "0.5000"),
+            ("2026-06-22", run_id, "ref.example.com", "参考站", 1, "0.2500"),
+        ]
+
+        # 未命中任何名称 → 空序列（不回退全量）
+        missing = client.get(
+            _media_trends_url(project_id),
+            params={"run_id": run_id, "source_names": ["不存在的站"]},
+        ).json()
+        assert missing["code"] == 0, missing
+        assert missing["data"]["items"] == []
+
+        # 无 site_name 的媒体按规范化 domain 回退为展示名，可被 source_names 命中
+        fallback = client.get(
+            _media_trends_url(project_id),
+            params={"run_id": run_id, "source_names": ["blog.example.com"]},
+        ).json()
+        assert fallback["code"] == 0, fallback
+        assert _media_trend_rows(fallback) == [
+            ("2026-06-22", run_id, "blog.example.com", "blog.example.com", 1, "0.2500"),
+        ]
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_top_n_applies_per_day(client, session_factory):
+    """top_n 每天独立取引用次数前 N；默认 10 返回当天全部媒体。"""
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 3, "a.example.com", "A站"),
+                        ("news_media", 2, "b.example.com", "B站"),
+                        ("news_media", 1, "c.example.com", "C站"),
+                    ],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 1, "d.example.com", "D站"),
+                        ("news_media", 1, "e.example.com", "E站"),
+                    ],
+                },
+            ],
+            completed_at=datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+        )
+        project_id, run_id = seeded["project_id"], seeded["run_id"]
+
+    try:
+        limited = client.get(
+            _media_trends_url(project_id), params={"run_id": run_id, "top_n": 2}
+        ).json()
+        assert limited["code"] == 0, limited
+        assert _media_trend_rows(limited) == [
+            ("2026-06-22", run_id, "a.example.com", "A站", 3, "0.5000"),
+            ("2026-06-22", run_id, "b.example.com", "B站", 2, "0.3333"),
+            ("2026-06-23", run_id, "d.example.com", "D站", 1, "0.5000"),
+            ("2026-06-23", run_id, "e.example.com", "E站", 1, "0.5000"),
+        ]
+
+        default_limit = client.get(
+            _media_trends_url(project_id), params={"run_id": run_id}
+        ).json()
+        assert default_limit["code"] == 0, default_limit
+        assert len(default_limit["data"]["items"]) == 5
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_prompt_ids_filter(client, session_factory):
+    """prompt_ids 同时收窄分子与分母；非引用行不计入；非法 ID 不回退全量。"""
+    seeded = _seed_observation_source_project(session_factory, with_running=False)
+    try:
+        run_id = seeded["run_id"]
+        prompt_a, prompt_b = seeded["prompt_ids"]
+
+        scoped = client.get(
+            _media_trends_url(seeded["project_id"]),
+            params={"run_id": run_id, "prompt_ids": [prompt_a]},
+        ).json()
+        assert scoped["code"] == 0, scoped
+        assert _media_trend_rows(scoped) == [
+            ("2026-07-15", run_id, "news.example.com", "新闻站", 2, "0.6667"),
+            ("2026-07-15", run_id, "blog.example.com", "博客站", 1, "0.3333"),
+        ]
+
+        other_prompt = client.get(
+            _media_trends_url(seeded["project_id"]),
+            params={"run_id": run_id, "prompt_ids": [prompt_b]},
+        ).json()
+        assert other_prompt["code"] == 0, other_prompt
+        assert _media_trend_rows(other_prompt) == [
+            ("2026-07-15", run_id, "gov.example.cn", "政务站", 1, "1.0000"),
+        ]
+
+        invalid = client.get(
+            _media_trends_url(seeded["project_id"]),
+            params={"run_id": run_id, "prompt_ids": [999999]},
+        ).json()
+        assert invalid["code"] == 0, invalid
+        assert invalid["data"]["items"] == []
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_uses_canonical_site_name(client, session_factory):
+    """同 domain 的规范站点名优先且不拆行；无规范名的 domain 仍按原始 site_name 拆行。"""
+    from app.geo_monitoring.models import DomainSourceType
+
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 1, "news.example.com", "新闻站A"),
+                        ("news_media", 1, "news.example.com", "新闻站B"),
+                        ("content_social", 1, "blog.example.com", "博客站A"),
+                        ("content_social", 1, "blog.example.com", "博客站B"),
+                    ],
+                }
+            ],
+            platforms=("qwen",),
+            completed_at=datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+        )
+        db.add(
+            DomainSourceType(
+                domain="news.example.com",
+                source_type="news_media",
+                classification_source="llm",
+                classifier_version="domain-source-type-v1.1.0",
+                canonical_site_name="新浪新闻",
+                canonical_site_name_source="provider",
+                classified_at=datetime(2026, 6, 21, 0, 0),
+            )
+        )
+        db.commit()
+        project_id, run_id = seeded["project_id"], seeded["run_id"]
+
+    try:
+        body = client.get(
+            _media_trends_url(project_id), params={"run_id": run_id}
+        ).json()
+        assert body["code"] == 0, body
+        assert _media_trend_rows(body) == [
+            ("2026-06-22", run_id, "news.example.com", "新浪新闻", 2, "0.5000"),
+            ("2026-06-22", run_id, "blog.example.com", "博客站A", 1, "0.2500"),
+            ("2026-06-22", run_id, "blog.example.com", "博客站B", 1, "0.2500"),
+        ]
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_platform_and_time_filters(client, session_factory):
+    """platform_codes 与 start_at 同步收窄分子与分母。"""
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 2, "news.example.com", "新闻站"),
+                        ("content_social", 1, "blog.example.com", "博客站"),
+                    ],
+                },
+                {
+                    "platform": "deepseek",
+                    "date": datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 1, "news.example.com", "新闻站"),
+                        ("government_official", 1, "gov.example.cn", "政务站"),
+                    ],
+                },
+            ],
+            completed_at=datetime(2026, 6, 23, 12, 0, tzinfo=timezone.utc),
+        )
+        project_id, run_id = seeded["project_id"], seeded["run_id"]
+
+    try:
+        by_platform = client.get(
+            _media_trends_url(project_id),
+            params={"run_id": run_id, "platform_codes": ["qwen"]},
+        ).json()
+        assert by_platform["code"] == 0, by_platform
+        assert _media_trend_rows(by_platform) == [
+            ("2026-06-22", run_id, "news.example.com", "新闻站", 2, "0.6667"),
+            ("2026-06-22", run_id, "blog.example.com", "博客站", 1, "0.3333"),
+        ]
+
+        by_time = client.get(
+            _media_trends_url(project_id),
+            params={"run_id": run_id, "start_at": "2026-06-23T00:00:00+00:00"},
+        ).json()
+        assert by_time["code"] == 0, by_time
+        assert _media_trend_rows(by_time) == [
+            ("2026-06-23", run_id, "gov.example.cn", "政务站", 1, "0.5000"),
+            ("2026-06-23", run_id, "news.example.com", "新闻站", 1, "0.5000"),
+        ]
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_business_date_bucketing_and_run_merge(
+    client, session_factory
+):
+    """无 run_id 时按 Run 业务日分桶；同业务日多 Run 合并为同一天，items.run_id 取最新 Run。"""
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 18, 12, 0, tzinfo=timezone.utc),
+                    "citations": [
+                        ("news_media", 1, "news.example.com", "新闻站"),
+                        ("content_social", 1, "blog.example.com", "博客站"),
+                    ],
+                }
+            ],
+            platforms=("qwen",),
+            completed_at=datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+            fact_integrity_status="passed",
+        )
+        second = _seed_second_run_same_business_date(db, seeded=seeded)
+        project_id = seeded["project_id"]
+        first_run_id, second_run_id = seeded["run_id"], second["run_id"]
+
+    try:
+        body = client.get(
+            _media_trends_url(project_id),
+            params={
+                "start_at": "2026-06-21T00:00:00+00:00",
+                "end_at": "2026-06-24T00:00:00+00:00",
+            },
+        ).json()
+        assert body["code"] == 0, body
+        assert _media_trend_rows(body) == [
+            ("2026-06-22", second_run_id, "news.example.com", "新闻站", 3, "0.7500"),
+            ("2026-06-22", first_run_id, "blog.example.com", "博客站", 1, "0.2500"),
+        ]
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_run_id_belongs_to_other_project(client, session_factory):
+    with session_factory() as db:
+        seeded = _seed_source_type_trends_run(
+            db,
+            day_specs=[
+                {
+                    "platform": "qwen",
+                    "date": datetime(2026, 6, 22, 12, 0, tzinfo=timezone.utc),
+                    "citations": [("news_media", 1, "news.example.com", "新闻站")],
+                }
+            ],
+            platforms=("qwen",),
+        )
+        project_b = MonitorProject(
+            project_name="其他项目",
+            status="active",
+            official_domain="other.com",
+        )
+        db.add(project_b)
+        db.commit()
+        other_project_id = project_b.id
+
+    try:
+        response = client.get(
+            _media_trends_url(other_project_id), params={"run_id": seeded["run_id"]}
+        )
+        assert response.json()["code"] == 40400
+    finally:
+        _shutdown_ids()
+
+
+def test_source_media_trends_empty_when_no_run(client, session_factory):
+    with session_factory() as db:
+        project = MonitorProject(
+            project_name="无运行项目",
+            status="active",
+            official_domain="empty.com",
+        )
+        db.add(project)
+        db.commit()
+        project_id = project.id
+
+    body = client.get(_media_trends_url(project_id)).json()
+    assert body["code"] == 0, body
+    assert body["data"]["items"] == []
+    assert isinstance(body["data"]["data_scope"], dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1027,6 +1568,108 @@ def test_source_observation_url_domain_dedupe_and_frozen_type(session_factory):
         _shutdown_ids()
 
 
+def test_source_site_unique_link_count_preserves_citation_counts(
+    client, session_factory
+):
+    seeded = _seed_observation_source_project(session_factory, with_running=False)
+    try:
+        with session_factory() as db:
+            observations = {
+                obs.platform_code: obs
+                for obs in db.scalars(
+                    _select(_Observation).where(_Observation.run_id == seeded["run_id"])
+                )
+            }
+            for platform, citation_no, url, normalized_url in (
+                ("deepseek", 2, "HTTPS://NEWS.EXAMPLE.COM/a#top", None),
+                ("deepseek", 3, "https://news.example.com/b", None),
+                ("qwen", 5, "/invalid", None),
+                ("qwen", 6, None, None),
+                ("qwen", 7, "https://news.example.com/raw", "https://news.example.com/a"),
+            ):
+                db.add(
+                    _ObsCitation(
+                        id=_next_segment_id(),
+                        observation_id=observations[platform].id,
+                        citation_no=citation_no,
+                        url=url,
+                        normalized_url=normalized_url,
+                        domain="news.example.com",
+                        source_type="media",
+                        site_name="新闻站",
+                        is_citation=True,
+                    )
+                )
+            db.commit()
+
+        endpoint = f"/api/geo-monitoring/projects/{seeded['project_id']}/source-analysis"
+        for metric, display_value in (("links", "7"), ("rate", "0.7778")):
+            body = client.get(
+                endpoint, params={"run_id": seeded["run_id"], "metric": metric}
+            ).json()
+            assert body["code"] == 0, body
+            data = body["data"]
+            site = data["sites"]["items"][0]
+            assert site["domain"] == "news.example.com"
+            assert site["link_count"] == 7
+            assert site["unique_link_count"] == 2
+            assert site["display_value"] == display_value
+            assert site["citation_rate"] == "0.7778"
+            assert data["kpi"]["citation_count"] == 9
+            platforms = {v["platform_code"]: v for v in site["platform_values"]}
+            assert platforms["qwen"]["link_count"] == 5
+            assert platforms["deepseek"]["link_count"] == 2
+            assert platforms["qwen"]["unique_link_count"] == 1
+            assert platforms["deepseek"]["unique_link_count"] == 2
+            assert site["link_count"] == sum(v["link_count"] for v in site["platform_values"])
+            if metric == "links":
+                assert int(site["display_value"]) == sum(
+                    v["link_count"] for v in site["platform_values"]
+                )
+                assert platforms["qwen"]["display_value"] == "5"
+                assert platforms["deepseek"]["display_value"] == "2"
+            assert platforms["qwen"]["citation_rate"] == "0.8333"
+            assert platforms["deepseek"]["citation_rate"] == "0.6667"
+
+        filtered = client.get(
+            endpoint,
+            params={
+                "run_id": seeded["run_id"],
+                "prompt_ids": seeded["prompt_ids"][0],
+                "platform_codes": "qwen",
+                "source_type": "news_media",
+                "keyword": "news.example.com",
+            },
+        ).json()["data"]
+        assert filtered["sites"]["items"][0]["link_count"] == 5
+        assert filtered["sites"]["items"][0]["unique_link_count"] == 1
+        assert filtered["sites"]["items"][0]["display_value"] == "5"
+
+        with session_factory() as db:
+            preview = source_analysis_svc.get_source_analysis(
+                db,
+                seeded["project_id"],
+                run_id=seeded["run_id"],
+                include_platform_values=False,
+            )
+            headers, rows = source_analysis_svc.export_source_analysis_rows(
+                db, seeded["project_id"], run_id=seeded["run_id"]
+            )
+        assert preview["sites"]["items"][0]["link_count"] == 7
+        assert preview["sites"]["items"][0]["unique_link_count"] == 2
+        assert preview["sites"]["items"][0]["display_value"] == "7"
+        exported = dict(zip(headers, rows[0]))
+        assert exported["域名"] == "news.example.com"
+        assert exported["链接数"] == 7
+        assert exported["去重链接数"] == 2
+        assert exported["展示值"] == "7"
+        assert exported["qwen_链接数"] == 5
+        assert exported["qwen_去重链接数"] == 1
+        assert exported["qwen_展示值"] == "5"
+    finally:
+        _shutdown_ids()
+
+
 def test_source_observation_running_run_invisible(session_factory):
     seeded = _seed_observation_source_project(session_factory, with_running=True)
     try:
@@ -1160,7 +1803,7 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
         run_id = seeded["run_id"]
         prompt_a, prompt_b = seeded["prompt_ids"]
 
-        # 主接口按 prompt_a 过滤：news.example.com 站点 link_count=2
+        # 主接口按 prompt_a 过滤：同一 URL 被引两次，独立链接数为 1。
         summary = client.get(
             base,
             params={"run_id": run_id, "prompt_ids": [prompt_a]},
@@ -1170,6 +1813,8 @@ def test_project_source_urls_prompt_ids_filter(client, session_factory):
             site["domain"]: site for site in summary["data"]["sites"]["items"]
         }
         assert site_by_domain["news.example.com"]["link_count"] == 2
+        assert site_by_domain["news.example.com"]["unique_link_count"] == 1
+        assert site_by_domain["news.example.com"]["display_value"] == "2"
 
         urls = client.get(
             f"{base}/source-urls",
@@ -1407,6 +2052,8 @@ def test_source_analysis_merges_same_domain_site_names_via_canonical(
         assert item["domain"] == "news.example.com"
         assert item["source_name"] == "新闻站"
         assert item["link_count"] == 2
+        assert item["unique_link_count"] == 1
+        assert item["display_value"] == "2"
         assert after["kpi"]["site_count"] == 1
         assert after["kpi"]["citation_count"] == 2
     finally:
@@ -1461,6 +2108,8 @@ def test_source_analysis_falls_back_to_domain_when_site_name_blank(session_facto
         assert item["domain"] == "blank.example.com"
         assert item["source_name"] == "blank.example.com"
         assert item["link_count"] == 2
+        assert item["unique_link_count"] == 1
+        assert item["display_value"] == "2"
     finally:
         _shutdown_ids()
 

@@ -17,7 +17,7 @@ from tests.geo_generate.skeleton.conftest import (
 )
 
 CLASSIFY_LEASE = timedelta(seconds=1200)
-COMBO_LEASE = timedelta(seconds=2700)
+COMBO_LEASE = timedelta(seconds=2100)
 RETRY = timedelta(seconds=60)
 
 

@@ -108,9 +108,14 @@ def dispatch_task_ids(
     *,
     send_classification: Callable[[int], None],
     send_combo: Callable[[int], None],
+    send_run_analysis: Callable[[int], None] | None = None,
     settings: Any | None = None,
 ) -> DispatchResult:
-    """逐条 send，成功后再写 dispatched_at；单条失败不终止整批。"""
+    """逐条 send，成功后再写 dispatched_at；单条失败不终止整批。
+
+    ``send_run_analysis`` 缺失时 run_analysis task 保留 pending 并记跳过，
+    由现有 reconciliation due 扫描在后续周期补投（旧调用方保持兼容）。
+    """
     cfg = settings if settings is not None else get_settings()
     sent = 0
     failed = 0
@@ -126,7 +131,15 @@ def dispatch_task_ids(
                 send_fn = send_classification
             elif kind == "combo":
                 send_fn = send_combo
+            elif kind == "run_analysis" and send_run_analysis is not None:
+                send_fn = send_run_analysis
             else:
+                if kind == "run_analysis":
+                    logger.warning(
+                        "[骨架分析] run_analysis 缺少 sender，保留 pending "
+                        "task_id=%s",
+                        task_id,
+                    )
                 skipped += 1
                 continue
             send_error: BaseException | None = None

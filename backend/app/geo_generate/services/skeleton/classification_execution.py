@@ -1,12 +1,15 @@
-"""单信源分类 Worker：认领、事务外 LLM、带 fencing 的成功/失败短事务。"""
+"""单信源分类 Worker：认领、正文抓取+缓存、事务外 LLM、带 fencing 的成功/失败短事务。
+
+Stage B 全流程（SPEC §4）：查正文缓存 + 分类复用（双命中免抓免分类）→
+未命中抓取（复用 combo 抓取设施）→ 单次两级分类 → 落库 + 按叶子建 combo。
+LLM 与抓取均在写事务外；计数器为 fetch/classified 两段口径。
+"""
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -14,15 +17,39 @@ from typing import Any, Literal
 from sqlalchemy.orm import Session
 
 from app.core.timezone import now_store
-from app.geo_generate.article_types import get_skeleton_article_type
+from app.geo_generate.article_types import (
+    get_skeleton_article_subtype,
+    get_skeleton_article_type,
+)
+from app.geo_generate.clients.chromium_process_runtime import (
+    get_process_playwright_runtime,
+)
 from app.geo_generate.models import SkeletonAnalysisRun, SkeletonTask
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.repositories import skeleton_tasks as tasks_repo
 from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.skeleton import week_push
 from app.geo_generate.services.skeleton.citations import CitedUrl, SourceGroup
 from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
     classify_source_urls,
+)
+from app.geo_generate.services.skeleton.classification_fetch import (
+    DEFAULT_FETCH_CONCURRENCY as _DEFAULT_FETCH_CONCURRENCY,
+    DEFAULT_FETCH_MAX_BYTES as _DEFAULT_MAX_BYTES,
+    DEFAULT_FETCH_MAX_CHARS as _DEFAULT_MAX_CHARS,
+    DEFAULT_FETCH_TIMEOUT_SECONDS as _DEFAULT_FETCH_TIMEOUT,
+    FetchOptions,
+    FetcherFactory,
+    fetch_and_cache_contents,
+    lookup_fresh_contents as _lookup_fresh_contents,
+    lookup_reuse as _lookup_reuse,
+    touch_contents as _touch_contents,
+    url_hash as _url_hash,
+)
+from app.geo_generate.services.skeleton.classification_types import (
+    TaskContext as _TaskContext,
+    UrlResult as _UrlResult,
 )
 from app.geo_monitoring.models import MonitorProject
 
@@ -30,27 +57,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_LEASE_SECONDS = 1200
 _DEFAULT_MAX_ATTEMPTS = 2
-_DEFAULT_BATCH_SIZE = 20
-
-
-@dataclass(frozen=True, slots=True)
-class _TaskContext:
-    task_id: int
-    run_id: int
-    project_id: int | None
-    tenant_id: int | None
-    normalized_domain: str
-    site_name: str | None
-    article_type_code: str | None
-    article_type_name: str | None
-    snapshot: dict
-    params: dict
-    unauthorized: bool
-    run_missing: bool
-
-
-def _url_hash(normalized_url: str) -> str:
-    return hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
+_DEFAULT_BATCH_SIZE = 200
 
 
 def _cfg(settings: Any | None) -> Any:
@@ -234,34 +241,12 @@ def _safe_source(ctx: _TaskContext) -> SourceGroup:
         )
 
 
-def _lookup_reuse(
-    session_factory: Callable[[], Session],
-    *,
-    project_id: int,
-    run_id: int,
-    url_hashes: Sequence[str],
-    prompt_version: int,
-) -> dict[str, skeleton_repo.ClassificationReuseHit]:
-    db = session_factory()
-    try:
-        return skeleton_repo.lookup_latest_successful_classifications(
-            db,
-            project_id=project_id,
-            url_hashes=url_hashes,
-            prompt_version=prompt_version,
-            exclude_run_id=run_id,
-        )
-    finally:
-        db.close()
-
-
 def _classification_row(
     *,
     ctx: _TaskContext,
     source: SourceGroup,
     cited: CitedUrl,
-    code: str | None,
-    model_name: str | None,
+    result: _UrlResult,
     prompt_version: int,
 ) -> dict[str, Any]:
     return {
@@ -274,12 +259,17 @@ def _classification_row(
         "normalized_url": cited.normalized_url,
         "url_hash": _url_hash(cited.normalized_url),
         "title": cited.title,
-        "article_type_code": code,
+        "article_type_code": result.article_type_code,
+        "article_subtype_code": result.article_subtype_code,
+        "content_id": result.content_id,
         "citation_count": int(cited.citation_count),
         "ai_platform_counts": dict(cited.ai_platform_counts),
         "quoted_texts": list(cited.quoted_texts),
-        "model_name": model_name,
+        "model_name": result.model_name,
         "classification_prompt_version": prompt_version,
+        "fetch_status": result.fetch_status,
+        "fetch_method": result.fetch_method,
+        "fetch_error": result.fetch_error,
     }
 
 
@@ -287,31 +277,40 @@ def _combo_rows(
     *,
     ctx: _TaskContext,
     source: SourceGroup,
-    codes: dict[str, str | None],
+    url_results: dict[str, _UrlResult],
     now: datetime,
 ) -> list[dict[str, Any]]:
+    """按叶子类型建 combo：键 (domain, article_type_code, coalesce(subtype, ''))。
+
+    article_type_name 取叶子名（有二级存二级名）；无子类一级与二级判不出
+    统一为一级粒度组（article_subtype_code = ''）。
+    """
     snapshot = ctx.snapshot
     snap_by_url = {
         str(item["url"]): dict(item) for item in (snapshot.get("urls") or [])
     }
-    grouped: dict[str, list[dict]] = defaultdict(list)
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for cited in source.urls:
-        code = codes.get(cited.url)
-        if not code:
+        result = url_results.get(cited.url)
+        if result is None or result.article_type_code is None:
             continue
-        article_type = get_skeleton_article_type(code)
-        if article_type is None:
-            continue
+        type_code = result.article_type_code
+        subtype = result.article_subtype_code or ""
         item = snap_by_url.get(cited.url)
         if item is None:
             continue
-        grouped[code].append(item)
+        grouped[(type_code, subtype)].append(item)
 
     rows: list[dict[str, Any]] = []
-    for type_code, url_items in sorted(grouped.items()):
-        article_type = get_skeleton_article_type(type_code)
-        if article_type is None:
+    for (type_code, subtype), url_items in sorted(grouped.items()):
+        parent = get_skeleton_article_type(type_code)
+        if parent is None:
             continue
+        if subtype:
+            leaf = get_skeleton_article_subtype(type_code, subtype)
+            leaf_name = leaf.name if leaf is not None else parent.name
+        else:
+            leaf_name = parent.name
         rows.append(
             {
                 "run_id": ctx.run_id,
@@ -320,7 +319,8 @@ def _combo_rows(
                 "normalized_domain": source.normalized_domain,
                 "site_name": source.site_name,
                 "article_type_code": type_code,
-                "article_type_name": article_type.name,
+                "article_subtype_code": subtype,
+                "article_type_name": leaf_name,
                 "input_snapshot": {"urls": url_items},
                 "status": "pending",
                 "next_dispatch_at": now,
@@ -329,14 +329,33 @@ def _combo_rows(
     return rows
 
 
+def _counters(url_results: dict[str, _UrlResult]) -> dict[str, int]:
+    """run 计数器两段口径：fetch 全量、classified 仅统计进入分类的 URL。"""
+    fetch_succeeded = sum(
+        1 for r in url_results.values() if r.fetch_status == "succeeded"
+    )
+    fetch_failed = sum(1 for r in url_results.values() if r.fetch_status == "failed")
+    classified = sum(1 for r in url_results.values() if r.article_type_code is not None)
+    classification_failed = sum(
+        1
+        for r in url_results.values()
+        if r.fetch_status == "succeeded" and r.article_type_code is None
+    )
+    return {
+        "fetch_succeeded_delta": fetch_succeeded,
+        "fetch_failed_delta": fetch_failed,
+        "classified_delta": classified,
+        "failed_delta": classification_failed,
+    }
+
+
 def _persist_success(
     session_factory: Callable[[], Session],
     *,
     ctx: _TaskContext,
     claimed_attempt: int,
     source: SourceGroup,
-    codes: dict[str, str | None],
-    model_name_by_url: dict[str, str | None],
+    url_results: dict[str, _UrlResult],
     prompt_version: int,
     now: datetime,
 ) -> tuple[Literal["succeeded", "skipped"], list[int]]:
@@ -345,15 +364,13 @@ def _persist_success(
             ctx=ctx,
             source=source,
             cited=cited,
-            code=codes.get(cited.url),
-            model_name=model_name_by_url.get(cited.url),
+            result=url_results[cited.url],
             prompt_version=prompt_version,
         )
         for cited in source.urls
     ]
-    combo_rows = _combo_rows(ctx=ctx, source=source, codes=codes, now=now)
-    classified_delta = sum(1 for cited in source.urls if codes.get(cited.url))
-    failed_delta = len(source.urls) - classified_delta
+    combo_rows = _combo_rows(ctx=ctx, source=source, url_results=url_results, now=now)
+    counters = _counters(url_results)
     db = session_factory()
     try:
         # fencing 必须先于业务行；迟到 attempt 整事务不写分类/combo/计数。
@@ -373,14 +390,17 @@ def _persist_success(
         if not skeleton_repo.atomic_increment_after_classification(
             db,
             run_id=ctx.run_id,
-            classified_delta=classified_delta,
-            failed_delta=failed_delta,
             combo_delta=len(created_combos),
+            **counters,
         ):
             db.rollback()
             return "skipped", []
-        skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
+        terminal = skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
         db.commit()
+        # 推送在事务提交后执行（外部 HTTP 不进事务）；异常自吞不影响返回值
+        week_push.maybe_push_after_finalize(
+            db, run_id=ctx.run_id, terminal=terminal, now=now
+        )
         return "succeeded", [int(row.id) for row in created_combos]
     except Exception:
         db.rollback()
@@ -395,6 +415,7 @@ def _persist_failure(
     ctx: _TaskContext,
     claimed_attempt: int,
     source: SourceGroup,
+    url_results: dict[str, _UrlResult] | None,
     now: datetime,
     summary: dict,
 ) -> Literal["failed", "skipped"]:
@@ -431,12 +452,16 @@ def _persist_failure(
         ):
             db.rollback()
             return "skipped"
-        if not _apply_classification_failure_rows(
-            db, ctx=ctx, source=source, now=now
-        ):
+        terminal = _apply_failure_rows(
+            db, ctx=ctx, source=source, url_results=url_results, now=now
+        )
+        if terminal is None:
             db.rollback()
             return "skipped"
         db.commit()
+        week_push.maybe_push_after_finalize(
+            db, run_id=ctx.run_id, terminal=terminal, now=now
+        )
         return "failed"
     except Exception:
         db.rollback()
@@ -445,29 +470,62 @@ def _persist_failure(
         db.close()
 
 
-def _apply_classification_failure_rows(
+def _apply_failure_rows(
     db: Session,
     *,
     ctx: _TaskContext,
     source: SourceGroup,
+    url_results: dict[str, _UrlResult] | None,
     now: datetime,
-) -> bool:
+) -> str | None:
+    """失败路径写 NULL 分类行（fetch 状态随 url_results 保留）并计 fetch/分类计数。
+
+    - ``url_results`` 为 None（context 阶段失败，未抓取）：全部 URL 计 fetch_failed
+      占位（NULL 行 fetch_status='failed'），分类计数为 0，保证计数器 ck
+      ``classified + classification_failed <= fetch_succeeded`` 恒成立。
+    - 抓取已完成但分类/落库失败：fetch 状态按真实结果保留，进入分类的 URL
+      计 classification_failed。
+    """
     hashes = [_url_hash(cited.normalized_url) for cited in source.urls]
     existing = skeleton_repo.list_existing_classification_hashes(
         db, run_id=ctx.run_id, url_hashes=hashes
     )
     null_rows: list[dict[str, Any]] = []
+    null_succeeded_fetch = 0  # 已抓取成功但分类失败的 null 行数（计 classification_failed）
     for cited in source.urls:
         url_hash = _url_hash(cited.normalized_url)
         if url_hash in existing:
             continue
+        result = url_results.get(cited.url) if url_results is not None else None
+        if result is not None:
+            # 已抓取：保留真实 fetch 状态，分类列置 NULL
+            row_result = _UrlResult(
+                fetch_status=result.fetch_status,
+                fetch_method=result.fetch_method,
+                fetch_error=result.fetch_error,
+                content_id=result.content_id,
+                article_type_code=None,
+                article_subtype_code=None,
+                model_name=None,
+            )
+            if result.fetch_status == "succeeded":
+                null_succeeded_fetch += 1
+        else:
+            row_result = _UrlResult(
+                fetch_status="failed",
+                fetch_method=None,
+                fetch_error=None,
+                content_id=None,
+                article_type_code=None,
+                article_subtype_code=None,
+                model_name=None,
+            )
         null_rows.append(
             _classification_row(
                 ctx=ctx,
                 source=source,
                 cited=cited,
-                code=None,
-                model_name=None,
+                result=row_result,
                 prompt_version=int(
                     ctx.params.get("classification_prompt_version")
                     or CLASSIFICATION_PROMPT_VERSION
@@ -476,16 +534,33 @@ def _apply_classification_failure_rows(
         )
     if null_rows:
         skeleton_repo.bulk_insert_classifications(db, null_rows)
+    if url_results is None:
+        # context 阶段失败（未抓取）：全部 URL 计 fetch_failed 占位，
+        # 分类计数为 0，保证计数器 ck
+        # ``classified + classification_failed <= fetch_succeeded`` 恒成立。
+        fetch_succeeded_delta = 0
+        fetch_failed_delta = len(null_rows)
+        failed_delta = 0
+    else:
+        fetch_succeeded_delta = sum(
+            1 for r in url_results.values() if r.fetch_status == "succeeded"
+        )
+        fetch_failed_delta = sum(
+            1 for r in url_results.values() if r.fetch_status == "failed"
+        )
+        # classification_failed 仅统计已抓取成功但分类失败的 URL
+        # （fetch 失败占位行从未进入分类，不计入）
+        failed_delta = null_succeeded_fetch
     if not skeleton_repo.atomic_increment_after_classification(
         db,
         run_id=ctx.run_id,
-        classified_delta=0,
-        failed_delta=len(null_rows),
-        combo_delta=0,
+        fetch_succeeded_delta=fetch_succeeded_delta,
+        fetch_failed_delta=fetch_failed_delta,
+        failed_delta=failed_delta,
     ):
-        return False
-    skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
-    return True
+        return None
+    # 返回终态供调用方在 commit 后触发推送钩子（None = 计数冲突未落）
+    return skeleton_repo.try_finalize_run(db, run_id=ctx.run_id, now=now)
 
 
 def persist_lease_exhausted_failure(
@@ -515,12 +590,19 @@ def persist_lease_exhausted_failure(
             and not bool(parent.is_deleted)
             and parent.status == "running"
         )
-        if parent_running and not _apply_classification_failure_rows(
-            db, ctx=ctx, source=source, now=now
-        ):
-            db.rollback()
-            return False
+        terminal: str | None = None
+        if parent_running:
+            terminal = _apply_failure_rows(
+                db, ctx=ctx, source=source, url_results=None, now=now
+            )
+            if terminal is None:
+                db.rollback()
+                return False
         db.commit()
+        if parent_running:
+            week_push.maybe_push_after_finalize(
+                db, run_id=ctx.run_id, terminal=terminal, now=now
+            )
         return True
     except Exception:
         db.rollback()
@@ -636,6 +718,8 @@ def execute_classification_task(
     *,
     classify_llm_factory: Callable[[int, int, int | None], Any] | None = None,
     dispatch_combos: Callable[[Sequence[int]], None] | None = None,
+    fetcher_factory: FetcherFactory | None = None,
+    chromium_provider: Callable[[], Any] | None = None,
     settings: Any | None = None,
 ) -> Literal["succeeded", "failed", "skipped"]:
     cfg = _cfg(settings)
@@ -646,8 +730,7 @@ def execute_classification_task(
 
     ctx: _TaskContext | None = None
     source: SourceGroup | None = None
-    codes: dict[str, str | None] = {}
-    model_name_by_url: dict[str, str | None] = {}
+    url_results: dict[str, _UrlResult] = {}
     prompt_version = CLASSIFICATION_PROMPT_VERSION
     try:
         ctx = _load_context(
@@ -662,6 +745,7 @@ def execute_classification_task(
                 ctx=ctx,
                 claimed_attempt=claimed.attempt_count,
                 source=_safe_source(ctx),
+                url_results=None,
                 now=now,
                 summary=build_error_summary(
                     message="run_or_project_unavailable",
@@ -676,6 +760,7 @@ def execute_classification_task(
                 ctx=ctx,
                 claimed_attempt=claimed.attempt_count,
                 source=source,
+                url_results=None,
                 now=now,
                 summary=build_error_summary(
                     message="run_or_project_unavailable",
@@ -688,9 +773,24 @@ def execute_classification_task(
             or CLASSIFICATION_PROMPT_VERSION
         )
         classify_model = str(ctx.params.get("classify_model") or "").strip() or None
-        batch_size = int(ctx.params.get("classify_batch_size") or _DEFAULT_BATCH_SIZE)
-        if batch_size < 1:
-            batch_size = _DEFAULT_BATCH_SIZE
+        max_batch_size = int(ctx.params.get("classify_batch_size") or _DEFAULT_BATCH_SIZE)
+        if max_batch_size < 1:
+            max_batch_size = _DEFAULT_BATCH_SIZE
+        token_budget = _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET", 256000
+        )
+        token_budget = int(ctx.params.get("classify_token_budget") or token_budget)
+        ttl_days = _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS", 7
+        )
+        fetch_concurrency = _settings_int(
+            cfg, "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY", _DEFAULT_FETCH_CONCURRENCY
+        )
+        fetch_timeout = float(
+            _settings_int(cfg, "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS", _DEFAULT_FETCH_TIMEOUT)
+        )
+        max_bytes = _settings_int(cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_BYTES", _DEFAULT_MAX_BYTES)
+        max_chars = _settings_int(cfg, "GEO_GENERATE_SKELETON_FETCH_MAX_CHARS", _DEFAULT_MAX_CHARS)
 
         hashes = [_url_hash(cited.normalized_url) for cited in source.urls]
         reuse_by_hash = _lookup_reuse(
@@ -700,18 +800,121 @@ def execute_classification_task(
             url_hashes=hashes,
             prompt_version=prompt_version,
         )
+        fresh_contents = _lookup_fresh_contents(
+            session_factory,
+            project_id=ctx.project_id,
+            url_hashes=hashes,
+            ttl_days=ttl_days,
+            now=now,
+        )
 
-        pending: list[CitedUrl] = []
+        # 复用绑定矩阵（D8）：双命中免抓免分类；仅正文命中用缓存正文分类；
+        # 正文未中必抓必分类。
+        pending_fetch: list[CitedUrl] = []
+        pending_classify: list[CitedUrl] = []
+        touch_hashes: set[str] = set()
         for cited in source.urls:
-            hit = reuse_by_hash.get(_url_hash(cited.normalized_url))
-            if hit is not None:
-                codes[cited.url] = hit.article_type_code
-                model_name_by_url[cited.url] = hit.model_name
+            url_hash = _url_hash(cited.normalized_url)
+            reuse = reuse_by_hash.get(url_hash)
+            content = fresh_contents.get(url_hash)
+            if reuse is not None and content is not None:
+                url_results[cited.url] = _UrlResult(
+                    fetch_status="succeeded",
+                    fetch_method="cache",
+                    fetch_error=None,
+                    content_id=content.id,
+                    article_type_code=reuse.article_type_code,
+                    article_subtype_code=reuse.article_subtype_code,
+                    model_name=reuse.model_name,
+                )
+                touch_hashes.add(url_hash)
+            elif content is not None:
+                pending_classify.append(cited)
+                touch_hashes.add(url_hash)
             else:
-                pending.append(cited)
+                pending_fetch.append(cited)
 
-        # LLM 必须在写事务外；复用命中的 URL 不进入 classify_source_urls。
-        if pending:
+        if touch_hashes:
+            _touch_contents(
+                session_factory,
+                project_id=ctx.project_id,
+                url_hashes=touch_hashes,
+                run_id=ctx.run_id,
+                now=now,
+            )
+
+        # 正文来源：缓存命中或抓取成功 → {url: content}
+        bodies: dict[str, str] = {}
+        content_id_by_url: dict[str, int] = {}
+        method_by_url: dict[str, str] = {}
+        for cited in pending_classify:
+            content = fresh_contents.get(_url_hash(cited.normalized_url))
+            if content is not None:
+                bodies[cited.url] = content.content
+                content_id_by_url[cited.url] = content.id
+                method_by_url[cited.url] = "cache"
+
+        # 抓取段（事务外；失败 URL 直接落 failed 结果，不进分类）
+        if pending_fetch:
+            provider = chromium_provider or (
+                lambda: get_process_playwright_runtime(settings)
+            )
+            runtime = provider()
+            fetched = fetch_and_cache_contents(
+                session_factory,
+                project_id=ctx.project_id,
+                run_id=ctx.run_id,
+                items=pending_fetch,
+                fetcher_factory=fetcher_factory,
+                runtime=runtime,
+                options=FetchOptions(
+                    timeout_seconds=fetch_timeout,
+                    max_bytes=max_bytes,
+                    max_chars=max_chars,
+                    concurrency=fetch_concurrency,
+                ),
+                now=now,
+            )
+            for cited in pending_fetch:
+                prepared = fetched.prepared_by_url.get(cited.url)
+                if prepared is not None:
+                    bodies[cited.url] = prepared.content
+                    content_id_by_url[cited.url] = prepared.content_id
+                    method_by_url[cited.url] = prepared.fetch_method
+                    pending_classify.append(cited)
+                else:
+                    outcome = fetched.outcome_by_url.get(cited.url)
+                    error = (
+                        outcome.fallback_error
+                        or outcome.primary_error
+                        or "fetch_failed"
+                        if outcome is not None
+                        else "fetch_failed"
+                    )
+                    url_results[cited.url] = _UrlResult(
+                        fetch_status="failed",
+                        fetch_method=None,
+                        fetch_error=error[:64],
+                        content_id=None,
+                        article_type_code=None,
+                        article_subtype_code=None,
+                        model_name=None,
+                    )
+
+        # 分类（LLM 必须在写事务外；正文即抓取层产出的全文）。
+        # 先为待分类 URL 建立 fetch 占位（状态已定），LLM 成功后回填分类字段，
+        # 保证 LLM 基础设施失败时 fetch 状态不失真。
+        for cited in pending_classify:
+            url_results[cited.url] = _UrlResult(
+                fetch_status="succeeded",
+                fetch_method=method_by_url.get(cited.url),
+                fetch_error=None,
+                content_id=content_id_by_url.get(cited.url),
+                article_type_code=None,
+                article_subtype_code=None,
+                model_name=None,
+            )
+        if pending_classify:
             llm = _resolve_classify_llm(
                 classify_llm_factory,
                 settings=settings,
@@ -724,14 +927,30 @@ def execute_classification_task(
                 normalized_domain=source.normalized_domain,
                 site_name=source.site_name,
                 citation_count=source.citation_count,
-                urls=pending,
+                urls=pending_classify,
             )
             new_codes = classify_source_urls(
-                llm, source=pending_source, batch_size=batch_size
+                llm,
+                source=pending_source,
+                bodies=bodies,
+                token_budget=token_budget,
+                max_batch_size=max_batch_size,
             )
-            codes.update(new_codes)
-            for cited in pending:
-                model_name_by_url.setdefault(cited.url, classify_model)
+            for cited in pending_classify:
+                code = new_codes.get(cited.url)
+                if code is None:
+                    # 分类失败保留 fetch 占位（计入 classification_failed）
+                    continue
+                type_code, subtype = code
+                url_results[cited.url] = _UrlResult(
+                    fetch_status="succeeded",
+                    fetch_method=method_by_url.get(cited.url),
+                    fetch_error=None,
+                    content_id=content_id_by_url.get(cited.url),
+                    article_type_code=type_code,
+                    article_subtype_code=subtype,
+                    model_name=classify_model,
+                )
     except Exception as exc:
         logger.exception(
             "[骨架分析] 信源分类基础设施失败 task_id=%s run_id=%s",
@@ -749,6 +968,7 @@ def execute_classification_task(
             ctx=ctx,
             claimed_attempt=claimed.attempt_count,
             source=source,
+            url_results=url_results or None,
             now=now,
             summary=build_error_summary(
                 message="classification_failed",
@@ -763,8 +983,7 @@ def execute_classification_task(
             ctx=ctx,
             claimed_attempt=claimed.attempt_count,
             source=source,
-            codes=codes,
-            model_name_by_url=model_name_by_url,
+            url_results=url_results,
             prompt_version=prompt_version,
             now=now,
         )
@@ -784,6 +1003,7 @@ def execute_classification_task(
             ctx=ctx,
             claimed_attempt=claimed.attempt_count,
             source=source,
+            url_results=url_results,
             now=now,
             summary=summary,
         )

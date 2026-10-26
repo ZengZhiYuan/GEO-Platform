@@ -13,10 +13,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_ROOT = REPO_ROOT / "backend"
 PYTHON = Path(sys.executable)
-SCRIPT = BACKEND_ROOT / "scripts" / "evaluate_optimization_reason.py"
+SCRIPT = BACKEND_ROOT / "scripts" / "geo_generate" / "evaluate_optimization_reason.py"
 FIXTURE = BACKEND_ROOT / "scripts" / "fixtures" / "optimization_reason_eval_cases.jsonl"
 
-_SCRIPTS_DIR = BACKEND_ROOT / "scripts"
+_SCRIPTS_DIR = BACKEND_ROOT / "scripts" / "geo_generate"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 

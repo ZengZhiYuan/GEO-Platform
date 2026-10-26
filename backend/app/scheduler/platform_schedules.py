@@ -98,11 +98,11 @@ PLATFORM_SCHEDULE_SPECS: tuple[PlatformScheduleSpec, ...] = (
     ),
     PlatformScheduleSpec(
         code="skeleton_analysis.daily",
-        name="骨架分析（每日）",
+        name="骨架分析（每周）",
         task_class="business",
         task_type="skeleton_analysis",
         trigger_type="cron",
-        cron_expr="0 3 * * *",
+        cron_expr="0 22 * * sun",
         timezone="Asia/Shanghai",
     ),
     PlatformScheduleSpec(

@@ -70,11 +70,11 @@ def test_build_article_chat_model_max_retries_is_max_attempts_minus_one(
     assert model.init_kwargs["max_retries"] == 0
 
 
-def test_build_article_chat_model_temperature_zero(monkeypatch):
+def test_build_article_chat_model_temperature_is_0_7(monkeypatch):
     monkeypatch.setattr(agent_module, "ChatOpenAI", _FakeChatOpenAI)
 
     model = agent_module.build_article_chat_model(settings=_make_settings())
-    assert model.init_kwargs["temperature"] == 0
+    assert model.init_kwargs["temperature"] == 0.7
 
 
 def test_build_article_chat_model_strips_trailing_slash_from_base_url(

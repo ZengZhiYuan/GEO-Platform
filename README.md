@@ -27,7 +27,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 - 导出与报告：AI 对话记录 CSV / XLSX、信源引用分析 CSV，以及 Markdown / 结构化 HTML / PDF 监测报告生成、HTML 预览、下载和删除；PDF 默认使用 Chromium，失败时可配置 ReportLab fallback。
 - 周期报告与报告中心：`competitive_periodic_v2` 竞争订阅周报告按项目周期数据幂等建档并走 OSS 上链，支持强制再生的版本链与项目报告中心分页、周期相交筛选。
 - 品牌知识库（`/api/geo-generate`）：目标品牌素材上传与解析（TXT / Markdown / DOCX）、素材与竞品向量化、五视角知识模板的知识项维护（Markdown 整文档 `PUT` 契约 + `ai` / `manual` 不可变版本切换）、AI 归纳、竞品同步与别名生成、图片 / 图片组 / 链接素材管理、品牌形象编辑，以及统一 KB 任务查询。
-- 生成文章工作台（`/api/geo-generate`）：待优化问题列表、优化分析（每周批次或手动触发，逐问题落库并生成 LLM 优化理由）、信源文章骨架分析（Top-N 信源 × 12 种文章类型 → 骨架指南）、文章异步生成（LangGraph Agentic RAG，仅读实时品牌知识库与最新可用骨架，不触网抓取）。
+- 生成文章工作台（`/api/geo-generate`）：待优化问题列表、优化分析（每周批次或手动触发，逐问题落库并生成 LLM 优化理由）、信源文章骨架分析（固定信源白名单（默认 6 平台，仅统计非目标导向问题引用）× 12 种文章类型 → 骨架指南）、文章异步生成（LangGraph Agentic RAG，仅读实时品牌知识库与最新可用骨架，不触网抓取）。
 - 定时任务：APScheduler 独立进程按 `geo_schedule` 表控平台行统一触发监测运行、竞品周期报告、事实完整性巡检、失败采集补采、作品引用投影恢复与维护、LLM 失败日志与调度执行日志清理，以及生成域的优化分析与骨架分析批次；静态领域 Job 已下线。
 
 ## 技术栈
@@ -302,7 +302,8 @@ worker 消费队列：
 - `report`：生成报告文件。
 - `maintenance`：LLM 失败日志与调度执行日志清理（`run_llm_failure_log_purge` / `run_schedule_execution_log_purge`），由 `worker-maintenance` 消费。
 - `optimization_analysis`：生成文章工作台每周优化分析批次与单项目分析；优化理由 LLM（`GEO_GENERATE_OPTIMIZATION_REASON_ENABLED`）由 `worker-geo-generate` 与骨架分析、文章生成队列一并消费，不新增独立 Worker 进程配置。输入超限、证据不足或两次生成失败会使整个优化分析批次失败。生产启用前必须通过匿名化真实模型评测。
-- `skeleton_analysis`：信源文章骨架分析的批次扫描、短 Planner 与 reconciliation；Stage C 组合算法为「快照选 URL → 抓正文 → 上下文预算兜底淘汰 → 两阶段 LLM 结构化合成 `guide_json` / `guide_markdown`」（抓取为 httpx/Trafilatura 正文抽取 → Playwright 回退）。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费；分类/组合 task 由独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`；threads 必须为 1）。Playwright 并发按进程受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` 限制。Scheduler 每日 03:00（Asia/Shanghai）投递批次扫描；项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
+- `skeleton_analysis`：信源文章骨架分析的批次扫描、短 Planner 与 reconciliation；Stage C 组合算法为「快照选 URL → 抓正文 → 上下文预算兜底淘汰 → 两阶段 LLM 结构化合成 `guide_json` / `guide_markdown`」（抓取为 httpx/Trafilatura 正文抽取 → Playwright 回退）。由 `worker-geo-generate` 与优化分析、文章生成队列一并消费；分类/组合 task 由独立 `worker-skeleton-task` 消费 `skeleton_task`（默认 `--processes 2 --threads 1`；threads 必须为 1）。Playwright 并发按进程受 `GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY` 限制。Scheduler 每周日 22:00（Asia/Shanghai）投递批次扫描；周日自动触发的 run 以次日周一为周配置 `weekStart`，其他触发方式取当周周一。项目级触发间隔由 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 7）数据幂等判定。真实 LLM/网络 smoke 须用户显式授权。
+  - **run 级整体分析理由（2026-10-19）**：新版 run（`params.run_analysis_version=1`）父终态后创建唯一 `run_analysis` task（`skeleton_task` 队列，新 Actor `analyze_skeleton_run`），由一次独立无工具 LLM 生成唯一 Markdown `analysis_reason` 存入 run；组合成功时冻结实际输入证据（`guide.analysis_evidence`）。模型输入保留全部骨架、分类与覆盖统计，每组按冻结顺序取一篇证据，仅发送标题、公共链接、引用次数、150 字符引文和 500 字符正文摘录；内部审计字段保留在快照。输入字符预算 `GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS`（默认 30000，run 创建时快照，按最终 system+user 计数）；任务执行时序为「冻结输入快照 → 事务外一次 LLM（temperature=0，transport 与 parse 共享最多 3 次请求）→ fencing 保存理由 → 推送周快照 → 完成 task」。失败只影响汇总 task（父终态与 combo 计数不变），理由已保存后恢复零 LLM；排障看 `geo_skeleton_task`（kind=`run_analysis`）的 `error_summary` 与 LLM 失败日志（source=`geo_generate.skeleton_run_analysis`）。历史 run 不回填、推送行为不变；新版周快照必须等理由就绪才推送。中台请求体只接受 `weekStart` / `writingSnapshot` / 顶层 `analysisReason` 三个字段（2026-10-19 真实联调确认；`generationConfigs` 已移除，见中台主题 SPEC §4）。
 - `article_generation`：生成文章工作台单篇异步生成。由 `worker-geo-generate` 与优化分析、骨架分析队列一并消费；执行时读取实时全部有效品牌文本知识与最新可用对应骨架，不触网抓取/websearch；每篇文章独立 `pending → generating → completed/failed`，单篇失败不回滚同批其他文章。agent 检索/生成循环预算由 `GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS`（默认 25）限制，Actor 墙钟 `GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS`（默认 1800）仅为兜底，两者职责不混用；改 Actor 时限后需重启 worker。真实 LLM smoke 须用户显式授权。
 
 本地联调可使用上面的 all-in-one worker；生产建议按队列拆分 worker，避免采集队列积压时阻塞分析或报告任务：
@@ -463,14 +464,18 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 竞争订阅周批次由统一调度表 `geo_schedule` 平台行 `competitive_subscription.weekly` 表控（cron `0 7 * * mon`、时区 `Asia/Shanghai`，二期模板仅支持 weekly）。触发时按**计划触发时刻**（而非实际 Handler 开始时间）计算上一个自然周（左闭右开）并投递 **周期批次 Actor**；批次 Actor 扫描 `status=active` 且未软删除的项目，按页面 `daily_latest` scope 检查周期数据，无数据时记录 `skipped/no_data` 不建档，有数据时幂等建档（逻辑版本键 `project_id+report_type+period_start+period_end+template_code+generation_no`，`format` 不参与，版本序号跨格式连续）并投递 **单报告 Actor** 渲染产物并走 OSS-only 上链。周期报告 `run_id=NULL`：新生成的 `competitive_periodic_v2` 周报 `format=html`（自包含 HTML，第 1.2 节交互趋势图与筛选联动的总体对比由报告内脚本切换后端预计算数据，不引用外部资源），历史 `format=pdf` 报告保持合法、可查询、可下载、可重试，不重命名也不批量转换；确定性指标按选中 Run 集合重算（与 dashboard 同口径），不可加总洞察取 anchor Run。
 
 > **报告 LLM 信源优化分析：** `competitive_periodic_v2` 报告第 3 章「指标分析（优化哪个信源）」
-> 由 `worker-report` 在报告生成阶段同步等待一次 Agent LLM 调用（API 与 Scheduler 不等待）。
+> 由 `worker-report` 在报告生成阶段同步执行一次问题规划，再逐信源生成建议（API 与 Scheduler 不等待）。
 > LLM 输入只来自监测域：第 1 章确定性指标、`geo_tracked_work` 与作品引用事实的确定性聚合；
 > `source_key` 固定为 `TrackedWork.normalized_domain`，输出必须通过候选边界校验。
 > 无已发布作品引用事实时不调用 LLM，第 3 章显示「缺少已发布作品引用事实，无法形成信源优化分析」；
 > LLM 未配置/超时/解析或校验失败时报告进入 `failed`，不交付缺失第 3 章的产物。
+> `problem` 与 `how_to_optimize` 各自点名对应信源；平台不在允许列表或信源未点名时，
+> 每个问题共用一次定向修正机会，修正后仍执行全部质量校验。最终业务校验失败在
+> `LLM_FAILURE_LOG_ENABLED=true` 时写入既有失败审计，包含报告关联与实际参与校验的建议正文。
 > 输入与成功结果先落 `geo_report` 审计列（`report_llm_input_snapshot` /
 > `report_llm_input_hash` / `report_llm_schema_version` / `report_llm_result_json` /
-> `report_llm_model` / `report_llm_generated_at`），渲染/OSS 重试只复用已保存结果，不重复调用 LLM。
+> `report_llm_model` / `report_llm_generated_at`）；重试保留已通过校验的建议，仅补未完成项；
+> 渲染/OSS 重试复用已完成结果，不重复调用 LLM。
 > 生产启用前需确认 `AGENT_LLM_BASE_URL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_MODEL` 显式配置、
 > `REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED=true`、超时/重试（默认 90s / 2 次）、
 > `geo_llm_call_log` 失败审计表与 `worker-report` 的网络可达性。
@@ -715,7 +720,7 @@ docker compose down
 | `WORK_CITATION_PROJECTION_ENABLED` / `_READ_ENABLED` / `_BATCH_SIZE` / `_MAX_ATTEMPTS` / `_DISPATCH_LEASE_SECONDS` / `_EXECUTION_LEASE_SECONDS` / `_BACKFILL_DAYS` / `WORK_CITATION_WORK_BACKFILL_DAYS` / `WORK_CITATION_MAINTENANCE_*` / `WORK_CITATION_NEW_WORK_DEBOUNCE_SECONDS` 等 | 作品引用投影写/读开关与容量参数；写/读分离，回填、对账和容量验收完成前 READ 保持 false。投影状态由 `work_tracking` 队列的专用投影 Worker（2 进程/4 线程）消费，8 槽全局背压（P1 7 / P0 1）、同项目 P0 barrier、交付/执行双租约（120s/360s）、最多 4 次尝试（30-120-300s 退避）；作品级 30 天回看（`WORK_CITATION_WORK_BACKFILL_DAYS`）与 Run 级 180 天补偿（`WORK_CITATION_PROJECTION_BACKFILL_DAYS`）解耦。每日 04:00 维护与 60 秒兜底扫描的**触发**由 `geo_schedule` 平台行 `work_citation.daily_maintenance` / `work_citation.projection_recovery` 表控（Handler 只读能力开关并投递 `work_tracking` Actor，执行仍在投影 Worker）；旧时刻键（`_SCAN_SECONDS`、`WORK_CITATION_MAINTENANCE_ENABLED/HOUR/MINUTE/TIMEZONE`）已删除，`_LEASE_SECONDS`、`_RECHECK_HOURS` 键为更早历史删除，替换关系见 `.env.example` |
 | `COLLECTION_WORKER_*` / `WORK_TRACKING_WORKER_*` / `WORK_LINK_CHECK_WORKER_*` / `ANALYSIS_WORKER_*` / `REPORT_WORKER_*` / `ANALYTICS_CACHE_WORKER_*` / `GEO_GENERATE_WORKER_*` / `GEO_GENERATE_SKELETON_TASK_WORKER_*` / `MAINTENANCE_WORKER_*` | 生产拆分 worker 的进程数和线程数；投影 Worker 默认 2 进程/4 线程（Compose 启动参数，不承诺 Nacos 热更新），链接检查 Worker 默认 1 进程/4 线程，analytics-cache / geo-generate 默认 1/1，骨架 task Worker 默认 2/1，maintenance Worker 默认 1/1；本地 all-in-one worker 可继续使用 `WORKER_PROCESSES` / `WORKER_THREADS`。每投影 Worker 进程连接池常驻容量 ≥ 4 并保留至少 1 个短时溢出连接用于状态回写/恢复；部署前验证全部副本 `pool_size + max_overflow` 总和 + 运维保留 ≤ PostgreSQL `max_connections` |
 | `GEO_GENERATE_LLM_MAX_ATTEMPTS` | 生成域统一 LLM transport retry 请求预算：每个 LLM 阶段最多实际请求次数（默认 `3`，正整数；重试只处理超时/连接/429/5xx 等可重试错误，退避基础等待固定 2 秒、指数 2、4，不新增延迟配置项） |
-| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、数据窗口与定时批次项目级间隔共用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 30，窗口 = 触发间隔）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径；见 `.env.example`。骨架日扫、调和与优化分析的**触发**由 `geo_schedule` 平台行（`skeleton_analysis.daily` / `skeleton.reconciliation` / `optimization_analysis.weekly`）表控，旧 `GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS` 键已删除 |
+| `GEO_GENERATE_SKELETON_*` | 信源文章骨架分析：Top N、数据窗口与定时批次项目级间隔共用 `GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS`（默认 7，窗口 = 触发间隔）、分类/组合 Actor 墙钟与 lease、task 最大认领次数、reconciliation 批大小、抓取与 Playwright 超时/并发、HTML 字节与正文字符上限、每个 combo 最多入选并尝试抓取的 URL 数（`GEO_GENERATE_SKELETON_SELECT_K` 默认 30，范围 1..200，冻结在 run 创建时；调大费抓取和 token，调小省成本但样本更少）、可选 Chromium 路径；见 `.env.example`。骨架周批次（每周日 22:00）、调和与优化分析的**触发**由 `geo_schedule` 平台行（`skeleton_analysis.daily` / `skeleton.reconciliation` / `optimization_analysis.weekly`）表控，旧 `GEO_GENERATE_SKELETON_RECONCILE_INTERVAL_SECONDS` 键已删除 |
 | `DOUBAO_*` / `QWEN_*` / `YUANBAO_*` / `DEEPSEEK_*` / `KIMI_*` | 官方平台 Adapter 开关、模型、密钥或凭证 |
 | `MOLIZHISHU_*` / `COLLECTION_MOLIZHISHU_*` | 模力指数 API 开关、Token、超时、轮询、截图默认、回调与区域列表 |
 | `AIDSO_*` / `COLLECTION_AIDSO_MAX_POLLS` | **历史兼容**：仅用于续跑历史 pending Aidso 任务；新建 Run 不使用 |
