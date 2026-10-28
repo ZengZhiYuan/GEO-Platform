@@ -1,5 +1,33 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-28 骨架分析新增成稿字数档位（Prompt v22 / guide v8）
+
+### 变更摘要
+
+骨架合成（Stage C）新增整数枚举字段 `wordCountLevel`，与 `emoji` 等同为结构化判定字段：
+
+- `5` = 成稿全文 1000–1400 字；
+- `6` = 成稿全文 1400–1800 字；
+- 没有更高或更低档位。以字数少为准：默认输出 `5`；仅当多数有效样本正文明显超过 1400 字、且骨架内容确实需要更大篇幅时才输出 `6`。
+
+周配置推送的 `structures[].wordCountLevel` 从「固定 `5`」改为「透传 guide v8 字段」；历史 v4–v7 guide 与异常值仍回退 `5`，历史数据不改写。
+
+### 影响范围
+
+- [契约](../../backend/app/geo_generate/services/skeleton/guide_schema.py)：`SkeletonGuide` v7 → v8，新增必填 `wordCountLevel`（`Literal[5, 6]`）。
+- [提示词](../../backend/app/geo_generate/services/skeleton/prompts.py)：Prompt v21 → v22，新增「判断字数档位」分析步骤与输出/自检要求；`body_chars` 说明由「不转换为字数」改为「据此选择字数档位」。
+- [推送](../../backend/app/geo_generate/services/skeleton/week_push.py)：新增 `_resolve_word_count_level`，可推 guide 的 `schema_version` 白名单扩至 `8`，历史与异常值回退 `5`。
+- [整体分析输入](../../backend/app/geo_generate/services/skeleton/run_analysis_input.py)：白名单同步扩至 `8`，v8 guide 进入 run 级整体分析。
+- [模型注释](../../backend/app/geo_generate/models.py)：`guide_json` 现行版本说明更新为 v8。
+- 无数据库迁移、无公共 API 变化、无新配置项；`guide_markdown` 与文章生成 prompt 不变，不联动下游。历史 guide 不回填。
+- 同步更新 [骨架分析字数档位 SPEC](生成文章工作台/2026-10-28-骨架分析字数档位/SPEC.md)、[PLAN](生成文章工作台/2026-10-28-骨架分析字数档位/PLAN.md) 与 [推送主题 SPEC](生成文章工作台/2026-10-17-骨架周配置推送中台/SPEC.md)（D6 / D7 / §4）。
+
+### 验证方式
+
+- 新增/更新测试：`test_skeleton_guide_schema.py`（v8 必填、`5` / `6` 通过、`4` / `7` / 字符串 / 布尔 / 缺失拒绝、schema 整数枚举导出）、`test_skeleton_synthesize_prompts.py`（版本 22、码表与「以字数少为准」、user prompt 字段清单）、`test_week_push_payload.py`（v8 透传 `5` / `6`、v4–v7 与异常值回退 `5`）、`test_run_analysis_input.py`（v8 纳入整体分析）、`test_combo_execution.py` 与 `test_skeleton_synthesize.py`（v8 落库断言）。
+- `pytest backend/tests/geo_generate/skeleton`：711 passed / 11 failed，失败项与改动前基线完全一致（4 个 `test_article_types`、3 个 `test_skeleton_classification_execution`、1 个 `test_skeleton_synthesize` 旧文案断言、3 个 `test_skeleton_synthesize_prompts` 旧文案断言）。
+- 未执行真实 LLM 调用与真实中台推送；建议用 `skeleton_pipeline_probe` 离线重跑一套样本，人工核验 `wordCountLevel` 选择与推送 payload。
+
 ## 2026-10-26 骨架批次去除 7 天时长幂等
 
 ### 变更摘要

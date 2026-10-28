@@ -7,9 +7,10 @@ SPEC「2026-10-17-骨架周配置推送中台」：
   全异常自吞，绝不影响 run 终态（失败隔离，§5）。
 
 数据源为 ``geo_skeleton_article_guide``（status='succeeded' 且 guide_json
-schema_version=4/5/6/7），经 ``skeleton_task_id`` join task 取 ``normalized_domain``。
+schema_version=4/5/6/7/8），经 ``skeleton_task_id`` join task 取 ``normalized_domain``。
 v5 起结构新增 ``maxDestinationCount``，v6 起新增 ``perspective`` / ``emotion`` /
-``emoji``，v7 起新增标题骨架 ``title``；历史 guide 无对应字段时，payload 中省略。
+``emoji``，v7 起新增标题骨架 ``title``，v8 起新增成稿字数档位 ``wordCountLevel``；
+历史 guide 无对应字段时，payload 中省略（``wordCountLevel`` 回退 5）。
 """
 
 from __future__ import annotations
@@ -58,8 +59,23 @@ _STYLE_FIELD_VALUES: dict[str, frozenset[str]] = {
 }
 
 
-def _word_count_level() -> int:
-    return 5
+# guide v8 起携带成稿字数档位；历史 v4–v7 与异常值回退 5（1000–1400 字）
+_DEFAULT_WORD_COUNT_LEVEL = 5
+_VALID_WORD_COUNT_LEVELS = (5, 6)
+
+
+def _resolve_word_count_level(guide_json: dict) -> int:
+    """解析成稿字数档位：v8 透传 5 / 6，历史 guide 或异常值回退 5。
+
+    中台只认整数档位（5 = 1000–1400 字，6 = 1400–1800 字）；布尔、字符串、
+    其他数字一律按默认 5 处理，避免把未定义档位推给中台。
+    """
+    level = guide_json.get("wordCountLevel")
+    if isinstance(level, bool) or not isinstance(level, int):
+        return _DEFAULT_WORD_COUNT_LEVEL
+    if level not in _VALID_WORD_COUNT_LEVELS:
+        return _DEFAULT_WORD_COUNT_LEVEL
+    return level
 
 
 def _current_week_monday(anchor: datetime) -> date:
@@ -156,13 +172,13 @@ def build_week_config_payload(
         )
     ).all()
 
-    # (domain, 一级) → [structure, ...]；structure = 一次 v4/v5/v6/v7 guide
+    # (domain, 一级) → [structure, ...]；structure = 一次 v4/v5/v6/v7/v8 guide
     grouped: dict[tuple[str, str], list[tuple[int, dict]]] = {}
     for guide, domain in rows:
         guide_json = guide.guide_json
         if not isinstance(guide_json, dict):
             continue
-        if guide_json.get("schema_version") not in (4, 5, 6, 7):
+        if guide_json.get("schema_version") not in (4, 5, 6, 7, 8):
             continue  # 历史 v3 / 异常结构不推
         type_code = guide.article_type_code
         subtype_code = guide.article_subtype_code or ""
@@ -173,7 +189,7 @@ def build_week_config_payload(
             "description": description,
             "writingOutline": guide_json.get("sections") or "",
             "buzzwords": "、".join(buzzwords),
-            "wordCountLevel": _word_count_level(),
+            "wordCountLevel": _resolve_word_count_level(guide_json),
         }
         # 标题骨架与表达特征同层；历史缺省或异常文本省略，不补造标题。
         title = guide_json.get("title")
