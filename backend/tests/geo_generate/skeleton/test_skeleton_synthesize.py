@@ -117,7 +117,7 @@ def test_single_call_parses_json_and_renders_markdown_temperature_zero() -> None
     assert fake.parsed_calls[0]["response_format"] is SkeletonGuide
     assert fake.parsed_calls[0]["max_tokens"] is None
     assert result.guide_json == {
-        "schema_version": 7,
+        "schema_version": 8,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
         "buzzwords": ["特种兵式遛娃"],
@@ -125,6 +125,7 @@ def test_single_call_parses_json_and_renders_markdown_temperature_zero() -> None
         "perspective": "third",
         "emotion": "low",
         "emoji": "none",
+        "wordCountLevel": 5,
     }
 
 
@@ -152,7 +153,7 @@ def test_sections_text_rendered_as_is() -> None:
     """sections 为 Markdown 大纲原文，渲染后原样保留，不解析不改写。"""
     sections = "## 排期与选座\n要点：先给结论\n\n### 早场与晚场\n要点：对比句式"
     fake = FakeLlm(parsed_outcomes=[SkeletonGuide.model_validate({
-        "schema_version": 7,
+        "schema_version": 8,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": sections,
         "buzzwords": [],
@@ -160,6 +161,7 @@ def test_sections_text_rendered_as_is() -> None:
         "perspective": "third",
         "emotion": "low",
         "emoji": "none",
+        "wordCountLevel": 5,
     })])
     result = _run(llm=fake)
     assert result.status == "succeeded"
@@ -169,7 +171,7 @@ def test_sections_text_rendered_as_is() -> None:
 
 def test_markdown_content_is_not_scanned() -> None:
     guide = SkeletonGuide.model_validate({
-        "schema_version": 7,
+        "schema_version": 8,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": "本文保证排名提升到前三名，采用 schema.org 标记后效果最佳",
         "buzzwords": ["硬核测评"],
@@ -177,6 +179,7 @@ def test_markdown_content_is_not_scanned() -> None:
         "perspective": "third",
         "emotion": "low",
         "emoji": "none",
+        "wordCountLevel": 5,
     })
     fake = FakeLlm(parsed_outcomes=[guide])
     result = _run(llm=fake)
@@ -209,9 +212,9 @@ def test_invalid_json_then_valid_retry_within_budget() -> None:
     fake = FakeLlm(
         outputs=[
             "这不是 JSON",
-            '{"schema_version": 7, "sections": "缺字段"}',
+            '{"schema_version": 8, "sections": "缺字段"}',
             {
-                "schema_version": 7,
+                "schema_version": 8,
                 "title": "阅读场景与核心体验结合，突出读者收益。",
                 "sections": "## 结构\n要点：xxx",
                 "buzzwords": [],
@@ -219,6 +222,7 @@ def test_invalid_json_then_valid_retry_within_budget() -> None:
                 "perspective": "third",
                 "emotion": "low",
                 "emoji": "none",
+                "wordCountLevel": 5,
             },
         ]
     )
@@ -230,13 +234,14 @@ def test_invalid_json_then_valid_retry_within_budget() -> None:
 
 def test_missing_title_retries_then_persists_title_without_rendering_it() -> None:
     payload = {
-        "schema_version": 7,
+        "schema_version": 8,
         "sections": "## 行前决策\n要点：先说明关键取舍。",
         "buzzwords": [],
         "maxDestinationCount": 0,
         "perspective": "third",
         "emotion": "low",
         "emoji": "none",
+        "wordCountLevel": 5,
     }
     title = '先说明“读者任务”。\n再突出阅读收益。'
     fake = FakeLlm(
@@ -255,13 +260,14 @@ def test_missing_title_retries_then_persists_title_without_rendering_it() -> Non
 def test_missing_title_exhausts_parse_budget_without_persisting_guide() -> None:
     payload = json.dumps(
         {
-            "schema_version": 7,
+            "schema_version": 8,
             "sections": "## 大纲\n要点：说明读者任务。",
             "buzzwords": [],
             "maxDestinationCount": 0,
             "perspective": "third",
             "emotion": "low",
             "emoji": "none",
+            "wordCountLevel": 5,
         },
         ensure_ascii=False,
     )
@@ -279,7 +285,7 @@ def test_transport_retry_then_success_with_backoff() -> None:
         outputs=[
             GenerateLlmError("LLM timed out", retryable=True, code="timeout"),
             {
-                "schema_version": 7,
+                "schema_version": 8,
                 "title": "阅读场景与核心体验结合，突出读者收益。",
                 "sections": "## 最终骨架\n要点：yyy",
                 "buzzwords": ["小众"],
@@ -287,6 +293,7 @@ def test_transport_retry_then_success_with_backoff() -> None:
                 "perspective": "third",
                 "emotion": "low",
                 "emoji": "none",
+                "wordCountLevel": 5,
             },
         ]
     )

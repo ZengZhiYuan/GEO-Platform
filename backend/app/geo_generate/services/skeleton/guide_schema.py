@@ -1,4 +1,4 @@
-"""guide_json 结构化契约：v3 ``GuideJson`` 与 v7 ``SkeletonGuide``。
+"""guide_json 结构化契约：v3 ``GuideJson`` 与 v8 ``SkeletonGuide``。
 
 GuideJson v3 自包含结构与节级写作要点：``title_pattern`` 对应标题模式，
 ``sections`` 对应正文 H2，``sections[].subsections`` 对应 H3（最大深度固定
@@ -70,12 +70,12 @@ def guide_json_schema_for_prompt() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Stage C JSON 输出契约 v7（synthesize 单阶段）
+# Stage C JSON 输出契约 v8（synthesize 单阶段）
 # ---------------------------------------------------------------------------
 
 
 class SkeletonGuide(BaseModel):
-    """骨架合成单阶段 LLM 输出契约（guide_json v7）。
+    """骨架合成单阶段 LLM 输出契约（guide_json v8）。
 
     - ``title``：标题骨架文本，归纳可复用的标题结构与写法。
     - ``sections``：骨架写作大纲原文（Markdown 文本，``##``/``###`` 章节 +
@@ -88,7 +88,10 @@ class SkeletonGuide(BaseModel):
       ``third`` 客观视角。
     - ``emotion``：情绪浓度。``low`` 低、``medium`` 中、``high`` 高。
     - ``emoji``：表情符号使用密度。``none`` 无、``medium`` 中、``many`` 多。
-    - ``title_pattern`` / 字数档位 / 适用客群等字段不在本契约内。
+    - ``wordCountLevel``：成稿目标字数档位（v8 新增）。``5`` = 1000–1400 字，
+      ``6`` = 1400–1800 字；没有更高或更低档位。由 LLM 按样本篇幅归纳，
+      以字数少为准。
+    - ``title_pattern`` / 适用客群等字段不在本契约内。
 
     服务端 ``render_skeleton_markdown`` 负责把该结构确定性渲染为
     guide_markdown，供下游文章生成消费；其余结构化字段只保留在 JSON 中，
@@ -96,7 +99,7 @@ class SkeletonGuide(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
-    schema_version: Literal[7]
+    schema_version: Literal[8]
     title: NonEmptyStr
     sections: NonEmptyStr
     buzzwords: Annotated[list[NonEmptyStr], Field(max_length=8)]
@@ -104,10 +107,11 @@ class SkeletonGuide(BaseModel):
     perspective: Literal["first", "second", "third"]
     emotion: Literal["low", "medium", "high"]
     emoji: Literal["none", "medium", "many"]
+    wordCountLevel: Literal[5, 6]
 
 
 def render_skeleton_markdown(guide: SkeletonGuide) -> str:
-    """把 v7 JSON 契约确定性渲染为 guide_markdown。
+    """把 v8 JSON 契约确定性渲染为 guide_markdown。
 
     sections 原样置于开头（不做任何改写）；buzzwords 非空时追加
     「## 网感词」小节，为空时不输出空标题。
@@ -120,7 +124,7 @@ def render_skeleton_markdown(guide: SkeletonGuide) -> str:
 
 
 def dump_skeleton_guide(guide: SkeletonGuide) -> dict[str, Any]:
-    """v7 契约的持久化序列化（JSON mode）。"""
+    """v8 契约的持久化序列化（JSON mode）。"""
     return guide.model_dump(mode="json")
 
 

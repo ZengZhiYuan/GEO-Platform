@@ -325,7 +325,7 @@ def _classification_row(db, run: SkeletonAnalysisRun, url: str, *,
     db.commit()
 
 
-@pytest.mark.parametrize("version", [4, 5, 6, 7])
+@pytest.mark.parametrize("version", [4, 5, 6, 7, 8])
 def test_load_input_accepts_all_supported_guide_versions(db, version):
     run = _seed_run(
         db, status="succeeded", params={"run_analysis_version": 1},
@@ -338,6 +338,12 @@ def test_load_input_accepts_all_supported_guide_versions(db, version):
     row.guide_json = {**row.guide_json, "schema_version": version}
     if version == 7:
         row.guide_json = {**row.guide_json, "title": "阅读场景与核心体验结合。"}
+    if version == 8:
+        row.guide_json = {
+            **row.guide_json,
+            "title": "阅读场景与核心体验结合。",
+            "wordCountLevel": 5,
+        }
     db.commit()
     payload = load_run_analysis_input(db, run_id=run.id)
     assert [group["guide_id"] for group in payload["groups"]] == [row.id]
