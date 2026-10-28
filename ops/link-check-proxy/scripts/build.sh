@@ -347,6 +347,11 @@ echo "[tests] deterministic race suite + local cmd security tests + vet PASS"
 write_step "govulncheck (0 affecting gate)"
 GVN_RUN_LOG="$ARTIFACTS/govulncheck-run.log"
 configure_networked_tool_proxy
+# 受限网络下经代理访问 vuln.go.dev 的速率波动大（实测 6~19 KB/s）；
+# x/vuln@v1.7.0 的 client 直接发起无重试的 GET（internal/client/source.go），
+# 一次断流即整体失败。故对网络类瞬时错误重试三次，并用 GODEBUG 关闭
+# HTTP/2 规避 CONNECT 隧道下的 h2 兼容问题。真实漏洞发现或代码错误不重试，
+# 避免用重试掩盖门禁结论。
 docker run --rm \
   "${NETWORKED_TOOL_DOCKER_ARGS[@]}" \
   "${NETWORKED_TOOL_PROXY_ARGS[@]}" \
@@ -355,9 +360,26 @@ docker run --rm \
   -w /src/fork \
   -e GOCACHE=/tmp/gocache \
   -e GOMODCACHE=/tmp/gomodcache \
+  -e GODEBUG=http2client=0 \
   "$BUILDER_REF" \
-  bash -c 'unset GOFLAGS; go run "$1" -json ./... > /out/govulncheck.json 2>/tmp/gvn.err; rc=$?; tail -5 /tmp/gvn.err; exit $rc' \
-  bash "$GVN_VERSION" 2>&1 | tee "$GVN_RUN_LOG"
+  bash -c '
+unset GOFLAGS
+attempt=1
+rc=1
+while [ "$attempt" -le 3 ]; do
+  go run "$1" -json ./... > /out/govulncheck.json 2>/tmp/gvn.err
+  rc=$?
+  [ "$rc" -eq 0 ] && exit 0
+  tail -5 /tmp/gvn.err
+  if ! grep -qiE "EOF|timeout|connection reset|temporary failure|no such host|TLS handshake" /tmp/gvn.err; then
+    exit "$rc"
+  fi
+  echo "[govulncheck] network error on attempt $attempt (rc=$rc), retrying"
+  attempt=$((attempt + 1))
+  if [ "$attempt" -le 3 ]; then sleep 5; fi
+done
+exit "$rc"
+' bash "$GVN_VERSION" 2>&1 | tee "$GVN_RUN_LOG"
 GVN_JSON="$ARTIFACTS/govulncheck.json"
 [[ -f "$GVN_JSON" ]] || die "govulncheck produced no JSON output"
 GVN_DOCS=$(jq -s 'length' "$GVN_JSON") || die "govulncheck JSON stream cannot be parsed"
