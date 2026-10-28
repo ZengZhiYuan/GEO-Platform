@@ -11,8 +11,8 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_21():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 21
+def test_skeleton_synthesize_prompt_version_is_22():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 22
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():
@@ -31,6 +31,7 @@ def test_skeleton_synthesize_system_prompt_requires_json_output():
     assert "perspective" in system
     assert "emotion" in system
     assert "emoji" in system
+    assert "wordCountLevel" in system
 
 
 def test_skeleton_synthesize_system_prompt_defines_max_destination_count():
@@ -67,6 +68,30 @@ def test_skeleton_synthesize_system_prompt_defines_style_enums():
     assert "样本没有稳定共性时输出 third" in system
     assert "样本没有稳定共性时输出 low" in system
     assert "样本没有稳定模式时输出 none" in system
+
+
+def test_skeleton_synthesize_system_prompt_defines_word_count_levels():
+    """字数档位只输出 5 / 6，码表固定，且以字数少为准。"""
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="example.com",
+        article_type_name="特色主题攻略",
+    )
+    assert "wordCountLevel" in system
+    assert "1000" in system and "1400" in system
+    assert "1800" in system
+    assert "字数少" in system
+    # 只允许两个档位
+    assert "只输出整数 5 或 6" in system
+
+
+def test_user_prompt_requests_word_count_level():
+    user = build_skeleton_synthesize_markdown_user_prompt(
+        combo=_combo(subtype="guide_single_day"),
+        urls=_combo(subtype="guide_single_day").urls,
+        bodies={"https://example.com/a": "正文"},
+    )
+    assert "wordCountLevel" in user
 
 
 def test_skeleton_synthesize_system_prompt_contrast_vs_list_consistency():

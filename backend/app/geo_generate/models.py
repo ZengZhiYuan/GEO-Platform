@@ -656,9 +656,9 @@ class SkeletonArticleGuide(BaseModel):
     fetch_succeeded: Mapped[int | None] = mapped_column(Integer)
     fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     guide_markdown: Mapped[str | None] = mapped_column(Text)
-    # 结构化骨架（现行 schema_version=7：title 标题骨架 + sections 大纲文本 + buzzwords 网感词 +
-    # maxDestinationCount / perspective / emotion / emoji）；历史行为 v6/v5/v4/v3
-    # 结构或 NULL，靠 schema_version 区分，不回填
+    # 结构化骨架（现行 schema_version=8：title 标题骨架 + sections 大纲文本 + buzzwords 网感词 +
+    # maxDestinationCount / perspective / emotion / emoji / wordCountLevel 字数档位）；
+    # 历史行为 v7/v6/v5/v4/v3 结构或 NULL，靠 schema_version 区分，不回填
     guide_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)
     # 最终参与 JSON / Markdown 两阶段 LLM 输入的 URL 主键 id 集合
     llm_input_url_ids: Mapped[list[int] | None] = mapped_column(
