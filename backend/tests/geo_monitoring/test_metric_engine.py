@@ -853,8 +853,25 @@ def test_sentiment_six_outcomes_share_fixed_denominator(golden_scope):
     assert rows["sentiment_unavailable_rate"].numerator == Decimal("2")
     for code in codes[:6]:
         assert rows[code].denominator == Decimal("10")
-    assert rows["sentiment_positive_presence_rate"].metric_value == Decimal("0.4")
-    assert rows["sentiment_negative_presence_rate"].metric_value == Decimal("0.4")
+        assert rows[code].sentiment_sample_stats is None
+    # Presence 使用“实际提及目标品牌的有效回答”新池：10 条自然回答提及目标品牌
+    # （均未做情感分析）+ 7 条品牌导向回答有情感标签 → D=17、K=7、P=N=4。
+    for code in (
+        "sentiment_positive_presence_rate",
+        "sentiment_negative_presence_rate",
+    ):
+        assert rows[code].denominator == Decimal("17")
+        assert rows[code].numerator == Decimal("4")
+        assert rows[code].metric_value == Decimal("4") / Decimal("17")
+        assert rows[code].data_status == "incomplete"
+        assert rows[code].sentiment_sample_stats.mentioned_answer_count == 17
+        assert rows[code].sentiment_sample_stats.analyzed_answer_count == 7
+        assert rows[code].sentiment_sample_stats.unavailable_answer_count == 10
+    assert rows[
+        "sentiment_positive_presence_rate"
+    ].sentiment_sample_stats == rows[
+        "sentiment_negative_presence_rate"
+    ].sentiment_sample_stats
 
 
 def test_same_day_runs_merge_observations_not_average_rates(golden_scope):
@@ -1731,3 +1748,651 @@ def test_aggregate_metrics_raises_when_brand_success_missing_target(golden_scope
             ["sentiment_unavailable_rate"],
             (),
         )
+
+
+# --- Sentiment presence: target-brand-mentioned sample pool ---
+
+
+@dataclass
+class SentimentEngineScope:
+    db: Any
+    project: MonitorProject
+    target_brand: Brand
+    competitor_brand: Brand
+    prompts: list[Prompt]
+    runs: list[MonitorRun]
+    scopes_by_run: dict[int, dict[str, RunBrandScope]]
+
+
+def _seed_sentiment_engine_scope(
+    db,
+    session_factory,
+    *,
+    run_count: int = 1,
+    prompt_count: int = 6,
+) -> SentimentEngineScope:
+    ensure_fact_tables(db)
+    init_segment_ids(session_factory)
+
+    project = MonitorProject(
+        project_name="metric-engine-mentioned-sentiment",
+        status="active",
+        timezone="Asia/Shanghai",
+    )
+    db.add(project)
+    db.flush()
+
+    target = Brand(
+        project_id=project.id,
+        brand_name="杭州宋城",
+        brand_type="target",
+        status="active",
+    )
+    competitor = Brand(
+        project_id=project.id,
+        brand_name="竞品乐园",
+        brand_type="competitor",
+        status="active",
+    )
+    db.add_all([target, competitor])
+    db.flush()
+
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="mentioned-sentiment",
+        version_no="v1",
+        status="active",
+        prompt_count=prompt_count,
+    )
+    db.add(prompt_set)
+    db.flush()
+
+    prompts = [
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code=f"m{index + 1:02d}",
+            prompt_text=f"自然推荐问题 {index + 1}",
+            contains_brand=False,
+            enabled=True,
+            sort_order=index,
+        )
+        for index in range(prompt_count)
+    ]
+    db.add_all(prompts)
+    db.flush()
+
+    platform = db.execute(
+        select(AIPlatform).where(AIPlatform.platform_code == "qwen")
+    ).scalar_one_or_none()
+    if platform is None:
+        platform = AIPlatform(
+            platform_code="qwen",
+            platform_name="通义",
+            adapter_type="openai_compatible",
+            enabled=True,
+        )
+        db.add(platform)
+        db.flush()
+
+    day = datetime(2026, 7, 11, 10, 0, 0)
+    runs: list[MonitorRun] = []
+    scopes_by_run: dict[int, dict[str, RunBrandScope]] = {}
+    for index in range(run_count):
+        run = _eligible_run(
+            db,
+            project=project,
+            prompt_set=prompt_set,
+            platform_codes=["qwen"],
+            run_no=f"SENT-{project.id}-{index + 1}",
+            completed_at=day.replace(minute=index + 1),
+        )
+        scopes = brand_facts_repo.freeze_run_brand_scope(db, run)
+        scopes_by_run[run.id] = {scope.brand_role: scope for scope in scopes}
+        runs.append(run)
+    db.flush()
+    return SentimentEngineScope(
+        db=db,
+        project=project,
+        target_brand=target,
+        competitor_brand=competitor,
+        prompts=prompts,
+        runs=runs,
+        scopes_by_run=scopes_by_run,
+    )
+
+
+def _add_presence_obs(
+    ctx: SentimentEngineScope,
+    *,
+    prompt: int = 0,
+    platform_code: str = "qwen",
+    run_index: int = 0,
+    status: str = "success",
+    is_valid: bool = True,
+    contains_brand: bool = False,
+    brand_status: str | None = "success",
+    mentioned: bool | None = True,
+    sentiment_label: str | None = None,
+    sentiment_status: str | None = None,
+    mention_count: int = 1,
+    competitor_mentioned: bool = False,
+) -> Observation:
+    run = ctx.runs[run_index]
+    obs = _add_obs(
+        ctx.db,
+        project_id=ctx.project.id,
+        run_id=run.id,
+        prompt_id=ctx.prompts[prompt].id,
+        platform_code=platform_code,
+        status=status,
+        is_valid=is_valid,
+        contains_brand=contains_brand,
+        text=f"mentioned-{prompt}-{run_index}-{platform_code}",
+    )
+    if status != "success" or not is_valid or brand_status is None:
+        return obs
+    _brand_state(ctx.db, obs.id, brand_status)
+    if brand_status != "success":
+        return obs
+
+    roles = ctx.scopes_by_run[run.id]
+    if mentioned is not None:
+        target_fact = _obs_brand(
+            ctx.db,
+            observation_id=obs.id,
+            scope=roles["target"],
+            is_mentioned=mentioned,
+            mention_count=mention_count if mentioned else 0,
+            sentiment_label=sentiment_label,
+        )
+        if mentioned and sentiment_status is not None:
+            _sentiment_state(
+                ctx.db,
+                observation_id=obs.id,
+                observation_brand_id=target_fact.id,
+                status=sentiment_status,
+            )
+    if competitor_mentioned:
+        _obs_brand(
+            ctx.db,
+            observation_id=obs.id,
+            scope=roles["competitor"],
+            is_mentioned=True,
+            mention_count=1,
+        )
+    return obs
+
+
+def _presence_day_scope(ctx: SentimentEngineScope, **overrides):
+    params: dict[str, Any] = {
+        "project_id": ctx.project.id,
+        "start_at": datetime(2026, 7, 11, 0, 0, 0),
+        "end_at": datetime(2026, 7, 11, 23, 59, 59),
+    }
+    params.update(overrides)
+    return resolve_observation_scope(
+        ctx.db, ObservationScopeRequest(**params)
+    )
+
+
+_ALL_SENTIMENT_CODES = [
+    "sentiment_positive_presence_rate",
+    "sentiment_negative_presence_rate",
+    "sentiment_positive_only_rate",
+    "sentiment_neutral_rate",
+    "sentiment_negative_only_rate",
+    "sentiment_mixed_rate",
+    "brand_not_mentioned_rate",
+    "sentiment_unavailable_rate",
+]
+
+
+def _presence_aggregates(ctx: SentimentEngineScope, scope) -> dict[str, Any]:
+    results = aggregate_metrics(ctx.db, scope, _ALL_SENTIMENT_CODES, ())
+    return {item.metric_code: item for item in results}
+
+
+def test_sentiment_presence_uses_target_brand_mentioned_pool(db, session_factory):
+    """自然问题回答只要实际提及目标品牌，就进入新 presence 样本池。"""
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx, prompt=1, sentiment_label="negative", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx, prompt=2, sentiment_label="mixed", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx, prompt=3, sentiment_label="neutral", sentiment_status="success"
+    )
+    _add_presence_obs(ctx, prompt=4, sentiment_status="failed")
+    _add_presence_obs(ctx, prompt=5, mentioned=False)
+    db.flush()
+
+    rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+
+    positive = rows["sentiment_positive_presence_rate"]
+    negative = rows["sentiment_negative_presence_rate"]
+    assert positive.numerator == Decimal("2")
+    assert negative.numerator == Decimal("2")
+    assert positive.denominator == Decimal("5")
+    assert negative.denominator == Decimal("5")
+    assert positive.metric_value == Decimal("0.4")
+    assert negative.metric_value == Decimal("0.4")
+    assert positive.data_status == "incomplete"
+    assert negative.data_status == "incomplete"
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 5
+    assert positive.sentiment_sample_stats.analyzed_answer_count == 4
+    assert positive.sentiment_sample_stats.unavailable_answer_count == 1
+    assert positive.sentiment_sample_stats == negative.sentiment_sample_stats
+    assert positive.quality.analyzer_coverage["sentiment"] == Decimal("0.8")
+
+    # 六类 outcome 仍以品牌导向回答为分母，自然回答不得污染诊断分布。
+    six_outcome = rows["sentiment_positive_only_rate"]
+    assert six_outcome.denominator is None
+    assert six_outcome.numerator == Decimal("0")
+    assert six_outcome.metric_value is None
+    assert six_outcome.data_status == "unavailable"
+    assert six_outcome.sentiment_sample_stats is None
+    for code in _ALL_SENTIMENT_CODES[2:]:
+        assert rows[code].sentiment_sample_stats is None
+
+
+def test_sentiment_presence_mixed_counts_both_and_dedups_repeated_mentions(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx,
+        prompt=0,
+        sentiment_label="mixed",
+        sentiment_status="success",
+        mention_count=99,
+    )
+    _add_presence_obs(
+        ctx, prompt=1, sentiment_label="positive", sentiment_status="success"
+    )
+    db.flush()
+
+    rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+    positive = rows["sentiment_positive_presence_rate"]
+    negative = rows["sentiment_negative_presence_rate"]
+
+    assert positive.numerator == Decimal("2")
+    assert negative.numerator == Decimal("1")
+    assert positive.denominator == Decimal("2")
+    assert negative.denominator == Decimal("2")
+    assert positive.metric_value == Decimal("1")
+    assert negative.metric_value == Decimal("0.5")
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 2
+
+
+def test_sentiment_presence_keeps_exact_counts_when_partially_analyzed(
+    db, session_factory
+):
+    """D=3、K=1：计数必须来自原始整数，不能由覆盖率反推。"""
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(ctx, prompt=1, sentiment_status="failed")
+    _add_presence_obs(ctx, prompt=2, sentiment_status=None)
+    db.flush()
+
+    rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+    positive = rows["sentiment_positive_presence_rate"]
+    negative = rows["sentiment_negative_presence_rate"]
+
+    assert positive.denominator == Decimal("3")
+    assert positive.numerator == Decimal("1")
+    assert positive.metric_value == Decimal("1") / Decimal("3")
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 3
+    assert positive.sentiment_sample_stats.analyzed_answer_count == 1
+    assert positive.sentiment_sample_stats.unavailable_answer_count == 2
+    assert positive.quality.analyzer_coverage["sentiment"] == (
+        Decimal("1") / Decimal("3")
+    )
+    assert negative.numerator == Decimal("0")
+    assert negative.metric_value == Decimal("0")
+    assert positive.data_status == "incomplete"
+
+
+def test_sentiment_presence_all_unavailable_differs_from_all_neutral(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(ctx, prompt=0, sentiment_status="failed")
+    _add_presence_obs(ctx, prompt=1, sentiment_status=None)
+    _add_presence_obs(ctx, prompt=2, sentiment_status="failed")
+    db.flush()
+
+    unavailable_rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+    positive = unavailable_rows["sentiment_positive_presence_rate"]
+    assert positive.denominator == Decimal("3")
+    assert positive.numerator == Decimal("0")
+    assert positive.metric_value is None
+    assert positive.data_status == "unavailable"
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 3
+    assert positive.sentiment_sample_stats.analyzed_answer_count == 0
+    assert positive.sentiment_sample_stats.unavailable_answer_count == 3
+    assert positive.quality.analyzer_coverage["sentiment"] == Decimal("0")
+
+    ctx_2 = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx_2, prompt=0, sentiment_label="neutral", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx_2, prompt=1, sentiment_label="neutral", sentiment_status="success"
+    )
+    db.flush()
+
+    neutral_rows = _presence_aggregates(ctx_2, _presence_day_scope(ctx_2))
+    neutral_positive = neutral_rows["sentiment_positive_presence_rate"]
+    neutral_negative = neutral_rows["sentiment_negative_presence_rate"]
+    assert neutral_positive.denominator == Decimal("2")
+    assert neutral_positive.numerator == Decimal("0")
+    assert neutral_positive.metric_value == Decimal("0")
+    assert neutral_negative.metric_value == Decimal("0")
+    assert neutral_positive.data_status == "complete"
+    assert neutral_positive.quality.analyzer_coverage["sentiment"] == Decimal("1")
+
+
+def test_sentiment_presence_zero_mentions_carries_zero_stats(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(ctx, prompt=0, mentioned=False, competitor_mentioned=True)
+    _add_presence_obs(ctx, prompt=1, brand_status="failed")
+    _add_presence_obs(ctx, prompt=2, status="failed", brand_status=None)
+    # 失败/无效回答即使留有品牌事实也不能进入新样本池，更不能触发完整性哨兵。
+    invalid_obs = _add_presence_obs(ctx, prompt=3, is_valid=False)
+    _brand_state(db, invalid_obs.id, "success")
+    _obs_brand(
+        db,
+        observation_id=invalid_obs.id,
+        scope=ctx.scopes_by_run[ctx.runs[0].id]["target"],
+        is_mentioned=True,
+        sentiment_label="positive",
+    )
+    failed_obs = _add_presence_obs(ctx, prompt=4, status="failed")
+    _brand_state(db, failed_obs.id, "success")
+    _obs_brand(
+        db,
+        observation_id=failed_obs.id,
+        scope=ctx.scopes_by_run[ctx.runs[0].id]["target"],
+        is_mentioned=True,
+        sentiment_label="positive",
+    )
+    db.flush()
+
+    rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+    positive = rows["sentiment_positive_presence_rate"]
+    negative = rows["sentiment_negative_presence_rate"]
+    for row in (positive, negative):
+        assert row.numerator == Decimal("0")
+        assert row.denominator is None
+        assert row.metric_value is None
+        assert row.data_status == "unavailable"
+        assert row.sentiment_sample_stats.mentioned_answer_count == 0
+        assert row.sentiment_sample_stats.analyzed_answer_count == 0
+        assert row.sentiment_sample_stats.unavailable_answer_count == 0
+        assert row.quality.analyzer_coverage["sentiment"] is None
+
+
+def test_sentiment_presence_brand_failure_does_not_enter_denominator(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(ctx, prompt=1, brand_status="failed")
+    db.flush()
+
+    rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+    positive = rows["sentiment_positive_presence_rate"]
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 1
+    assert positive.sentiment_sample_stats.analyzed_answer_count == 1
+    assert positive.metric_value == Decimal("1")
+    assert positive.data_status == "incomplete"
+    assert positive.quality.analyzer_coverage["brand"] == Decimal("0.5")
+
+
+def test_sentiment_presence_complete_requires_full_brand_coverage(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(ctx, prompt=1, mentioned=False)
+    db.flush()
+
+    rows = _presence_aggregates(ctx, _presence_day_scope(ctx))
+    positive = rows["sentiment_positive_presence_rate"]
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 1
+    assert positive.sentiment_sample_stats.analyzed_answer_count == 1
+    assert positive.quality.analyzer_coverage["brand"] == Decimal("1")
+    assert positive.data_status == "complete"
+
+
+def test_sentiment_presence_integrity_missing_target_fact_raises(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(ctx, prompt=0, mentioned=None)
+    db.flush()
+
+    with pytest.raises(ValueError, match="missing target fact"):
+        aggregate_metrics(
+            ctx.db,
+            _presence_day_scope(ctx),
+            ["sentiment_positive_presence_rate"],
+            (),
+        )
+
+
+def test_sentiment_presence_integrity_bad_label_raises(db, session_factory):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="angry", sentiment_status="success"
+    )
+    db.flush()
+
+    with pytest.raises(ValueError, match="unsupported target sentiment label"):
+        aggregate_metrics(
+            ctx.db,
+            _presence_day_scope(ctx),
+            ["sentiment_positive_presence_rate"],
+            (),
+        )
+
+
+def test_sentiment_presence_mixed_request_keeps_pools_isolated(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx, prompt=1, sentiment_label="negative", sentiment_status="success"
+    )
+    _add_presence_obs(ctx, prompt=2, sentiment_status="failed")
+    # 品牌导向样本只进入六类诊断分母。
+    _add_presence_obs(
+        ctx,
+        prompt=3,
+        contains_brand=True,
+        sentiment_label="positive",
+        sentiment_status="success",
+    )
+    _add_presence_obs(ctx, prompt=4, contains_brand=True, mentioned=False)
+    db.flush()
+
+    scope = _presence_day_scope(ctx)
+    mixed = _presence_aggregates(ctx, scope)
+    presence_only = aggregate_metrics(
+        ctx.db,
+        scope,
+        [
+            "sentiment_positive_presence_rate",
+            "sentiment_negative_presence_rate",
+        ],
+        (),
+    )
+    presence_only_rows = {item.metric_code: item for item in presence_only}
+
+    for code in (
+        "sentiment_positive_presence_rate",
+        "sentiment_negative_presence_rate",
+    ):
+        assert mixed[code].numerator == presence_only_rows[code].numerator
+        assert mixed[code].denominator == presence_only_rows[code].denominator
+        assert mixed[code].sentiment_sample_stats == (
+            presence_only_rows[code].sentiment_sample_stats
+        )
+        assert (
+            mixed[code].sentiment_sample_stats.mentioned_answer_count == 4
+        )
+        assert mixed[code].data_status == presence_only_rows[code].data_status
+    assert mixed["sentiment_positive_presence_rate"].numerator == Decimal("2")
+    assert mixed["sentiment_negative_presence_rate"].numerator == Decimal("1")
+
+    assert mixed["sentiment_positive_only_rate"].denominator == Decimal("2")
+    assert mixed["brand_not_mentioned_rate"].denominator == Decimal("2")
+    assert mixed["brand_not_mentioned_rate"].numerator == Decimal("1")
+    assert mixed["sentiment_positive_only_rate"].sentiment_sample_stats is None
+
+
+def test_sentiment_presence_pools_multiple_runs_and_platforms_before_division(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory, run_count=2)
+    # Run 1 / qwen: prompt 0 positive, prompt 1 negative → 2 answers, P=1,N=1.
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx, prompt=1, sentiment_label="negative", sentiment_status="success"
+    )
+    # Run 2 / doubao: prompt 0 neutral, prompt 1 failed → 2 answers, P=N=0.
+    _add_presence_obs(
+        ctx,
+        prompt=0,
+        platform_code="doubao",
+        run_index=1,
+        sentiment_label="neutral",
+        sentiment_status="success",
+    )
+    _add_presence_obs(
+        ctx, prompt=1, platform_code="doubao", run_index=1, sentiment_status="failed"
+    )
+    db.flush()
+
+    full_scope = _presence_day_scope(ctx)
+    rows = _presence_aggregates(ctx, full_scope)
+    positive = rows["sentiment_positive_presence_rate"]
+    negative = rows["sentiment_negative_presence_rate"]
+    # 池化计数：1/4；不是两次 Run 比率的平均。
+    assert positive.denominator == Decimal("4")
+    assert positive.numerator == Decimal("1")
+    assert positive.metric_value == Decimal("0.25")
+    assert negative.numerator == Decimal("1")
+    assert negative.metric_value == Decimal("0.25")
+    assert positive.sentiment_sample_stats.mentioned_answer_count == 4
+    assert positive.sentiment_sample_stats.analyzed_answer_count == 3
+    assert positive.sentiment_sample_stats.unavailable_answer_count == 1
+
+    qwen_scope = _presence_day_scope(ctx, platform_codes=["qwen"])
+    qwen_rows = _presence_aggregates(ctx, qwen_scope)
+    assert qwen_rows["sentiment_positive_presence_rate"].denominator == Decimal("2")
+    assert qwen_rows["sentiment_positive_presence_rate"].metric_value == Decimal(
+        "0.5"
+    )
+
+    prompt_scope = _presence_day_scope(ctx, prompt_ids=[ctx.prompts[0].id])
+    prompt_rows = _presence_aggregates(ctx, prompt_scope)
+    prompt_positive = prompt_rows["sentiment_positive_presence_rate"]
+    assert prompt_positive.denominator == Decimal("2")
+    assert prompt_positive.numerator == Decimal("1")
+    assert prompt_positive.metric_value == Decimal("0.5")
+    assert prompt_rows["sentiment_negative_presence_rate"].numerator == Decimal("0")
+
+    run_scope = _presence_day_scope(ctx, run_id=ctx.runs[1].id)
+    run_rows = _presence_aggregates(ctx, run_scope)
+    run_positive = run_rows["sentiment_positive_presence_rate"]
+    assert run_positive.denominator == Decimal("2")
+    assert run_positive.metric_value == Decimal("0")
+    assert run_positive.sentiment_sample_stats.mentioned_answer_count == 2
+    assert run_positive.sentiment_sample_stats.analyzed_answer_count == 1
+    assert run_positive.data_status == "incomplete"
+
+
+def test_sentiment_presence_grouped_by_platform_keeps_per_group_stats(
+    db, session_factory
+):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    _add_presence_obs(
+        ctx, prompt=0, sentiment_label="positive", sentiment_status="success"
+    )
+    _add_presence_obs(
+        ctx,
+        prompt=1,
+        platform_code="doubao",
+        sentiment_label="negative",
+        sentiment_status="success",
+    )
+    _add_presence_obs(ctx, prompt=2, platform_code="doubao", sentiment_status="failed")
+    db.flush()
+
+    results = aggregate_metrics(
+        ctx.db,
+        _presence_day_scope(ctx),
+        [
+            "sentiment_positive_presence_rate",
+            "sentiment_negative_presence_rate",
+        ],
+        ("platform_code",),
+    )
+    by_key = {(item.metric_code, item.group_key): item for item in results}
+    qwen_positive = by_key[("sentiment_positive_presence_rate", ("qwen",))]
+    doubao_positive = by_key[("sentiment_positive_presence_rate", ("doubao",))]
+    doubao_negative = by_key[("sentiment_negative_presence_rate", ("doubao",))]
+    assert qwen_positive.sentiment_sample_stats.mentioned_answer_count == 1
+    assert qwen_positive.sentiment_sample_stats.analyzed_answer_count == 1
+    assert doubao_positive.sentiment_sample_stats.mentioned_answer_count == 2
+    assert doubao_positive.sentiment_sample_stats.analyzed_answer_count == 1
+    assert doubao_positive.sentiment_sample_stats.unavailable_answer_count == 1
+    # 负面标签 1 条 / 提及分母 2（情感失败仍保留在 D）。
+    assert doubao_negative.numerator == Decimal("1")
+    assert doubao_negative.denominator == Decimal("2")
+    assert doubao_negative.metric_value == Decimal("0.5")
+    assert doubao_positive.data_status == "incomplete"
+
+
+def test_sentiment_presence_empty_scope_returns_zero_stats(db, session_factory):
+    ctx = _seed_sentiment_engine_scope(db, session_factory)
+    empty_scope = _presence_day_scope(
+        ctx,
+        start_at=datetime(2026, 7, 20, 0, 0, 0),
+        end_at=datetime(2026, 7, 20, 23, 59, 59),
+    )
+    results = aggregate_metrics(
+        ctx.db,
+        empty_scope,
+        [
+            "sentiment_positive_presence_rate",
+            "sentiment_negative_presence_rate",
+        ],
+        (),
+    )
+    rows = {item.metric_code: item for item in results}
+    for row in rows.values():
+        assert row.data_status == "unavailable"
+        assert row.denominator is None
+        assert row.sentiment_sample_stats.mentioned_answer_count == 0
+        assert row.sentiment_sample_stats.analyzed_answer_count == 0
+        assert row.sentiment_sample_stats.unavailable_answer_count == 0

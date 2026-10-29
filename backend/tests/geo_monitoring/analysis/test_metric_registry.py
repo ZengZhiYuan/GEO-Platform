@@ -60,3 +60,27 @@ def test_sample_scopes_and_sentiment_pool():
     )
     assert METRIC_DEFINITIONS["top3_rate"].parameters["n"] == 3
     assert METRIC_DEFINITIONS["comprehensive_rank"].aggregate_kind == "rank"
+
+
+def test_presence_metrics_use_mentioned_brand_pool_at_version_two():
+    six_outcomes = {
+        "sentiment_positive_only_rate",
+        "sentiment_neutral_rate",
+        "sentiment_negative_only_rate",
+        "sentiment_mixed_rate",
+        "brand_not_mentioned_rate",
+        "sentiment_unavailable_rate",
+    }
+    for code in six_outcomes:
+        definition = METRIC_DEFINITIONS[code]
+        assert definition.sample_scope == "brand_directed_valid"
+        assert definition.metric_version == 1
+
+    for code in (
+        "sentiment_positive_presence_rate",
+        "sentiment_negative_presence_rate",
+    ):
+        definition = METRIC_DEFINITIONS[code]
+        assert definition.sample_scope == "target_brand_mentioned_valid"
+        assert definition.metric_version == 2
+        assert definition.executor_code == "sentiment_presence_rate"
