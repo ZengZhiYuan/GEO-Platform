@@ -1927,9 +1927,19 @@ def test_sentiment_six_outcomes_share_fixed_denominator_observation(client, sess
     assert data["brand_directed_answer_count"] == 10
     assert data["sentiment_unavailable_rate"] != "0"
     assert data["unavailable"]["numerator"] == 2
-    # mixed counts toward both presence rates
-    assert data["sentiment_positive_presence_rate"] == "0.4000"
-    assert data["sentiment_negative_presence_rate"] == "0.4000"
+    # 六类仍用品牌导向分母 10；presence 改用实际提及目标品牌的 7 条回答。
+    assert data["sentiment_positive_presence_rate"] == "0.5714"
+    assert data["sentiment_negative_presence_rate"] == "0.5714"
+    assert data["presence_sample"] == {
+        "sample_scope": "target_brand_mentioned_valid",
+        "metric_version": 2,
+        "mentioned_answer_count": 7,
+        "analyzed_answer_count": 7,
+        "unavailable_answer_count": 0,
+        "coverage_rate": "1.0000",
+        "brand_analysis_coverage_rate": "0.8000",
+        "data_status": "incomplete",
+    }
 
 
 def test_sentiment_failure_not_rewritten_as_neutral_observation(client, session_factory):
@@ -2072,12 +2082,537 @@ def test_sentiment_trend_daily_presence_observation(client, session_factory):
     items = body["data"]["items"]
     assert len(items) >= 1
     day = next(item for item in items if item["date"] == "2026-07-16")
-    assert day["positive_rate"] == "0.4000"
-    assert day["negative_rate"] == "0.4000"
+    assert day["positive_rate"] == "0.5714"
+    assert day["negative_rate"] == "0.5714"
+    assert day["presence_sample"]["mentioned_answer_count"] == 7
+    assert day["presence_sample"]["metric_version"] == 2
+    assert day["presence_sample"]["data_status"] == "incomplete"
     run_ids = set((body["data"].get("data_scope") or {}).get("run_ids") or [])
     assert seeded["run_id"] in run_ids
     assert seeded["running_run_id"] not in run_ids
     assert seeded["incompatible_run_id"] not in run_ids
+
+
+def _seed_presence_project(
+    session_factory,
+    cases: list[dict[str, Any]],
+    *,
+    run_count: int = 1,
+    prompts_contains_brand: bool = False,
+) -> dict:
+    """Seed natural-prompt observations that mention the target brand.
+
+    Each case controls one Observation and its frozen facts. All observations
+    live in the same local business day so overview/trend scopes converge.
+    """
+    with session_factory() as db:
+        _eft_bs(db)
+        db.commit()
+    _isi_bs(session_factory)
+
+    with session_factory() as db:
+        _eft_bs(db)
+        project = MonitorProject(
+            project_name="presence-mentioned-sample",
+            status="active",
+            timezone="Asia/Shanghai",
+        )
+        db.add(project)
+        db.flush()
+        target = Brand(
+            project_id=project.id,
+            brand_name="杭州宋城",
+            brand_type="target",
+            status="active",
+        )
+        competitor = Brand(
+            project_id=project.id,
+            brand_name="竞品乐园",
+            brand_type="competitor",
+            status="active",
+        )
+        db.add_all([target, competitor])
+        db.flush()
+
+        prompt_count = 12
+        prompt_set = PromptSet(
+            project_id=project.id,
+            set_name="presence-mentioned",
+            version_no="v1",
+            status="active",
+            prompt_count=prompt_count,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"p{index + 1:02d}",
+                prompt_text=f"自然推荐问题 {index + 1}",
+                contains_brand=prompts_contains_brand,
+                enabled=True,
+                sort_order=index,
+            )
+            for index in range(prompt_count)
+        ]
+        db.add_all(prompts)
+        db.flush()
+
+        platform_codes = sorted(
+            {str(case.get("platform", "qwen")) for case in cases} or {"qwen"}
+        )
+        for platform_code in platform_codes:
+            existing = db.execute(
+                _select_bs(AIPlatform).where(
+                    AIPlatform.platform_code == platform_code
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                db.add(
+                    AIPlatform(
+                        platform_code=platform_code,
+                        platform_name=platform_code,
+                        adapter_type="openai_compatible",
+                        enabled=True,
+                    )
+                )
+                db.flush()
+
+        day = _dt_bs(2026, 7, 18, 10, 0, 0)
+        runs: list[MonitorRun] = []
+        scopes_by_run: dict[int, dict[str, Any]] = {}
+        for index in range(run_count):
+            run = MonitorRun(
+                run_no=f"PRESENCE-{project.id}-{index + 1}",
+                project_id=project.id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                collection_source="official",
+                normalization_version=_CNV_bs,
+                metric_version=_CMV_bs,
+                fact_schema_version=_CFS_bs,
+                fact_integrity_status="passed",
+                platform_codes=platform_codes,
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                completed_at=day.replace(minute=index + 1),
+                finished_at=day.replace(minute=index + 1),
+                total_tasks=prompt_count,
+                expected_query_count=prompt_count,
+                succeeded_tasks=prompt_count,
+                valid_answer_count=prompt_count,
+            )
+            db.add(run)
+            db.flush()
+            scopes = _bf_bs.freeze_run_brand_scope(db, run)
+            scopes_by_run[run.id] = {
+                scope.brand_role: scope for scope in scopes
+            }
+            runs.append(run)
+
+        for case in cases:
+            run = runs[int(case.get("run", 0))]
+            prompt = prompts[int(case.get("prompt", 0))]
+            status = str(case.get("status", "success"))
+            is_valid = bool(case.get("is_valid", True))
+            obs = _Obs_bs(
+                id=_next_id_bs(),
+                project_id=project.id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=str(case.get("platform", "qwen")),
+                status=status,
+                is_valid=is_valid,
+                contains_brand=bool(case.get("contains_brand", False)),
+                raw_text=f"presence-{prompt.prompt_code}-{run.id}",
+                normalized_text=(
+                    f"presence-{prompt.prompt_code}-{run.id}"
+                    if status == "success"
+                    else None
+                ),
+                normalization_version=_CNV_bs,
+                collected_at=day,
+            )
+            db.add(obs)
+            db.flush()
+            if status != "success" or not is_valid:
+                continue
+
+            brand_status = str(case.get("brand_status", "success"))
+            db.add(
+                _State_bs(
+                    id=_next_id_bs(),
+                    observation_id=obs.id,
+                    observation_brand_id=None,
+                    analyzer_code="brand",
+                    status=brand_status,
+                    analysis_version=_CNV_bs,
+                )
+            )
+            if brand_status != "success":
+                continue
+
+            mentioned = case.get("mentioned", True)
+            if mentioned is None:
+                continue
+            brand_row = _ObsBrand_bs(
+                id=_next_id_bs(),
+                observation_id=obs.id,
+                run_brand_scope_id=scopes_by_run[run.id]["target"].id,
+                is_mentioned=bool(mentioned),
+                mention_count=int(case.get("mention_count", 1)) if mentioned else 0,
+                first_position=0 if mentioned else None,
+                rank_no=1 if mentioned else None,
+                sentiment_label=case.get("label"),
+                analysis_version=_CSAV_bs,
+            )
+            db.add(brand_row)
+            db.flush()
+            sentiment_status = case.get("sentiment_status")
+            if sentiment_status is None and case.get("label") is not None:
+                sentiment_status = "success"
+            if mentioned and sentiment_status is not None:
+                db.add(
+                    _State_bs(
+                        id=_next_id_bs(),
+                        observation_id=obs.id,
+                        observation_brand_id=brand_row.id,
+                        analyzer_code="sentiment",
+                        status=str(sentiment_status),
+                        analysis_version=_CSAV_bs,
+                    )
+                )
+            if case.get("competitor_mentioned"):
+                db.add(
+                    _ObsBrand_bs(
+                        id=_next_id_bs(),
+                        observation_id=obs.id,
+                        run_brand_scope_id=scopes_by_run[run.id]["competitor"].id,
+                        is_mentioned=True,
+                        mention_count=1,
+                        analysis_version=_CSAV_bs,
+                    )
+                )
+            for polarity in case.get("phrases", []):
+                db.add(
+                    _Phrase_bs(
+                        id=_next_id_bs(),
+                        observation_brand_id=brand_row.id,
+                        sentiment=str(polarity),
+                        raw_phrase=f"原始{polarity}",
+                        normalized_phrase=f"归一{polarity}",
+                        evidence_text=obs.raw_text,
+                        confidence=None,
+                        extraction_version=_CSAV_bs,
+                    )
+                )
+
+        db.commit()
+        return {
+            "project_id": project.id,
+            "run_ids": [run.id for run in runs],
+            "target_brand_id": target.id,
+            "prompt_ids": [prompt.id for prompt in prompts],
+        }
+
+
+def test_sentiment_presence_sample_natural_mentions_overview_and_trend(
+    client, session_factory
+):
+    """全自然问题但实际提及目标品牌：出现率有值，旧顶层诊断仍可为空。"""
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "label": "positive"},
+            {
+                "prompt": 1,
+                "label": "mixed",
+                "mention_count": 9,
+                "phrases": ["positive", "negative"],
+            },
+            {"prompt": 2, "label": "negative"},
+            {"prompt": 3, "label": "neutral"},
+            {"prompt": 4, "sentiment_status": "failed"},
+            {"prompt": 5, "mentioned": False},
+        ],
+    )
+    response = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_ids"][0],
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+
+    assert data["sentiment_positive_presence_rate"] == "0.4000"
+    assert data["sentiment_negative_presence_rate"] == "0.4000"
+    assert data["presence_sample"] == {
+        "sample_scope": "target_brand_mentioned_valid",
+        "metric_version": 2,
+        "mentioned_answer_count": 5,
+        "analyzed_answer_count": 4,
+        "unavailable_answer_count": 1,
+        "coverage_rate": "0.8000",
+        "brand_analysis_coverage_rate": "1.0000",
+        "data_status": "incomplete",
+    }
+    # 六类诊断仍为旧口径：无品牌导向样本。
+    assert data["data_status"] == "unavailable"
+    assert data["brand_directed_answer_count"] == 0
+    assert data["sentiment_coverage_rate"] is None
+    assert all(data[outcome]["numerator"] == 0 for outcome in _SIX_OUTCOMES)
+    assert all(data[outcome]["denominator"] == 0 for outcome in _SIX_OUTCOMES)
+
+    trend = client.get(
+        "/api/geo-monitoring/brand-sentiment/trend",
+        params={
+            "project_id": seeded["project_id"],
+            "start_at": "2026-07-18T00:00:00+00:00",
+            "end_at": "2026-07-18T23:59:59+00:00",
+        },
+    )
+    assert trend.status_code == 200, trend.text
+    day = next(
+        item
+        for item in trend.json()["data"]["items"]
+        if item["date"] == "2026-07-18"
+    )
+    assert day["positive_rate"] == "0.4000"
+    assert day["negative_rate"] == "0.4000"
+    assert day["presence_sample"] == data["presence_sample"]
+
+
+def test_sentiment_presence_sample_complete_while_top_status_unavailable(
+    client, session_factory
+):
+    """旧顶层状态 unavailable、新 presence complete、出现率有值可同时成立。"""
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "label": "positive"},
+            {"prompt": 1, "label": "negative"},
+            {"prompt": 2, "label": "mixed"},
+            {"prompt": 3, "label": "neutral"},
+        ],
+    )
+    data = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_ids"][0],
+        },
+    ).json()["data"]
+
+    assert data["data_status"] == "unavailable"
+    assert data["sentiment_coverage_rate"] is None
+    assert data["sentiment_positive_presence_rate"] == "0.5000"
+    assert data["sentiment_negative_presence_rate"] == "0.5000"
+    assert data["presence_sample"]["data_status"] == "complete"
+    assert data["presence_sample"]["mentioned_answer_count"] == 4
+    assert data["presence_sample"]["analyzed_answer_count"] == 4
+    assert data["presence_sample"]["unavailable_answer_count"] == 0
+    assert data["presence_sample"]["coverage_rate"] == "1.0000"
+
+
+def test_sentiment_presence_sample_all_unavailable_keeps_counts(
+    client, session_factory
+):
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "sentiment_status": "failed"},
+            {"prompt": 1, "sentiment_status": "failed"},
+            {"prompt": 2, "sentiment_status": None},
+        ],
+    )
+    data = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_ids"][0],
+        },
+    ).json()["data"]
+
+    assert data["sentiment_positive_presence_rate"] is None
+    assert data["sentiment_negative_presence_rate"] is None
+    assert data["presence_sample"] == {
+        "sample_scope": "target_brand_mentioned_valid",
+        "metric_version": 2,
+        "mentioned_answer_count": 3,
+        "analyzed_answer_count": 0,
+        "unavailable_answer_count": 3,
+        "coverage_rate": "0.0000",
+        "brand_analysis_coverage_rate": "1.0000",
+        "data_status": "unavailable",
+    }
+
+
+def test_sentiment_presence_sample_all_neutral_is_complete_zero(
+    client, session_factory
+):
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "label": "neutral"},
+            {"prompt": 1, "label": "neutral"},
+        ],
+    )
+    data = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_ids"][0],
+        },
+    ).json()["data"]
+
+    assert data["sentiment_positive_presence_rate"] == "0.0000"
+    assert data["sentiment_negative_presence_rate"] == "0.0000"
+    sample = data["presence_sample"]
+    assert sample["mentioned_answer_count"] == 2
+    assert sample["analyzed_answer_count"] == 2
+    assert sample["unavailable_answer_count"] == 0
+    assert sample["coverage_rate"] == "1.0000"
+    assert sample["data_status"] == "complete"
+
+
+def test_sentiment_presence_sample_precise_counts_for_d3_k1(
+    client, session_factory
+):
+    """D=3、K=1：接口计数 3/1/2，覆盖率 "0.3333"，不从比率反推计数。"""
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "label": "positive"},
+            {"prompt": 1, "sentiment_status": "failed"},
+            {"prompt": 2, "sentiment_status": "failed"},
+        ],
+    )
+    data = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_ids"][0],
+        },
+    ).json()["data"]
+
+    assert data["sentiment_positive_presence_rate"] == "0.3333"
+    assert data["sentiment_negative_presence_rate"] == "0.0000"
+    sample = data["presence_sample"]
+    assert sample["mentioned_answer_count"] == 3
+    assert sample["analyzed_answer_count"] == 1
+    assert sample["unavailable_answer_count"] == 2
+    assert sample["coverage_rate"] == "0.3333"
+    assert sample["data_status"] == "incomplete"
+
+
+def test_sentiment_presence_sample_zero_mentions(client, session_factory):
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "mentioned": False},
+            {"prompt": 1, "brand_status": "failed"},
+            {
+                "prompt": 2,
+                "mentioned": False,
+                "competitor_mentioned": True,
+            },
+        ],
+    )
+    data = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            "project_id": seeded["project_id"],
+            "run_id": seeded["run_ids"][0],
+        },
+    ).json()["data"]
+
+    assert data["sentiment_positive_presence_rate"] is None
+    assert data["sentiment_negative_presence_rate"] is None
+    assert data["presence_sample"] == {
+        "sample_scope": "target_brand_mentioned_valid",
+        "metric_version": 2,
+        "mentioned_answer_count": 0,
+        "analyzed_answer_count": 0,
+        "unavailable_answer_count": 0,
+        "coverage_rate": None,
+        "brand_analysis_coverage_rate": "0.6667",
+        "data_status": "unavailable",
+    }
+
+
+def test_sentiment_presence_sample_filters_and_pooling(client, session_factory):
+    seeded = _seed_presence_project(
+        session_factory,
+        [
+            {"prompt": 0, "label": "positive", "run": 0, "platform": "qwen"},
+            {"prompt": 1, "label": "negative", "run": 0, "platform": "qwen"},
+            {"prompt": 0, "label": "neutral", "run": 1, "platform": "doubao"},
+            {
+                "prompt": 1,
+                "sentiment_status": "failed",
+                "run": 1,
+                "platform": "doubao",
+            },
+        ],
+        run_count=2,
+    )
+    common = {"project_id": seeded["project_id"]}
+
+    full = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            **common,
+            "start_at": "2026-07-18T00:00:00+00:00",
+            "end_at": "2026-07-18T23:59:59+00:00",
+        },
+    ).json()["data"]
+    assert full["sentiment_positive_presence_rate"] == "0.2500"
+    assert full["sentiment_negative_presence_rate"] == "0.2500"
+    assert full["presence_sample"]["mentioned_answer_count"] == 4
+    assert full["presence_sample"]["analyzed_answer_count"] == 3
+    assert full["presence_sample"]["unavailable_answer_count"] == 1
+    assert full["presence_sample"]["coverage_rate"] == "0.7500"
+    assert full["presence_sample"]["data_status"] == "incomplete"
+
+    by_prompt = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            **common,
+            "prompt_ids": [seeded["prompt_ids"][0]],
+            "start_at": "2026-07-18T00:00:00+00:00",
+            "end_at": "2026-07-18T23:59:59+00:00",
+        },
+    ).json()["data"]
+    assert by_prompt["sentiment_positive_presence_rate"] == "0.5000"
+    assert by_prompt["sentiment_negative_presence_rate"] == "0.0000"
+    assert by_prompt["presence_sample"]["mentioned_answer_count"] == 2
+
+    by_platform = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={
+            **common,
+            "platform_codes": ["qwen"],
+            "start_at": "2026-07-18T00:00:00+00:00",
+            "end_at": "2026-07-18T23:59:59+00:00",
+        },
+    ).json()["data"]
+    assert by_platform["sentiment_positive_presence_rate"] == "0.5000"
+    assert by_platform["sentiment_negative_presence_rate"] == "0.5000"
+    assert by_platform["presence_sample"]["mentioned_answer_count"] == 2
+
+    by_run = client.get(
+        "/api/geo-monitoring/brand-sentiment/overview",
+        params={**common, "run_id": seeded["run_ids"][1]},
+    ).json()["data"]
+    assert by_run["sentiment_positive_presence_rate"] == "0.0000"
+    assert by_run["sentiment_negative_presence_rate"] == "0.0000"
+    assert by_run["presence_sample"]["mentioned_answer_count"] == 2
+    assert by_run["presence_sample"]["analyzed_answer_count"] == 1
+    assert by_run["presence_sample"]["coverage_rate"] == "0.5000"
+    assert by_run["presence_sample"]["data_status"] == "incomplete"
 
 
 def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
