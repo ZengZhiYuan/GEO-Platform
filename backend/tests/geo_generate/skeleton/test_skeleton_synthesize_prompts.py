@@ -11,8 +11,8 @@ from app.geo_generate.services.skeleton.prompts import (
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_23():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 23
+def test_skeleton_synthesize_prompt_version_is_24():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 24
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():
@@ -35,15 +35,17 @@ def test_skeleton_synthesize_system_prompt_requires_json_output():
 
 
 def test_skeleton_synthesize_system_prompt_defines_max_destination_count():
-    """目的地按景区计：单一景区输出 0；多景区按类型限定范围（多日游 1–5、榜单类 4–8）。"""
+    """目的地按景区计：最小值统一为 2；多日游 2–5、榜单类 4–8；禁止输出 0 或 1。"""
     system = build_skeleton_synthesize_markdown_system_prompt(
         site_name="示例站",
         domain="example.com",
         article_type_name="特色主题攻略",
     )
     assert "按景区计" in system
-    assert "单一景区" in system and "输出 0" in system
-    assert "多日游类骨架在 1 到 5" in system
+    assert "最小值" in system and "2" in system
+    assert "输出 0" not in system
+    assert "目的地最大数量为 0" not in system
+    assert "多日游类骨架在 2 到 5" in system
     assert "榜单类骨架在 4 到 8" in system
     assert "同一景区内的多个景点" in system
 
