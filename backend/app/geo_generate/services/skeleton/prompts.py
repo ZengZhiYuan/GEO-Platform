@@ -20,7 +20,7 @@ from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlI
 # 骨架组合单阶段 synthesize（SPEC §8）
 # ---------------------------------------------------------------------------
 
-SKELETON_SYNTHESIZE_PROMPT_VERSION = 22
+SKELETON_SYNTHESIZE_PROMPT_VERSION = 23
 
 # Markdown 阶段 system prompt 模板：完整三引号字符串一览最终形态。
 
@@ -207,8 +207,9 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 
 4. maxDestinationCount：整数。
    - 骨架只围绕单一景区展开时输出 0。
-   - 骨架允许多个景区时，输出该骨架允许的目的地最大数量，且不小于 2。
+   - 骨架允许多个景区时，输出该骨架允许的目的地最大数量，且不小于 1。
    - 目的地按景区计，同一景区内的多个景点不分别计数。
+   - 按文章类型限定取值范围：多日游类骨架在 1 到 5 之间；榜单类骨架在 4 到 8 之间；其他类型参照正文实际范围就近取小值，但需要合理，禁止夸大。
    - 该字段只描述骨架允许的范围，不要求下游写满该数量，也不改变骨架结构。
    - 不输出字符串、区间或说明文字。
 
@@ -258,7 +259,7 @@ _SKELETON_SYNTHESIZE_MARKDOWN_SYSTEM_PROMPT_TEMPLATE = """\
 5. 是否存在重复章节、空泛表述、过度固定的数量或句式要求。
 6. 主题定位是否具有样本依据，且未与文章类型、对象或客群混淆。
 7. buzzwords 是否真实存在于有效样本中，且没有编造或过度泛化。
-8. maxDestinationCount 是否与骨架的景区范围一致：单一景区为 0，多景区给出不小于 2 的整数上限。
+8. maxDestinationCount 是否与骨架的景区范围一致：单一景区为 0，多景区按类型限定范围（多日游 1–5、榜单类 4–8、其他类型就近取小值，但需要合理），不得超出范围或夸大。
 9. perspective、emotion、emoji 是否按有效样本的主要表达选择，且取值在枚举范围内。
 10. 要点是否说明了具体的信息选择或组织方法；若只剩“生动、自然、丰富、有吸引力”等要求，应具体化或删除。
 11. 是否把样本中的表达偏好写成了强制要求，或者要求每节使用同一种句式、修辞和节奏。
