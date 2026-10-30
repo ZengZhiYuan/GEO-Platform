@@ -1,5 +1,28 @@
 # GEO 生成与分析功能变更
 
+## 2026-10-30 maxDestinationCount 按文章类型限定范围（Prompt v23）
+
+### 变更摘要
+
+骨架合成提示词对 `maxDestinationCount` 增加按文章类型的取值范围约束，解决多景区骨架输出值普遍偏大的问题：
+
+- 单一景区骨架仍输出 `0`；
+- 多日游类骨架在 `1` 到 `5` 之间；
+- 榜单类骨架在 `4` 到 `8` 之间；
+- 其他类型参照正文实际范围就近取小值，禁止夸大；
+- 多景区下限由「不小于 2」放宽为「不小于 1」，与多日游下限 1 对齐。
+
+输出前自检第 8 条同步更新为按类型核对范围。
+
+### 影响范围
+
+- [提示词](../../backend/app/geo_generate/services/skeleton/prompts.py)：Prompt v22 → v23，`maxDestinationCount` 字段规则与自检条目更新；无 schema、API、数据库变化，guide 仍为 v8，历史数据不回填。
+
+### 验证方式
+
+- 更新 `test_skeleton_synthesize_prompts.py`：版本断言改为 23；`maxDestinationCount` 规则断言改为「多日游类骨架在 1 到 5」「榜单类骨架在 4 到 8」。
+- `pytest backend/tests/geo_generate/skeleton`：711 passed / 11 failed，失败项与改动前基线完全一致（4 个 `test_article_types`、3 个 `test_skeleton_classification_execution`、4 个旧文案断言），非本次改动引入。
+
 ## 2026-10-28 骨架分析新增成稿字数档位（Prompt v22 / guide v8）
 
 ### 变更摘要
