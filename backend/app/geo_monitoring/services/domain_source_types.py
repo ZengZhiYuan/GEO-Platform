@@ -1261,6 +1261,11 @@ def build_classified_observation_citations(
         existing_type = getattr(citation, "source_type", None) or (
             citation.get("source_type") if isinstance(citation, Mapping) else None
         )
+        provider_index = getattr(citation, "provider_index", None)
+        citation_no_source = getattr(citation, "citation_no_source", None)
+        if isinstance(citation, Mapping):
+            provider_index = citation.get("provider_index")
+            citation_no_source = citation.get("citation_no_source")
 
         normalized_url = normalize_citation_url(url if isinstance(url, str) else None)
         normalized_domain = domain_from_citation(
@@ -1281,6 +1286,18 @@ def build_classified_observation_citations(
         classified.append(
             ClassifiedCitation(
                 citation_no=int(citation_no or len(classified) + 1),
+                provider_index=(
+                    int(provider_index)
+                    if isinstance(provider_index, int)
+                    and not isinstance(provider_index, bool)
+                    else None
+                ),
+                citation_no_source=(
+                    str(citation_no_source)
+                    if isinstance(citation_no_source, str)
+                    and citation_no_source.strip()
+                    else None
+                ),
                 title=title if isinstance(title, str) else None,
                 url=url if isinstance(url, str) else None,
                 domain=domain if isinstance(domain, str) else None,

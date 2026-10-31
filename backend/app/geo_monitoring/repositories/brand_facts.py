@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_id, next_segment_ids
@@ -14,12 +14,16 @@ from app.geo_monitoring.observation_models import (
     CURRENT_NORMALIZATION_VERSION,
     BrandIdentity,
     BrandIdentityAlias,
+    BrandSentimentPhrase,
     Observation,
     ObservationBrand,
     RunBrandScope,
 )
 from app.geo_monitoring.repositories import brands as brand_repo
 from app.geo_monitoring.repositories.observations import replace_rows_for_observation
+from app.geo_monitoring.source_article_models import (
+    BrandSentimentPhraseCitation,
+)
 from app.geo_monitoring.services.brand_matcher import normalize_brand_match_text
 from app.geo_monitoring.services.brand_scope import build_match_aliases_snapshot
 
@@ -382,5 +386,23 @@ def replace_brand_facts(
         )
         for fact in facts
     ]
+    # 品牌事实整体替换会重建 ObservationBrand ID；先清理其评价词与当前关联，
+    # 防止旧 observation_brand_id 下的短语成为悬挂事实。
+    old_brand_ids = select(ObservationBrand.id).where(
+        ObservationBrand.observation_id == observation.id
+    )
+    old_phrase_ids = select(BrandSentimentPhrase.id).where(
+        BrandSentimentPhrase.observation_brand_id.in_(old_brand_ids)
+    )
+    db.execute(
+        delete(BrandSentimentPhraseCitation).where(
+            BrandSentimentPhraseCitation.phrase_id.in_(old_phrase_ids)
+        )
+    )
+    db.execute(
+        delete(BrandSentimentPhrase).where(
+            BrandSentimentPhrase.observation_brand_id.in_(old_brand_ids)
+        )
+    )
     replace_rows_for_observation(db, ObservationBrand, observation.id, rows)
     return rows

@@ -261,6 +261,8 @@ EXPECTED_MIGRATIONS = [
     "20261019_0066-geo_generate_0013_skeleton_run_analysis.py",
     # 骨架分析改为每周日 22:00，并同步存量平台调度行
     "20261020_0067-geo_generate_0014_skeleton_weekly_schedule.py",
+    # 第一期评价词引用溯源：编号来源、解析元数据与当前关联表
+    "20261031_0068-geo_monitoring_0065_sentiment_sources.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -276,7 +278,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_generate_0014"]
+    assert script_directory.get_heads() == ["geo_monitoring_0065"]
 
 
 def test_periodic_html_migration_extends_current_head():
@@ -495,6 +497,8 @@ def test_only_utc_migration_creates_timestamptz_columns():
             "20260820_0048-geo_generate_0011_geo_skeleton_subtype.py",
             # geo_generate_0012 周配置推送追溯表：审计时间列与 0011 同约定
             "20261017_0065-geo_generate_0012_geo_skeleton_week_config_push.py",
+            # 0065 评价词引用溯源关联表：created_at 沿用 now_store timestamptz 约定
+            "20261031_0068-geo_monitoring_0065_sentiment_sources.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
