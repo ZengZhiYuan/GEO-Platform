@@ -1,8 +1,8 @@
 # GEO 生成与分析 API 接口文档
 
 > 文档依据当前后端源码整理（`backend/app/api/router.py`、`backend/app/geo_generate/api/`、`backend/app/geo_generate/schemas/`）。
-> 更新日期：2026-08-10
-> 接口规模：`/api/geo-generate` 共 **37** 个接口（品牌知识库 29 + 生成文章工作台 8）
+> 更新日期：2026-10-22
+> 接口规模：`/api/geo-generate` 共 **39** 个接口（品牌知识库 29 + 生成文章工作台 10）
 > 在线 OpenAPI：`http://127.0.0.1:8000/docs`（Tag：`GEO 生成与分析`）
 > Apifox 导入：`docs/geo-generate/apifox/geo-generate.openapi.json`（说明见同目录 `README.md`；可用 `export_openapi.py` 重导）
 > 规格与计划：`docs/geo-generate/品牌知识库/2026-08-05-品牌知识库API设计/`（`SPEC.md` / `PLAN.md`）；向量服务见 `docs/geo-generate/品牌知识库/2026-08-06-向量服务接入/SPEC.md`；素材上传与解析解耦见 `docs/geo-generate/品牌知识库/2026-08-06-素材上传与解析解耦/`（`SPEC.md` / `PLAN.md`）；品牌形象见 `docs/geo-generate/品牌知识库/2026-08-06-品牌形象编辑/SPEC.md`；素材解析与 AI 归纳见 `docs/geo-generate/品牌知识库/2026-08-05-素材解析与AI归纳执行器/SPEC.md`；素材已使用状态见 `docs/geo-generate/品牌知识库/2026-08-07-素材已使用状态/`（`SPEC.md` / `PLAN.md`）；同步关注竞品见 `docs/geo-generate/品牌知识库/2026-08-05-同步关注竞品/SPEC.md`；知识库私有竞品隔离见 `docs/geo-generate/品牌知识库/2026-08-07-知识库私有竞品隔离/SPEC.md`；竞品别名智能生成见 `docs/geo-generate/品牌知识库/2026-08-06-竞品别名智能生成/SPEC.md`；生成文章工作台见 `docs/geo-generate/生成文章工作台/` 下各主题 `SPEC.md` / `PLAN.md`
@@ -171,6 +171,7 @@
 | 人工优化分析 | `POST .../optimization-analysis-runs`：异步入队；进行中冲突 → `40948`；broker 不可用抛 `50343` |
 | 人工骨架分析 | `POST .../skeleton-analysis-runs`：请求内同步 Stage A（冻结窗口 / Top N / 分类 task 清单并首轮分发），分类与组合异步；绕过间隔幂等；进行中冲突 → `40948`；broker 预检失败 → `50343` 零写入；不新增骨架 run 列表查询接口 |
 | 发布配置候选 | `POST .../article-config-candidates`：骨架分析结果只读投影；无可用骨架 → `50346`；分析非成功 → `40946` |
+| 手动推送中台 | `POST .../skeleton-analysis-runs/{run_id}/week-config-push`：按 run 强制重推骨架分析结果；每次落新推送记录；run 不存在/跨项目 → `40400`；非终态/无 payload → `40946`；配置未配齐 → `50346`；推送失败 → `50347` |
 | 批量生成文章 | `POST .../generate-articles`：创建前复验后写 `pending` 文章并异步投递；写库前 broker 不可用 → `50343`；信源/类型失效 → `40947` |
 | 文章 CRUD | 列表/详情/保存已实装；仅 `completed` 可保存（`40944`）；任意状态软删且不联动 OSS |
 
@@ -535,6 +536,22 @@ API 不生成 OSS 访问 URL。
 | `article_id` | integer | 文章 ID |
 | `deleted` | boolean | 恒为 `true` |
 
+### 2.28 SkeletonWeekConfigPushResponse（手动推送中台结果）
+
+手动推送接口成功响应 `data`，为本次推送记录摘要。失败时接口返回业务异常，`data` 字段形态相同。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `record_id` | integer | 本次推送记录 ID（`geo_skeleton_week_config_push`） |
+| `run_id` | integer | 骨架分析 run ID |
+| `project_id` | integer | 本平台监测项目 ID（中台 PUT 路径 `projectId`） |
+| `week_start` | string(date) | 本次推送的 `weekStart`（run 创建时冻结，`YYYY-MM-DD`） |
+| `status` | string | 成功响应恒为 `succeeded`；失败异常 `data` 中为 `failed` |
+| `http_status` | integer/null | PUT 响应 HTTP 状态码；登录未到达 PUT 时为空 |
+| `business_code` | integer/null | PUT 响应业务 `code` |
+| `response_summary` | string/null | 脱敏后的上游 `msg` |
+| `error_message` | string/null | 脱敏后的失败摘要；业务失败追加完整上游响应原文 |
+
 ---
 
 ## 3. 资源与路由总览
@@ -614,6 +631,7 @@ API 不生成 OSS 访问 URL。
 | GET | `/projects/{project_id}/optimization-issues` | 查询待优化问题（含冷启动 ensure） |
 | POST | `/projects/{project_id}/optimization-analysis-runs` | 人工触发优化分析（异步） |
 | POST | `/projects/{project_id}/skeleton-analysis-runs` | 人工触发骨架分析（同步 Stage A，分类/组合异步） |
+| POST | `/projects/{project_id}/skeleton-analysis-runs/{run_id}/week-config-push` | 手动触发骨架分析结果推送中台（强制重推，同步） |
 | POST | `/projects/{project_id}/article-config-candidates` | 发布配置候选（骨架投影） |
 | POST | `/projects/{project_id}/generate-articles` | 批量生成文章（异步创建与投递） |
 | GET | `/projects/{project_id}/articles` | 文章分页列表 |
@@ -1747,6 +1765,67 @@ curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/skeleton-analys
 }
 ```
 
+### 12.4 手动触发骨架分析结果推送中台
+
+| 项目 | 说明 |
+| --- | --- |
+| **接口名称** | 手动触发骨架分析结果推送中台（按 run 强制重推，同步返回结果） |
+| **请求方式** | `POST` |
+| **接口路径** | `/api/geo-generate/projects/{project_id}/skeleton-analysis-runs/{run_id}/week-config-push` |
+
+无 Body。**出参 `data`：** [SkeletonWeekConfigPushResponse](#228-skeletonweekconfigpushresponse手动推送中台结果)
+
+**行为要点：**
+
+1. 按 `run_id` 指定 run，`project_id` 用于租户与归属校验；run 不属于该项目按不存在处理 → `40400`。
+2. 仅 `succeeded` / `partial_success` run 可推；其他状态 → `40946`（`data={"id","status"}`）。
+3. 固定绕过「同 run 已成功则跳过」的自动幂等：手动调用即重推，每次落新 `geo_skeleton_week_config_push` 记录。中台 PUT 按 `weekStart` 覆盖同一周配置。
+4. 推送内容使用 run 冻结的 `weekStart`、已落库 guide（v4–v7）与已生成的 `analysisReason`；不重算分析、不触发新 run、不回填历史。
+5. 无可推 payload（零可用骨架 / 新版 run 整体分析理由未生成）→ `40946`。
+6. 中台配置未配齐 → `50346`（`data.missing_keys` 列出缺失键名）。
+7. 登录或 PUT 失败 → `50347`（`data` 为本次推送记录摘要，`error_message` 含脱敏上游响应原文）。
+8. 同步执行：一次登录 + 一次 PUT，各 30 秒超时；建议客户端 timeout **≥ 60 秒**。
+
+**错误码：** `40400`、`40946`、`50346`、`50347`、`422`、`40101`。
+
+**调用示例：**
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/geo-generate/projects/13/skeleton-analysis-runs/1201/week-config-push"
+```
+
+**成功响应示例：**
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "record_id": 88,
+    "run_id": 1201,
+    "project_id": 13,
+    "week_start": "2026-10-19",
+    "status": "succeeded",
+    "http_status": 200,
+    "business_code": 200,
+    "response_summary": "操作成功",
+    "error_message": null
+  }
+}
+```
+
+**失败响应示例（未配置中台凭据）：**
+
+```json
+{
+  "code": 50346,
+  "message": "中台推送能力未配置",
+  "data": {
+    "missing_keys": ["GEO_GENERATE_COPYWRITING_PASSWORD"]
+  }
+}
+```
+
 ---
 
 ## 13. 发布配置候选与批量生成
@@ -1929,7 +2008,8 @@ curl -X DELETE "http://127.0.0.1:8000/api/geo-generate/projects/13/articles/9"
 | `40947` | 409 | 发布配置已失效（信源或文章类型不再是当前候选），请重新选择 |
 | `40948` | 409 | 同项目同类型任务执行中（骨架或优化分析 `pending`/`running`）；`data` 含进行中 `id`/`status`；靠 `message` 区分类型 |
 | `50343` | 503 | 生成分发器不可用：人工触发优化/骨架分析，或批量生成写库前 broker 预检失败（零写入）——靠 `message` 区分 |
-| `50346` | 503 | 暂无可用的信源骨架分析结果（发布配置候选）；亦用于优化理由生成能力未配置等场景（靠 `message` 区分） |
+| `50346` | 503 | 暂无可用的信源骨架分析结果（发布配置候选）；亦用于优化理由生成能力未配置、手动推送中台配置未配齐等场景（靠 `message` 区分） |
+| `50347` | 503 | 手动推送骨架分析结果到中台失败（登录 / PUT / 网络异常）；`data` 为本次推送记录摘要，`error_message` 含脱敏上游响应原文 |
 
 任务去重键：`project_id` + `brand_id` + `task_type` + `trigger_type` + `input_hash`。
 

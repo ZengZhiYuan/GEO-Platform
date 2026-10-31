@@ -68,8 +68,9 @@ class _FakePage:
 
 
 class _FakeContext:
-    def __init__(self, factory: "FakePlaywrightFactory") -> None:
+    def __init__(self, factory: "FakePlaywrightFactory", kwargs: dict[str, Any]) -> None:
         self._factory = factory
+        self.kwargs = kwargs
         self.route_handlers: list[Any] = []
         self.html = factory.html
         self.title = factory.title
@@ -88,9 +89,10 @@ class _FakeBrowser:
     def __init__(self, factory: "FakePlaywrightFactory") -> None:
         self._factory = factory
 
-    async def new_context(self, **_kwargs: Any) -> _FakeContext:
+    async def new_context(self, **kwargs: Any) -> _FakeContext:
         self._factory.contexts_created += 1
-        return _FakeContext(self._factory)
+        self._factory.context_kwargs.append(dict(kwargs))
+        return _FakeContext(self._factory, kwargs)
 
     async def close(self) -> None:
         self._factory.browser_closed = True
@@ -128,6 +130,7 @@ class FakePlaywrightFactory:
         self.contexts_created = 0
         self.contexts_closed = 0
         self.browser_closed = False
+        self.context_kwargs: list[dict[str, Any]] = []
         self.html = html
         self.title = title
         self.launch_delay = launch_delay
@@ -233,6 +236,35 @@ def test_render_html_uses_per_call_security_policy() -> None:
         # 第二次调用换白名单：校验用的是这次传入的 policy_b，不是构造时留存的策略。
         with pytest.raises(FetchSecurityError):
             await runtime.render_html("https://a.example/x", security_policy=policy_b)
+        await runtime.aclose()
+
+    asyncio.run(_run())
+
+
+def test_render_html_forwards_user_agent_to_context() -> None:
+    async def _run() -> None:
+        fake_factory = FakePlaywrightFactory()
+        runtime = PlaywrightRuntime(
+            timeout_seconds=5,
+            concurrency=1,
+            max_html_bytes=10_000,
+            factory=fake_factory,
+        )
+        mobile_ua = (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        )
+        await runtime.render_html(
+            "https://example.com/a",
+            security_policy=allow_public_example,
+            user_agent=mobile_ua,
+        )
+        assert fake_factory.context_kwargs[-1].get("user_agent") == mobile_ua
+        # 不传时保持默认行为（不注入自定义 UA）
+        await runtime.render_html(
+            "https://example.com/b", security_policy=allow_public_example
+        )
+        assert "user_agent" not in fake_factory.context_kwargs[-1]
         await runtime.aclose()
 
     asyncio.run(_run())

@@ -576,34 +576,62 @@ class Settings(BaseSettings):
     GEO_GENERATE_VECTORIZE_STALE_SECONDS: int = Field(default=300, gt=0)
 
     # 生成域信源文章骨架分析（确定性管线；凭证复用 GEO_GENERATE_LLM_*）
-    GEO_GENERATE_SKELETON_TOP_SOURCES: int = Field(default=20, gt=0)
+    # Stage A 信源域名白名单（逗号分隔，全取不截断；空白名单 = 选不到信源）；
+    # 仅统计非目标导向问题（contains_brand=False）的引用
+    GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST: str = Field(
+        default=(
+            "tw.trip.com,m.toutiao.com,m.dianping.com,"
+            "iesdouyin.com,m.ctrip.com,zhuanlan.zhihu.com"
+        )
+    )
+    # 分类单批 URL 数上限：token 预算之外的第二道闸门（动态分批见下）
     GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE: int = Field(default=200, gt=0)
+    # 单次分类 LLM 调用总 token 预算（1 字符 ≈ 1.5 token 折算，动态分批依据）
+    GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET: int = Field(default=256000, gt=0)
+    # 正文缓存复用新鲜度（天），仅在读取复用时按 fetched_at + TTL 判定
+    GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS: int = Field(default=7, gt=0)
     GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS: int = Field(default=20, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
     GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY: int = Field(default=3, gt=0)
     GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
     GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
-    GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=8_000, gt=0)
+    GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=20_000, gt=0)
     # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
     GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
-    # 骨架分析定时批次的项目级触发间隔（天）
-    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=30, gt=0)
+    # 骨架分析每次 run 的数据窗口（天）：取近 N 天引用；不参与批次去重
+    GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS: int = Field(default=7, gt=0)
     # 分类/组合 task Actor 墙钟与 lease；lease 必须严格大于对应 Actor 时限
     GEO_GENERATE_SKELETON_CLASSIFY_ACTOR_TIME_LIMIT_SECONDS: int = Field(
         default=900, gt=0
     )
     GEO_GENERATE_SKELETON_CLASSIFY_LEASE_SECONDS: int = Field(default=1200, gt=0)
-    # 组合最坏预算：抓取（30 URL / 并发 3 ≈ 500s）+ 两阶段 LLM 6 次 × 300s
-    # 超时 = 1800s，合计 ≈ 2300s；2400s 留有余量，lease 严格大于 Actor 时限。
+    # 组合最坏预算：纯合成（不再含抓取；正文读缓存）——select N + 预算淘汰 +
+    # 单阶段 LLM 3 次 × 300s 超时 ≈ 900s；1800s 留有余量，lease 严格大于 Actor 时限。
     GEO_GENERATE_SKELETON_COMBO_ACTOR_TIME_LIMIT_SECONDS: int = Field(
-        default=2400, gt=0
+        default=1800, gt=0
     )
-    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2700, gt=0)
+    GEO_GENERATE_SKELETON_COMBO_LEASE_SECONDS: int = Field(default=2100, gt=0)
     GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS: int = Field(default=2, gt=0)
     # 调和批次大小（业务内部执行参数）；调和触发时间由 geo_schedule 平台行
     # skeleton.reconciliation 控制（Task 16 已删除旧间隔 Settings 键）。
     GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE: int = Field(default=200, gt=0)
     GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE: int = Field(default=50, gt=0)
+    # run 级整体分析理由的 system+user 输入字符上限（run 创建时快照冻结）；
+    # 部署应匹配实际模型窗口并预留输出空间
+    GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS: int = Field(
+        default=30_000, gt=0
+    )
+
+    # 骨架周配置推送中台（文案生成系统）；加密登录复用 core.oss_login_crypto。
+    # 前 5 项任一为空 = 功能关闭：run 收尾跳过推送，只记 info 日志（不报错）。
+    # POST 路径 projectId 不在此配置：取 run 的本平台监测项目 ID（2026-10-19 修订）。
+    GEO_GENERATE_COPYWRITING_BASE_URL: str = ""
+    GEO_GENERATE_COPYWRITING_CLIENT_ID: str = ""
+    GEO_GENERATE_COPYWRITING_USERNAME: str = ""
+    GEO_GENERATE_COPYWRITING_PASSWORD: SecretStr = SecretStr("")
+    GEO_GENERATE_COPYWRITING_RSA_PUBLIC_KEY: str = ""
+    GEO_GENERATE_COPYWRITING_TENANT_ID: str = "000000"
+    GEO_GENERATE_COPYWRITING_TIMEOUT_SECONDS: int = Field(default=30, gt=0)
 
     # 生成文章工作台（LangGraph agentic RAG；凭证复用 GEO_GENERATE_LLM_*）
     # agent 循环预算（映射 recursion_limit）；Actor 墙钟为兜底，两者职责不混用
@@ -814,8 +842,9 @@ class Settings(BaseSettings):
         "GEO_GENERATE_AI_SUMMARY_STALE_SECONDS",
         "GEO_GENERATE_KB_TIMEOUT_SECONDS",
         "GEO_GENERATE_VECTORIZE_STALE_SECONDS",
-        "GEO_GENERATE_SKELETON_TOP_SOURCES",
         "GEO_GENERATE_SKELETON_CLASSIFY_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_CLASSIFY_TOKEN_BUDGET",
+        "GEO_GENERATE_SKELETON_CONTENT_CACHE_TTL_DAYS",
         "GEO_GENERATE_SKELETON_FETCH_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_TIMEOUT_SECONDS",
         "GEO_GENERATE_SKELETON_PLAYWRIGHT_CONCURRENCY",
@@ -830,6 +859,7 @@ class Settings(BaseSettings):
         "GEO_GENERATE_SKELETON_TASK_MAX_ATTEMPTS",
         "GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE",
         "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE",
+        "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS",
         "GEO_GENERATE_ARTICLE_AGENT_MAX_STEPS",
         "GEO_GENERATE_ARTICLE_ACTOR_TIME_LIMIT_SECONDS",
         "GEO_GENERATE_OPTIMIZATION_ANALYSIS_ACTOR_TIME_LIMIT_SECONDS",

@@ -64,7 +64,7 @@ def build_article_chat_model(settings: Settings | None = None) -> ChatOpenAI:
         base_url=base_url,
         api_key=api_key,
         timeout=timeout,
-        temperature=0,
+        temperature=0.7,
         max_retries=max(0, max_attempts - 1),
     )
 

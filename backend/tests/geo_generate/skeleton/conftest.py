@@ -18,13 +18,14 @@ from typing import Any
 
 import pytest
 
+from app.core.config import Settings
 from app.core.id_generator_runtime import next_segment_id
 from app.core.timezone import now_store
 from app.geo_generate.article_types import SKELETON_ARTICLE_TYPES
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.llm import GenerateLlmError
-from app.geo_generate.services.skeleton.guide_schema import GuideJson
+from app.geo_generate.services.skeleton.guide_schema import GuideJson, SkeletonGuide
 from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
     CURRENT_FACT_SCHEMA_VERSION,
@@ -129,13 +130,43 @@ def valid_guide() -> GuideJson:
     )
 
 
-def valid_response_for(codes: list[str]) -> str:
-    """构造分类批次的合法 JSON 响应（classification / classification_execution 用）。"""
+def valid_skeleton_guide() -> SkeletonGuide:
+    """合法 v8 Stage C JSON 产出（synthesize 测试的默认 parsed 产出）。"""
+    return SkeletonGuide.model_validate(
+        {
+            "schema_version": 8,
+            "title": "阅读场景与核心体验结合，突出读者收益。",
+            "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
+            "buzzwords": ["特种兵式遛娃"],
+            "maxDestinationCount": 0,
+            "perspective": "third",
+            "emotion": "low",
+            "emoji": "none",
+            "wordCountLevel": 5,
+        }
+    )
+
+
+def valid_response_for(
+    codes: list[str], subtypes: list[str | None] | None = None
+) -> str:
+    """构造分类批次的合法 JSON 响应（classification / classification_execution 用）。
+
+    ``subtypes`` 缺省时全部为 null（显式「无法判断」出口，合法）；传显式
+    列表可覆盖为二级 code。
+    """
+    subtype_list = subtypes if subtypes is not None else [None] * len(codes)
     return json.dumps(
         {
             "classifications": [
-                {"index": i, "article_type_code": code}
-                for i, code in enumerate(codes)
+                {
+                    "index": i,
+                    "article_type_code": code,
+                    "article_subtype_code": subtype,
+                }
+                for i, (code, subtype) in enumerate(
+                    zip(codes, subtype_list, strict=True)
+                )
             ]
         },
         ensure_ascii=False,
@@ -210,6 +241,9 @@ class FakeLlm:
             if isinstance(outcome, response_format):
                 return outcome
             return response_format.model_validate(outcome)
+        # 默认产出按契约分派：synthesize 用 v7 SkeletonGuide，其余用 v3 GuideJson
+        if response_format is SkeletonGuide:
+            return valid_skeleton_guide()
         return valid_guide()
 
     def generate_text(
@@ -374,6 +408,12 @@ def pending_skeleton_run(db):
     return _seed_run(db)
 
 
+def _default_source_domain_whitelist() -> list[str]:
+    """Stage A 信源白名单默认值（与 config 保持同一事实来源）。"""
+    raw = Settings(_env_file=None).GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 def _seed_citations(
     db,
     *,
@@ -384,9 +424,15 @@ def _seed_citations(
     """写入 Stage A 实际查询的监测引用；domains=0 时不写引用。
 
     下沉自 test_skeleton_preparation；preparation / manual_trigger_api 共享。
+    种子域名取默认信源白名单前 N 个，保证默认配置下 Stage A 能选中。
     """
     if domains <= 0:
         return
+    whitelist = _default_source_domain_whitelist()
+    if domains > len(whitelist):
+        raise ValueError(
+            f"种子域名数 {domains} 超过默认白名单 {len(whitelist)} 个，请显式指定白名单"
+        )
     ensure_fact_tables(db)
     prompt_set = PromptSet(
         project_id=project_id,
@@ -444,7 +490,7 @@ def _seed_citations(
     db.flush()
     citation_no = 0
     for domain_i in range(domains):
-        domain = f"src-{domain_i:02d}.example.com"
+        domain = whitelist[domain_i]
         for url_i in range(urls_per_domain):
             citation_no += 1
             url = f"https://{domain}/p{url_i}"

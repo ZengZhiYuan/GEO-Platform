@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -80,6 +80,24 @@ class SkeletonAnalysisRunResponse(BaseModel):
     combo_failed: int
     initialization_elapsed_ms: int
     error_message: ErrorSummaryApi = None
+
+
+class SkeletonWeekConfigPushResponse(BaseModel):
+    """手动触发骨架周配置推送成功响应 data（本次推送记录摘要）。
+
+    失败不返回本结构：接口以业务异常返回，``data`` 同字段形态便于前端复用。
+    成功时 ``status`` 恒为 ``succeeded``。
+    """
+
+    record_id: int
+    run_id: int
+    project_id: int
+    week_start: date
+    status: str
+    http_status: int | None = None
+    business_code: int | None = None
+    response_summary: str | None = None
+    error_message: str | None = None
 
 
 class ArticleTypeRef(BaseModel):

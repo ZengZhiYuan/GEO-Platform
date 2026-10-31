@@ -38,8 +38,27 @@ class _ClaimedRun:
     tenant_id: int | None
     window_start: datetime
     window_end: datetime
-    top_n: int
     params: dict
+
+
+def _resolve_source_domain_whitelist(params: dict, settings: Any | None) -> list[str]:
+    """优先读 run.params 冻结的白名单；缺键（改造前存量 run）回退当前配置。
+
+    params 中显式空列表是「配置清空 = 零信源」的有效语义，不触发回退。
+    """
+    if "source_domain_whitelist" in params:
+        return list(params["source_domain_whitelist"] or [])
+    from app.geo_generate.services.skeleton.pipeline import (
+        DEFAULT_SOURCE_DOMAIN_WHITELIST,
+        _resolve_settings,
+        _settings_csv_list,
+    )
+
+    return _settings_csv_list(
+        _resolve_settings(settings),
+        "GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST",
+        DEFAULT_SOURCE_DOMAIN_WHITELIST,
+    )
 
 
 def _elapsed_ms(started: float) -> int:
@@ -206,7 +225,6 @@ def prepare_skeleton_run(
             # 否则下游窗口解析会把 naive 值当成项目本地时间而整体偏移。
             window_start=store_to_utc(claimed.window_start),
             window_end=store_to_utc(claimed.window_end),
-            top_n=int(claimed.top_n),
             params=dict(claimed.params or {}),
         )
         db.commit()
@@ -224,7 +242,9 @@ def prepare_skeleton_run(
                 project_id=claimed_run.project_id,
                 window_start=claimed_run.window_start,
                 window_end=claimed_run.window_end,
-                top_n=claimed_run.top_n,
+                source_domain_whitelist=_resolve_source_domain_whitelist(
+                    claimed_run.params, settings
+                ),
             )
         finally:
             read_db.close()
