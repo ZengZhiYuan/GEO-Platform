@@ -55,6 +55,18 @@ from app.geo_monitoring.services.observation_scope import (
     resolve_scope_mode,
 )
 from app.geo_monitoring.services.projects import require_active_project
+from app.geo_monitoring.sentiment_source_schemas import (
+    PhraseSourcePage,
+    PhraseSourceQuery,
+    PhraseSourceSummary,
+)
+from app.geo_monitoring.services.sentiment_sources import (
+    PhraseSourceScope,
+    get_phrase_source_summary,
+    list_phrase_source_citations,
+    list_phrase_sources,
+    rebuild_brand_phrase_sources,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -284,11 +296,13 @@ def _persist_validated_observation_brand_sentiment_success(
     model_name: str | None,
     analysis_version: int = CURRENT_SENTIMENT_ANALYSIS_VERSION,
     analysis_state: ObservationAnalysisState | None = None,
+    execution_token: str | None = None,
 ) -> SentimentLabel:
     """来源中立成功持久化：整体替换短语、写入显式标签与品牌级 success 状态。
 
     Provider 路径直接调用（confidence 可为 NULL、标签可来自 provider_sentiment）；
     LLM 路径经 ``persist_observation_brand_sentiment_success`` 过滤后调用。
+    开关开启时在同一受保护事务内重建评价词引用关联。
     """
     ids = next_segment_ids(len(phrase_payloads)) if phrase_payloads else []
     rows = [
@@ -321,6 +335,12 @@ def _persist_validated_observation_brand_sentiment_success(
         existing=analysis_state,
     )
     db.flush()
+    if get_settings().SENTIMENT_SOURCE_ENABLED:
+        rebuild_brand_phrase_sources(
+            db,
+            observation_brand_id=observation_brand.id,
+            execution_token=execution_token,
+        )
     return sentiment_label
 
 
@@ -336,6 +356,7 @@ def persist_observation_brand_sentiment_success(
     answer_text: str | None = None,
     analysis_version: int = CURRENT_SENTIMENT_ANALYSIS_VERSION,
     analysis_state: ObservationAnalysisState | None = None,
+    execution_token: str | None = None,
 ) -> SentimentLabel:
     """LLM 路径成功包装器：置信度/证据/品牌指向过滤后写入共享持久化内核。"""
     terms = list(brand_terms or ())
@@ -386,6 +407,7 @@ def persist_observation_brand_sentiment_success(
         model_name=model_name,
         analysis_version=analysis_version,
         analysis_state=analysis_state,
+        execution_token=execution_token,
     )
 
 
@@ -914,6 +936,7 @@ async def extract_observation_brand_sentiments_for_run(
             analysis_state=_existing_state(
                 job.observation_id, job.observation_brand_id
             ),
+            execution_token=execution_token,
         )
         db.commit()
         extracted_count += 1
@@ -937,6 +960,7 @@ async def extract_observation_brand_sentiments_for_run(
                 analysis_state=_existing_state(
                     job.observation_id, job.observation_brand_id
                 ),
+                execution_token=execution_token,
             )
             extracted_count += 1
         else:
@@ -1245,6 +1269,117 @@ def get_brand_sentiment_trend(
     return {"items": items, "data_scope": data_scope}
 
 
+@dataclass(frozen=True)
+class _PhraseQueryContext:
+    project: Any
+    scope: ObservationScope
+    data_scope: dict[str, Any]
+    target_brand: Any | None
+    phrase_value: str
+    conditions: tuple[Any, ...]
+
+
+def _resolve_phrase_query_context(
+    db: Session,
+    *,
+    project_id: int,
+    normalized_phrase: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+    prompt_type: str | None = None,
+    sentiment: str | None = None,
+    keyword: str | None = None,
+    run_id: int | None = None,
+) -> _PhraseQueryContext:
+    """原下钻与来源接口共用的范围/筛选取数（单一 eligible 规则）。"""
+    from app.core.exceptions import BusinessException
+
+    project, scope, data_scope = _resolve_sentiment_observation_scope(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+    )
+    phrase_value = unquote(normalized_phrase or "").strip()
+    target_brand = (
+        _get_active_target_brand(db, project_id)
+        if phrase_value and scope.eligible.run_ids
+        else None
+    )
+    sentiment_value = (sentiment or "").strip() or None
+    if sentiment_value and sentiment_value not in _PHRASE_SENTIMENTS:
+        raise BusinessException(
+            message="sentiment 仅支持 positive、negative 或 neutral",
+            code=40001,
+            status_code=400,
+        )
+    keyword_value = (keyword or "").strip() or None
+    prompt_type_value = (prompt_type or "").strip() or None
+
+    conditions: list[Any] = []
+    if target_brand is not None:
+        conditions = [
+            Observation.project_id == project_id,
+            Observation.run_id.in_(scope.eligible.run_ids),
+            Observation.status == "success",
+            Observation.is_valid.is_(True),
+            RunBrandScope.configured_brand_id_snapshot == target_brand.id,
+            RunBrandScope.brand_role == "target",
+            BrandSentimentPhrase.normalized_phrase == phrase_value,
+        ]
+        if scope.prompt_ids is not None:
+            conditions.append(
+                Observation.prompt_id.in_(scope.prompt_ids or (-1,))
+            )
+        if scope.platform_codes is not None:
+            conditions.append(
+                Observation.platform_code.in_(
+                    scope.platform_codes or ("__none__",)
+                )
+            )
+        if sentiment_value:
+            conditions.append(BrandSentimentPhrase.sentiment == sentiment_value)
+        if keyword_value:
+            like = f"%{keyword_value}%"
+            conditions.append(
+                BrandSentimentPhrase.normalized_phrase.like(like)
+                | BrandSentimentPhrase.raw_phrase.like(like)
+            )
+        if prompt_type_value:
+            conditions.append(
+                Observation.prompt_id.in_(
+                    select(Prompt.id).where(
+                        Prompt.prompt_type == prompt_type_value
+                    )
+                )
+            )
+    return _PhraseQueryContext(
+        project=project,
+        scope=scope,
+        data_scope=data_scope,
+        target_brand=target_brand,
+        phrase_value=phrase_value,
+        conditions=tuple(conditions),
+    )
+
+
+def _empty_phrase_page(
+    *, page: int, page_size: int, data_scope: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "items": [],
+        "total": 0,
+        "page": page,
+        "page_size": page_size,
+        "data_scope": data_scope,
+    }
+
+
 def list_brand_sentiment_phrases(
     db: Session,
     *,
@@ -1427,69 +1562,26 @@ def list_brand_sentiment_phrase_answers(
     page_size: int = 20,
     run_id: int | None = None,
 ) -> dict[str, Any]:
-    _project, scope, data_scope = _resolve_sentiment_observation_scope(
+    context = _resolve_phrase_query_context(
         db,
         project_id=project_id,
+        normalized_phrase=normalized_phrase,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
     )
-    phrase_value = unquote(normalized_phrase or "").strip()
-    if not phrase_value or not scope.eligible.run_ids:
-        return {
-            "items": [],
-            "total": 0,
-            "page": page,
-            "page_size": page_size,
-            "data_scope": data_scope,
-        }
-
-    target_brand = _get_active_target_brand(db, project_id)
-    if target_brand is None:
-        return {
-            "items": [],
-            "total": 0,
-            "page": page,
-            "page_size": page_size,
-            "data_scope": data_scope,
-        }
-
-    sentiment_value = (sentiment or "").strip() or None
-    if sentiment_value and sentiment_value not in _PHRASE_SENTIMENTS:
-        from app.core.exceptions import BusinessException
-
-        raise BusinessException(
-            message="sentiment 仅支持 positive、negative 或 neutral",
-            code=40001,
-            status_code=400,
-        )
-    keyword_value = (keyword or "").strip() or None
-    prompt_type_value = (prompt_type or "").strip() or None
-
-    conditions = [
-        Observation.project_id == project_id,
-        Observation.run_id.in_(scope.eligible.run_ids),
-        Observation.status == "success",
-        Observation.is_valid.is_(True),
-        RunBrandScope.configured_brand_id_snapshot == target_brand.id,
-        RunBrandScope.brand_role == "target",
-        BrandSentimentPhrase.normalized_phrase == phrase_value,
-    ]
-    if scope.prompt_ids is not None:
-        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
-    if scope.platform_codes is not None:
-        conditions.append(
-            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
-        )
-    if sentiment_value:
-        conditions.append(BrandSentimentPhrase.sentiment == sentiment_value)
-    if keyword_value:
-        like = f"%{keyword_value}%"
-        conditions.append(
-            BrandSentimentPhrase.normalized_phrase.like(like)
-            | BrandSentimentPhrase.raw_phrase.like(like)
+    if (
+        not context.phrase_value
+        or not context.scope.eligible.run_ids
+        or context.target_brand is None
+    ):
+        return _empty_phrase_page(
+            page=page, page_size=page_size, data_scope=context.data_scope
         )
 
     rows = list(
@@ -1505,26 +1597,10 @@ def list_brand_sentiment_phrase_answers(
             )
             .join(Observation, Observation.id == ObservationBrand.observation_id)
             .join(RunBrandScope, RunBrandScope.id == ObservationBrand.run_brand_scope_id)
-            .where(*conditions)
+            .where(*context.conditions)
             .order_by(BrandSentimentPhrase.id.desc())
         ).all()
     )
-
-    if prompt_type_value:
-        prompt_ids_needed = {obs.prompt_id for _phrase, obs in rows}
-        prompt_types = {
-            row.id: row.prompt_type
-            for row in db.execute(
-                select(Prompt).where(Prompt.id.in_(prompt_ids_needed or {-1}))
-            )
-            .scalars()
-            .all()
-        }
-        rows = [
-            (phrase, obs)
-            for phrase, obs in rows
-            if prompt_types.get(obs.prompt_id) == prompt_type_value
-        ]
 
     total = len(rows)
     start = max(page - 1, 0) * page_size
@@ -1535,7 +1611,7 @@ def list_brand_sentiment_phrase_answers(
             "total": total,
             "page": page,
             "page_size": page_size,
-            "data_scope": data_scope,
+            "data_scope": context.data_scope,
         }
 
     prompt_ids_needed = {obs.prompt_id for _p, obs in page_rows}
@@ -1589,10 +1665,203 @@ def list_brand_sentiment_phrase_answers(
             }
         )
 
+    if get_settings().SENTIMENT_SOURCE_ENABLED:
+        page_phrase_ids = [phrase.id for phrase, _obs in page_rows]
+        citations_by_phrase = list_phrase_source_citations(
+            db, phrase_ids=page_phrase_ids
+        )
+        for item, (phrase, _obs) in zip(items, page_rows, strict=True):
+            item["phrase_id"] = phrase.id
+            item["citation_resolution"] = phrase.citation_resolution_json
+            item["source_citations"] = [
+                citation.model_dump()
+                for citation in citations_by_phrase.get(phrase.id, ())
+            ]
+
     return {
         "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
-        "data_scope": data_scope,
+        "data_scope": context.data_scope,
     }
+
+
+def _require_source_tenant(project: Any) -> int:
+    if project.tenant_id is None:
+        from app.core.exceptions import BusinessException
+
+        raise BusinessException(
+            message="项目缺少租户范围，无法提供评价词来源（tenant_scope_missing）",
+            code=40970,
+            status_code=409,
+            data={"reason": "tenant_scope_missing"},
+        )
+    return int(project.tenant_id)
+
+
+def _source_query_scope(
+    *,
+    context: _PhraseQueryContext,
+    tenant_id: int,
+    page: int,
+    page_size: int,
+    run_id: int | None,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None,
+    prompt_ids: list[int] | None,
+    prompt_type: str | None,
+    sentiment: str | None,
+    keyword: str | None,
+) -> tuple[PhraseSourceQuery, PhraseSourceScope]:
+    query = PhraseSourceQuery(
+        project_id=context.project.id,
+        normalized_phrase=context.phrase_value,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+    )
+    scope = PhraseSourceScope(
+        project_id=context.project.id,
+        tenant_id=tenant_id,
+        phrase_value=context.phrase_value,
+        conditions=context.conditions,
+        data_scope=context.data_scope,
+    )
+    return query, scope
+
+
+def list_brand_sentiment_phrase_sources(
+    db: Session,
+    *,
+    project_id: int,
+    normalized_phrase: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+    prompt_type: str | None = None,
+    sentiment: str | None = None,
+    keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    run_id: int | None = None,
+) -> dict[str, Any]:
+    context = _resolve_phrase_query_context(
+        db,
+        project_id=project_id,
+        normalized_phrase=normalized_phrase,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+    )
+    tenant_id = _require_source_tenant(context.project)
+    if (
+        not context.phrase_value
+        or not context.scope.eligible.run_ids
+        or context.target_brand is None
+    ):
+        return PhraseSourcePage(
+            items=[],
+            total=0,
+            page=page,
+            page_size=page_size,
+            data_scope=context.data_scope,
+        ).model_dump()
+    query, source_scope = _source_query_scope(
+        context=context,
+        tenant_id=tenant_id,
+        page=page,
+        page_size=page_size,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+    )
+    return list_phrase_sources(
+        db, query=query, scope=source_scope
+    ).model_dump()
+
+
+def get_brand_sentiment_phrase_source_summary(
+    db: Session,
+    *,
+    project_id: int,
+    normalized_phrase: str,
+    start_at: datetime | None,
+    end_at: datetime | None,
+    platform_codes: list[str] | None = None,
+    prompt_ids: list[int] | None = None,
+    prompt_type: str | None = None,
+    sentiment: str | None = None,
+    keyword: str | None = None,
+    run_id: int | None = None,
+) -> dict[str, Any]:
+    context = _resolve_phrase_query_context(
+        db,
+        project_id=project_id,
+        normalized_phrase=normalized_phrase,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+    )
+    tenant_id = _require_source_tenant(context.project)
+    if (
+        not context.phrase_value
+        or not context.scope.eligible.run_ids
+        or context.target_brand is None
+    ):
+        return PhraseSourceSummary(
+            phrase_count=0,
+            resolved_phrase_count=0,
+            partial_phrase_count=0,
+            not_processed_phrase_count=0,
+            no_marker_phrase_count=0,
+            unresolved_phrase_count=0,
+            ambiguous_phrase_count=0,
+            failed_phrase_count=0,
+            source_phrase_count=0,
+            source_article_count=0,
+            answer_count=0,
+            coverage_rate=None,
+            data_scope=context.data_scope,
+        ).model_dump()
+    query, source_scope = _source_query_scope(
+        context=context,
+        tenant_id=tenant_id,
+        page=1,
+        page_size=1,
+        run_id=run_id,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+    )
+    return get_phrase_source_summary(
+        db, query=query, scope=source_scope
+    ).model_dump()

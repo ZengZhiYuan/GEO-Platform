@@ -111,11 +111,15 @@ def session_factory():
     # Observation 事实表不注册在 Base.metadata（观察模型未随 models/__init__ 导入），
     # 需显式建表；IdSegmentAllocation 与 NEW_FACT_TABLES 供事实 ID 号段生成使用。
     from app.geo_monitoring.observation_models import NEW_FACT_TABLES
+    from app.geo_monitoring.source_article_models import (
+        BrandSentimentPhraseCitation,
+    )
     from app.models.id_segment import IdSegmentAllocation
 
     IdSegmentAllocation.__table__.create(engine, checkfirst=True)
     for table in NEW_FACT_TABLES:
         table.create(engine, checkfirst=True)
+    BrandSentimentPhraseCitation.__table__.create(engine, checkfirst=True)
     from prompt_library_seed import seed_prompt_library
 
     with sessionmaker(bind=engine)() as seed_session:

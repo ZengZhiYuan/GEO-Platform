@@ -1615,6 +1615,40 @@ def test_classify_clips_canonical_site_name_to_existing_limit(session_factory):
         assert len(row.canonical_site_name) == 80
 
 
+def test_build_classified_citations_preserves_numbering_source():
+    """分类映射不得丢弃引用原始编号与来源（0065 溯源契约）。"""
+    from types import SimpleNamespace
+
+    from app.geo_monitoring.services.domain_source_types import (
+        build_classified_observation_citations,
+    )
+
+    classified = build_classified_observation_citations(
+        [
+            SimpleNamespace(
+                citation_no=3,
+                provider_index=3,
+                citation_no_source="provider_index",
+                title="来源A",
+                url="https://example.com/a",
+                is_citation=True,
+            ),
+            SimpleNamespace(
+                citation_no=4,
+                provider_index=3,
+                citation_no_source="generated",
+                title="来源B",
+                url="https://example.com/b",
+                is_citation=True,
+            ),
+        ]
+    )
+    assert [
+        (item.citation_no, item.provider_index, item.citation_no_source)
+        for item in classified
+    ] == [(3, 3, "provider_index"), (4, 3, "generated")]
+
+
 def test_canonical_site_name_requires_declared_source(session_factory):
     """规范名必须与来源成对：手工 UPDATE 漏写来源时直接报错而非被静默覆盖。"""
     from sqlalchemy.exc import IntegrityError

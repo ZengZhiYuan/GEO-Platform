@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.id_generator_runtime import next_segment_id, next_segment_ids
@@ -22,6 +22,9 @@ from app.geo_monitoring.observation_models import (
     PlatformInsight,
 )
 from app.geo_monitoring.services.prompts import PromptBrandMatch
+from app.geo_monitoring.source_article_models import (
+    BrandSentimentPhraseCitation,
+)
 
 # AnalysisState 预加载三态：行对象=已存在；None=已确认不存在；该哨兵=未预加载（默认查询）
 ANALYSIS_STATE_UNSEEN: Any = object()
@@ -165,11 +168,47 @@ def replace_rows_for_observation(
     db.flush()
 
 
+def phrase_ids_for_observation(observation_id: int):
+    """Observation 下全部评价词 ID 子查询（供关联失效复用）。"""
+    return (
+        select(BrandSentimentPhrase.id)
+        .join(
+            ObservationBrand,
+            ObservationBrand.id == BrandSentimentPhrase.observation_brand_id,
+        )
+        .where(ObservationBrand.observation_id == observation_id)
+    )
+
+
+def invalidate_phrase_citations_for_observation(
+    db: Session,
+    observation_id: int,
+) -> None:
+    """引用整体替换前清除该回答的当前关联与解析元数据。
+
+    只删除“当前关联”和可重建的解析状态，不改评价词方向、sentiment_label
+    或任何数值指标；后续由评价词保存路径重新发布。
+    """
+    phrase_ids = phrase_ids_for_observation(observation_id)
+    db.execute(
+        delete(BrandSentimentPhraseCitation).where(
+            BrandSentimentPhraseCitation.observation_id == observation_id
+        )
+    )
+    db.execute(
+        update(BrandSentimentPhrase)
+        .where(BrandSentimentPhrase.id.in_(phrase_ids))
+        .values(citation_resolution_json=None)
+    )
+
+
 def replace_citation_facts(
     db: Session,
     observation_id: int,
     rows: Sequence[ObservationCitation],
 ) -> None:
+    # citation_id 整体替换会让旧关联指向已删除引用，必须先失效。
+    invalidate_phrase_citations_for_observation(db, observation_id)
     replace_rows_for_observation(db, ObservationCitation, observation_id, rows)
 
 
@@ -253,7 +292,18 @@ def replace_sentiment_phrases_for_brand(
     observation_brand_id: int,
     rows: Sequence[BrandSentimentPhrase],
 ) -> None:
-    """按 ObservationBrand 整体替换情感评价词（短事务内幂等重建）。"""
+    """按 ObservationBrand 整体替换情感评价词（短事务内幂等重建）。
+
+    先删除被替换评价词的当前引用关联，避免 phrase_id 重建后留下悬挂关联。
+    """
+    phrase_ids = select(BrandSentimentPhrase.id).where(
+        BrandSentimentPhrase.observation_brand_id == observation_brand_id
+    )
+    db.execute(
+        delete(BrandSentimentPhraseCitation).where(
+            BrandSentimentPhraseCitation.phrase_id.in_(phrase_ids)
+        )
+    )
     db.execute(
         delete(BrandSentimentPhrase).where(
             BrandSentimentPhrase.observation_brand_id == observation_brand_id

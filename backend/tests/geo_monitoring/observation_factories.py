@@ -33,11 +33,15 @@ TEST_ID_NAMESPACE = 12
 def ensure_fact_tables(db: Session) -> None:
     """确保号段表与 Observation 事实表存在（SQLite create_all 可能早于 import）。"""
     from app.geo_monitoring.observation_models import NEW_FACT_TABLES
+    from app.geo_monitoring.source_article_models import (
+        BrandSentimentPhraseCitation,
+    )
 
     bind = db.get_bind()
     IdSegmentAllocation.__table__.create(bind, checkfirst=True)
     for table in NEW_FACT_TABLES:
         table.create(bind, checkfirst=True)
+    BrandSentimentPhraseCitation.__table__.create(bind, checkfirst=True)
 
 
 def init_segment_ids(session_factory: sessionmaker[Session]) -> None:
