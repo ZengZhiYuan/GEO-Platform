@@ -41,8 +41,19 @@ from app.geo_monitoring.reports.report_source_optimization import (
     validate_report_source_optimization_issue,
     validate_report_source_optimization_plan,
 )
+from app.geo_monitoring.reports import report_source_optimization as optimization_module
 
 _REPORT = SimpleNamespace(id=1, project_id=7, tenant_id=None)
+
+
+@pytest.fixture(autouse=True)
+def validation_failure_records(monkeypatch):
+    """隔离最终业务校验失败的外部审计写入；保留真实校验与记录构造。"""
+    records = []
+    monkeypatch.setattr(
+        optimization_module, "build_llm_failure_sink", lambda: records.append, raising=False
+    )
+    return records
 
 
 def _valid_result() -> dict:
@@ -717,7 +728,7 @@ def test_generate_issue_request_carries_exact_allowed_platform_codes():
     assert "molizhishu_deepseek_mobile" in user_prompt
     assert "platform_name" in user_prompt
     assert "不得输出允许列表之外" in user_prompt
-    assert version == "2.1.0"
+    assert version == "2.2.0"
 
 
 def test_issue_validation_accepts_long_platform_code_subset():
@@ -827,6 +838,120 @@ def test_generate_issue_does_not_retry_platform_when_allowlist_missing():
                 llm_client=client,
             )
         )
+    assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize("field", ["problem", "how_to_optimize"])
+def test_generate_issue_source_reference_retry_recovers(field, validation_failure_records):
+    rejected = _long_platform_issue_output()
+    rejected[field] = "建议补充目的地专题与实用问答内容，提高引用覆盖"
+    client = _SequenceIssueLLMClient([rejected, _long_platform_issue_output()])
+
+    validated, result = _run_long_platform_issue(client)
+
+    assert "hk.trip.com" in validated[field]
+    assert len(client.requests) == 2
+    first, retry = client.requests
+    assert first.variables["source_retry_instruction"] == ""
+    instruction = retry.variables["source_retry_instruction"]
+    assert field in instruction
+    assert "source_key" in instruction
+    assert "hk.trip.com" not in instruction
+    assert rejected[field] not in instruction
+    assert retry.variables["source_candidate_json"] == first.variables["source_candidate_json"]
+    assert retry.variables["used_texts_json"] == first.variables["used_texts_json"]
+    assert retry.failure_context.call_id != first.failure_context.call_id
+    assert retry.failure_context.request_id == retry.request_id
+    assert "hk.trip.com" not in retry.request_id
+    assert result.parsed.model_dump(mode="json") == validated
+    assert validation_failure_records == []
+
+
+@pytest.mark.parametrize("field", ["problem", "how_to_optimize"])
+def test_generate_issue_source_reference_retry_fails_closed(field, validation_failure_records):
+    rejected = _long_platform_issue_output()
+    rejected[field] = "建议补充目的地专题与实用问答内容，提高引用覆盖"
+    client = _SequenceIssueLLMClient([rejected])
+
+    message = _run_long_platform_issue_expecting_error(client)
+
+    assert len(client.requests) == 2
+    assert message == f"报告 LLM 输出校验失败（{field} 未指明对应信源）"
+    assert "hk.trip.com" not in message
+    assert len(validation_failure_records) == 1
+    record = validation_failure_records[0]
+    assert record.call_id == client.requests[1].failure_context.call_id
+    assert record.request_id == client.requests[1].request_id
+    assert record.source == "geo_monitoring.report"
+    assert record.biz_type == "geo_report"
+    assert record.biz_id == "1"
+    assert record.project_id == 7
+    assert record.failure_stage == "parse"
+    assert record.error_category == "validation"
+    assert record.error_code == "report_issue_validation_failed"
+    assert record.error_message == message
+    assert json.loads(record.raw_response)[field] == rejected[field]
+    assert "hk.trip.com" in record.rendered_prompt
+    assert record.model == "fake-report-model"
+    assert record.finished_at >= record.started_at
+
+
+@pytest.mark.parametrize("platform_first", [True, False])
+def test_generate_issue_source_reference_and_platform_errors_share_retry_budget(platform_first):
+    missing_source = _long_platform_issue_output()
+    missing_source["how_to_optimize"] = "建议补齐旅游专题的内容结构，提高引用覆盖"
+    illegal_platform = _long_platform_issue_output()
+    illegal_platform["expected_platforms"] = ["DeepSeek移动端"]
+    outputs = [illegal_platform, missing_source] if platform_first else [missing_source, illegal_platform]
+    client = _SequenceIssueLLMClient([*outputs, _long_platform_issue_output()])
+
+    message = _run_long_platform_issue_expecting_error(client)
+
+    assert len(client.requests) == 2
+    assert ("how_to_optimize" if platform_first else "expected_platforms") in message
+
+
+def test_generate_issue_source_reference_retry_preserves_other_quality_checks():
+    missing_source = _long_platform_issue_output()
+    missing_source["how_to_optimize"] = "建议补齐旅游专题的内容结构，提高引用覆盖"
+    duplicate_titles = _long_platform_issue_output()
+    duplicate_titles["article_plan"] = ["旅游攻略专题", "旅游攻略专题"]
+    client = _SequenceIssueLLMClient([missing_source, duplicate_titles])
+
+    message = _run_long_platform_issue_expecting_error(client)
+
+    assert len(client.requests) == 2
+    assert "重复" in message
+
+
+@pytest.mark.parametrize("sink_mode", ["disabled", "create_error", "write_error"])
+def test_generate_issue_source_reference_audit_failure_keeps_original_error(monkeypatch, sink_mode):
+    def broken_sink(_record):
+        raise RuntimeError("private sink detail")
+
+    def build_sink():
+        if sink_mode == "create_error":
+            raise RuntimeError("private sink detail")
+        return None if sink_mode == "disabled" else broken_sink
+
+    monkeypatch.setattr(optimization_module, "build_llm_failure_sink", build_sink, raising=False)
+    rejected = _long_platform_issue_output()
+    rejected["how_to_optimize"] = "建议补齐旅游专题的内容结构，提高引用覆盖"
+    client = _SequenceIssueLLMClient([rejected])
+
+    message = _run_long_platform_issue_expecting_error(client)
+
+    assert len(client.requests) == 2
+    assert message == "报告 LLM 输出校验失败（how_to_optimize 未指明对应信源）"
+
+
+def test_issue_validation_accepts_registered_source_name():
+    issue = _long_platform_issue_output()
+    issue["problem"] = "携程旅行网当前引用覆盖不足，需完善旅游专题"
+    issue["how_to_optimize"] = "建议在携程旅行网完善攻略内容结构并补充演出交通信息"
+    client = _SequenceIssueLLMClient([issue])
+    validated, _ = _run_long_platform_issue(client)
+    assert validated["how_to_optimize"] == issue["how_to_optimize"]
     assert len(client.requests) == 1
 
 

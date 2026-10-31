@@ -156,24 +156,32 @@ def _project_sources(
                 if code in need_platforms and int(count or 0) > 0
             }
         )
-        # 类型：按 citation_count 降序去重；code/name 从 task 投影读取
-        type_best: dict[str, Any] = {}
+        # 类型：按 citation_count 降序去重；code/name 取叶子（guide 冗余列，
+        # 有二级取二级 code 与名，'' 取一级粒度组）
+        type_best: dict[tuple[str, str], Any] = {}
         for r in rows:
-            prev = type_best.get(r.task.article_type_code)
+            leaf_key = (
+                r.guide.article_type_code,
+                r.guide.article_subtype_code or "",
+            )
+            prev = type_best.get(leaf_key)
             if prev is None or int(r.guide.citation_count or 0) > int(
                 prev.guide.citation_count or 0
             ):
-                type_best[r.task.article_type_code] = r
+                type_best[leaf_key] = r
         article_types = [
             PublicationArticleType(
-                article_type_code=code,
-                article_type_name=row.task.article_type_name or code,
+                article_type_code=(
+                    subtype if subtype else code
+                ),
+                article_type_name=row.task.article_type_name or (subtype if subtype else code),
             )
-            for code, row in sorted(
+            for (code, subtype), row in sorted(
                 type_best.items(),
                 key=lambda item: (
                     -int(item[1].guide.citation_count or 0),
-                    item[0],
+                    item[0][0],
+                    item[0][1],
                 ),
             )
         ]

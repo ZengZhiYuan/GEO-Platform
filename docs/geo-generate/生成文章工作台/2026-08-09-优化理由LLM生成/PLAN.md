@@ -40,7 +40,7 @@
 | `backend/tests/geo_generate/test_optimization_reason_prompt.py` | 新增 | Prompt 与结构化校验 |
 | `backend/tests/geo_generate/test_optimization_reason_generator.py` | 新增 | LLM 调用参数和重试矩阵 |
 | 现有优化分析 / LLM / 配置测试 | 修改 | 流水线、Actor、配置及回归 |
-| `backend/scripts/evaluate_optimization_reason.py` | 新增 | 显式运行的匿名化真实模型评测入口 |
+| `backend/scripts/geo_generate/evaluate_optimization_reason.py` | 新增 | 显式运行的匿名化真实模型评测入口 |
 | `backend/scripts/fixtures/optimization_reason_eval_cases.jsonl` | 新增 | 30 个匿名化评测案例及人工期望 |
 
 ### 核心接口
@@ -832,7 +832,7 @@ git commit -m "feat(geo-generate): 发布真实优化理由分析结果"
 
 **Files:**
 
-- Create: `backend/scripts/evaluate_optimization_reason.py`
+- Create: `backend/scripts/geo_generate/evaluate_optimization_reason.py`
 - Create: `backend/scripts/fixtures/optimization_reason_eval_cases.jsonl`
 - Create: `backend/tests/scripts/test_evaluate_optimization_reason.py`
 
@@ -885,7 +885,7 @@ git commit -m "feat(geo-generate): 发布真实优化理由分析结果"
 脚本要求调用者显式传入：
 
 ```bash
-backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \
+backend/.venv/bin/python backend/scripts/geo_generate/evaluate_optimization_reason.py \
   --cases backend/scripts/fixtures/optimization_reason_eval_cases.jsonl \
   --allow-real-llm \
   --report /tmp/optimization-reason-eval-report.jsonl
@@ -910,7 +910,7 @@ backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \
 评分模式固定为：
 
 ```bash
-backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \
+backend/.venv/bin/python backend/scripts/geo_generate/evaluate_optimization_reason.py \
   --score-report /tmp/optimization-reason-eval-report.jsonl \
   --manual-review /tmp/optimization-reason-eval-review.jsonl
 ```
@@ -940,7 +940,7 @@ Expected: PASS；覆盖缺失人工复核时拒绝通过、复核 case_id 不全
 - [ ] **Step 6: 若已获提交授权，提交 Task 6**
 
 ```bash
-git add backend/scripts/evaluate_optimization_reason.py \
+git add backend/scripts/geo_generate/evaluate_optimization_reason.py \
   backend/scripts/fixtures/optimization_reason_eval_cases.jsonl \
   backend/tests/scripts/test_evaluate_optimization_reason.py
 git commit -m "test(geo-generate): 增加优化理由模型评测集"
@@ -1058,7 +1058,7 @@ Expected: 只包含本 PLAN 列出的文件；`.bytro` 保持未跟踪且未被 
 Run:
 
 ```bash
-backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \
+backend/.venv/bin/python backend/scripts/geo_generate/evaluate_optimization_reason.py \
   --cases backend/scripts/fixtures/optimization_reason_eval_cases.jsonl \
   --allow-real-llm \
   --report /tmp/optimization-reason-eval-report.jsonl
@@ -1067,7 +1067,7 @@ backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \
 随后由人工逐例复核合成案例结果，填写 `/tmp/optimization-reason-eval-review.jsonl`，再运行：
 
 ```bash
-backend/.venv/bin/python backend/scripts/evaluate_optimization_reason.py \
+backend/.venv/bin/python backend/scripts/geo_generate/evaluate_optimization_reason.py \
   --score-report /tmp/optimization-reason-eval-report.jsonl \
   --manual-review /tmp/optimization-reason-eval-review.jsonl
 ```

@@ -1462,6 +1462,41 @@ class ConversationAnswersOut(BaseModel):
     data_scope: AnalysisDataScopeRead | None = None
 
 
+class SentimentPresenceSampleRead(BaseModel):
+    """品牌正负面出现率的样本池说明（实际提及目标品牌的有效回答）。
+
+    ``mentioned_answer_count`` 为 D，``analyzed_answer_count`` 为 K，
+    ``unavailable_answer_count`` 固定为 D-K；比率与计数不得互相反推。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    sample_scope: Literal["target_brand_mentioned_valid"] = (
+        "target_brand_mentioned_valid"
+    )
+    metric_version: int = Field(ge=1)
+    mentioned_answer_count: int = Field(ge=0)
+    analyzed_answer_count: int = Field(ge=0)
+    unavailable_answer_count: int = Field(ge=0)
+    coverage_rate: str | None = None
+    brand_analysis_coverage_rate: str | None = None
+    data_status: Literal["complete", "incomplete", "unavailable"]
+
+    @model_validator(mode="after")
+    def _validate_sample_counts(self) -> "SentimentPresenceSampleRead":
+        if self.analyzed_answer_count > self.mentioned_answer_count:
+            raise ValueError("analyzed_answer_count cannot exceed mentioned_answer_count")
+        expected_unavailable = (
+            self.mentioned_answer_count - self.analyzed_answer_count
+        )
+        if self.unavailable_answer_count != expected_unavailable:
+            raise ValueError(
+                "unavailable_answer_count must equal "
+                "mentioned_answer_count - analyzed_answer_count"
+            )
+        return self
+
+
 
 
 

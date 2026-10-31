@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 import pytest
 
@@ -29,9 +30,9 @@ def test_classify_actor_time_limit_defaults_to_15_minutes():
     assert actor_module.skeleton_classify_actor_time_limit_ms(object()) == 900_000
 
 
-def test_combo_actor_time_limit_defaults_to_40_minutes():
-    assert actor_module.analyze_skeleton_combo.options["time_limit"] == 2_400_000
-    assert actor_module.skeleton_combo_actor_time_limit_ms(object()) == 2_400_000
+def test_combo_actor_time_limit_defaults_to_30_minutes():
+    assert actor_module.analyze_skeleton_combo.options["time_limit"] == 1_800_000
+    assert actor_module.skeleton_combo_actor_time_limit_ms(object()) == 1_800_000
 
 
 def test_classify_actor_time_limit_ms_from_settings():
@@ -156,8 +157,9 @@ def test_batch_actor_calls_enqueue_and_dispatches_prepare(monkeypatch, session_f
 
     def fake_enqueue(db, *, dispatch, now=None, settings=None):
         captured["dispatch"] = dispatch
+        captured["now"] = now
         dispatch(42)
-        return SkeletonBatchEnqueueResult(enqueued=1, skipped_recent=0, failed=0)
+        return SkeletonBatchEnqueueResult(enqueued=1, skipped_in_progress=0, failed=0)
 
     monkeypatch.setattr(actor_module, "enqueue_skeleton_batch", fake_enqueue)
     monkeypatch.setattr(
@@ -171,13 +173,16 @@ def test_batch_actor_calls_enqueue_and_dispatches_prepare(monkeypatch, session_f
         lambda *args, **kwargs: pytest.fail("批次不得调用分类执行"),
     )
     try:
-        result = actor_module.run_skeleton_analysis_batch.fn()
+        result = actor_module.run_skeleton_analysis_batch.fn(
+            "2026-10-18T14:00:00+00:00"
+        )
     finally:
         actor_module.reset_session_factory()
 
-    assert result == {"enqueued": 1, "skipped_recent": 0, "failed": 0}
+    assert result == {"enqueued": 1, "skipped_in_progress": 0, "failed": 0}
     assert sent == [42]
     assert captured["dispatch"] is actor_module._dispatch_prepare
+    assert captured["now"].isoformat() == "2026-10-18T14:00:00+00:00"
 
 
 def test_reconcile_actor_declares_queue_and_no_retries():
@@ -215,7 +220,7 @@ def test_reconcile_actor_calls_service_with_bound_dispatch(monkeypatch, session_
 def test_skeleton_analysis_handler_dispatches_batch_actor(
     monkeypatch, session_factory
 ):
-    """调度 Handler 只投递日扫批次 Actor（设计 §8）。"""
+    """调度 Handler 只投递周批次 Actor，并传计划触发时刻。"""
     from app.scheduler.handlers.geo_generate import handle_skeleton_analysis
     from tests.scheduler.test_schedule_handlers import global_context
 
@@ -225,12 +230,14 @@ def test_skeleton_analysis_handler_dispatches_batch_actor(
         "send",
         lambda *args, **kwargs: sent.append((args, kwargs)),
     )
+    planned = datetime(2026, 10, 18, 14, tzinfo=timezone.utc)
     result = handle_skeleton_analysis(
-        global_context("skeleton_analysis"), session_factory=session_factory
+        global_context("skeleton_analysis", planned=planned),
+        session_factory=session_factory,
     )
     assert result.status == "success"
     assert result.details == {"dispatched": True, "queue": "skeleton_analysis"}
-    assert sent == [((), {})]
+    assert sent == [(("2026-10-18T14:00:00+00:00",), {})]
 
 
 def test_skeleton_reconcile_handler_dispatches_actor(monkeypatch, session_factory):

@@ -76,6 +76,30 @@ class MetricQuality:
 
 
 @dataclass(frozen=True)
+class SentimentSampleStats:
+    """Presence 样本池的原始整数计数（只读，不落库）。
+
+    ``mentioned_answer_count`` 为 D，``analyzed_answer_count`` 为 K，
+    ``unavailable_answer_count`` 为 D-K。比率必须由这些原始计数计算，
+    不得从覆盖率或四舍五入后的字符串反推。
+    """
+
+    mentioned_answer_count: int
+    analyzed_answer_count: int
+    unavailable_answer_count: int
+
+    def __post_init__(self) -> None:
+        if self.mentioned_answer_count < 0 or self.analyzed_answer_count < 0:
+            raise ValueError("sentiment sample counts must be non-negative")
+        if self.analyzed_answer_count > self.mentioned_answer_count:
+            raise ValueError("analyzed answers cannot exceed mentioned answers")
+        if self.unavailable_answer_count != (
+            self.mentioned_answer_count - self.analyzed_answer_count
+        ):
+            raise ValueError("unavailable answers must equal mentioned - analyzed")
+
+
+@dataclass(frozen=True)
 class MetricAggregate:
     metric_code: str
     metric_version: int
@@ -85,6 +109,7 @@ class MetricAggregate:
     metric_value: Decimal | None
     data_status: DataStatus
     quality: MetricQuality
+    sentiment_sample_stats: SentimentSampleStats | None = None
 
 
 def classify_target_sentiment_outcome(
@@ -2327,30 +2352,26 @@ def _sentiment_outcome_sql_expr(
     )
 
 
-def _sql_sentiment_metrics(
+def _sentiment_pool_counts(
     db: Session,
     scope: ObservationScope,
-    metric_codes: Sequence[str],
+    sample_scope: str,
     group_by: tuple[str, ...],
-    quality_by_group: dict[tuple[object, ...], MetricQuality],
-) -> dict[str, list[MetricAggregate]]:
-    if not scope.eligible.run_ids:
-        overall = quality_by_group.get((), _empty_quality())
-        return {
-            code: [
-                MetricAggregate(
-                    metric_code=_require_definition(code).metric_code,
-                    metric_version=_require_definition(code).metric_version,
-                    group_key=(),
-                    numerator=Decimal(0),
-                    denominator=None,
-                    metric_value=None,
-                    data_status="unavailable",
-                    quality=overall,
-                )
-            ]
-            for code in metric_codes
-        }
+) -> dict[tuple[object, ...], tuple[dict[str, int], int]]:
+    """Aggregate one sentiment sample pool as ``{group_key: (outcomes, D)}``.
+
+    ``brand_directed_valid`` returns the six-outcome diagnostic distribution;
+    ``target_brand_mentioned_valid`` scans every valid answer and counts the
+    subset whose frozen target fact confirms a mention (D). Integrity sentinels
+    are raised for any row where successful brand analysis lacks the target
+    fact or emits an unsupported sentiment label — the new pool must not hide
+    those rows behind an ``is_mentioned`` filter.
+    """
+    if sample_scope not in {
+        "brand_directed_valid",
+        "target_brand_mentioned_valid",
+    }:
+        raise ValueError(f"unknown sentiment sample_scope: {sample_scope}")
 
     BrandState = aliased(ObservationAnalysisState)
     SentimentState = aliased(ObservationAnalysisState)
@@ -2362,13 +2383,25 @@ def _sql_sentiment_metrics(
         target_brand=TargetBrand,
         sentiment_state=SentimentState,
     )
-    sample_pred = _sample_predicate("brand_directed_valid")
-    base = (
-        select(
-            *group_cols,
-            outcome_expr.label("outcome"),
-            func.count(func.distinct(Observation.id)).label("cnt"),
+    columns = [
+        *group_cols,
+        outcome_expr.label("outcome"),
+        func.count(func.distinct(Observation.id)).label("cnt"),
+    ]
+    mentioned_flag = and_(
+        BrandState.status == "success",
+        TargetBrand.id.is_not(None),
+        TargetBrand.is_mentioned.is_(True),
+    )
+    if sample_scope == "target_brand_mentioned_valid":
+        columns.append(
+            func.count(
+                func.distinct(case((mentioned_flag, Observation.id), else_=None))
+            ).label("mentioned_cnt")
         )
+
+    base = (
+        select(*columns)
         .select_from(Observation)
         .outerjoin(
             BrandState,
@@ -2400,14 +2433,20 @@ def _sql_sentiment_metrics(
                 SentimentState.observation_brand_id == TargetBrand.id,
             ),
         )
-        .where(*_scope_observation_filters(scope), sample_pred)
+        .where(*_scope_observation_filters(scope))
     )
-    if group_cols:
-        stmt = base.group_by(*group_cols, outcome_expr)
+    if sample_scope == "brand_directed_valid":
+        base = base.where(_sample_predicate("brand_directed_valid"))
     else:
-        stmt = base.group_by(outcome_expr)
+        base = base.where(_sample_predicate("all_valid"))
+    stmt = (
+        base.group_by(*group_cols, outcome_expr)
+        if group_cols
+        else base.group_by(outcome_expr)
+    )
 
-    counts: dict[tuple[object, ...], dict[str, int]] = {}
+    outcome_counts: dict[tuple[object, ...], dict[str, int]] = {}
+    mentioned_counts: dict[tuple[object, ...], int] = {}
     for row in db.execute(stmt).all():
         n = len(group_cols)
         group_key = tuple(row[i] for i in range(n))
@@ -2416,67 +2455,174 @@ def _sql_sentiment_metrics(
             raise ValueError("successful brand analysis is missing target fact")
         if outcome == "__integrity_bad_label__":
             raise ValueError("unsupported target sentiment label")
-        counts.setdefault(group_key, {})[outcome] = int(row.cnt or 0)
+        outcome_counts.setdefault(group_key, {})[outcome] = int(row.cnt or 0)
+        if sample_scope == "target_brand_mentioned_valid":
+            # COUNT(DISTINCT ...) is per outcome row; summing across the
+            # outcome rows in one group yields D (each observation belongs to
+            # exactly one outcome).
+            mentioned_counts[group_key] = (
+                mentioned_counts.get(group_key, 0) + int(row.mentioned_cnt or 0)
+            )
 
-    # Ensure groups with quality but zero directed samples still emit.
-    if not counts and not group_by:
-        counts[()] = {}
+    return {
+        group_key: (
+            counts,
+            mentioned_counts.get(group_key, sum(counts.values())),
+        )
+        for group_key, counts in outcome_counts.items()
+    }
 
-    if group_by:
-        for key in quality_by_group:
-            counts.setdefault(key, {})
+
+def _sql_sentiment_metrics(
+    db: Session,
+    scope: ObservationScope,
+    metric_codes: Sequence[str],
+    group_by: tuple[str, ...],
+    quality_by_group: dict[tuple[object, ...], MetricQuality],
+) -> dict[str, list[MetricAggregate]]:
+    definitions = {code: _require_definition(code) for code in metric_codes}
+    presence_codes = {
+        code
+        for code, definition in definitions.items()
+        if definition.executor_code == "sentiment_presence_rate"
+    }
+    if not scope.eligible.run_ids:
+        overall = quality_by_group.get((), _empty_quality())
+        return {
+            code: [
+                MetricAggregate(
+                    metric_code=definitions[code].metric_code,
+                    metric_version=definitions[code].metric_version,
+                    group_key=(),
+                    numerator=Decimal(0),
+                    denominator=None,
+                    metric_value=None,
+                    data_status="unavailable",
+                    quality=overall,
+                    sentiment_sample_stats=(
+                        SentimentSampleStats(0, 0, 0)
+                        if code in presence_codes
+                        else None
+                    ),
+                )
+            ]
+            for code in metric_codes
+        }
+
+    sample_scopes = {
+        definition.sample_scope for definition in definitions.values()
+    }
+    counts_by_scope = {
+        sample_scope: _sentiment_pool_counts(
+            db, scope, sample_scope, group_by
+        )
+        for sample_scope in sample_scopes
+    }
+
+    # Ensure groups with quality but zero samples still emit.
+    group_keys: set[tuple[object, ...]] = set()
+    for scope_counts in counts_by_scope.values():
+        group_keys.update(scope_counts)
+    if not group_by:
+        group_keys.add(())
+    else:
+        group_keys.update(quality_by_group)
 
     out: dict[str, list[MetricAggregate]] = {code: [] for code in metric_codes}
-    for group_key, outcome_counts in counts.items():
+    for group_key in group_keys:
         quality = quality_by_group.get(
             () if not group_by else group_key,
             _empty_quality(),
         )
-        denominator = sum(outcome_counts.values())
-        incomplete = outcome_counts.get("unavailable", 0) > 0
+        directed_outcomes, directed_denominator = counts_by_scope.get(
+            "brand_directed_valid", {}
+        ).get(group_key, ({}, 0))
+        directed_incomplete = directed_outcomes.get("unavailable", 0) > 0
         if quality.expected_count == 0 or (
             not group_by
             and quality.brand_directed_answer_count == 0
-            and denominator == 0
+            and directed_denominator == 0
         ):
             base_status: DataStatus = "unavailable"
-        elif incomplete:
+        elif directed_incomplete:
             base_status = "incomplete"
         else:
             base_status = "complete"
 
         for code in metric_codes:
-            defn = _require_definition(code)
+            defn = definitions[code]
             if defn.executor_code == "sentiment_outcome_rate":
                 outcome = str(defn.parameters["outcome"])
-                numerator = outcome_counts.get(outcome, 0)
-            else:
-                polarity = str(defn.parameters["polarity"])
-                matched = (
-                    {"positive", "mixed"}
-                    if polarity == "positive"
-                    else {"negative", "mixed"}
+                numerator = directed_outcomes.get(outcome, 0)
+                status: DataStatus = (
+                    "unavailable" if directed_denominator == 0 else base_status
                 )
-                numerator = sum(
-                    outcome_counts.get(label, 0) for label in matched
+                out[code].append(
+                    MetricAggregate(
+                        metric_code=defn.metric_code,
+                        metric_version=defn.metric_version,
+                        group_key=group_key,
+                        numerator=Decimal(numerator),
+                        denominator=(
+                            Decimal(directed_denominator)
+                            if directed_denominator
+                            else None
+                        ),
+                        metric_value=_ratio(numerator, directed_denominator),
+                        data_status=status,
+                        quality=quality,
+                    )
                 )
-            # Presence metrics: unavailable when no sample (matches old Python).
-            if defn.executor_code == "sentiment_presence_rate" and denominator == 0:
-                status: DataStatus = "unavailable"
-            elif denominator == 0:
+                continue
+
+            assert defn.executor_code == "sentiment_presence_rate"
+            presence_outcomes, mentioned = counts_by_scope[
+                defn.sample_scope
+            ].get(group_key, ({}, 0))
+            analyzed = sum(
+                presence_outcomes.get(label, 0)
+                for label in _VALID_SENTIMENT_LABELS
+            )
+            polarity = str(defn.parameters["polarity"])
+            matched = (
+                {"positive", "mixed"}
+                if polarity == "positive"
+                else {"negative", "mixed"}
+            )
+            numerator = sum(presence_outcomes.get(label, 0) for label in matched)
+            brand_coverage = quality.analyzer_coverage.get("brand")
+            if mentioned == 0 or analyzed == 0:
                 status = "unavailable"
+            elif analyzed < mentioned or brand_coverage != Decimal(1):
+                status = "incomplete"
             else:
-                status = base_status
+                status = "complete"
+            presence_quality = dataclass_replace(
+                quality,
+                analyzer_coverage={
+                    **quality.analyzer_coverage,
+                    "sentiment": _ratio(analyzed, mentioned),
+                },
+            )
             out[code].append(
                 MetricAggregate(
                     metric_code=defn.metric_code,
                     metric_version=defn.metric_version,
                     group_key=group_key,
                     numerator=Decimal(numerator),
-                    denominator=Decimal(denominator) if denominator else None,
-                    metric_value=_ratio(numerator, denominator),
+                    denominator=Decimal(mentioned) if mentioned else None,
+                    metric_value=(
+                        _ratio(numerator, mentioned)
+                        if mentioned > 0 and analyzed > 0
+                        else None
+                    ),
                     data_status=status,
-                    quality=quality if not group_by else quality,
+                    quality=presence_quality,
+                    sentiment_sample_stats=SentimentSampleStats(
+                        mentioned_answer_count=mentioned,
+                        analyzed_answer_count=analyzed,
+                        unavailable_answer_count=mentioned - analyzed,
+                    ),
                 )
             )
     return out

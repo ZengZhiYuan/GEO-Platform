@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -420,6 +421,101 @@ def test_ensure_competitive_report_llm_result_issue_failure_keeps_checkpoint(
         assert [item["source_key"] for item in result["issues"]] == [
             "travel.example"
         ]
+
+
+class _SourceReferenceRetryClient(_RecordingCloseClient):
+    """第二个信源首次漏写指向，可选择修正成功或持续失败。"""
+
+    def __init__(self, *, recover: bool):
+        super().__init__([], source_keys=["travel.example", "news.example"])
+        self.recover = recover
+        self.issue_attempts = 0
+
+    async def generate_structured(self, request):
+        result = await super().generate_structured(request)
+        if request.template_key == "report_source_optimization_issue":
+            key = json.loads(request.variables["issue_plan_json"])["source_key"]
+            if key == "news.example":
+                self.issue_attempts += 1
+                if self.issue_attempts == 1 or not self.recover:
+                    output = result.parsed.model_dump(mode="json")
+                    output["how_to_optimize"] = "建议补充新闻专题与高频问题内容，完善发布结构"
+                    result = replace(
+                        result,
+                        parsed=type(result.parsed).model_validate(output),
+                        raw_text=json.dumps(output, ensure_ascii=False),
+                    )
+        return result
+
+
+def test_source_reference_retry_completes_report_checkpoint(session_factory, monkeypatch):
+    client = _SourceReferenceRetryClient(recover=True)
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    with session_factory() as db:
+        report = _insert_report(
+            db, project_id=1, report_type="weekly", fmt="html",
+            period_start=datetime(2026, 8, 3), period_end=datetime(2026, 8, 10),
+        )
+        storage_module._ensure_competitive_report_llm_result(
+            db, report, _source_optimization_context(source_keys=client.source_keys)
+        )
+        report_id = report.id
+    with session_factory() as db:
+        result = db.get(GeoReport, report_id).report_llm_result_json
+        assert result["status"] == "complete"
+        assert [issue["source_key"] for issue in result["issues"]] == ["travel.example", "news.example"]
+        assert "news.example" in result["issues"][1]["how_to_optimize"]
+    assert len(client.requests) == 4  # planner + 第一个问题 + 第二个问题及一次修正
+    assert client.closed == [True]
+
+
+def test_source_reference_failure_audit_and_checkpoint_resume(session_factory, monkeypatch):
+    from sqlalchemy import select
+    from app.core.llm_failure_log import DbLLMFailureSink
+    from app.geo_monitoring.reports import report_source_optimization as optimization_module
+    from app.models.llm_call_log import LLMCallLog
+
+    client = _SourceReferenceRetryClient(recover=False)
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: client)
+    monkeypatch.setattr(
+        optimization_module,
+        "build_llm_failure_sink",
+        lambda: DbLLMFailureSink(session_factory, max_chars=0, secrets=()),
+        raising=False,
+    )
+    with session_factory() as db:
+        report = _insert_report(
+            db, project_id=1, report_type="weekly", fmt="html",
+            period_start=datetime(2026, 8, 3), period_end=datetime(2026, 8, 10),
+        )
+        report_id = report.id
+        with pytest.raises(ReportSourceOptimizationValidationError, match="how_to_optimize"):
+            storage_module._ensure_competitive_report_llm_result(
+                db, report, _source_optimization_context(source_keys=client.source_keys)
+            )
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        checkpoint = report.report_llm_result_json
+        assert checkpoint["status"] == "in_progress"
+        assert [issue["source_key"] for issue in checkpoint["issues"]] == ["travel.example"]
+        log = db.execute(select(LLMCallLog)).scalar_one()
+        assert log.biz_id == str(report_id)
+        assert log.failure_stage == "parse"
+        assert log.error_category == "validation"
+        assert log.request_id == client.requests[-1].request_id
+        assert "news.example" in log.rendered_prompt
+        assert "news.example" not in json.loads(log.raw_response)["how_to_optimize"]
+        db.commit()  # 读检查点事务结束后，下一轮才发起 LLM
+        resumed = _RecordingCloseClient([], source_keys=client.source_keys)
+        monkeypatch.setattr(storage_module, "_resolve_report_llm_client", lambda: resumed)
+        storage_module._ensure_competitive_report_llm_result(db, report)
+        assert report.report_llm_result_json["status"] == "complete"
+        assert report.report_llm_result_json["issues"][0] == checkpoint["issues"][0]
+    assert len(client.requests) == 4
+    assert len(resumed.requests) == 1
+    assert json.loads(resumed.requests[0].variables["issue_plan_json"])["source_key"] == "news.example"
+    assert client.closed == [True]
+    assert resumed.closed == [True]
 
 
 class _PlatformRetryClient:
