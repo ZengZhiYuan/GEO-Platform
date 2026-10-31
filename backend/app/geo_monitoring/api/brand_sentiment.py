@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.exceptions import BusinessException
 from app.core.response import success
+from app.geo_monitoring.schemas import SentimentPresenceSampleRead
 from app.geo_monitoring.services import brand_sentiment as brand_sentiment_service
 
 router = APIRouter(prefix="/brand-sentiment", tags=["品牌情绪分析"])
@@ -18,6 +19,13 @@ def require_sentiment_source_enabled() -> None:
     """第一期来源能力默认关闭；关闭时新路由按 40400 隐藏。"""
     if not get_settings().SENTIMENT_SOURCE_ENABLED:
         raise BusinessException("评价词来源功能未启用", code=40400)
+def _validated_presence_sample(payload: dict | None) -> dict | None:
+    """在 API 边界按 Pydantic schema 校验 presence 样本对象。"""
+    if payload is None:
+        return None
+    return SentimentPresenceSampleRead.model_validate(payload).model_dump(
+        mode="json"
+    )
 
 
 @router.get("/filters", summary="品牌情绪分析筛选项")
@@ -48,6 +56,9 @@ def get_brand_sentiment_overview(
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
     )
+    data["presence_sample"] = _validated_presence_sample(
+        data.get("presence_sample")
+    )
     return success(data)
 
 
@@ -70,6 +81,10 @@ def get_brand_sentiment_trend(
         prompt_ids=prompt_ids,
         run_id=run_id,
     )
+    for item in data["items"]:
+        item["presence_sample"] = _validated_presence_sample(
+            item.get("presence_sample")
+        )
     return success(data)
 
 

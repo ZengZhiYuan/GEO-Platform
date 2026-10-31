@@ -10,7 +10,12 @@ from types import MappingProxyType
 from typing import Literal
 
 
-SampleScope = Literal["all_valid", "organic_brand", "brand_directed_valid"]
+SampleScope = Literal[
+    "all_valid",
+    "organic_brand",
+    "brand_directed_valid",
+    "target_brand_mentioned_valid",
+]
 AggregateKind = Literal["rate", "count", "average", "rank", "distribution"]
 
 # 本次"竞品生命周期与指标作用域解耦"升级到 v2 的 11 个竞品指标：
@@ -234,21 +239,23 @@ _DEFINITIONS: dict[str, MetricDefinition] = {
     ),
     "sentiment_positive_presence_rate": _definition(
         metric_code="sentiment_positive_presence_rate",
-        sample_scope="brand_directed_valid",
+        sample_scope="target_brand_mentioned_valid",
         aggregate_kind="rate",
         executor_code="sentiment_presence_rate",
         requires_brand=True,
         required_analyzers=("brand", "sentiment"),
         parameters={"polarity": "positive"},
+        metric_version=2,
     ),
     "sentiment_negative_presence_rate": _definition(
         metric_code="sentiment_negative_presence_rate",
-        sample_scope="brand_directed_valid",
+        sample_scope="target_brand_mentioned_valid",
         aggregate_kind="rate",
         executor_code="sentiment_presence_rate",
         requires_brand=True,
         required_analyzers=("brand", "sentiment"),
         parameters={"polarity": "negative"},
+        metric_version=2,
     ),
 }
 

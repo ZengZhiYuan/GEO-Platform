@@ -24,6 +24,7 @@ from app.geo_monitoring.agents.llm import (
     AgentLLMResult,
 )
 from app.geo_monitoring.agents.schemas import BrandSentimentPhrasesLLMOutput
+from app.geo_monitoring.analysis.metric_registry import METRIC_DEFINITIONS
 from app.geo_monitoring.analysis.metrics import compute_rate
 from app.geo_monitoring.models import (
     AIPlatform,
@@ -43,7 +44,11 @@ from app.geo_monitoring.repositories import observations as observation_repo
 from app.geo_monitoring.repositories.observations import ANALYSIS_STATE_UNSEEN
 from app.geo_monitoring.schemas import SentimentLabel
 from app.geo_monitoring.services.analysis import build_run_analysis_failure_context
-from app.geo_monitoring.services.metric_engine import aggregate_metrics
+from app.geo_monitoring.services.metric_engine import (
+    MetricAggregate,
+    SentimentSampleStats,
+    aggregate_metrics,
+)
 from app.geo_monitoring.services.observation_readers import (
     decimal_str,
 )
@@ -1030,6 +1035,59 @@ _SENTIMENT_QUERY_METRICS: tuple[str, ...] = (
     "sentiment_positive_presence_rate",
     "sentiment_negative_presence_rate",
 )
+_PRESENCE_SAMPLE_SCOPE = "target_brand_mentioned_valid"
+
+
+def _presence_sample_payload(
+    positive: MetricAggregate | None,
+    negative: MetricAggregate | None,
+) -> dict[str, Any]:
+    """Build the shared presence sample object from positive/negative aggregates.
+
+    Counts come straight from ``SentimentSampleStats``; nothing is inferred from
+    the serialized rates or coverage. Both aggregates must describe the same
+    sample and availability state.
+    """
+    aggregates = [item for item in (positive, negative) if item is not None]
+    samples = [
+        item.sentiment_sample_stats
+        for item in aggregates
+        if item.sentiment_sample_stats is not None
+    ]
+    if aggregates and len(samples) != len(aggregates):
+        raise ValueError("presence aggregate is missing sentiment sample stats")
+    if samples and any(sample != samples[0] for sample in samples):
+        raise ValueError("presence aggregates disagree on sentiment sample stats")
+    sample = samples[0] if samples else SentimentSampleStats(0, 0, 0)
+
+    if aggregates:
+        versions = {item.metric_version for item in aggregates}
+        statuses = {item.data_status for item in aggregates}
+        if len(versions) != 1 or len(statuses) != 1:
+            raise ValueError("presence aggregates disagree on version or status")
+        metric_version = next(iter(versions))
+        data_status = next(iter(statuses))
+        brand_coverage = aggregates[0].quality.analyzer_coverage.get("brand")
+    else:
+        metric_version = METRIC_DEFINITIONS[
+            "sentiment_positive_presence_rate"
+        ].metric_version
+        data_status = "unavailable"
+        brand_coverage = None
+
+    coverage = compute_rate(
+        sample.analyzed_answer_count, sample.mentioned_answer_count
+    )
+    return {
+        "sample_scope": _PRESENCE_SAMPLE_SCOPE,
+        "metric_version": metric_version,
+        "mentioned_answer_count": sample.mentioned_answer_count,
+        "analyzed_answer_count": sample.analyzed_answer_count,
+        "unavailable_answer_count": sample.unavailable_answer_count,
+        "coverage_rate": decimal_str(coverage),
+        "brand_analysis_coverage_rate": decimal_str(brand_coverage),
+        "data_status": data_status,
+    }
 
 
 def _require_aware_bound(value: datetime | None, *, name: str) -> datetime | None:
@@ -1124,6 +1182,7 @@ def get_brand_sentiment_overview(
                 "sentiment_negative_presence_rate": None,
                 "sentiment_coverage_rate": None,
                 "data_status": "unavailable",
+                "presence_sample": _presence_sample_payload(None, None),
                 "data_scope": data_scope,
             }
         )
@@ -1171,6 +1230,9 @@ def get_brand_sentiment_overview(
             ),
             "sentiment_coverage_rate": coverage,
             "data_status": data_status,
+            "presence_sample": _presence_sample_payload(
+                positive_presence, negative_presence
+            ),
             "data_scope": data_scope,
         }
     )
@@ -1264,6 +1326,7 @@ def get_brand_sentiment_trend(
                 "date": date_key,
                 "positive_rate": decimal_str(pos.metric_value if pos else None),
                 "negative_rate": decimal_str(neg.metric_value if neg else None),
+                "presence_sample": _presence_sample_payload(pos, neg),
             }
         )
     return {"items": items, "data_scope": data_scope}
