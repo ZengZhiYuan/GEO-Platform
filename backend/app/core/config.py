@@ -485,6 +485,9 @@ class Settings(BaseSettings):
         ge=Decimal("0"),
         le=Decimal("1"),
     )
+    # 第一期评价词引用溯源：默认关闭。关闭时新来源接口 404，分析写路径不
+    # 生成引用关联；历史数据由显式回填脚本处理。
+    SENTIMENT_SOURCE_ENABLED: bool = False
 
     # 排名竞争力得分衰减因子 p：指数排名价值 u(r) = p ** (r - 1)。
     # 合法范围 0.5 < p < 1；默认 0.65。配置来源优先级与其它业务键一致：

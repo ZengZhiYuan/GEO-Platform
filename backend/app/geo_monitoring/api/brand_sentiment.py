@@ -5,7 +5,9 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.exceptions import BusinessException
 from app.core.response import success
 from app.geo_monitoring.schemas import SentimentPresenceSampleRead
 from app.geo_monitoring.services import brand_sentiment as brand_sentiment_service
@@ -13,6 +15,10 @@ from app.geo_monitoring.services import brand_sentiment as brand_sentiment_servi
 router = APIRouter(prefix="/brand-sentiment", tags=["品牌情绪分析"])
 
 
+def require_sentiment_source_enabled() -> None:
+    """第一期来源能力默认关闭；关闭时新路由按 40400 隐藏。"""
+    if not get_settings().SENTIMENT_SOURCE_ENABLED:
+        raise BusinessException("评价词来源功能未启用", code=40400)
 def _validated_presence_sample(payload: dict | None) -> dict | None:
     """在 API 边界按 Pydantic schema 校验 presence 样本对象。"""
     if payload is None:
@@ -163,3 +169,75 @@ def list_brand_sentiment_phrase_answers(
             "data_scope": data.get("data_scope"),
         }
     )
+
+
+@router.get(
+    "/phrases/{normalized_phrase}/sources",
+    summary="评价词已确认来源列表（按 URL 去重）",
+    dependencies=[Depends(require_sentiment_source_enabled)],
+)
+def list_brand_sentiment_phrase_sources(
+    normalized_phrase: str = Path(..., min_length=1),
+    project_id: int = Query(..., ge=1),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    platform_codes: list[str] | None = Query(None),
+    prompt_ids: list[int] | None = Query(None),
+    prompt_type: str | None = Query(None),
+    sentiment: str | None = Query(None),
+    keyword: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    run_id: int | None = Query(None, ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = brand_sentiment_service.list_brand_sentiment_phrase_sources(
+        db,
+        project_id=project_id,
+        normalized_phrase=normalized_phrase,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+        run_id=run_id,
+    )
+    return success(data)
+
+
+@router.get(
+    "/phrases/{normalized_phrase}/sources/summary",
+    summary="评价词来源与解析覆盖摘要",
+    dependencies=[Depends(require_sentiment_source_enabled)],
+)
+def get_brand_sentiment_phrase_source_summary(
+    normalized_phrase: str = Path(..., min_length=1),
+    project_id: int = Query(..., ge=1),
+    start_at: datetime | None = Query(None),
+    end_at: datetime | None = Query(None),
+    platform_codes: list[str] | None = Query(None),
+    prompt_ids: list[int] | None = Query(None),
+    prompt_type: str | None = Query(None),
+    sentiment: str | None = Query(None),
+    keyword: str | None = Query(None),
+    run_id: int | None = Query(None, ge=1),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = brand_sentiment_service.get_brand_sentiment_phrase_source_summary(
+        db,
+        project_id=project_id,
+        normalized_phrase=normalized_phrase,
+        start_at=start_at,
+        end_at=end_at,
+        platform_codes=platform_codes,
+        prompt_ids=prompt_ids,
+        prompt_type=prompt_type,
+        sentiment=sentiment,
+        keyword=keyword,
+        run_id=run_id,
+    )
+    return success(data)

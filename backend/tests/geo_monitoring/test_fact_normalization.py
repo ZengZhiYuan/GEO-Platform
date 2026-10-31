@@ -585,6 +585,55 @@ def test_citation_url_domain_source_type_frozen(facts):
     assert rows[0].source_type == "news_media"
 
 
+def test_run_normalization_preserves_citation_numbering_source(facts):
+    """Run 级引用预加载与 build_citation_rows 不得丢失原始编号来源。"""
+    observation = facts._new_observation(text="杭州宋城 很好")
+    facts.db.flush()
+    fact_normalization.normalize_observation_citations(
+        facts.db,
+        observation,
+        [
+            fact_normalization.ClassifiedCitation(
+                citation_no=3,
+                provider_index=3,
+                citation_no_source="provider_index",
+                title="来源A",
+                url="https://example.com/a",
+                normalized_url="https://example.com/a",
+                is_citation=True,
+            ),
+            fact_normalization.ClassifiedCitation(
+                citation_no=4,
+                provider_index=3,
+                citation_no_source="generated",
+                title="来源B",
+                url="https://example.com/b",
+                normalized_url="https://example.com/b",
+                is_citation=True,
+            ),
+        ],
+        classifier_version=1,
+    )
+    facts.db.commit()
+
+    with facts.session_factory() as db:
+        fact_normalization.normalize_run_observation_facts(db, facts.run.id)
+        db.commit()
+
+    with facts.session_factory() as db:
+        rows = list(
+            db.execute(
+                select(ObservationCitation)
+                .where(ObservationCitation.observation_id == observation.id)
+                .order_by(ObservationCitation.citation_no)
+            ).scalars()
+        )
+        assert [
+            (row.citation_no, row.provider_index, row.citation_no_source)
+            for row in rows
+        ] == [(3, 3, "provider_index"), (4, 3, "generated")]
+
+
 def test_analyzer_failed_state_without_treating_missing_as_zero(facts):
     observation = facts._new_observation(text="分析失败样本")
     fact_normalization.set_observation_analysis_state(

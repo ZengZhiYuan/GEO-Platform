@@ -433,6 +433,13 @@ class ObservationCitation(SegmentIdBaseModel):
 
     observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     citation_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 去重前的原始正整数编号：模力指数保留 provider index；旧行为 NULL。
+    provider_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 落库 citation_no 的来源：provider_index / adapter_index / generated；
+    # 旧行为 NULL，表示编号来源未知，不得提升为可信编号。
+    citation_no_source: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     url: Mapped[str | None] = mapped_column(Text, nullable=True)
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -499,6 +506,11 @@ class BrandSentimentPhrase(SegmentIdBaseModel):
         String(255), nullable=True
     )
     extraction_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 来源解析处理元数据；NULL 表示尚未处理。只保存状态、指纹、问题编号及原因，
+    # 不保存 URL 或关联 ID 列表（关联事实只在 phrase_citation 表）。
+    citation_resolution_json: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
 
 
 class ObservationAnalysisState(SegmentIdBaseModel):
