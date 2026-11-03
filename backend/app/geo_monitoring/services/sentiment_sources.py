@@ -80,6 +80,12 @@ from app.geo_monitoring.source_article_models import (
 _VALID_MARKER_RE = re.compile(r"\[(citation|reference):([1-9][0-9]*)\]")
 _MARKERISH_RE = re.compile(r"\[(citation|reference):([^\[\]]*)\]")
 _OPEN_MARKER_RE = re.compile(r"\[(citation|reference):")
+_ADJACENT_MARKERS_RE = re.compile(
+    r"[ \t]*(?:[。！？.!?][ \t]*)?"
+    r"((?:\[(?:citation|reference):[^\[\]\r\n\v\f\x1c-\x1e\x85\u2028\u2029]*\][ \t]*)*"
+    r"(?:\[(?:citation|reference):)?)"
+)
+_MAX_MARKER_NO = 2**31 - 1  # 对应关联表的 Integer 列
 
 _TRUSTED_NUMBERING_SOURCES = frozenset(
     {NUMBERING_PROVIDER_INDEX, NUMBERING_ADAPTER_INDEX}
@@ -212,11 +218,7 @@ def resolve_evidence_markers(
     answer_text: str,
     citations: Sequence[CitationCandidate],
 ) -> MarkerResolution:
-    """解析证据片段内的引用标记并返回稳定状态。
-
-    只在 ``evidence_text`` 原始字符范围内扫描；不扩展到回答句尾或全文参考
-    资料。相同引用重复标记合并为一个匹配并保留全部出现位置。
-    """
+    """优先解析证据内标记，其次解析唯一证据在原回答中的紧邻标记。"""
     evidence = evidence_text or ""
     answer = answer_text or ""
     candidates = tuple(citations)
@@ -224,7 +226,8 @@ def resolve_evidence_markers(
     answer_hash = _sha256_text(answer)
     citation_hash = citation_set_hash(candidates)
 
-    if not evidence.strip():
+    evidence_value = evidence.strip()
+    if not evidence_value:
         return _resolution(
             status=STATUS_UNRESOLVED,
             matches=(),
@@ -239,7 +242,8 @@ def resolve_evidence_markers(
             answer_text_hash=answer_hash,
             citation_hash=citation_hash,
         )
-    if evidence.strip() not in answer:
+    evidence_start = answer.find(evidence_value)
+    if evidence_start < 0:
         return _resolution(
             status=STATUS_UNRESOLVED,
             matches=(),
@@ -255,22 +259,32 @@ def resolve_evidence_markers(
             citation_hash=citation_hash,
         )
 
-    valid_markers = list(_VALID_MARKER_RE.finditer(evidence))
+    marker_text = evidence
+    marker_field = "evidence_text"
+    marker_offset = 0
+    valid_markers = list(_VALID_MARKER_RE.finditer(marker_text))
+    issues = _invalid_marker_issues(marker_text)
+    if (
+        not valid_markers
+        and not issues
+        and answer.find(evidence_value, evidence_start + 1) < 0
+    ):
+        # 只读取紧随唯一命中的同一行标记，不跳过正文去寻找下一个引用。
+        adjacent = _ADJACENT_MARKERS_RE.match(
+            answer, evidence_start + len(evidence_value)
+        )
+        if adjacent is not None and adjacent.group(1):
+            marker_text = adjacent.group(1)
+            marker_field = "answer_text"
+            marker_offset = adjacent.start(1)
+            valid_markers = list(_VALID_MARKER_RE.finditer(marker_text))
+            issues = _invalid_marker_issues(marker_text)
+
     if not valid_markers:
-        invalid = _invalid_marker_issues(evidence)
-        if invalid:
-            return _resolution(
-                status=STATUS_UNRESOLVED,
-                matches=(),
-                issues=invalid,
-                evidence_hash=evidence_hash,
-                answer_text_hash=answer_hash,
-                citation_hash=citation_hash,
-            )
         return _resolution(
-            status=STATUS_NO_MARKER,
+            status=STATUS_UNRESOLVED if issues else STATUS_NO_MARKER,
             matches=(),
-            issues=(),
+            issues=issues,
             evidence_hash=evidence_hash,
             answer_text_hash=answer_hash,
             citation_hash=citation_hash,
@@ -283,12 +297,19 @@ def resolve_evidence_markers(
             matchable_by_no[original_no].append(candidate)
 
     matched_by_no: dict[int, MarkerMatch] = {}
-    issues: list[MarkerIssue] = list(_invalid_marker_issues(evidence))
 
     for marker in valid_markers:
         kind = marker.group(1)
-        marker_no = int(marker.group(2))
-        occurrence = MarkerOccurrence(start=marker.start(), end=marker.end())
+        digits = marker.group(2)
+        marker_no = int(digits) if len(digits) <= 10 else None
+        if marker_no is None or marker_no > _MAX_MARKER_NO:
+            _issue(issues, None, kind, REASON_INVALID_MARKER)
+            continue
+        occurrence = MarkerOccurrence(
+            start=marker_offset + marker.start(),
+            end=marker_offset + marker.end(),
+            field=marker_field,
+        )
 
         if kind == MARKER_KIND_REFERENCE:
             _issue(
