@@ -178,13 +178,6 @@ def run_backfill(
             report["status_counts"] = dict(report["status_counts"])
             report["reason_counts"] = dict(report["reason_counts"])
             return report
-        if project.tenant_id is None:
-            report["status"] = "skipped"
-            report["reason"] = "tenant_scope_missing"
-            report["status_counts"] = dict(report["status_counts"])
-            report["reason_counts"] = dict(report["reason_counts"])
-            return report
-
         conditions = [MonitorRun.project_id == project_id]
         if run_id is not None:
             conditions.append(MonitorRun.id == run_id)

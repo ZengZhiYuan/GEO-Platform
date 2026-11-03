@@ -293,7 +293,7 @@ def _seed_case(
                 db.add(
                     BrandSentimentPhraseCitation(
                         id=next_segment_id(),
-                        tenant_id=project.tenant_id or 1,
+                        tenant_id=project.tenant_id,
                         project_id=project.id,
                         phrase_id=phrase_row.id,
                         citation_id=citation.id,
@@ -515,11 +515,12 @@ def test_drilldown_includes_resolution_and_source_citations(
         assert key in item
 
 
+@pytest.mark.parametrize("tenant_id", [100, None])
 def test_source_scope_does_not_leak_across_projects(
-    client, source_enabled, session_factory
+    client, source_enabled, session_factory, tenant_id
 ):
-    first = _seed_project(session_factory)
-    second = _seed_project(session_factory)
+    first = _seed_project(session_factory, tenant_id=tenant_id)
+    second = _seed_project(session_factory, tenant_id=tenant_id)
     _seed_case(session_factory, first, url="https://example.com/first")
     _seed_case(session_factory, second, url="https://example.com/second")
 
@@ -531,16 +532,20 @@ def test_source_scope_does_not_leak_across_projects(
     assert [item["normalized_url"] for item in second_items] == [
         "https://example.com/second"
     ]
+    summary = _summary(client, first["project_id"]).json()["data"]
+    assert summary["source_article_count"] == 1
+    assert summary["coverage_rate"] == "1.000000"
 
 
+@pytest.mark.parametrize("tenant_id", [100, None])
+@pytest.mark.parametrize("suffix", ["sources", "sources/summary"])
 def test_tenant_mismatch_hides_source_endpoints(
-    auth_enabled_client, source_enabled, session_factory, monkeypatch
+    auth_enabled_client, source_enabled, session_factory, tenant_id, suffix
 ):
-    context = _seed_project(session_factory, tenant_id=100)
-    _seed_case(session_factory, context)
+    context = _seed_project(session_factory, tenant_id=tenant_id)
 
     response = auth_enabled_client.get(
-        f"{_PREFIX}/{quote('很好')}/sources",
+        f"{_PREFIX}/{quote('很好')}/{suffix}",
         params={"project_id": context["project_id"]},
         headers={"Authorization": "Bearer tenant-b-token"},
     )

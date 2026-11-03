@@ -195,8 +195,9 @@ def _run(session_factory, context, **kwargs):
     )
 
 
-def test_dry_run_reports_without_writing(session_factory):
-    context = _seed_project(session_factory)
+@pytest.mark.parametrize("tenant_id", [100, None])
+def test_dry_run_reports_without_writing(session_factory, tenant_id):
+    context = _seed_project(session_factory, tenant_id=tenant_id)
     _seed_run(session_factory, context)
 
     report = _run(session_factory, context)
@@ -212,8 +213,9 @@ def test_dry_run_reports_without_writing(session_factory):
         assert db.execute(select(BrandSentimentPhraseCitation)).scalars().all() == []
 
 
-def test_apply_is_idempotent_and_rerunnable(session_factory):
-    context = _seed_project(session_factory)
+@pytest.mark.parametrize("tenant_id", [100, None])
+def test_apply_is_idempotent_and_rerunnable(session_factory, tenant_id):
+    context = _seed_project(session_factory, tenant_id=tenant_id)
     _seed_run(session_factory, context)
 
     first = _run(session_factory, context, apply=True)
@@ -222,10 +224,8 @@ def test_apply_is_idempotent_and_rerunnable(session_factory):
     with session_factory() as db:
         phrase = db.execute(select(BrandSentimentPhrase)).scalar_one()
         assert phrase.citation_resolution_json["status"] == "resolved"
-        assert (
-            len(db.execute(select(BrandSentimentPhraseCitation)).scalars().all())
-            == 1
-        )
+        link = db.execute(select(BrandSentimentPhraseCitation)).scalar_one()
+        assert link.tenant_id == tenant_id
 
     second = _run(session_factory, context, apply=True)
     assert second["links_written"] == 1

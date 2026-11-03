@@ -85,7 +85,7 @@ class BrandSentimentPhraseCitation(SegmentIdBaseModel):
         ),
     )
 
-    tenant_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tenant_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     phrase_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     citation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)

@@ -263,6 +263,7 @@ EXPECTED_MIGRATIONS = [
     "20261020_0067-geo_generate_0014_skeleton_weekly_schedule.py",
     # 第一期评价词引用溯源：编号来源、解析元数据与当前关联表
     "20261031_0068-geo_monitoring_0065_sentiment_sources.py",
+    "20261103_0069-geo_monitoring_0066_sentiment_source_nullable_tenant.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -278,7 +279,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0065"]
+    assert script_directory.get_heads() == ["geo_monitoring_0066"]
 
 
 def test_periodic_html_migration_extends_current_head():
