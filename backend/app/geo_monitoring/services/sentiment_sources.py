@@ -625,7 +625,7 @@ def rebuild_brand_phrase_sources(
     )
     citation_hash = citation_set_hash(candidates)
 
-    if project is None or project.tenant_id is None:
+    if project is None:
         _write_unavailable_metadata(
             phrases,
             answer_text=answer_text,
@@ -734,7 +734,7 @@ def preview_brand_phrase_sources(
         for candidate in candidates
         if candidate.observation_id == observation.id
     )
-    if project is None or project.tenant_id is None:
+    if project is None:
         return {
             "phrase_count": len(phrases),
             "statuses": {STATUS_UNRESOLVED: len(phrases)},
@@ -783,7 +783,6 @@ class PhraseSourceScope:
     """
 
     project_id: int
-    tenant_id: int | None
     phrase_value: str
     conditions: tuple[Any, ...]
     data_scope: dict[str, Any] | None

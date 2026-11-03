@@ -27,8 +27,8 @@ _MIGRATION_PATH = (
 )
 
 
-def _load_migration():
-    spec = importlib.util.spec_from_file_location("migration_0065", _MIGRATION_PATH)
+def _load_migration(path=_MIGRATION_PATH):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -156,6 +156,47 @@ def test_0065_adds_nullable_columns_and_preserves_old_rows(monkeypatch):
         } <= index_names
 
 
+def test_0066_allows_null_tenant_and_preserves_existing_links(monkeypatch):
+    initial = _load_migration()
+    migration = _load_migration(
+        _MIGRATION_PATH.with_name(
+            "20261103_0069-geo_monitoring_0066_sentiment_source_nullable_tenant.py"
+        )
+    )
+    engine = sa.create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        _create_pre_0065_tables(connection)
+        operations = Operations(MigrationContext.configure(connection))
+        monkeypatch.setattr(initial, "op", operations)
+        monkeypatch.setattr(migration, "op", operations)
+        initial.upgrade()
+        table_name = "geo_brand_sentiment_phrase_citation"
+        insert = sa.text(
+            f"INSERT INTO {table_name} "
+            "(id, tenant_id, project_id, phrase_id, citation_id, observation_id, "
+            "match_method, marker_no, marker_kind, evidence_hash, answer_text_hash, "
+            "marker_occurrences_json, resolver_version, generation, created_at) "
+            "VALUES (:id, :tenant, 1, :id, 100000000003, 100000000004, "
+            "'evidence_marker', 3, 'citation', 'hash', 'hash', '[]', "
+            "'evidence_marker_v1', 1, CURRENT_TIMESTAMP)"
+        )
+        connection.execute(insert, {"id": 100000000001, "tenant": 100})
+        migration.upgrade()
+        connection.execute(insert, {"id": 100000000002, "tenant": None})
+
+        assert connection.execute(
+            sa.text(f"SELECT tenant_id FROM {table_name} ORDER BY id")
+        ).scalars().all() == [100, None]
+        inspector = sa.inspect(connection)
+        assert ["phrase_id", "citation_id"] in [
+            item["column_names"]
+            for item in inspector.get_unique_constraints(table_name)
+        ]
+        assert ["project_id", "observation_id"] in [
+            item["column_names"] for item in inspector.get_indexes(table_name)
+        ]
+
+
 def test_0065_downgrade_refuses(monkeypatch):
     migration = _load_migration()
     engine = sa.create_engine("sqlite+pysqlite:///:memory:")
@@ -189,6 +230,7 @@ def test_phrase_citation_model_registered_with_expected_constraints():
     assert Base.metadata.tables["geo_brand_sentiment_phrase_citation"] is table
     assert issubclass(BrandSentimentPhraseCitation, SegmentIdBaseModel)
     assert not table.foreign_key_constraints
+    assert table.c.tenant_id.nullable
 
     check_sql = {
         str(constraint.sqltext).replace(" ", "").lower()
