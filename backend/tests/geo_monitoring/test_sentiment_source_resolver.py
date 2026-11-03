@@ -193,19 +193,76 @@ def test_evidence_not_in_answer_does_not_scan_markers():
     assert resolution.issues[0].reason == REASON_EVIDENCE_NOT_IN_ANSWER
 
 
-def test_truncated_evidence_does_not_expand_to_answer_tail():
+@pytest.mark.parametrize("separator", ["", " ", "。", "！ ", ". "])
+def test_unique_evidence_uses_adjacent_answer_markers(separator):
     evidence = "证据片段在这里结束"
-    answer = evidence + "。[citation:99]"
-    resolution = resolve_evidence_markers(
-        evidence_text=evidence,
-        answer_text=answer,
-        citations=[
-            _candidate(original_no=99, citation_no=99, url="https://example.com/z")
+    answer = f"😀{evidence}{separator}[citation:3] [citation:4]。其他内容[citation:5]"
+    resolution = _resolve(
+        evidence,
+        [
+            _candidate(),
+            _candidate(citation_id=100000000002, original_no=4),
+            _candidate(citation_id=100000000003, original_no=5),
         ],
+        answer=answer,
+    )
+    assert resolution.status == STATUS_RESOLVED
+    assert resolution.matched_numbers == (3, 4)
+    for match in resolution.matches:
+        occurrence = match.occurrences[0]
+        assert occurrence.field == "answer_text"
+        assert answer[occurrence.start : occurrence.end] == f"[citation:{match.marker_no}]"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "服务很好，但价格高[citation:3]",
+        "服务很好。价格高[citation:3]",
+        "服务很好。\n[citation:3]",
+        "服务很好[citation:3]，服务很好[citation:4]",
+    ],
+)
+def test_answer_fallback_does_not_cross_text_or_guess_repeated_evidence(answer):
+    resolution = resolve_evidence_markers(
+        evidence_text="服务很好",
+        answer_text=answer,
+        citations=[_candidate()],
     )
     assert resolution.status == STATUS_NO_MARKER
     assert resolution.matches == ()
     assert resolution.issues == ()
+
+
+def test_evidence_markers_take_precedence_over_answer_tail():
+    evidence = "服务很好[citation:3]"
+    resolution = _resolve(
+        evidence,
+        [_candidate(), _candidate(citation_id=100000000002, original_no=4)],
+        answer=evidence + "[citation:4]",
+    )
+    assert resolution.matched_numbers == (3,)
+    assert resolution.matches[0].occurrences[0].field == "evidence_text"
+
+
+@pytest.mark.parametrize("digits", ["2147483648", "9" * 4301], ids=["db-overflow", "huge"])
+def test_adjacent_oversized_marker_does_not_discard_other_confirmed_citations(digits):
+    evidence = "服务很好"
+    resolution = _resolve(
+        evidence, [_candidate()], answer=f"{evidence}[citation:{digits}][citation:3]"
+    )
+    assert resolution.status == STATUS_PARTIAL
+    assert resolution.matched_numbers == (3,)
+    assert resolution.issues[0].reason == REASON_INVALID_MARKER
+
+
+@pytest.mark.parametrize("suffix", ["[reference:\u2028] [citation:3]", "[citation:broken"])
+def test_adjacent_malformed_marker_is_reported_without_scanning_past_it(suffix):
+    evidence = "服务很好"
+    resolution = _resolve(evidence, [_candidate()], answer=evidence + suffix)
+    assert resolution.status == STATUS_UNRESOLVED
+    assert resolution.matches == ()
+    assert resolution.issues[0].reason == REASON_INVALID_MARKER
 
 
 def test_emoji_character_offsets_slice_exact_evidence_text():

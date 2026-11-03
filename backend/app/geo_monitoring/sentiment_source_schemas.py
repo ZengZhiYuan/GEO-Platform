@@ -1,7 +1,7 @@
 """评价词引用溯源契约：纯函数输入/输出与 API Pydantic schema。
 
-解析结果只描述“证据片段内显式标记 → 同一回答引用”的确定性关系；不猜测
-上下文候选、不读取外部内容、不把参考资料或未知编号提升为直接来源。
+解析结果描述证据片段内或原回答紧邻证据的显式标记与同一回答引用的关系。
+不读取外部内容，不把参考资料或未知编号提升为直接来源。
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 # 解析规则与状态
-RESOLVER_VERSION = "evidence_marker_v1"
+RESOLVER_VERSION = "evidence_marker_v2"
 MATCH_METHOD_EVIDENCE_MARKER = "evidence_marker"
 
 STATUS_NO_MARKER = "no_marker"
@@ -71,7 +71,7 @@ class CitationCandidate:
 
 @dataclass(frozen=True, slots=True)
 class MarkerOccurrence:
-    """标记在 ``evidence_text`` 中的 Python Unicode 字符坐标（左闭右开）。"""
+    """标记在 field 指定文本中的 Python Unicode 字符坐标（左闭右开）。"""
 
     start: int
     end: int
