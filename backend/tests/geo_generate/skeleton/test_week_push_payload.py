@@ -228,13 +228,13 @@ def test_payload_omits_invalid_title(db, bad_title):
     assert "title" not in structure
 
 
-@pytest.mark.parametrize("level", [5, 6])
-def test_payload_v8_passes_guide_word_count_level(db, level):
-    """v8 guide 的 wordCountLevel 原样透传给中台（5=1000–1400，6=1400–1800）。"""
+@pytest.mark.parametrize("level", [1, 2, 3, 4, 5, 6])
+def test_payload_v9_passes_guide_word_count_level(db, level):
+    """v9 guide 的 wordCountLevel（1–6 档）原样透传给中台。"""
     run = _seed_run(db, status="succeeded")
     guide = {
         **_guide_json(),
-        "schema_version": 8,
+        "schema_version": 9,
         "title": "标题骨架。",
         "wordCountLevel": level,
     }
@@ -248,7 +248,7 @@ def test_payload_v8_passes_guide_word_count_level(db, level):
     assert structure["wordCountLevel"] == level
 
 
-@pytest.mark.parametrize("version", [4, 5, 6, 7])
+@pytest.mark.parametrize("version", [4, 5, 6, 7, 8])
 def test_payload_legacy_guide_falls_back_to_word_count_level_five(db, version):
     """历史 guide 无字数字段：回退 5，与改造前行为一致。"""
     run = _seed_run(db, status="succeeded")
@@ -263,13 +263,13 @@ def test_payload_legacy_guide_falls_back_to_word_count_level_five(db, version):
     assert structure["wordCountLevel"] == 5
 
 
-@pytest.mark.parametrize("bad_level", [4, 7, 0, True, "6", None])
+@pytest.mark.parametrize("bad_level", [0, 7, -1, 8, True, "6", None])
 def test_payload_invalid_word_count_level_falls_back_to_five(db, bad_level):
     """非法或异常字数码位不推给中台，回退 5。"""
     run = _seed_run(db, status="succeeded")
     guide = {
         **_guide_json(),
-        "schema_version": 8,
+        "schema_version": 9,
         "title": "标题骨架。",
         "wordCountLevel": bad_level,
     }

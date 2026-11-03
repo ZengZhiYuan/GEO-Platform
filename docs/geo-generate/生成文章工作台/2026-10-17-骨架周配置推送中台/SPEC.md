@@ -1,8 +1,8 @@
 # 骨架周配置推送中台 SPEC
 
 > 日期：2026-10-17
-> 状态：已实施；2026-10-28 新增字数档位透传（guide_json v8，见 D6 / §4）；2026-10-22 新增手动触发推送接口（按 run_id 强制重推，见 D12 / §5.1）；2026-10-22 新增标题骨架 `title`（guide_json v7）；2026-10-20 修订 `weekStart` 触发日口径（见 D2 / §4）
-> 修订：2026-10-19 联调确认请求体只接受 `weekStart` / `writingSnapshot` / `analysisReason`，`generationConfigs` 已移除，`analysisReason` 位于顶层；2026-10-20 起周日自动触发取次日周一，其他触发取当周周一；2026-10-20 起 `structures` 新增 `maxDestinationCount`（v5 guide 产出，历史 v4 不含该键）；2026-10-20 起 `structures` 再新增 `perspective` / `emotion` / `emoji`（v6 guide 产出，历史 v4/v5 不含这三个键）；2026-10-28 起 `structures[].wordCountLevel` 由固定 `5` 改为透传 v8 guide 字段（历史 v4–v7 与异常值回退 `5`）
+> 状态：已实施；2026-11-03 字数档位扩为 6 档并支持 guide_json v9（见 D6 / §4）；2026-10-28 新增字数档位透传（guide_json v8，见 D6 / §4）；2026-10-22 新增手动触发推送接口（按 run_id 强制重推，见 D12 / §5.1）；2026-10-22 新增标题骨架 `title`（guide_json v7）；2026-10-20 修订 `weekStart` 触发日口径（见 D2 / §4）
+> 修订：2026-10-19 联调确认请求体只接受 `weekStart` / `writingSnapshot` / `analysisReason`，`generationConfigs` 已移除，`analysisReason` 位于顶层；2026-10-20 起周日自动触发取次日周一，其他触发取当周周一；2026-10-20 起 `structures` 新增 `maxDestinationCount`（v5 guide 产出，历史 v4 不含该键）；2026-10-20 起 `structures` 再新增 `perspective` / `emotion` / `emoji`（v6 guide 产出，历史 v4/v5 不含这三个键）；2026-10-28 起 `structures[].wordCountLevel` 由固定 `5` 改为透传 v8 guide 字段（历史 v4–v7 与异常值回退 `5`）；2026-11-03 起档位扩为 `1–6`（guide_json v9），透传合法档位、历史 v4–v8 与异常值仍回退 `5`
 > 关联文档：
 >
 > - [信源文章骨架分析 SPEC](../2026-08-09-信源文章骨架分析/SPEC.md)（run / guide 事实源）
@@ -27,8 +27,8 @@
 | D3 | ~~不调用客群接口、请求不含客群字段~~ → ~~`generationConfigs.customerSegmentId` 恒传 `[""]`（2026-10-17）~~ → **2026-10-19 联调修订：请求体不传 `generationConfigs`**。真实中台返回 code=400「请求参数格式错误：周配置仅支持 weekStart、writingSnapshot 和 analysisReason，请移除其他字段」。不调用客群查询接口不变 |
 | D4 | `platforms[].domain` = run 内 guide 归属的 `normalized_domain`（即信源白名单 6 域名：`tw.trip.com` / `m.toutiao.com` / `m.dianping.com` / `iesdouyin.com` / `m.ctrip.com` / `zhuanlan.zhihu.com`） |
 | D5 | `genres` = 一级大类（`article_types.py` 的 name / description）；`structures` = 二级分类（二级 name / desc）；无二级的一级（游玩体验评价、景区与服务问答）用一级自身充当唯一 structure，genre 与 structure 同名同描述 |
-| D6 | `writingOutline` = `guide_json` v4–v8 `sections` 原文透传；`buzzwords` = v4–v8 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` = v8 `guide_json.wordCountLevel`（`5` = 1000–1400 字，`6` = 1400–1800 字，没有更高或更低档位；历史 v4–v7 与异常值回退 `5`）；`maxDestinationCount` = v5/v6/v7 `guide_json.maxDestinationCount` 整数（按景区计，0 = 单一景区，≥2 = 多景区最大数量），历史 v4 无该字段时不传该键；`perspective` / `emotion` / `emoji` = v6 枚举值原样透传，历史 v4/v5 缺省时不传对应键 |
-| D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version` 为 `4`、`5`、`6`、`7` 或 `8` 的 guide；某域名本轮无任何可推数据则不进 `platforms`；请求体顶层只保留中台允许的字段（2026-10-19 联调修订，见 D3） |
+| D6 | `writingOutline` = `guide_json` v4–v9 `sections` 原文透传；`buzzwords` = v4–v9 `buzzwords` 列表以「、」拼接，空列表传 `""`；`wordCountLevel` = v9 `guide_json.wordCountLevel`（`1` = 100–200 字 … `6` = 1400–1800 字，见[字数档位 SPEC](../2026-10-28-骨架分析字数档位/SPEC.md) D1 码表；历史 v4–v8 与异常值回退 `5`）；`maxDestinationCount` = v5/v6/v7 `guide_json.maxDestinationCount` 整数（按景区计，0 = 单一景区，≥2 = 多景区最大数量），历史 v4 无该字段时不传该键；`perspective` / `emotion` / `emoji` = v6 枚举值原样透传，历史 v4/v5 缺省时不传对应键 |
+| D7 | 组装口径：仅 `status = 'succeeded'` 且 `guide_json.schema_version` 为 `4`、`5`、`6`、`7`、`8` 或 `9` 的 guide；某域名本轮无任何可推数据则不进 `platforms`；请求体顶层只保留中台允许的字段（2026-10-19 联调修订，见 D3） |
 | D8 | 登录加密复用 `app/core/oss_login_crypto.encrypt_oss_login_request`（协议与中台加密脚本同源）；不重构、不复用 `OSSClient`，在生成域新建轻量客户端 |
 | D9 | 失败隔离：推送任何异常不影响 run 终态；不做重试队列 |
 | D10 | 配置未配齐（`base_url` / `client_id` / `username` / `password` / `rsa_public_key` 任一为空）→ 跳过推送并记 info 日志，不报错 |
@@ -67,7 +67,7 @@
 | `structures[].title`（2026-10-22 新增） | v7 `guide_json.title` 标题骨架文本，原文透传，与 `emotion` / `emoji` 同层。历史 v4/v5/v6 缺少有效文本时省略，不补空值；不混入正文大纲 |
 | `structures[].writingOutline` | `guide_json.sections`（v4/v5/v6/v7 原文） |
 | `structures[].buzzwords` | `guide_json.buzzwords` 以「、」拼接；空列表传 `""` |
-| `structures[].wordCountLevel`（2026-10-28 修订） | v8 `guide_json.wordCountLevel`：`5` = 1000–1400 字、`6` = 1400–1800 字，原样透传；历史 v4–v7 缺失或异常值回退 `5`（改造前固定值） |
+| `structures[].wordCountLevel`（2026-11-03 修订） | v9 `guide_json.wordCountLevel`：`1` = 100–200 字 … `6` = 1400–1800 字（6 档码表见字数档位 SPEC D1），合法 `1–6` 原样透传；历史 v4–v8 缺失或异常值回退 `5`（改造前固定值）。平台最高档位只写入提示词，推送侧不校验档位是否超过平台上限 |
 | `structures[].maxDestinationCount`（2026-10-20 新增） | v5/v6/v7 `guide_json.maxDestinationCount` 整数，目的地按景区计：`0` = 单一景区，`≥2` = 多景区最大数量。历史 v4 guide 无该字段时省略该键，不补 `0` |
 | `structures[].perspective`（2026-10-20 新增） | v6/v7 `guide_json.perspective`：`first` 第一人称、`second` 第二人称、`third` 客观视角。历史 v4/v5 guide 省略该键 |
 | `structures[].emotion`（2026-10-20 新增） | v6/v7 `guide_json.emotion`：`low` 低、`medium` 中、`high` 高。历史 v4/v5 guide 省略该键 |
@@ -138,7 +138,7 @@
   → 事务提交后同步执行推送（try/except 全包裹）：
       1. 检查中台配置是否配齐；未配齐 → info 日志 + 返回（不落记录）
       2. 幂等检查：该 run 已有 status='succeeded' 的推送记录 → info 日志 + 返回
-      3. 查询本 run 全部 status='succeeded' 且 guide_json.schema_version ∈ (4, 5, 6, 7, 8) 的 guide
+      3. 查询本 run 全部 status='succeeded' 且 guide_json.schema_version ∈ (4, 5, 6, 7, 8, 9) 的 guide
       4. join task 取 normalized_domain，按 域名 → 一级 → 叶子 组装 payload
       5. encrypt_oss_login_request 现场加密登录 → POST /auth/login 拿 token
       6. PUT /projects/{projectId}/weeks 推送快照
@@ -217,7 +217,7 @@ PUT 路径参数 `projectId` 不在配置表中：取 run 的 `project_id`（202
 
 | 类别 | 覆盖点 |
 | --- | --- |
-| 组装单测 | v7 `title` 文本透传（含换行与引号）、缺失或异常文本省略、历史 v4/v5/v6 兼容；一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；`maxDestinationCount` 透传（0 / ≥2）与历史 v4 缺键省略；`perspective` / `emotion` / `emoji` 枚举透传与历史 v4/v5 缺键省略；`wordCountLevel` v8 透传（5 / 6）与历史 v4–v7、异常值回退 5；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 使用 run 冻结值（周日自动触发次日周一，手动周日 / 自动非周日 / 手动周一取当周周一；延迟补推不改变） |
+| 组装单测 | v7 `title` 文本透传（含换行与引号）、缺失或异常文本省略、历史 v4/v5/v6 兼容；一级/二级映射；无二级一级兜底（同名同描述）；buzzwords 拼接与空值；`maxDestinationCount` 透传（0 / ≥2）与历史 v4 缺键省略；`perspective` / `emotion` / `emoji` 枚举透传与历史 v4/v5 缺键省略；`wordCountLevel` v9 透传（1–6）与历史 v4–v8、异常值回退 5；v3 历史 guide 跳过；无数据域名剔除；顶层字段集合只含中台允许项；weekStart 使用 run 冻结值（周日自动触发次日周一，手动周日 / 自动非周日 / 手动周一取当周周一；延迟补推不改变） |
 | 客户端单测 | mock httpx：登录头（clientid / encrypt-key）、code 判定（200 / 非 200）、token 提取、超时异常 |
 | 推送记录单测 | 成功落 `succeeded` 行且 `request_payload` 与实际请求一致；登录失败 / PUT 失败落 `failed` 行（`error_message` 脱敏且含完整上游响应原文）；同一 run 已有 `succeeded` 记录时跳过且不落新行；凭据未配齐落 `failed` 行并写明缺失键名（同原因去重）；无可用 payload 落 `failed` 行并写明 run 状态与理由就绪情况 |
 | 触发集成测试 | finalize 转终态后调用推送；推送抛异常不影响 run 终态；未配置跳过；failed 不推；多路径重复 finalize 幂等（至多一次成功推送） |

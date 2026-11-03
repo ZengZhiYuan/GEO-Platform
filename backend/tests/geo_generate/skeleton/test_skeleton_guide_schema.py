@@ -262,13 +262,13 @@ def test_dump_guide_json_excludes_nested_default_subsections():
 
 
 # ---------------------------------------------------------------------------
-# Stage C JSON 输出契约 v8（SkeletonGuide）
+# Stage C JSON 输出契约 v9（SkeletonGuide）
 # ---------------------------------------------------------------------------
 
 
 def _valid_skeleton_guide_payload(**overrides) -> dict:
     payload = {
-        "schema_version": 8,
+        "schema_version": 9,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": "## 行程安排\n要点：按 Day1 至 DayN 组织行程。",
         "buzzwords": ["抄作业"],
@@ -297,7 +297,7 @@ def test_skeleton_title_rejects_empty_or_non_text(bad_title):
         SkeletonGuide.model_validate(_valid_skeleton_guide_payload(title=bad_title))
 
 
-def test_skeleton_guide_v8_accepts_single_and_multi_destination_counts():
+def test_skeleton_guide_v9_accepts_single_and_multi_destination_counts():
     single = SkeletonGuide.model_validate(_valid_skeleton_guide_payload())
     assert single.maxDestinationCount == 0
 
@@ -310,7 +310,7 @@ def test_skeleton_guide_v8_accepts_single_and_multi_destination_counts():
 @pytest.mark.parametrize("perspective", ["first", "second", "third"])
 @pytest.mark.parametrize("emotion", ["low", "medium", "high"])
 @pytest.mark.parametrize("emoji", ["none", "medium", "many"])
-def test_skeleton_guide_v8_accepts_valid_style_enums(perspective, emotion, emoji):
+def test_skeleton_guide_v9_accepts_valid_style_enums(perspective, emotion, emoji):
     guide = SkeletonGuide.model_validate(
         _valid_skeleton_guide_payload(
             perspective=perspective, emotion=emotion, emoji=emoji
@@ -321,7 +321,7 @@ def test_skeleton_guide_v8_accepts_valid_style_enums(perspective, emotion, emoji
     assert guide.emoji == emoji
 
 
-def test_skeleton_guide_v8_dump_includes_all_business_fields():
+def test_skeleton_guide_v9_dump_includes_all_business_fields():
     """结构化字段随 v7 契约持久化，不依赖渲染后的 Markdown。"""
     guide = SkeletonGuide.model_validate(
         _valid_skeleton_guide_payload(
@@ -332,7 +332,7 @@ def test_skeleton_guide_v8_dump_includes_all_business_fields():
         )
     )
     assert dump_skeleton_guide(guide) == {
-        "schema_version": 8,
+        "schema_version": 9,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": "## 行程安排\n要点：按 Day1 至 DayN 组织行程。",
         "buzzwords": ["抄作业"],
@@ -348,7 +348,7 @@ def test_skeleton_guide_v8_dump_includes_all_business_fields():
     "missing_field",
     ["title", "maxDestinationCount", "perspective", "emotion", "emoji", "wordCountLevel"],
 )
-def test_skeleton_guide_v8_requires_business_fields(missing_field):
+def test_skeleton_guide_v9_requires_business_fields(missing_field):
     payload = _valid_skeleton_guide_payload()
     del payload[missing_field]
     with pytest.raises(ValidationError):
@@ -356,7 +356,7 @@ def test_skeleton_guide_v8_requires_business_fields(missing_field):
 
 
 @pytest.mark.parametrize("bad_count", [-1, -10])
-def test_skeleton_guide_v8_rejects_negative_maxDestinationCount(bad_count):
+def test_skeleton_guide_v9_rejects_negative_maxDestinationCount(bad_count):
     with pytest.raises(ValidationError):
         SkeletonGuide.model_validate(
             _valid_skeleton_guide_payload(maxDestinationCount=bad_count)
@@ -374,14 +374,14 @@ def test_skeleton_guide_v8_rejects_negative_maxDestinationCount(bad_count):
         ("emoji", "few"),
     ],
 )
-def test_skeleton_guide_v8_rejects_invalid_style_enums(field, bad_value):
+def test_skeleton_guide_v9_rejects_invalid_style_enums(field, bad_value):
     with pytest.raises(ValidationError):
         SkeletonGuide.model_validate(_valid_skeleton_guide_payload(**{field: bad_value}))
 
 
-@pytest.mark.parametrize("level", [5, 6])
-def test_skeleton_guide_v8_accepts_word_count_level_enum(level):
-    """字数档位只允许 5（1000–1400 字）与 6（1400–1800 字）。"""
+@pytest.mark.parametrize("level", [1, 2, 3, 4, 5, 6])
+def test_skeleton_guide_v9_accepts_word_count_level_enum(level):
+    """字数档位覆盖中台 6 档码表（1 = 100–200 字 … 6 = 1400–1800 字）。"""
     guide = SkeletonGuide.model_validate(
         _valid_skeleton_guide_payload(wordCountLevel=level)
     )
@@ -389,23 +389,23 @@ def test_skeleton_guide_v8_accepts_word_count_level_enum(level):
     assert dump_skeleton_guide(guide)["wordCountLevel"] == level
 
 
-@pytest.mark.parametrize("bad_level", [4, 7, 0, "5", True, None])
-def test_skeleton_guide_v8_rejects_invalid_word_count_level(bad_level):
+@pytest.mark.parametrize("bad_level", [0, 7, -1, 8, "5", True, None])
+def test_skeleton_guide_v9_rejects_invalid_word_count_level(bad_level):
     with pytest.raises(ValidationError):
         SkeletonGuide.model_validate(
             _valid_skeleton_guide_payload(wordCountLevel=bad_level)
         )
 
 
-@pytest.mark.parametrize("bad_version", [4, 5, 6, 7, "8"])
-def test_skeleton_guide_v8_rejects_other_schema_versions(bad_version):
+@pytest.mark.parametrize("bad_version", [3, 4, 5, 6, 7, 8, "9"])
+def test_skeleton_guide_v9_rejects_other_schema_versions(bad_version):
     with pytest.raises(ValidationError):
         SkeletonGuide.model_validate(
             _valid_skeleton_guide_payload(schema_version=bad_version)
         )
 
 
-def test_skeleton_guide_v8_json_schema_exports_required_fields():
+def test_skeleton_guide_v9_json_schema_exports_required_fields():
     """generate_parsed 注入的 JSON Schema 必须要求并约束全部业务字段。"""
     schema = SkeletonGuide.model_json_schema()
     props = schema["properties"]
@@ -424,7 +424,7 @@ def test_skeleton_guide_v8_json_schema_exports_required_fields():
     assert set(props["perspective"]["enum"]) == {"first", "second", "third"}
     assert set(props["emotion"]["enum"]) == {"low", "medium", "high"}
     assert set(props["emoji"]["enum"]) == {"none", "medium", "many"}
-    assert set(props["wordCountLevel"]["enum"]) == {5, 6}
+    assert set(props["wordCountLevel"]["enum"]) == {1, 2, 3, 4, 5, 6}
     for field in (
         "title",
         "maxDestinationCount",

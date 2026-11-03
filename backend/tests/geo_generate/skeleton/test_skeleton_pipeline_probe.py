@@ -590,7 +590,7 @@ def test_stage_c_keeps_guide_when_combo_logic_returns_three_values(
 
         def generate_parsed(self, **kwargs) -> SkeletonGuide:
             return SkeletonGuide(
-                schema_version=8,
+                schema_version=9,
                 title="阅读场景与核心体验结合，突出读者收益。",
                 sections="## 行前决策\n要点：先说明适合人群与关键取舍。",
                 buzzwords=[],
