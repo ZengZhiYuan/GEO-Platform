@@ -1,7 +1,8 @@
 # 骨架分析字数档位 SPEC
 
 > 日期：2026-10-28
-> 状态：已实施（2026-10-28）
+> 状态：已实施（2026-10-28）；2026-11-03 修订为 6 档码表并按信源平台约束最高档位
+> 修订：2026-11-03 guide_json `v8 → v9`，字数档位扩为 `1–6`，提示词按信源平台建议正文上限约束档位（仅提示词软约束，不做硬校验）
 > 关联文档：
 >
 > - [信源文章骨架分析 SPEC](<../2026-08-09-信源文章骨架分析/SPEC.md>)（guide 数据事实源）
@@ -12,26 +13,28 @@
 
 给骨架合成（Stage C）补上「成稿目标字数档位」：
 
-- 骨架合成时由 LLM 与 `emoji` 等结构化字段一并输出 `wordCountLevel`（枚举 `5 | 6`）。
-- 周配置推送把 `structures[].wordCountLevel` 从「固定 `5`」改为「透传 guide v8 字段」，历史 guide 回退 `5`。
-- 不改数据库结构（`guide_json` 为无约束 JSON 列），不回填历史数据，不联动下游文章生成。
+- 骨架合成时由 LLM 与 `emoji` 等结构化字段一并输出 `wordCountLevel`（整数枚举 `1–6`），并按当前信源平台的建议正文上限收敛最高档位。
+- 周配置推送把 `structures[].wordCountLevel` 从 guide_json 透传，历史 guide 回退 `5`。
+- 档位只是提示词软约束：服务端不校验模型输出是否超过平台上限，也不改下游文章生成 prompt。
+- 不改数据库结构（`guide_json` 为无约束 JSON 列），不回填历史数据。
 
 ## 2. 已确认决策
 
 | # | 决策 |
 | --- | --- |
-| D1 | 中台码表（2026-10-28 确认）：`5` = 1000–1400 字，`6` = 1400–1800 字；没有更高档，也没有更低档。档位只表示成稿目标字数区间，不表示样本实际字数。 |
-| D2 | 取值来源：LLM 在 Stage C 合成时一并输出，字段形态与 `perspective` / `emotion` / `emoji` 一致（结构化枚举，不是字数、不是区间文本）。只允许 `5` 或 `6`。 |
-| D3 | 选择规则：以字数少为准。默认输出 `5`；仅当有效样本正文篇幅普遍超过 1400 字、且骨架结构确实需要更长篇幅时才输出 `6`。样本不足、篇幅混杂或无法判断时输出 `5`。 |
-| D4 | 契约版本：guide_json `v7 → v8`（新增必填字段 `wordCountLevel`）；合成 prompt 版本 `21 → 22`。历史 v4–v7 guide 不回填、不改写。 |
-| D5 | 推送映射：v8 的 `wordCountLevel` 合法值（`5` / `6`）原样透传；历史 v4–v7 guide 或异常值回退 `5`（与改造前行为一致，历史数据零变化）。 |
-| D6 | 不联动下游：不改 `guide_markdown` 渲染、不改文章生成 prompt、不加数据库列、不加配置项。 |
+| D1 | 中台码表（2026-11-03 确认，共 6 档）：`1` = 100–200 字，`2` = 200–400 字，`3` = 400–600 字，`4` = 600–1000 字，`5` = 1000–1400 字，`6` = 1400–1800 字。档位只表示成稿目标字数区间，不表示样本实际字数。 |
+| D2 | 取值来源：LLM 在 Stage C 合成时一并输出，字段形态与 `perspective` / `emotion` / `emoji` 一致（结构化枚举，不是字数、不是区间文本）。允许 `1–6`。 |
+| D3 | 平台最高档位（2026-11-03 确认）：取「平台建议正文最大值所落入的档位」。`tw.trip.com`（Trip.com，1000 字）→ `4`（600–1000）；`m.ctrip.com`（携程，1000 字）→ `4`；`m.toutiao.com`（今日头条，1200 字）→ `5`（1000–1400）；`iesdouyin.com`（抖音，800 字）→ `4`（600–1000）；`zhuanlan.zhihu.com`（知乎，1400 字）→ `5`；未登记平台（含 `m.dianping.com`）不额外限制，按全局 `6`。 |
+| D4 | 选择规则：先按有效样本 `body_chars` 与结构详略选档，再与平台最高档位取较小值；以字数少为准，没有明确更长篇幅依据时不升档；样本不足、篇幅混杂或无法判断时取「平台最高档位与 `5` 的较小值」。 |
+| D5 | 契约版本：guide_json `v8 → v9`（`wordCountLevel` 值域由 `5/6` 扩为 `1–6`）；合成 prompt 版本 `24 → 25`。历史 v4–v8 guide 不回填、不改写。 |
+| D6 | 推送映射：v9 的 `wordCountLevel` 合法值（`1–6`）原样透传；历史 v4–v8 guide 或异常值回退 `5`（与改造前行为一致，历史数据零变化）。 |
+| D7 | 仅提示词软约束：平台最高档位只写入 prompt，服务端不校验「档位是否超过平台上限」；不加数据库列、不加配置项、不改文章生成 prompt。 |
 
 ## 3. 契约变更
 
-### 3.1 guide_json v8（`SkeletonGuide`）
+### 3.1 guide_json v9（`SkeletonGuide`）
 
-在 v7 基础上新增一个必填字段，其余字段保持不变：
+在 v8 基础上扩展 `wordCountLevel` 值域，其余字段保持不变：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -42,59 +45,67 @@
 | `perspective` | `first` / `second` / `third` | 人称视角（v7 不变） |
 | `emotion` | `low` / `medium` / `high` | 情绪浓度（v7 不变） |
 | `emoji` | `none` / `medium` / `many` | emoji 密度（v7 不变） |
-| `wordCountLevel` | 整数枚举 `5` / `6` | **新增**：成稿目标字数档位，见 D1 码表 |
+| `wordCountLevel` | 整数枚举 `1–6` | **值域扩展**：成稿目标字数档位，见 D1 码表与 D3 平台上限 |
 
-`schema_version` 固定为 `8`。服务端校验沿用 Pydantic（`Literal[5, 6]`）：非 5/6 即 `parse_error`，按剩余预算重试。
+`schema_version` 固定为 `9`。服务端校验沿用 Pydantic（`Literal[1, 2, 3, 4, 5, 6]`）：非 1–6 即 `parse_error`，按剩余预算重试；布尔值显式拒绝（Python 中 `True` 是 `int` 子类）。
 
-### 3.2 合成 prompt（v21 → v22）
+### 3.2 合成 prompt（v24 → v25）
 
-System prompt 四处调整，其余规则不变：
+System prompt 四处调整：
 
-1. 任务段：把「只提炼标题骨架、正文骨架、网感词、目的地范围与表达特征」补为同时提炼「字数档位」。
-2. 分析方法：新增篇幅观察条目——按有效样本正文的 `body_chars` 与结构详略判断成稿目标字数档位，不输出具体字数。
-3. 输出要求：从「七个字段」改为「八个字段」，新增 `wordCountLevel` 说明（码表、以字数少为准、只输出 5 或 6）。
-4. `# 七、样本与约束处理` 的 `body_chars` 条目改写：允许用 `body_chars` 判断字数档位，但仍禁止把样本字数机械复制为结构数量或章节数。
-5. 输出格式与输出前自检补齐该字段。
+1. 分析方法「5. 判断字数档位」：改为 6 档码表；先取组合上下文中的「本平台最高字数档位」，输出不得高于该档位、也不得高于 `6`；保留「以字数少为准」并补「取平台最高档位与 `5` 的较小值」兜底。
+2. 字段规则「8. wordCountLevel」：改为只输出 `1–6` 整数、不得高于平台最高档位，补齐 6 档码表文案。
+3. 样本与约束处理：`body_chars` 条目补「受本平台最高字数档位约束」。
+4. 输出前自检第 16 条：改为校验 `1–6` 整数且不高于平台最高档位。
 
-User prompt 的字段清单同步补 `wordCountLevel`。
+User prompt 的「组合上下文」新增一行：
+
+- `本平台最高字数档位：{N} 档（{平台名} 建议正文不超过 {M} 字）`；
+- 未登记平台：`本平台最高字数档位：6 档（未登记平台，按全局上限）`。
+
+平台映射常量与查询函数位于 `prompts.py`：`SITE_WORD_COUNT_LIMITS`、`max_word_count_level_for_domain()`。
 
 ### 3.3 周配置推送映射
 
-| 中台字段 | v8 来源 | 历史 / 异常 |
+| 中台字段 | v9 来源 | 历史 / 异常 |
 | --- | --- | --- |
-| `structures[].wordCountLevel` | `guide_json.wordCountLevel`（`5` / `6`） | 回退 `5` |
+| `structures[].wordCountLevel` | `guide_json.wordCountLevel`（`1–6`） | 回退 `5` |
 
-可推 guide 的 `schema_version` 白名单从 `(4, 5, 6, 7)` 扩为 `(4, 5, 6, 7, 8)`；`run_analysis_input` 的同一白名单同步扩展，保证 v8 guide 进入 run 级整体分析。
+可推 guide 的 `schema_version` 白名单从 `(4, 5, 6, 7, 8)` 扩为 `(4, 5, 6, 7, 8, 9)`；`run_analysis_input` 的同一白名单同步扩展，保证 v9 guide 进入 run 级整体分析。
 
 ## 4. 校验与兜底
 
 | 环节 | 行为 |
 | --- | --- |
-| LLM 输出 | 非 `5` / `6` → Pydantic 校验失败 → `parse_error` → 按预算重试；重试耗尽 → `skipped / invalid_output`（既有语义） |
+| LLM 输出 | 非 `1–6` 或布尔值 → Pydantic 校验失败 → `parse_error` → 按预算重试；重试耗尽 → `skipped / invalid_output`（既有语义） |
 | 落库 | `guide_json` 原样存 `wordCountLevel` |
-| 推送 | 合法 `5` / `6` 透传；`bool`、字符串、`4` / `7` 等一律回退 `5` |
-| 历史 run | v4–v7 guide 无该字段 → 推送回退 `5`，与改造前完全一致 |
+| 平台上限 | **不做服务端校验**：模型输出高于平台最高档位时仍按合法档位落库与透传（软约束） |
+| 推送 | 合法 `1–6` 透传；`bool`、字符串、`0` / `7` 等一律回退 `5` |
+| 历史 run | v4–v8 guide 无该字段或仅有 `5/6` → 原样（v8）或回退 `5`（v4–v7），与改造前一致 |
 
 ## 5. 影响范围
 
-- 代码：`guide_schema.py`（v8 契约）、`prompts.py`（v22 与字数规则）、`week_push.py`（透传映射）、`run_analysis_input.py`（白名单）、`models.py`（注释）。
+- 代码：`guide_schema.py`（v9 契约与布尔拒绝）、`prompts.py`（v25、6 档码表、平台映射与 user prompt 注入）、`week_push.py`（透传映射扩至 `1–6`、白名单加 `9`）、`run_analysis_input.py`（白名单）、`synthesize.py` / `models.py` / `repositories/skeleton.py`（版本注释）。
 - 无数据库迁移、无配置项、无 API 契约变化（推送 payload 字段名与类型不变）。
-- 历史数据：不回填、不改写；推送历史 run 仍发 `5`。
+- 历史数据：不回填、不改写；推送历史 run 行为不变。
+- **不做**：平台上限硬校验、档位合法性之外的业务校验、下游文章生成联动。
 
 ## 6. 测试与验证
 
 | 类别 | 覆盖点 |
 | --- | --- |
-| 契约单测 | v8 必填 `wordCountLevel`；`5` / `6` 通过；`4` / `7` / 字符串 / 缺失拒绝；schema 导出含整数枚举 |
-| 合成单测 | 合法 v8 输出渲染 `guide_markdown`；JSON 持久化带新字段；`parse_error` 重试语义不变 |
-| prompt 单测 | 版本 22；system prompt 含码表与「以字数少为准」；输出字段清单含 `wordCountLevel` |
-| 推送单测 | v8 `5` / `6` 透传；v4–v7 回退 `5`；异常值（`4`、`true`、字符串）回退 `5`；顶层字段集合不变 |
-| 整体分析输入 | v8 guide 进入 run 级分析输入 |
-| 回归 | `pytest backend/tests/geo_generate/skeleton` 与 `pytest backend/tests/geo_generate`（既有基线失败单独说明） |
+| 契约单测 | v9 必填 `wordCountLevel`；`1–6` 全部通过；`0` / `7` / `-1` / `8` / 字符串 / 布尔 / 缺失拒绝；schema 导出整数枚举 `1–6`；其他 schema_version 拒绝 |
+| 提示词单测 | 版本 25；system 含 6 档码表、「不得高于本平台最高字数档位」；user prompt 注入平台最高档位（`tw.trip.com` → 4，未登记 → 6） |
+| 平台映射单测 | 5 个已登记域名档位映射；未登记域名回退 6 |
+| 合成单测 | 合法 v9 输出渲染 `guide_markdown`；JSON 持久化带新字段；`parse_error` 重试语义不变 |
+| 推送单测 | v9 `1–6` 透传；v4–v8 回退 `5`；异常值（`0`、`7`、`-1`、`8`、`true`、字符串）回退 `5`；顶层字段集合不变 |
+| 整体分析输入 | v9 guide 进入 run 级分析输入 |
+| 回归 | `pytest backend/tests/geo_generate/skeleton` 与 `pytest backend/tests/geo_generate`；既有基线失败单独说明 |
 
 ## 7. 明确不做
 
 - 不让 LLM 输出具体字数或区间文本（只输出枚举）。
+- 不在服务端校验「档位是否超过平台最高档位」。
 - 不把字数档位写进 `guide_markdown`，不改文章生成 prompt。
 - 不新增数据库列、不做迁移、不回填历史 guide。
 - 不改中台请求体其他字段与推送编排。

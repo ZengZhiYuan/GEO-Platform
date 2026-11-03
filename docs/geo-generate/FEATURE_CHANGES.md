@@ -1,5 +1,32 @@
 # GEO 生成与分析功能变更
 
+## 2026-11-03 骨架字数档位扩为 6 档并按信源平台约束（Prompt v25 / guide v9）
+
+### 变更摘要
+
+骨架合成（Stage C）的 `wordCountLevel` 从中台码表的 5/6 两档扩展为完整 6 档，并按信源平台建议正文上限约束最高档位：
+
+- 1 = 100–200 字，2 = 200–400 字，3 = 400–600 字，4 = 600–1000 字，5 = 1000–1400 字，6 = 1400–1800 字；
+- 平台最高档位（按建议正文最大值落入档位）：Trip.com `tw.trip.com` / 携程 `m.ctrip.com` 1000 字 → 4 档；今日头条 `m.toutiao.com` 1200 字 → 5 档；抖音 `iesdouyin.com` 800 字 → 4 档；知乎 `zhuanlan.zhihu.com` 1400 字 → 5 档；未登记平台（含大众点评）按全局 6 档；
+- 选择规则：先按样本 `body_chars` 与结构详略选档，再与平台最高档位取较小值；以字数少为准，无法判断时取平台最高档位与 5 的较小值；
+- 平台上限只写入提示词，不做服务端硬校验。
+
+### 影响范围
+
+- 契约：`SkeletonGuide` v8 → v9，`wordCountLevel` 值域 `Literal[5, 6]` → `Literal[1, 2, 3, 4, 5, 6]`；布尔值显式拒绝。
+- 提示词：v24 → v25，新增 6 档码表、`SITE_WORD_COUNT_LIMITS` 平台映射、user prompt「本平台最高字数档位」行、自检第 16 条。
+- 推送：可推 guide 白名单扩至 `9`；合法档位 1–6 透传；历史 v4–v8 与异常值回退 5。
+- 整体分析输入：白名单同步扩至 `9`。
+- 无数据库迁移、无公共 API 变化、无新配置项；`guide_markdown` 与文章生成 prompt 不变。
+- 同步更新[骨架分析字数档位 SPEC](生成文章工作台/2026-10-28-骨架分析字数档位/SPEC.md)与[推送主题 SPEC](生成文章工作台/2026-10-17-骨架周配置推送中台/SPEC.md)（D6 / D7 / §4 / §5 / §9）。
+
+### 验证方式
+
+- 更新测试：契约（v9、1–6 通过、0/7/-1/8/字符串/布尔/缺失拒绝、schema 枚举导出）、提示词（版本 25、6 档码表、平台上限文案、user prompt 注入）、平台映射（5 域名 + 未登记回退 6）、推送（v9 1–6 透传、v4–v8 与异常值回退 5）、整体分析输入（v9 纳入）。
+- `pytest backend/tests/geo_generate/skeleton`：734 passed / 11 failed，失败项与改动前基线完全一致（4 个 `test_article_types`、3 个 `test_skeleton_classification_execution`、1 个 `test_skeleton_synthesize`、3 个 `test_skeleton_synthesize_prompts` 旧文案断言）。
+- `pytest backend/tests/geo_generate`：1445 passed / 12 failed；除上述 11 个 skeleton 基线失败外，另有 1 个既有基线失败 `test_article_generation_prompt.py::test_system_prompt_self_check_covers_contrast_and_itinerary_logic`（文章生成提示词旧文案断言，与本次改动无关）。
+- 未执行真实 LLM 调用与真实中台推送；建议用离线 probe 重跑样本，人工核验档位选择与 payload。
+
 ## 2026-10-30 maxDestinationCount 统一最小值并限定类型范围（Prompt v24）
 
 ### 变更摘要

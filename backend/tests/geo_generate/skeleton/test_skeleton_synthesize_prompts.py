@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.geo_generate.article_types import get_skeleton_article_type
 from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlInput
 from app.geo_generate.services.skeleton.prompts import (
     SKELETON_SYNTHESIZE_PROMPT_VERSION,
     build_skeleton_synthesize_markdown_system_prompt,
     build_skeleton_synthesize_markdown_user_prompt,
+    max_word_count_level_for_domain,
 )
 
 
-def test_skeleton_synthesize_prompt_version_is_24():
-    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 24
+def test_skeleton_synthesize_prompt_version_is_25():
+    assert SKELETON_SYNTHESIZE_PROMPT_VERSION == 25
 
 
 def test_skeleton_synthesize_system_prompt_requires_json_output():
@@ -74,18 +77,64 @@ def test_skeleton_synthesize_system_prompt_defines_style_enums():
 
 
 def test_skeleton_synthesize_system_prompt_defines_word_count_levels():
-    """字数档位只输出 5 / 6，码表固定，且以字数少为准。"""
+    """字数档位覆盖中台 6 档码表，且以字数少为准。"""
     system = build_skeleton_synthesize_markdown_system_prompt(
         site_name="示例站",
         domain="example.com",
         article_type_name="特色主题攻略",
     )
     assert "wordCountLevel" in system
-    assert "1000" in system and "1400" in system
-    assert "1800" in system
+    for level in ("1", "2", "3", "4", "5", "6"):
+        assert f"- {level}：" in system
+    for limit in ("100–200", "200–400", "400–600", "600–1000", "1000–1400", "1400–1800"):
+        assert limit in system
     assert "字数少" in system
-    # 只允许两个档位
-    assert "只输出整数 5 或 6" in system
+    assert "1 到 6" in system
+
+
+def test_skeleton_synthesize_system_prompt_limits_level_by_platform():
+    """提示词约束档位不超过当前信源平台的最高档位。"""
+    system = build_skeleton_synthesize_markdown_system_prompt(
+        site_name="示例站",
+        domain="tw.trip.com",
+        article_type_name="特色主题攻略",
+    )
+    assert "本平台最高字数档位" in system
+    assert "不得高于" in system
+    assert "平台最高档位" in system
+
+
+@pytest.mark.parametrize(
+    ("domain", "expected"),
+    [
+        ("tw.trip.com", 4),
+        ("m.ctrip.com", 4),
+        ("m.toutiao.com", 5),
+        ("iesdouyin.com", 4),
+        ("zhuanlan.zhihu.com", 5),
+        ("m.dianping.com", 6),
+        ("example.com", 6),
+    ],
+)
+def test_site_word_count_level_limit_by_domain(domain, expected):
+    """平台建议正文最大值按档位表映射为最高档位；未登记平台按全局 6 档。"""
+    assert max_word_count_level_for_domain(domain) == expected
+
+
+def test_user_prompt_injects_platform_word_count_level():
+    """user prompt 注入本平台最高档位：已登记平台给映射值，未登记平台给 6。"""
+    trip = _combo_with_domain("tw.trip.com")
+    trip_prompt = build_skeleton_synthesize_markdown_user_prompt(
+        combo=trip, urls=trip.urls, bodies={"https://example.com/a": "正文"}
+    )
+    assert "本平台最高字数档位：4" in trip_prompt
+    assert "1000" in trip_prompt
+
+    unknown = _combo_with_domain("example.com")
+    unknown_prompt = build_skeleton_synthesize_markdown_user_prompt(
+        combo=unknown, urls=unknown.urls, bodies={"https://example.com/a": "正文"}
+    )
+    assert "本平台最高字数档位：6" in unknown_prompt
 
 
 def test_user_prompt_requests_word_count_level():
@@ -130,6 +179,26 @@ def _combo(*, subtype: str = "") -> ComboInput:
         site_name="示例站",
         article_type=article_type,
         article_subtype_code=subtype,
+        urls=[
+            ComboUrlInput(
+                url="https://example.com/a",
+                title="t",
+                citation_count=1,
+                ai_platform_counts={"deepseek": 1},
+                quoted_texts=["片段"],
+            )
+        ],
+    )
+
+
+def _combo_with_domain(domain: str) -> ComboInput:
+    article_type = get_skeleton_article_type("form_howto")
+    assert article_type is not None
+    return ComboInput(
+        normalized_domain=domain,
+        site_name="示例站",
+        article_type=article_type,
+        article_subtype_code="",
         urls=[
             ComboUrlInput(
                 url="https://example.com/a",

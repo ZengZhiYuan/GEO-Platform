@@ -134,7 +134,7 @@ def valid_skeleton_guide() -> SkeletonGuide:
     """合法 v8 Stage C JSON 产出（synthesize 测试的默认 parsed 产出）。"""
     return SkeletonGuide.model_validate(
         {
-            "schema_version": 8,
+            "schema_version": 9,
             "title": "阅读场景与核心体验结合，突出读者收益。",
             "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
             "buzzwords": ["特种兵式遛娃"],

@@ -1,4 +1,4 @@
-"""guide_json 结构化契约：v3 ``GuideJson`` 与 v8 ``SkeletonGuide``。
+"""guide_json 结构化契约：v3 ``GuideJson`` 与 v9 ``SkeletonGuide``。
 
 GuideJson v3 自包含结构与节级写作要点：``title_pattern`` 对应标题模式，
 ``sections`` 对应正文 H2，``sections[].subsections`` 对应 H3（最大深度固定
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 # 非空字符串（去除首尾空白后长度 >= 1）
 NonEmptyStr = Annotated[str, StringConstraints(min_length=1, strip_whitespace=True)]
@@ -70,12 +70,12 @@ def guide_json_schema_for_prompt() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Stage C JSON 输出契约 v8（synthesize 单阶段）
+# Stage C JSON 输出契约 v9（synthesize 单阶段）
 # ---------------------------------------------------------------------------
 
 
 class SkeletonGuide(BaseModel):
-    """骨架合成单阶段 LLM 输出契约（guide_json v8）。
+    """骨架合成单阶段 LLM 输出契约（guide_json v9）。
 
     - ``title``：标题骨架文本，归纳可复用的标题结构与写法。
     - ``sections``：骨架写作大纲原文（Markdown 文本，``##``/``###`` 章节 +
@@ -88,9 +88,11 @@ class SkeletonGuide(BaseModel):
       ``third`` 客观视角。
     - ``emotion``：情绪浓度。``low`` 低、``medium`` 中、``high`` 高。
     - ``emoji``：表情符号使用密度。``none`` 无、``medium`` 中、``many`` 多。
-    - ``wordCountLevel``：成稿目标字数档位（v8 新增）。``5`` = 1000–1400 字，
-      ``6`` = 1400–1800 字；没有更高或更低档位。由 LLM 按样本篇幅归纳，
-      以字数少为准。
+    - ``wordCountLevel``：成稿目标字数档位（v9 起覆盖中台 6 档码表）。
+      ``1`` = 100–200 字、``2`` = 200–400 字、``3`` = 400–600 字、
+      ``4`` = 600–1000 字、``5`` = 1000–1400 字、``6`` = 1400–1800 字。
+      由 LLM 按样本篇幅归纳，并受当前信源平台建议正文上限约束（提示词软约束，
+      服务端不校验平台上限），以字数少为准。
     - ``title_pattern`` / 适用客群等字段不在本契约内。
 
     服务端 ``render_skeleton_markdown`` 负责把该结构确定性渲染为
@@ -99,7 +101,7 @@ class SkeletonGuide(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
-    schema_version: Literal[8]
+    schema_version: Literal[9]
     title: NonEmptyStr
     sections: NonEmptyStr
     buzzwords: Annotated[list[NonEmptyStr], Field(max_length=8)]
@@ -107,11 +109,19 @@ class SkeletonGuide(BaseModel):
     perspective: Literal["first", "second", "third"]
     emotion: Literal["low", "medium", "high"]
     emoji: Literal["none", "medium", "many"]
-    wordCountLevel: Literal[5, 6]
+    wordCountLevel: Literal[1, 2, 3, 4, 5, 6]
+
+    @field_validator("wordCountLevel", mode="before")
+    @classmethod
+    def _reject_bool_word_count_level(cls, value: object) -> object:
+        """布尔是 int 子类，显式拒绝，避免 True 被当作第 1 档。"""
+        if isinstance(value, bool):
+            raise ValueError("wordCountLevel 必须是 1–6 的整数")
+        return value
 
 
 def render_skeleton_markdown(guide: SkeletonGuide) -> str:
-    """把 v8 JSON 契约确定性渲染为 guide_markdown。
+    """把 v9 JSON 契约确定性渲染为 guide_markdown。
 
     sections 原样置于开头（不做任何改写）；buzzwords 非空时追加
     「## 网感词」小节，为空时不输出空标题。
@@ -124,7 +134,7 @@ def render_skeleton_markdown(guide: SkeletonGuide) -> str:
 
 
 def dump_skeleton_guide(guide: SkeletonGuide) -> dict[str, Any]:
-    """v8 契约的持久化序列化（JSON mode）。"""
+    """v9 契约的持久化序列化（JSON mode）。"""
     return guide.model_dump(mode="json")
 
 
