@@ -1,6 +1,6 @@
 # 评价词引用溯源（第一期）
 
-> 本文记录一期初始契约。空租户项目的现行行为见[兼容空租户项目](sentiment-source-null-tenant.md)。
+> 本文记录一期初始契约。现行行为见[兼容空租户项目](sentiment-source-null-tenant.md)和[匹配原回答引用](sentiment-source-answer-context.md)。
 
 日期：2026-10-31
 分支：`dev-feat/zzy-evaluation_word_citation_traceability`

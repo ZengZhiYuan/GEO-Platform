@@ -76,6 +76,7 @@ def _seed_run(
     provider_index: int | None = 3,
     citation_no_source: str | None = "provider_index",
     evidence: str = "很好[citation:3]",
+    answer: str | None = None,
     observations: int = 1,
 ) -> dict:
     with session_factory() as db:
@@ -138,8 +139,8 @@ def _seed_run(
                 status="success",
                 is_valid=True,
                 contains_brand=True,
-                raw_text=f"目标品牌{evidence}",
-                normalized_text=f"目标品牌{evidence}",
+                raw_text=answer if answer is not None else f"目标品牌{evidence}",
+                normalized_text=answer if answer is not None else f"目标品牌{evidence}",
                 normalization_version=CURRENT_NORMALIZATION_VERSION,
                 collected_at=_DAY,
             )
@@ -234,6 +235,29 @@ def test_apply_is_idempotent_and_rerunnable(session_factory, tenant_id):
             len(db.execute(select(BrandSentimentPhraseCitation)).scalars().all())
             == 1
         )
+
+
+def test_backfill_writes_adjacent_answer_citation_for_plain_evidence(session_factory):
+    context = _seed_project(session_factory, tenant_id=None)
+    evidence = "服务很好"
+    answer = f"目标品牌{evidence}。[citation:3]"
+    seeded = _seed_run(session_factory, context, evidence=evidence, answer=answer)
+
+    preview = _run(session_factory, context, run_id=seeded["run_id"])
+    assert preview["links_would_write"] == 1
+    assert preview["links_written"] == 0
+    report = _run(session_factory, context, run_id=seeded["run_id"], apply=True)
+    assert report["links_written"] == 1
+
+    with session_factory() as db:
+        link = db.execute(select(BrandSentimentPhraseCitation)).scalar_one()
+        assert link.marker_no == 3
+        occurrence = link.marker_occurrences_json[0]
+        assert occurrence["field"] == "answer_text"
+        assert answer[occurrence["start"] : occurrence["end"]] == "[citation:3]"
+        phrase = db.get(BrandSentimentPhrase, link.phrase_id)
+        assert phrase.evidence_text == evidence
+        assert phrase.citation_resolution_json["status"] == "resolved"
 
 
 def test_analysis_running_run_is_skipped(session_factory):
