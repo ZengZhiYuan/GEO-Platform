@@ -1750,23 +1750,9 @@ def list_brand_sentiment_phrase_answers(
     }
 
 
-def _require_source_tenant(project: Any) -> int:
-    if project.tenant_id is None:
-        from app.core.exceptions import BusinessException
-
-        raise BusinessException(
-            message="项目缺少租户范围，无法提供评价词来源（tenant_scope_missing）",
-            code=40970,
-            status_code=409,
-            data={"reason": "tenant_scope_missing"},
-        )
-    return int(project.tenant_id)
-
-
 def _source_query_scope(
     *,
     context: _PhraseQueryContext,
-    tenant_id: int,
     page: int,
     page_size: int,
     run_id: int | None,
@@ -1794,7 +1780,6 @@ def _source_query_scope(
     )
     scope = PhraseSourceScope(
         project_id=context.project.id,
-        tenant_id=tenant_id,
         phrase_value=context.phrase_value,
         conditions=context.conditions,
         data_scope=context.data_scope,
@@ -1831,7 +1816,6 @@ def list_brand_sentiment_phrase_sources(
         sentiment=sentiment,
         keyword=keyword,
     )
-    tenant_id = _require_source_tenant(context.project)
     if (
         not context.phrase_value
         or not context.scope.eligible.run_ids
@@ -1846,7 +1830,6 @@ def list_brand_sentiment_phrase_sources(
         ).model_dump()
     query, source_scope = _source_query_scope(
         context=context,
-        tenant_id=tenant_id,
         page=page,
         page_size=page_size,
         run_id=run_id,
@@ -1890,7 +1873,6 @@ def get_brand_sentiment_phrase_source_summary(
         sentiment=sentiment,
         keyword=keyword,
     )
-    tenant_id = _require_source_tenant(context.project)
     if (
         not context.phrase_value
         or not context.scope.eligible.run_ids
@@ -1913,7 +1895,6 @@ def get_brand_sentiment_phrase_source_summary(
         ).model_dump()
     query, source_scope = _source_query_scope(
         context=context,
-        tenant_id=tenant_id,
         page=1,
         page_size=1,
         run_id=run_id,

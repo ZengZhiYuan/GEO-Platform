@@ -70,14 +70,17 @@
 | 阶段 | 新文件 | revision / down_revision |
 | --- | --- | --- |
 | 一期 | `backend/alembic/versions/20261031_0068-geo_monitoring_0065_sentiment_sources.py` | `geo_monitoring_0065` / `geo_generate_0014` |
-| 二期 | `backend/alembic/versions/20261031_0069-geo_monitoring_0066_source_articles.py` | `geo_monitoring_0066` / `geo_monitoring_0065` |
-| 三期 | `backend/alembic/versions/20261031_0070-geo_monitoring_0067_source_article_analysis.py` | `geo_monitoring_0067` / `geo_monitoring_0066` |
+| 一期兼容修订 | `backend/alembic/versions/20261103_0069-geo_monitoring_0066_sentiment_source_nullable_tenant.py` | `geo_monitoring_0066` / `geo_monitoring_0065` |
+| 二期（暂定） | 实施时按当日日期和下一个文件序号命名 | `geo_monitoring_0067` / `geo_monitoring_0066` |
+| 三期（暂定） | 实施时按当日日期和下一个文件序号命名 | `geo_monitoring_0068` / `geo_monitoring_0067` |
 
 实施时先重新检查 head 和文件是否冲突；若已有新迁移，调整文件序号及父版本保持单 head，不创建平行迁移链，不按过期编号强行落库。
 
 新表使用 `SegmentIdBaseModel` 和 `next_segment_ids()`，12 位 ID 检查复用现有常量；显式保存非空 `tenant_id/project_id`，JSON 兼容 PostgreSQL JSONB 与 SQLite。新业务表时间沿用 `now_store()` / `DateTime(timezone=True)` 项目惯例，API 使用 `format_utc_datetime()`，不改既有表时间类型。
 
 租户取自已校验的 `MonitorProject.tenant_id`，Worker 不依赖 HTTP ContextVar。匿名开发模式的项目如没有租户，返回 `40970 / tenant_scope_missing`，后台跳过新能力并保留原因；不得自动造租户或修改原项目。新测试 fixture 显式设定租户；旧功能照常工作。跨租户资源沿用 `40400` 隐藏存在性。
+
+一期初始租户规则已被 [0066 兼容修订](../../change-notes/sentiment-source-null-tenant.md)更新。关联表保留项目的租户值（允许 NULL），分析和回填均支持空租户项目。查询按当前项目鉴权规则处理，鉴权关闭时支持空租户项目。二、三期实施时按现行项目访问规则确认各表的租户列约束。
 
 ## 4. 新 API 公共约定
 

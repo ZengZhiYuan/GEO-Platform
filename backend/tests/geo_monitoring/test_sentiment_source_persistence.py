@@ -316,10 +316,11 @@ def _persist_success(db, seeded, *, token="tok-1", payloads=None):
     )
 
 
+@pytest.mark.parametrize("tenant_id", [100, None])
 def test_success_persist_builds_confirmed_link_and_resolution(
-    source_enabled, session_factory
+    source_enabled, session_factory, tenant_id
 ):
-    seeded = _seed_source_context(session_factory)
+    seeded = _seed_source_context(session_factory, tenant_id=tenant_id)
     with session_factory() as db:
         label = _persist_success(db, seeded)
         db.commit()
@@ -344,7 +345,7 @@ def test_success_persist_builds_confirmed_link_and_resolution(
             )
         ).scalar_one()
         assert link.citation_id == seeded["citation_ids"][0]
-        assert link.tenant_id == 100
+        assert link.tenant_id == tenant_id
         assert link.project_id == seeded["project_id"]
         assert link.observation_id == seeded["observation_id"]
         assert link.match_method == "evidence_marker"
@@ -553,27 +554,6 @@ def test_old_execution_token_cannot_publish(source_enabled, session_factory):
 
     with session_factory() as db:
         assert db.execute(select(BrandSentimentPhrase)).scalars().all() == []
-        assert db.execute(select(BrandSentimentPhraseCitation)).scalars().all() == []
-
-
-def test_missing_project_tenant_skips_with_reason(source_enabled, session_factory):
-    seeded = _seed_source_context(session_factory, tenant_id=None)
-    with session_factory() as db:
-        _persist_success(db, seeded)
-        db.commit()
-
-    with session_factory() as db:
-        phrase = db.execute(
-            select(BrandSentimentPhrase).where(
-                BrandSentimentPhrase.observation_brand_id
-                == seeded["observation_brand_id"]
-            )
-        ).scalar_one()
-        assert phrase.citation_resolution_json["status"] == "unresolved"
-        assert (
-            phrase.citation_resolution_json["issues"][0]["reason"]
-            == "tenant_scope_missing"
-        )
         assert db.execute(select(BrandSentimentPhraseCitation)).scalars().all() == []
 
 
