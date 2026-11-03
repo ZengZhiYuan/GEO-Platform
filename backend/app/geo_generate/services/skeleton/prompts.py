@@ -23,14 +23,14 @@ from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlI
 SKELETON_SYNTHESIZE_PROMPT_VERSION = 25
 
 # 信源平台字数规范（2026-11-03 业务确认）：归一化域名 → (平台名, 建议正文最大字数, 最高档位)。
-# 最高档位取「档位区间上界不超过平台建议正文最大值」的最高档，保证目标区间不超平台上限：
-# 1000 → 第 4 档（600–1000），1400 → 第 5 档（1000–1400），1200 → 第 4 档，800 → 第 3 档（400–600）。
+# 最高档位取「平台建议正文最大值所落入的档位」：1000 → 第 4 档（600–1000），
+# 1200 → 第 5 档（1000–1400），1400 → 第 5 档，800 → 第 4 档（600–1000）。
 # 未登记平台（如 m.dianping.com）不额外限制，按全局第 6 档；档位只作提示词软约束，不做服务端校验。
 SITE_WORD_COUNT_LIMITS: dict[str, tuple[str, int, int]] = {
     "tw.trip.com": ("Trip.com", 1000, 4),
     "m.ctrip.com": ("携程", 1000, 4),
-    "m.toutiao.com": ("今日头条", 1200, 4),
-    "iesdouyin.com": ("抖音", 800, 3),
+    "m.toutiao.com": ("今日头条", 1200, 5),
+    "iesdouyin.com": ("抖音", 800, 4),
     "zhuanlan.zhihu.com": ("知乎", 1400, 5),
 }
 SITE_MAX_WORD_COUNT_LEVEL_DEFAULT = 6

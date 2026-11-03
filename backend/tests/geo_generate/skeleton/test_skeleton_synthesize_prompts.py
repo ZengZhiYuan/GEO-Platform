@@ -109,8 +109,8 @@ def test_skeleton_synthesize_system_prompt_limits_level_by_platform():
     [
         ("tw.trip.com", 4),
         ("m.ctrip.com", 4),
-        ("m.toutiao.com", 4),
-        ("iesdouyin.com", 3),
+        ("m.toutiao.com", 5),
+        ("iesdouyin.com", 4),
         ("zhuanlan.zhihu.com", 5),
         ("m.dianping.com", 6),
         ("example.com", 6),
