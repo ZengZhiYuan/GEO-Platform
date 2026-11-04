@@ -1338,15 +1338,29 @@ class _PhraseQueryContext:
     scope: ObservationScope
     data_scope: dict[str, Any]
     target_brand: Any | None
-    phrase_value: str
+    phrase_values: tuple[str, ...]
     conditions: tuple[Any, ...]
+
+
+def _normalize_phrase_values(
+    normalized_phrases: Sequence[str],
+) -> tuple[str, ...]:
+    """解码、去空白、去重并保留首次出现顺序。"""
+    values: list[str] = []
+    seen: set[str] = set()
+    for raw in normalized_phrases:
+        value = unquote(raw or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            values.append(value)
+    return tuple(values)
 
 
 def _resolve_phrase_query_context(
     db: Session,
     *,
     project_id: int,
-    normalized_phrase: str,
+    normalized_phrases: Sequence[str],
     start_at: datetime | None,
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
@@ -1368,10 +1382,10 @@ def _resolve_phrase_query_context(
         platform_codes=platform_codes,
         prompt_ids=prompt_ids,
     )
-    phrase_value = unquote(normalized_phrase or "").strip()
+    phrase_values = _normalize_phrase_values(normalized_phrases)
     target_brand = (
         _get_active_target_brand(db, project_id)
-        if phrase_value and scope.eligible.run_ids
+        if phrase_values and scope.eligible.run_ids
         else None
     )
     sentiment_value = (sentiment or "").strip() or None
@@ -1393,7 +1407,7 @@ def _resolve_phrase_query_context(
             Observation.is_valid.is_(True),
             RunBrandScope.configured_brand_id_snapshot == target_brand.id,
             RunBrandScope.brand_role == "target",
-            BrandSentimentPhrase.normalized_phrase == phrase_value,
+            BrandSentimentPhrase.normalized_phrase.in_(phrase_values),
         ]
         if scope.prompt_ids is not None:
             conditions.append(
@@ -1426,7 +1440,7 @@ def _resolve_phrase_query_context(
         scope=scope,
         data_scope=data_scope,
         target_brand=target_brand,
-        phrase_value=phrase_value,
+        phrase_values=phrase_values,
         conditions=tuple(conditions),
     )
 
@@ -1613,7 +1627,7 @@ def list_brand_sentiment_phrase_answers(
     db: Session,
     *,
     project_id: int,
-    normalized_phrase: str,
+    normalized_phrases: Sequence[str],
     start_at: datetime | None,
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
@@ -1628,7 +1642,7 @@ def list_brand_sentiment_phrase_answers(
     context = _resolve_phrase_query_context(
         db,
         project_id=project_id,
-        normalized_phrase=normalized_phrase,
+        normalized_phrases=normalized_phrases,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
@@ -1639,7 +1653,7 @@ def list_brand_sentiment_phrase_answers(
         keyword=keyword,
     )
     if (
-        not context.phrase_value
+        not context.phrase_values
         or not context.scope.eligible.run_ids
         or context.target_brand is None
     ):
@@ -1766,7 +1780,7 @@ def _source_query_scope(
 ) -> tuple[PhraseSourceQuery, PhraseSourceScope]:
     query = PhraseSourceQuery(
         project_id=context.project.id,
-        normalized_phrase=context.phrase_value,
+        normalized_phrases=list(context.phrase_values),
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
@@ -1780,7 +1794,7 @@ def _source_query_scope(
     )
     scope = PhraseSourceScope(
         project_id=context.project.id,
-        phrase_value=context.phrase_value,
+        phrase_values=context.phrase_values,
         conditions=context.conditions,
         data_scope=context.data_scope,
     )
@@ -1791,7 +1805,7 @@ def list_brand_sentiment_phrase_sources(
     db: Session,
     *,
     project_id: int,
-    normalized_phrase: str,
+    normalized_phrases: Sequence[str],
     start_at: datetime | None,
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
@@ -1806,7 +1820,7 @@ def list_brand_sentiment_phrase_sources(
     context = _resolve_phrase_query_context(
         db,
         project_id=project_id,
-        normalized_phrase=normalized_phrase,
+        normalized_phrases=normalized_phrases,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
@@ -1817,7 +1831,7 @@ def list_brand_sentiment_phrase_sources(
         keyword=keyword,
     )
     if (
-        not context.phrase_value
+        not context.phrase_values
         or not context.scope.eligible.run_ids
         or context.target_brand is None
     ):
@@ -1850,7 +1864,7 @@ def get_brand_sentiment_phrase_source_summary(
     db: Session,
     *,
     project_id: int,
-    normalized_phrase: str,
+    normalized_phrases: Sequence[str],
     start_at: datetime | None,
     end_at: datetime | None,
     platform_codes: list[str] | None = None,
@@ -1863,7 +1877,7 @@ def get_brand_sentiment_phrase_source_summary(
     context = _resolve_phrase_query_context(
         db,
         project_id=project_id,
-        normalized_phrase=normalized_phrase,
+        normalized_phrases=normalized_phrases,
         run_id=run_id,
         start_at=start_at,
         end_at=end_at,
@@ -1874,7 +1888,7 @@ def get_brand_sentiment_phrase_source_summary(
         keyword=keyword,
     )
     if (
-        not context.phrase_value
+        not context.phrase_values
         or not context.scope.eligible.run_ids
         or context.target_brand is None
     ):
