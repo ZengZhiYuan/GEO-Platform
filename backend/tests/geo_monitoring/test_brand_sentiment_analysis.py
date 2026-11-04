@@ -2632,9 +2632,10 @@ def test_sentiment_phrase_answers_observation_id_drill(client, session_factory):
     phrase = phrases["items"][0]["normalized_phrase"]
 
     response = client.get(
-        f"/api/geo-monitoring/brand-sentiment/phrases/{phrase}/answers",
+        "/api/geo-monitoring/brand-sentiment/phrases/answers",
         params={
             "project_id": seeded["project_id"],
+            "normalized_phrase": [phrase],
             "run_id": seeded["run_id"],
         },
     )
@@ -2718,9 +2719,10 @@ def test_sentiment_phrase_answers_nullable_confidence(client, session_factory):
         ("归一positive", "0.9000"),
     ):
         response = client.get(
-            f"/api/geo-monitoring/brand-sentiment/phrases/{normalized}/answers",
+            "/api/geo-monitoring/brand-sentiment/phrases/answers",
             params={
                 "project_id": seeded["project_id"],
+                "normalized_phrase": [normalized],
                 "run_id": seeded["run_id"],
             },
         )

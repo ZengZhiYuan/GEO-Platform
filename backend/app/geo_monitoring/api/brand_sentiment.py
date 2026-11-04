@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -127,11 +127,11 @@ def list_brand_sentiment_phrases(
 
 
 @router.get(
-    "/phrases/{normalized_phrase}/answers",
+    "/phrases/answers",
     summary="评价词对应的原始 AI 问答记录",
 )
 def list_brand_sentiment_phrase_answers(
-    normalized_phrase: str = Path(..., min_length=1),
+    normalized_phrase: list[str] = Query(..., min_length=1),
     project_id: int = Query(..., ge=1),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
@@ -148,7 +148,7 @@ def list_brand_sentiment_phrase_answers(
     data = brand_sentiment_service.list_brand_sentiment_phrase_answers(
         db,
         project_id=project_id,
-        normalized_phrase=normalized_phrase,
+        normalized_phrases=normalized_phrase,
         start_at=start_at,
         end_at=end_at,
         platform_codes=platform_codes,
@@ -172,12 +172,12 @@ def list_brand_sentiment_phrase_answers(
 
 
 @router.get(
-    "/phrases/{normalized_phrase}/sources",
+    "/phrases/sources",
     summary="评价词已确认来源列表（按 URL 去重）",
     dependencies=[Depends(require_sentiment_source_enabled)],
 )
 def list_brand_sentiment_phrase_sources(
-    normalized_phrase: str = Path(..., min_length=1),
+    normalized_phrase: list[str] = Query(..., min_length=1),
     project_id: int = Query(..., ge=1),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
@@ -194,7 +194,7 @@ def list_brand_sentiment_phrase_sources(
     data = brand_sentiment_service.list_brand_sentiment_phrase_sources(
         db,
         project_id=project_id,
-        normalized_phrase=normalized_phrase,
+        normalized_phrases=normalized_phrase,
         start_at=start_at,
         end_at=end_at,
         platform_codes=platform_codes,
@@ -210,12 +210,12 @@ def list_brand_sentiment_phrase_sources(
 
 
 @router.get(
-    "/phrases/{normalized_phrase}/sources/summary",
+    "/phrases/sources/summary",
     summary="评价词来源与解析覆盖摘要",
     dependencies=[Depends(require_sentiment_source_enabled)],
 )
 def get_brand_sentiment_phrase_source_summary(
-    normalized_phrase: str = Path(..., min_length=1),
+    normalized_phrase: list[str] = Query(..., min_length=1),
     project_id: int = Query(..., ge=1),
     start_at: datetime | None = Query(None),
     end_at: datetime | None = Query(None),
@@ -230,7 +230,7 @@ def get_brand_sentiment_phrase_source_summary(
     data = brand_sentiment_service.get_brand_sentiment_phrase_source_summary(
         db,
         project_id=project_id,
-        normalized_phrase=normalized_phrase,
+        normalized_phrases=normalized_phrase,
         start_at=start_at,
         end_at=end_at,
         platform_codes=platform_codes,

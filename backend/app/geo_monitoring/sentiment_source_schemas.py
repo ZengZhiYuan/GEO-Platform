@@ -114,7 +114,7 @@ class PhraseSourceQuery(BaseModel):
     """来源列表/摘要与下钻扩展共用的筛选条件。"""
 
     project_id: int = Field(ge=1)
-    normalized_phrase: str = Field(min_length=1)
+    normalized_phrases: list[str] = Field(min_length=1)
     run_id: int | None = Field(default=None, ge=1)
     start_at: datetime | None = None
     end_at: datetime | None = None

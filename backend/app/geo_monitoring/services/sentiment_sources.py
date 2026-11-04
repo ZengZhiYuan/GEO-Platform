@@ -804,7 +804,7 @@ class PhraseSourceScope:
     """
 
     project_id: int
-    phrase_value: str
+    phrase_values: tuple[str, ...]
     conditions: tuple[Any, ...]
     data_scope: dict[str, Any] | None
 

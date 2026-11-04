@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
 
 import pytest
 from sqlalchemy import event as sa_event
@@ -321,19 +320,41 @@ def _seed_case(
         }
 
 
-def _sources(client, project_id: int, phrase: str = "很好", **params):
-    query = {"project_id": project_id, **params}
-    return client.get(f"{_PREFIX}/{quote(phrase)}/sources", params=query)
+def _phrase_values(phrase: str | list[str]) -> list[str]:
+    return [phrase] if isinstance(phrase, str) else list(phrase)
 
 
-def _summary(client, project_id: int, phrase: str = "很好", **params):
-    query = {"project_id": project_id, **params}
-    return client.get(f"{_PREFIX}/{quote(phrase)}/sources/summary", params=query)
+def _sources(
+    client, project_id: int, phrase: str | list[str] = "很好", **params
+):
+    query = {
+        "project_id": project_id,
+        "normalized_phrase": _phrase_values(phrase),
+        **params,
+    }
+    return client.get(f"{_PREFIX}/sources", params=query)
 
 
-def _answers(client, project_id: int, phrase: str = "很好", **params):
-    query = {"project_id": project_id, **params}
-    return client.get(f"{_PREFIX}/{quote(phrase)}/answers", params=query)
+def _summary(
+    client, project_id: int, phrase: str | list[str] = "很好", **params
+):
+    query = {
+        "project_id": project_id,
+        "normalized_phrase": _phrase_values(phrase),
+        **params,
+    }
+    return client.get(f"{_PREFIX}/sources/summary", params=query)
+
+
+def _answers(
+    client, project_id: int, phrase: str | list[str] = "很好", **params
+):
+    query = {
+        "project_id": project_id,
+        "normalized_phrase": _phrase_values(phrase),
+        **params,
+    }
+    return client.get(f"{_PREFIX}/answers", params=query)
 
 
 def test_sources_share_existing_sentiment_scope(
@@ -378,10 +399,10 @@ def test_sources_share_existing_sentiment_scope(
 
     # 兼容前缀行为一致
     legacy = client.get(
-        f"/api/v1/geo-monitoring/brand-sentiment/phrases/"
-        f"{quote('很好')}/sources",
+        "/api/v1/geo-monitoring/brand-sentiment/phrases/sources",
         params={
             "project_id": context["project_id"],
+            "normalized_phrase": ["很好"],
             "sentiment": "positive",
             **_RANGE,
         },
@@ -451,6 +472,87 @@ def test_same_url_two_phrases_counts_phrase_per_phrase(
     other = _sources(client, context["project_id"], phrase="推荐").json()["data"]
     assert other["items"][0]["phrase_count"] == 1
     assert other["items"][0]["answer_count"] == 1
+
+
+def test_multiple_phrases_query_combines_answers(
+    client, source_enabled, session_factory
+):
+    context = _seed_project(session_factory)
+    _seed_case(
+        session_factory,
+        context,
+        phrase="很好",
+        extra_phrases=(
+            {
+                "sentiment": "positive",
+                "phrase": "推荐",
+                "evidence": "推荐[citation:3]",
+                "resolution_status": "resolved",
+                "with_link": True,
+            },
+        ),
+    )
+
+    data = _answers(
+        client, context["project_id"], phrase=["很好", "推荐"]
+    ).json()["data"]
+    assert data["total"] == 2
+    assert {
+        item["normalized_phrase"] for item in data["items"]
+    } == {"很好", "推荐"}
+
+    single = _answers(client, context["project_id"], phrase="很好").json()["data"]
+    assert single["total"] == 1
+    assert single["items"][0]["normalized_phrase"] == "很好"
+
+
+def test_multiple_phrases_query_aggregates_sources_and_summary(
+    client, source_enabled, session_factory
+):
+    context = _seed_project(session_factory)
+    _seed_case(
+        session_factory,
+        context,
+        phrase="很好",
+        extra_phrases=(
+            {
+                "sentiment": "positive",
+                "phrase": "推荐",
+                "evidence": "推荐[citation:3]",
+                "resolution_status": "resolved",
+                "with_link": True,
+            },
+        ),
+    )
+
+    sources = _sources(
+        client, context["project_id"], phrase=["很好", "推荐"]
+    ).json()["data"]
+    assert sources["total"] == 1
+    assert sources["items"][0]["phrase_count"] == 2
+    assert sources["items"][0]["answer_count"] == 1
+
+    summary = _summary(
+        client, context["project_id"], phrase=["很好", "推荐"]
+    ).json()["data"]
+    assert summary["phrase_count"] == 2
+    assert summary["source_phrase_count"] == 2
+    assert summary["source_article_count"] == 1
+    assert summary["answer_count"] == 1
+    assert summary["coverage_rate"] == "1.000000"
+
+
+def test_multiple_phrase_parameter_is_required(
+    client, source_enabled, session_factory
+):
+    context = _seed_project(session_factory)
+
+    for suffix in ("answers", "sources", "sources/summary"):
+        response = client.get(
+            f"{_PREFIX}/{suffix}",
+            params={"project_id": context["project_id"]},
+        )
+        assert response.json()["code"] == 422, suffix
 
 
 def test_empty_source_scope_has_null_coverage(
@@ -545,8 +647,11 @@ def test_tenant_mismatch_hides_source_endpoints(
     context = _seed_project(session_factory, tenant_id=tenant_id)
 
     response = auth_enabled_client.get(
-        f"{_PREFIX}/{quote('很好')}/{suffix}",
-        params={"project_id": context["project_id"]},
+        f"{_PREFIX}/{suffix}",
+        params={
+            "project_id": context["project_id"],
+            "normalized_phrase": ["很好"],
+        },
         headers={"Authorization": "Bearer tenant-b-token"},
     )
     assert response.json()["code"] == 40400
