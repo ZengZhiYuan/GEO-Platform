@@ -46,6 +46,10 @@ DEFAULT_SOURCE_DOMAIN_WHITELIST = (
 
 _BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
 
+# 特殊排除：定时周批次固定跳过该项目（人工触发不受限）。临时业务约定；
+# 项目恢复正常分析时清空本集合即可。
+_EXCLUDED_SCHEDULED_PROJECT_IDS: frozenset[int] = frozenset({196})
+
 
 def _settings_csv_list(settings: Any, name: str, default: str) -> list[str]:
     """读取逗号分隔配置为去空白、去重、保序的列表；兼容已解析的列表值。"""
@@ -260,7 +264,8 @@ def enqueue_skeleton_batch(
 
     去重只按在途状态：同项目已有 pending/running 时跳过，避免重复投递产生
     并行 run。已结束的 run（含 succeeded）不阻塞下一批次，使调度触发时刻
-    调整后无需等待固定间隔。单项目失败相互隔离。
+    调整后无需等待固定间隔。单项目失败相互隔离。特殊排除项目
+    （``_EXCLUDED_SCHEDULED_PROJECT_IDS``）不参与本文批次。
     """
     cfg = _resolve_settings(settings)
     moment = now or now_store()
@@ -271,6 +276,7 @@ def enqueue_skeleton_batch(
             select(MonitorProject).where(
                 MonitorProject.status == "active",
                 MonitorProject.is_deleted.is_(False),
+                MonitorProject.id.notin_(_EXCLUDED_SCHEDULED_PROJECT_IDS),
             )
         )
         .scalars()

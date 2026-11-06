@@ -1,5 +1,22 @@
 # GEO 生成与分析功能变更
 
+## 2026-11-06 骨架分析定时批次排除项目 196
+
+### 变更摘要
+
+- 骨架分析定时周批次扫描 `active` 项目时，固定排除 `project_id = 196`，不为该项目创建新的骨架分析 run。
+- 人工触发接口（`POST /projects/{project_id}/skeleton-analysis-runs`）不受影响，仍可按项目显式发起。
+
+### 影响范围
+
+- 实现：[pipeline.py](../../backend/app/geo_generate/services/skeleton/pipeline.py) 新增模块常量 `_EXCLUDED_SCHEDULED_PROJECT_IDS`，仅作用于 `enqueue_skeleton_batch` 的项目扫描查询。
+- 无 API 契约、数据库结构、配置项与推送 payload 变化；不改动已创建或进行中的 run。
+
+### 验证方式
+
+- 新增 `test_enqueue_skips_special_excluded_project_ids`（排除项目不建 run、其他项目正常）与 `test_special_excluded_project_id_is_196`（守护排除集合）。
+- `pytest backend/tests/geo_generate/skeleton`：736 passed / 11 failed，11 个失败与改动前既有基线完全一致（`test_article_types` 4 个、`test_skeleton_classification_execution` 3 个、`test_skeleton_synthesize` 1 个、`test_skeleton_synthesize_prompts` 3 个）。
+
 ## 2026-11-03 骨架字数档位扩为 6 档并按信源平台约束（Prompt v25 / guide v9）
 
 ### 变更摘要
