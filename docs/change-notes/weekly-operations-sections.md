@@ -1,0 +1,176 @@
+# 周报运营复盘三模块（第 4～6 章）变更记录
+
+> 分支：`dev-feat/zzy-week_report_add_some_module_content`
+> 迁移头：`geo_monitoring_0067`（本批唯一新增迁移）
+> 适用模板：`competitive_periodic_v2` 周报；旧报告与无运营材料报告保持原版交付。
+
+## 1. 接口与契约
+
+### 1.1 新增接口
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/geo-monitoring/projects/{project_id}/reports/weekly-inputs` | 按精确周期读取最新或指定修订 |
+| POST | 同上 | 确认并追加一个修订 |
+
+兼容前缀：`/api/v1/geo-monitoring/...` 由监测域路由统一挂载，无需单独注册。
+
+GET 查询参数：
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `period_start` / `period_end` | 是 | 显式 UTC 边界（`Z` 或 `+00:00`），左闭右开，必须是 Asia/Shanghai 自然周 |
+| `revision_no` | 否 | 指定修订；省略返回最新修订；不存在返回 `40421` |
+
+POST 请求体：
+
+```json
+{
+  "period_start": "2026-08-09T16:00:00Z",
+  "period_end": "2026-08-16T16:00:00Z",
+  "base_revision": 0,
+  "submission_key": "week-33-ops-1",
+  "schema_version": 1,
+  "payload": {
+    "baseline_refs": [],
+    "publication_coverage": "complete",
+    "publications": [],
+    "campaigns": [],
+    "legacy_promoted_work_ids": [],
+    "observations": [],
+    "confirmed_actions": [],
+    "previous_action_updates": []
+  }
+}
+```
+
+响应字段：`project_id`、`period_start`、`period_end`、`revision_no`、`base_revision`、`submission_key`、`schema_version`、`payload_hash`、`payload`、`confirmed_at`、`created_by`、`can_generate`。不返回租户内部字段或其他项目元数据。
+
+### 1.2 修订与幂等语义
+
+- 一行代表 `项目 × 自然周 × 修订`；首版 `revision_no=1`、`base_revision=0`，后续提交必须携带当前最新修订号。
+- 同 `submission_key` + 同规范化内容 hash：即使 `base_revision` 已过期，也返回原修订（客户端丢失响应后的重试）。
+- 同 `submission_key` + 异内容：`40927`。
+- 新提交键 + 过期 `base_revision`：`40926`。
+- 并发：项目行锁 `lock_project_configuration` 串行化同项目写入；数据库唯一键兜底。SQLite 用例验证唯一约束；PostgreSQL 行锁并发验证需授权测试库（见 §7）。
+- 输入上限：请求体 1 MiB（按实际字节计数，覆盖无 `Content-Length` 请求）、发布记录 2,000 条、观察 100 条、确认行动 100 条、前序更新 100 条、专项 100 条、基准 8 条。
+
+### 1.3 错误码
+
+| code | HTTP | 含义 |
+| --- | --- | --- |
+| `40066` | 200（统一 envelope） | 周期非法、参数校验失败、引用不属于当前项目、发布物冲突、错周发布、观察/端点不一致等 |
+| `40305` | 403 | 未开启确认入口，或操作者不在确认白名单 |
+| `40400` | 200（统一 envelope） | 项目不存在或跨租户不可见（沿用既有语义） |
+| `40421` | 404 | 指定周期/修订的运营输入不存在 |
+| `40926` | 409 | 修订基线过期 |
+| `40927` | 409 | 同一提交键已用于其他内容 |
+| `40928` | 409 | Worker/快照内部完整性错误（材料与报告身份不一致、冻结范围损坏等） |
+| `41301` | 413 | 请求体超过 1 MiB |
+
+非法引用响应只携带字段名，不返回其他项目或资源元数据。
+
+## 2. 权限与租户
+
+- GET：沿用项目访问权限（`ensure_project_tenant_access`）；跨租户统一 `40400`，不泄露项目存在性。
+- POST：在项目访问权限之外，额外要求运营确认权限：
+  - `WEEKLY_OPERATIONS_CONFIRM_ENABLED=true`；默认 `false`（fail-closed）。
+  - 鉴权启用时，操作者 `actor_id` 必须命中 `WEEKLY_OPERATIONS_CONFIRM_ACTOR_IDS`；空名单拒绝全部确认。
+  - 未开启或未命中返回 `40305`。
+- 输入行的 `tenant_id` 取项目所有者，`created_by` 取可信操作者上下文；请求体不接受这两个字段。
+- 上线前由业务明确确认者名单，再开启 POST；不满足授权要求时仅开放 GET/预览。
+
+## 3. 统计口径
+
+### 3.1 周期与基准
+
+- 周期为 Asia/Shanghai 自然周，接口接收 UTC 边界；报告行、材料行、回答业务时间、事实冻结时点分别保留。
+- 紧邻上期沿用报告已冻结范围；`fixed_runs` 只使用显式 Run ID，不回退选择最近 Run。
+- 每个基准独立聚合，允许同一 Run 在多个重叠基准各计一次。
+- 可比性先复用 `evaluate_scope_comparability`（Prompt 集版本/范围、平台端点、分析完整度），再检查可知的采集模式、地区与品牌比较范围；不可比保留两期值，差值为 `null`。
+- 比率由聚合分子/分母重算；无分母返回 `null`，不补 0。百分点差在展示舍入前用 Decimal 相减。
+
+### 3.2 发布台账与引用交叉统计
+
+- 发布总量只统计 `status=published` 且属于提交周的记录；`planned`/`failed` 不计入成功数。
+- 材料覆盖：`complete` 且确认为零 → 「本周发布 0 篇」；`partial` → 「已登记 X 篇」；`unknown` → 「投放量待核实」。
+- 专项按本周发布记录计入周总；跨周总量按专项键与发布物身份去重，缺相交周材料时 `range_complete=false`，总量为 `null`。
+- 引用效果集合 = 本周期及以前已确认发布记录关联的 `tracked_work_id` + 本期明确标记的历史投放作品，按 ID 去重。
+- 交叉四格以本期自然品牌有效回答为母集，用 `EXISTS` 关联投放作品；一条回答命中多稿只计一次。四格和等于有效分母，两格 Top3 和等于 Top3 分子。
+- 投影读路径部分可用时只在共享可用样本（`collected_at < calculated_end`）上重算，独立分母与水位随快照保存；不可用时相关值为 `null`。
+
+### 3.3 第 5 章与第 6 章
+
+- 自动挑选绝对百分点变化最大的至多 4 组平台 × 核心词，合并运营标记重点组后最多 6 组。
+- 每组每期最多 12 条回答样例；任一侧可配对样本少于 5 条时只展示样例观察，不下方向性结论。
+- 受控标签：`distance`、`route`、`age`、`budget`、`season`、`weather`、`activity`、`ticket`、`poi_card`、`other`；标签计数由服务端按模型返回的证据标签统计。
+- 模型只能引用已知事实键、证据键、标签与角色；未知键、虚构百分比、URL、人员姓名、承诺日期与未经一手证据的机制确认均被拒绝。
+- 已确认事项优先并按发现键 + 交付物去重；自动建议保持 `suggested`，不填真实人员与承诺日期。交付物与复测指标分列。
+
+## 4. 报告模板与页面影响
+
+- 仅当新建 `competitive_periodic_v2` 周报在对应自然周存在已确认输入时，报告追加：
+  - 第 4 章「工作说明」：发布台账、基准指标对比、投放匹配与 Top3 四格、运营观察；
+  - 第 5 章「大模型变化情况」：可见变化 / 可能解释 / 运营排查与待验证，样例证据与标签计数；
+  - 第 6 章「下周工作重点」：已确认事项优先、自动建议、上一期行动进展；
+  - 目录同步追加三个锚点。
+- 无输入或旧报告：不渲染第 4～6 章与目录项，原 1～3 章与交互图不变。
+- 预览接口：读取该周期最新已确认输入，标记「实时预览」；无写入、无 Worker、无 LLM。
+- HTML 只输出脱敏短摘、受控标签与经白名单字段；Jinja autoescape 覆盖运营自由文本。不内联原始回答、内部 ID、完整运营材料或私有凭证地址。
+- 报告快照 `report_weekly_operations_snapshot` 不进入普通 `ReportOut`；两列为内部审计字段。
+
+## 5. 迁移
+
+新增 Alembic 迁移 `geo_monitoring_0067`（文件 `20261103_0070-geo_monitoring_0067_weekly_report_inputs.py`）：
+
+- 新建 `geo_weekly_report_input`：
+  - `(project_id, period_start, period_end, revision_no)` 唯一；
+  - `(project_id, period_start, period_end, submission_key)` 唯一；
+  - `period_start < period_end`、`revision_no >= 1`、`0 <= base_revision < revision_no`；
+  - `payload` PostgreSQL JSONB / SQLite JSON；`confirmed_at`、`created_by`、`tenant_id` 服务端写入。
+- `geo_report` 新增可空列：`report_weekly_operations_snapshot`、`report_weekly_operations_hash`。
+- 旧报告两列保持 `NULL`，不回填；应用回滚到旧版本时新列被忽略。
+- 部署回滚默认不 downgrade 数据库；如确需降级，先备份数据库与报告目录，并确认无新版本报告依赖扩展快照。
+
+## 6. 运行、配置与可观测性
+
+- 不新增调度；沿用现有周报批次与 `worker-report`。
+- 受理时在短事务内冻结材料修订、hash、截止时点与基准范围；Worker 首次物化事实后按 `accepted → facts_ready → sections_ready` 整包更新，每次同步 hash。
+- 外部 LLM/OSS 调用在数据库长事务之外；已上传 `oss_id` 的重试只确认，不重新渲染/调用 LLM。
+- 模型超时、校验失败或证据缺失：仍交付确定性事实、已确认事项与降级提示；第 3 章沿用其原有失败契约。快照 hash 不一致属于数据完整性错误，报告失败且不上传。
+- 新增配置：
+  - `WEEKLY_OPERATIONS_CONFIRM_ENABLED`（默认 `false`）
+  - `WEEKLY_OPERATIONS_CONFIRM_ACTOR_IDS`（逗号分隔 actor_id）
+- 观测事件（只含 ID、计数与耗时）：
+  - `weekly_operations_facts_ready`：报告 ID、输入修订 ID、指标行数、组数、材料覆盖、耗时；
+  - `weekly_operations_sections_ready`：报告 ID、输入修订 ID、归纳状态、模型名、组数、降级次数、耗时；
+  - 归纳失败在 `weekly_operations_narrative` 日志记录脱敏错误分类，不记录模型原文。
+
+## 7. 验证与未验证项
+
+### 已执行
+
+| 命令 | 结果 |
+| --- | --- |
+| `backend\.venv\Scripts\python.exe -m pytest -q backend/tests/geo_monitoring/reports/test_weekly_report_inputs.py` | 11 passed |
+| `... test_weekly_operations_facts.py` | 10 passed |
+| `... test_weekly_operations_narrative.py` | 7 passed |
+| `... test_weekly_operations_report.py` | 11 passed |
+| `... backend/tests/geo_monitoring/reports`（全目录） | 708 passed, 1 skipped |
+| `... backend/tests/geo_monitoring/test_work_citation_projection_service.py backend/tests/test_migrations.py backend/tests/test_api_contract.py` | 145 passed |
+| `backend\.venv\Scripts\alembic.exe -c backend/alembic.ini heads` | `geo_monitoring_0067 (head)` |
+| `... upgrade geo_monitoring_0066:geo_monitoring_0067 --sql` | 成功生成输入表、唯一/检查约束与报告两列 |
+| `git diff --check` | 通过（exit 0） |
+
+### 未验证 / 上线条件
+
+- **PostgreSQL 并发追加与行锁**：仅使用 SQLite 验证唯一约束；未连接已授权的 PostgreSQL 测试库，未执行双会话行锁并发验证。
+- **真实平台 smoke 与真实 LLM/OSS**：本次未执行（需另行授权）。
+- **确认者权限**：`WEEKLY_OPERATIONS_CONFIRM_ENABLED` 默认关闭；上线前必须由业务确认确认者名单并配置白名单。
+- **总文档同步**：按 AGENTS.md，功能分支不直接修改 `docs/API接口文档.md` 与 `docs/原型功能_API映射整合精简版.md`；由集成阶段依据本 change-note 同步。
+- **全量离线 `upgrade head --sql`**：仓库既有迁移 `geo_monitoring_0058` 明确禁止 offline SQL（需 online 重算指纹）；本次改为对 `0066:0067` 单独生成离线 SQL 并成功。
+
+### 代码质量
+
+- `ruff check` 覆盖本次新增与修改的 Python 文件：通过。
+- 工作树根目录不存在 `.codegraph/` 索引，按 AGENTS.md 跳过 CodeGraph 同步；未主动初始化索引。

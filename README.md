@@ -480,6 +480,8 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 > `REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED=true`、超时/重试（默认 90s / 2 次）、
 > `geo_llm_call_log` 失败审计表与 `worker-report` 的网络可达性。
 
+> **周报运营复盘三节：** 仅当二期周报对应自然周存在已确认运营材料时，报告追加第 4 章「工作说明」、第 5 章「大模型变化情况」、第 6 章「下周工作重点」；无材料的报告保持原版。材料通过 `GET/POST /api/geo-monitoring/projects/{project_id}/reports/weekly-inputs` 读取与追加修订，POST 需显式开启 `WEEKLY_OPERATIONS_CONFIRM_ENABLED` 并在鉴权启用时命中操作者白名单。报告受理时冻结材料修订与基准范围；排队期间的新修订只通过强制再生（fresh）进入新版本。预览接口读取最新已确认材料但无写入、不调用 LLM。指标与百分点差由服务端确定性计算，受控归纳超时或校验失败时仍交付确定性事实与已确认事项。
+
 项目报告中心（分页、租户隔离、周期相交筛选）：
 
 ```http
@@ -709,6 +711,7 @@ docker compose down
 | `REPORT_CHROMIUM_EXECUTABLE_PATH` | Chromium 可执行文件路径；容器内默认 `/usr/bin/chromium`，留空用 Playwright 自带 |
 | `REPORT_PDF_RENDER_TIMEOUT_MS` | HTML 转 PDF 超时（默认 `30000`） |
 | `REPORT_PREVIEW_ENABLED` | run 级 HTML 预览接口开关（默认 `true`） |
+| `WEEKLY_OPERATIONS_CONFIRM_ENABLED` / `_ACTOR_IDS` | 周报运营复盘材料确认入口开关（默认 `false`）与可确认操作者白名单；与项目访问权限分离，鉴权启用时空名单拒绝全部确认 |
 | `SCHEDULER_ENABLED` | scheduler 进程开关；启用后以 `geo_schedule` 表控任务为准（静态领域 Job 已下线，统一调度 Release A 后平台任务全部表控） |
 | `SCHEDULER_POLL_SECONDS` | 系统级 bootstrap 节拍（默认 30，重启生效；不属于某个表控业务任务） |
 | `SCHEDULE_EXECUTION_LEASE_SECONDS` | 调度执行日志租约（默认 60）：started 日志写入 `lease_expires_at = now + 该值`，到期后仅由恢复器收敛为 `dispatch_outcome_unknown`，迟到回调不得覆盖终态 |
