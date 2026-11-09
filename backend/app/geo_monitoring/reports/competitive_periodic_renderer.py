@@ -27,6 +27,7 @@ from app.geo_monitoring.reports.html_to_pdf import render_pdf_from_html
 from app.geo_monitoring.reports.report_source_optimization import (
     REPORT_FORBIDDEN_VISIBLE_TERMS,
 )
+from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
 
 _TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates" / "report"
 _COMPETITIVE_JINJA_ENV = Environment(
@@ -79,7 +80,9 @@ def validate_competitive_report_business_copy(html: str) -> None:
 def render_competitive_html(context: dict[str, Any]) -> str:
     """渲染二期 HTML（预览与 PDF 共用同一渲染源），返回前执行禁用词防线。"""
     template = _COMPETITIVE_JINJA_ENV.get_template(TEMPLATE_NAME)
-    html = template.render(**context)
+    sections = context.get("weekly_operations_sections")
+    summary = build_weekly_operations_summary(sections) if sections else None
+    html = template.render(**{**context, "weekly_operations_summary": summary})
     validate_competitive_report_business_copy(html)
     return html
 

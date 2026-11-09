@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from typing import Any
+from typing import Annotated, Any
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 
 SCHEMA_VERSION = "1.0"
@@ -256,12 +256,19 @@ class WeeklyOperationsNarrativeSuggestion(BaseModel):
     retest_metric: str = Field(min_length=1, max_length=500)
 
 
+_WeeklySummaryPoint = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)
+]
+
+
 class WeeklyOperationsNarrativeOutput(BaseModel):
-    """周报运营复盘归纳输出（第 4～6 章）。"""
+    """周报目录下的运营复盘归纳；保留旧字段以兼容冻结结果。"""
 
     model_config = ConfigDict(extra="forbid")
 
     chapter4_summary: str = Field(default="", max_length=2000)
+    chapter4_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
+    chapter5_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
     groups: list[WeeklyOperationsNarrativeGroup] = Field(
         default_factory=list, max_length=6
     )

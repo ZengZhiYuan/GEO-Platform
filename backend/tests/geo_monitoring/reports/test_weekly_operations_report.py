@@ -239,11 +239,38 @@ def test_input_freezes_revision_and_renders_chapters(
     assert snapshot["facts"]["input"]["revision_id"] == input_row.id
     assert snapshot["sections"]["chapter6"]["actions"][0]["status"] == "confirmed"
     html = oss.uploads[0][1].decode("utf-8")
-    assert "4. 工作说明" in html
-    assert "5. 大模型变化情况" in html
-    assert "6. 下周工作重点" in html
+    assert '<h4 class="weekly-summary-title">工作说明</h4>' in html
+    assert '<h4 class="weekly-summary-title">大模型变化情况</h4>' in html
+    assert '<h4 class="weekly-summary-title">下周工作重点</h4>' in html
     assert "本周发布 0 篇" in html
     assert "补齐西湖夜游路线资料" in html
+
+
+def test_weekly_summary_is_bullets_between_toc_and_first_chapter(
+    session_factory, ops_seed, monkeypatch
+):
+    report_id, _ = _trigger(session_factory, ops_seed)
+    oss = FakeOSS()
+    llm = FakeWeeklyLLM(narrative=WeeklyOperationsNarrativeOutput(
+        chapter4_summary="本周根据现有监测结果归纳内容覆盖。",
+    ))
+    out = _process(session_factory, report_id, oss, llm, monkeypatch)
+    assert out.status == "completed", out.error_message
+    html = oss.uploads[0][1].decode("utf-8")
+    toc_end = html.index("</nav>")
+    summary_start = html.index('<section class="weekly-operations-summary"')
+    summary_end = html.index("</section>", summary_start)
+    assert toc_end < summary_start < summary_end < html.index('id="s1"')
+    summary = html[summary_start:summary_end]
+    assert "<table" not in summary
+    assert "<h2" not in summary
+    assert summary.count("<li>") >= 6
+    assert "工作说明" in summary and "大模型变化情况" in summary and "下周工作重点" in summary
+    toc = html[html.index('<nav class="toc">'):toc_end]
+    assert toc.count("<li>") == 3
+    for chapter in (4, 5, 6):
+        assert f'id="s{chapter}"' not in html
+        assert f'href="#s{chapter}"' not in html
 
 
 def test_revision_after_acceptance_is_not_used_until_fresh(
@@ -316,6 +343,32 @@ def test_retry_reuses_frozen_facts_and_sections(
             report.report_weekly_operations_snapshot["facts"]["input"]["input_hash"]
             == facts_hash
         )
+
+
+def test_legacy_ready_sections_render_summary_without_new_llm_call(
+    session_factory, ops_seed, monkeypatch
+):
+    from copy import deepcopy
+    from app.geo_monitoring.reports.report_source_optimization import canonical_json_hash
+
+    report_id, _ = _trigger(session_factory, ops_seed)
+    first = _process(session_factory, report_id, FakeOSS(fail_upload=1), FakeWeeklyLLM(), monkeypatch)
+    assert first.status == "failed"
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        snapshot = deepcopy(report.report_weekly_operations_snapshot)
+        snapshot["sections"]["chapter4"].pop("points", None)
+        snapshot["sections"]["chapter5"].pop("points", None)
+        report.report_weekly_operations_snapshot = snapshot
+        report.report_weekly_operations_hash = canonical_json_hash(snapshot)
+        db.commit()
+        frozen_hash = report.report_weekly_operations_hash
+    llm, oss = FakeWeeklyLLM(), FakeOSS()
+    out = _process(session_factory, report_id, oss, llm, monkeypatch)
+    assert out.status == "completed"
+    assert llm.requests == []
+    assert out.report_weekly_operations_hash == frozen_hash
+    assert '<section class="weekly-operations-summary"' in oss.uploads[0][1].decode("utf-8")
 
 
 def test_stale_worker_cannot_overwrite_snapshot(
@@ -432,7 +485,7 @@ def test_preview_reads_input_without_writes_or_llm(
     )
     assert resp.status_code == 200
     html = resp.text
-    assert "4. 工作说明" in html
+    assert '<h4 class="weekly-summary-title">工作说明</h4>' in html
     assert "实时预览" in html
     with session_factory() as db:
         assert db.scalar(select(func.count()).select_from(GeoReport)) == report_count
@@ -463,9 +516,9 @@ def test_report_without_input_automatically_calls_llm_and_renders_chapters(
     )
     assert out.status == "completed"
     html = oss.uploads[0][1].decode("utf-8")
-    assert "4. 工作说明" in html
-    assert "5. 大模型变化情况" in html
-    assert "6. 下周工作重点" in html
+    assert '<h4 class="weekly-summary-title">工作说明</h4>' in html
+    assert '<h4 class="weekly-summary-title">大模型变化情况</h4>' in html
+    assert '<h4 class="weekly-summary-title">下周工作重点</h4>' in html
     assert "基于本周监测结果自动归纳工作重点。" in html
     assert out.report_weekly_operations_snapshot["sections"]["status"] == "ready"
     assert any(r.template_key == "weekly_operations_narrative" for r in llm.requests)
@@ -514,7 +567,7 @@ def test_legacy_report_without_operations_snapshot_keeps_original_chapters(
     llm = FakeWeeklyLLM()
     out = _process(session_factory, report_id, oss, llm, monkeypatch)
     assert out.status == "completed"
-    assert "4. 工作说明" not in oss.uploads[0][1].decode("utf-8")
+    assert '<h4 class="weekly-summary-title">工作说明</h4>' not in oss.uploads[0][1].decode("utf-8")
     assert not any(r.template_key == "weekly_operations_narrative" for r in llm.requests)
 
 
@@ -533,7 +586,7 @@ def test_preview_without_input_is_automatic_without_writes_or_llm(
         },
     )
     assert resp.status_code == 200
-    assert "4. 工作说明" in resp.text
+    assert '<h4 class="weekly-summary-title">工作说明</h4>' in resp.text
     assert "实时预览" in resp.text
     with session_factory() as db:
         assert db.scalar(select(func.count()).select_from(WeeklyReportInput)) == 0
