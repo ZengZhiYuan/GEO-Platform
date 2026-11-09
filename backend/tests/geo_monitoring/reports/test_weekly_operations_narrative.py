@@ -250,6 +250,60 @@ def _facts_payload(*, coverage="complete"):
     }
 
 
+def _element_facts(change="newly_observed", key="baidu_poi_text"):
+    payload = _facts_payload()
+    payload["chapter4"]["answer_elements"] = [{
+        "key": key, "label": "百度地图 POI/地点信息表述" if key == "baidu_poi_text" else "百度地图来源引用",
+        "platform_code": "deepseek", "platform_name": "DeepSeek", "current_count": 1,
+        "baseline_count": 0 if change == "newly_observed" else None, "change_type": change,
+        "evidence": [{"evidence_key": "observation:1", "excerpt": "百度地图 POI 地点信息。", "source_kind": "answer_text"}],
+    }]
+    return payload
+
+
+@pytest.mark.parametrize("change", ["newly_observed", "continued", "current_only"])
+def test_work_summary_always_includes_evidence_based_element_hints(change):
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary, _restricted_fact_pack
+
+    payload = _element_facts(change)
+    sections = build_weekly_operations_sections(payload)
+    work = " ".join(build_weekly_operations_summary(sections)["items"][0]["points"])
+    assert "百度地图 POI/地点信息表述" in work
+    assert ("新观察到" in work) == (change == "newly_observed")
+    assert "监测范围" in work
+    fact_pack = _restricted_fact_pack(payload)
+    assert fact_pack["chapter4"]["answer_elements"][0]["key"] == "baidu_poi_text"
+    assert "百度地图 POI" in json.dumps(fact_pack["untrusted"]["answer_element_excerpts"], ensure_ascii=False)
+    assert fact_pack["chapter4"]["answer_elements"][0]["evidence_keys"] == ["observation:1"]
+
+
+@pytest.mark.parametrize("payload,point", [
+    (None, "回答出现百度地图 POI。"),
+    (None, "回答里新增路线与距离信息。"),
+    (None, "本期回答包含路线、距离与门票信息。"),
+    ("newly_observed", "DeepSeek的回答包含百度地图来源引用。"),
+    ("reference_only", "回答出现百度地图 POI 卡片。"),
+    ("current_only", "本期新出现百度地图 POI。"),
+    ("newly_observed", "百度地图 POI 已上线。"),
+])
+def test_element_claims_cannot_exceed_known_evidence(payload, point):
+    facts = _facts_payload() if payload is None else _element_facts(
+        "newly_observed" if payload == "reference_only" else payload,
+        "baidu_map_reference" if payload == "reference_only" else "baidu_poi_text",
+    )
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(facts, WeeklyOperationsNarrativeOutput(chapter4_points=[point]))
+
+
+def test_new_map_reference_is_not_blocked_by_existing_map_text():
+    payload = _element_facts("newly_observed", "baidu_map_reference")
+    old_text = dict(payload["chapter4"]["answer_elements"][0], key="baidu_map_text", change_type="continued")
+    payload["chapter4"]["answer_elements"].append(old_text)
+    validate_weekly_operations_narrative(payload, WeeklyOperationsNarrativeOutput(
+        chapter4_points=["DeepSeek的回答本期新观察到百度地图来源引用。"],
+    ))
+
+
 def _facts(**kwargs) -> WeeklyOperationsFacts:
     return WeeklyOperationsFacts(payload=_facts_payload(**kwargs))
 

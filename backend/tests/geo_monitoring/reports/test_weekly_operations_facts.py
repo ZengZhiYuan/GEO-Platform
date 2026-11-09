@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.models import MonitorRun, TrackedWork, WorkCitationEvent
-from app.geo_monitoring.observation_models import Observation
+from app.geo_monitoring.observation_models import Observation, ObservationCitation
 from app.geo_monitoring.reports.competitive_periodic_scope import (
     build_fresh_periodic_scope_snapshot,
 )
@@ -144,6 +144,55 @@ def _facts(session_factory, seed, report_id, input_row):
         scope = freeze_weekly_operations_scope(db, report, input_row)
         facts = build_weekly_operations_facts(db, report, scope, {})
         return scope, facts.to_payload()
+
+
+@pytest.mark.parametrize("domain,is_citation,has_reference", [
+    ("map.baidu.com", True, True), ("map.baidu.com.evil.example", True, False),
+    ("map.baidu.com", False, False),
+])
+def test_automatic_answer_elements_scan_full_answers_and_effective_citations(
+    session_factory, facts_seed, domain, is_citation, has_reference
+):
+    with session_factory() as db:
+        rows = db.scalars(select(Observation).where(
+            Observation.run_id.in_(facts_seed["current_run_ids"]), Observation.platform_code == "qwen",
+        )).all()
+        for row in rows:
+            row.normalized_text = "普通推荐内容。" * 100 + "回答补充了百度地图 POI 地点信息。"
+        citation = db.scalar(select(ObservationCitation).where(ObservationCitation.observation_id == rows[0].id))
+        citation.normalized_domain = domain
+        citation.is_citation = is_citation
+        db.commit()
+    report_id = _create_report(session_factory, facts_seed)
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        scope = freeze_weekly_operations_scope(db, report)
+        facts = build_weekly_operations_facts(db, report, scope, {}).to_payload()
+    hints = facts["chapter4"]["answer_elements"]
+    assert any(item["key"] == "baidu_poi_text" for item in hints)
+    assert any(item["key"] == "baidu_map_reference" for item in hints) == has_reference
+    hint = next(item for item in hints if item["key"] == "baidu_poi_text")
+    assert hint["change_type"] == "newly_observed"
+    assert all(len(item["excerpt"]) <= 160 for item in hint["evidence"])
+
+
+def test_deleted_frozen_baseline_fails_before_element_comparison(session_factory, facts_seed):
+    with session_factory() as db:
+        for row in db.scalars(select(Observation).where(
+            Observation.run_id.in_(facts_seed["current_run_ids"]),
+        )).all():
+            row.normalized_text = "回答出现百度地图 POI 地点信息。"
+        db.commit()
+    report_id = _create_report(session_factory, facts_seed)
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        scope = freeze_weekly_operations_scope(db, report)
+        for run_id in facts_seed["previous_run_ids"]:
+            db.get(MonitorRun, run_id).is_deleted = True
+        db.commit()
+        # 沿用报告已有的冻结范围完整性失败，不回退为实时/缺上期比较。
+        with pytest.raises(BusinessException):
+            build_weekly_operations_facts(db, report, scope, {})
 
 
 def test_automatic_source_freezes_project_works_without_confirmation(
