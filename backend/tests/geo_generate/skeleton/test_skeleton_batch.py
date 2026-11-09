@@ -145,6 +145,38 @@ def test_enqueue_ignores_inactive_or_deleted_projects(db):
     assert sent == []
 
 
+def test_enqueue_skips_special_excluded_project_ids(db, monkeypatch):
+    """特殊排除：被硬编码排除的项目即使 active 也不建 run，其他项目不受影响。"""
+    from app.geo_generate.services.skeleton import pipeline
+
+    excluded = _create_project(db, name="骨架批次-特殊排除")
+    normal = _create_project(db, name="骨架批次-正常")
+    monkeypatch.setattr(
+        pipeline,
+        "_EXCLUDED_SCHEDULED_PROJECT_IDS",
+        frozenset({int(excluded.id)}),
+    )
+
+    sent: list[int] = []
+    result = enqueue_skeleton_batch(
+        db, dispatch=sent.append, now=NOW, settings=_settings()
+    )
+
+    assert result.enqueued == 1
+    assert result.skipped_in_progress == 0
+    assert _project_runs(db, excluded.id) == []
+    normal_runs = _project_runs(db, normal.id)
+    assert len(normal_runs) == 1
+    assert sent == [normal_runs[0].id]
+
+
+def test_special_excluded_project_id_is_196():
+    """守护特殊排除集合：当前固定排除项目 196（业务临时约定）。"""
+    from app.geo_generate.services.skeleton import pipeline
+
+    assert 196 in pipeline._EXCLUDED_SCHEDULED_PROJECT_IDS
+
+
 def test_dispatch_failure_marks_run_failed_and_isolates_projects(db):
     """投递失败：该 run 条件置 failed，不影响其他项目。"""
     bad = _create_project(db, name="骨架批次-投递失败")
