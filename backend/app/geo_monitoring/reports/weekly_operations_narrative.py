@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -24,7 +25,6 @@ from app.core.llm_failure_log import LLMCallContext, LLMFailureSource
 from app.geo_monitoring.agents.llm import (
     AgentLLMClient,
     AgentLLMError,
-    AgentLLMFailure,
     AgentLLMRequest,
     AgentLLMResult,
 )
@@ -32,6 +32,9 @@ from app.geo_monitoring.agents.schemas import (
     VALID_WEEKLY_OPERATIONS_OWNER_ROLES,
     VALID_WEEKLY_OPERATIONS_TAGS,
     WeeklyOperationsNarrativeOutput,
+    WeeklyWorkNarrativeOutput,
+    WeeklyChangesNarrativeOutput,
+    WeeklyActionsNarrativeOutput,
 )
 from app.geo_monitoring.reports.weekly_operations_facts import (
     OWNER_ROLE_LABELS,
@@ -39,11 +42,15 @@ from app.geo_monitoring.reports.weekly_operations_facts import (
     _sanitize_excerpt,
 )
 from app.geo_monitoring.reports.weekly_answer_elements import detect_answer_elements
+from app.geo_monitoring.reports.weekly_report_business_copy import (
+    executive_weekly_text, format_shanghai_time, localize_weekly_fact_times,
+)
 
 logger = logging.getLogger(__name__)
 
 WEEKLY_OPERATIONS_NARRATIVE_TEMPLATE_KEY = "weekly_operations_narrative"
-WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION = "1.1"
+WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION = "2.0"
+WEEKLY_OPERATIONS_MODULE_KEYS = ("weekly_operations_work", "weekly_operations_changes", "weekly_operations_actions")
 
 _ALLOWED_OWNER_ROLES = frozenset(VALID_WEEKLY_OPERATIONS_OWNER_ROLES)
 _ALLOWED_TAGS = frozenset(VALID_WEEKLY_OPERATIONS_TAGS)
@@ -485,60 +492,61 @@ async def generate_weekly_operations_narrative(
     facts: WeeklyOperationsFacts | dict[str, Any],
     llm_client: AgentLLMClient,
 ) -> WeeklyOperationsNarrativeOutput | None:
-    """事务外调用受控归纳；超时、非法输出或证据缺失时返回 None（降级）。"""
+    """三个独立请求并发归纳；失败仅影响对应模块，全部失败才返回 None。"""
     payload = _as_payload(facts)
     report = payload.get("report") or {}
-    request = AgentLLMRequest(
-        template_key=WEEKLY_OPERATIONS_NARRATIVE_TEMPLATE_KEY,
-        variables={
-            "fact_pack_json": json.dumps(
-                _restricted_fact_pack(payload),
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-        },
-        output_schema=WeeklyOperationsNarrativeOutput,
-        agent_code="weekly_operations_narrative",
-        request_id=(
-            f"weekly-operations-{report.get('report_id')}-"
-            f"{(payload.get('input') or {}).get('revision_no')}"
-        ),
-        failure_context=LLMCallContext.new(
-            source=LLMFailureSource.GEO_MONITORING_REPORT,
-            operation="weekly_operations_narrative",
-            biz_type="geo_report",
-            biz_id=str(report.get("report_id") or ""),
-            project_id=report.get("project_id"),
-        ),
+    pack = localize_weekly_fact_times(_restricted_fact_pack(payload))
+    common = {key: pack[key] for key in ("report", "input")}
+    untrusted = pack["untrusted"]
+    jobs = (
+        (WEEKLY_OPERATIONS_MODULE_KEYS[0], WeeklyWorkNarrativeOutput, {
+            **common, "chapter4": pack["chapter4"], "baselines": pack["baselines"],
+            "untrusted": {key: untrusted[key] for key in ("operations", "answer_element_excerpts")},
+        }),
+        (WEEKLY_OPERATIONS_MODULE_KEYS[1], WeeklyChangesNarrativeOutput, {
+            **common, "chapter5": pack["chapter5"], "baselines": pack["baselines"],
+            "answer_elements": pack["chapter4"]["answer_elements"],
+            "untrusted": {"answer_excerpts": untrusted["answer_excerpts"]},
+        }),
+        (WEEKLY_OPERATIONS_MODULE_KEYS[2], WeeklyActionsNarrativeOutput, {
+            **common, "chapter6": pack["chapter6"],
+            "monitoring_findings": pack["chapter4"], "answer_evidence": pack["chapter5"],
+            "untrusted": untrusted,
+        }),
     )
-    try:
-        result = await llm_client.generate_structured(request)
-    except AgentLLMError as exc:
-        logger.warning(
-            "weekly operations narrative failed category=%s attempts=%s",
-            exc.category.value,
-            exc.attempts,
+
+    async def generate_one(key, schema, inputs):
+        request = AgentLLMRequest(
+            template_key=key, variables={"fact_pack_json": json.dumps(inputs, ensure_ascii=False, sort_keys=True)},
+            output_schema=schema, agent_code=key,
+            request_id=f"weekly-operations-{report.get('report_id')}-{(payload.get('input') or {}).get('revision_no')}-{key}",
+            failure_context=LLMCallContext.new(
+                source=LLMFailureSource.GEO_MONITORING_REPORT, operation=key,
+                biz_type="geo_report", biz_id=str(report.get("report_id") or ""), project_id=report.get("project_id"),
+            ),
         )
+        try:
+            result = await llm_client.generate_structured(request)
+            if not isinstance(result, AgentLLMResult):
+                return key, None, None
+            component = schema.model_validate(result.parsed.model_dump(mode="json"))
+            candidate = WeeklyOperationsNarrativeOutput.model_validate(component.model_dump(mode="json"))
+            validate_weekly_operations_narrative(payload, candidate)
+            return key, component.model_dump(mode="json"), result.model
+        except (AgentLLMError, ValidationError, WeeklyOperationsNarrativeValidationError):
+            logger.warning("weekly operations module failed or rejected module=%s", key)
+        except Exception:  # noqa: BLE001 - 单模块异常不丢弃其它模块结果
+            logger.warning("weekly operations module call failed module=%s", key, exc_info=True)
+        return key, None, None
+
+    results = await asyncio.gather(*(generate_one(*job) for job in jobs))
+    merged = {field: value for _, data, _ in results if data is not None for field, value in data.items()}
+    if not any(data is not None for _, data, _ in results):
         return None
-    except Exception:  # noqa: BLE001 - 外部调用降级，不中断报告主体事实
-        logger.warning("weekly operations narrative call failed", exc_info=True)
-        return None
-    if isinstance(result, AgentLLMFailure):
-        logger.warning(
-            "weekly operations narrative degraded error_code=%s",
-            result.error_code,
-        )
-        return None
-    if not isinstance(result, AgentLLMResult):
-        return None
-    try:
-        narrative = WeeklyOperationsNarrativeOutput.model_validate(
-            result.parsed.model_dump(mode="json")
-        )
-        return validate_weekly_operations_narrative(payload, narrative)
-    except (ValidationError, WeeklyOperationsNarrativeValidationError):
-        logger.warning("weekly operations narrative rejected by validation")
-        return None
+    narrative = WeeklyOperationsNarrativeOutput.model_validate(merged)
+    narrative._module_statuses = {key: "ready" if data is not None else "degraded" for key, data, _ in results}
+    narrative._module_models = {key: model for key, _, model in results}
+    return narrative
 
 
 def _pct(value: Any) -> str:
@@ -731,7 +739,11 @@ def build_weekly_operations_sections(
     publications = dict(chapter4.get("publications") or {})
     return {
         "schema_version": 1,
-        "status": "ready" if narrative is not None else "degraded",
+        "status": (
+            "degraded" if narrative is None else
+            "partial" if "degraded" in narrative._module_statuses.values() else "ready"
+        ),
+        "module_statuses": dict(narrative._module_statuses) if narrative is not None else {},
         "degraded_reason": None if narrative is not None else "narrative_unavailable",
         "is_preview": is_preview,
         "source": (payload.get("input") or {}).get("source", "confirmed_input"),
@@ -795,7 +807,7 @@ def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
     if projection == "partial":
         text = "引用统计仅覆盖部分共享可用样本，不能视为全周期结果"
         if cross.get("calculated_through"):
-            text += f"，可用数据截至 {cross['calculated_through']}"
+            text += f"，可用数据截至 {format_shanghai_time(cross['calculated_through'])}"
         points.append(text + "。")
     elif projection == "unavailable":
         points.append("引用统计当前不可用，不据此判断全周期引用效果。")
@@ -858,14 +870,14 @@ def build_weekly_operations_summary(sections: dict[str, Any]) -> dict[str, Any]:
             if action.get("owner_name"):
                 text += f"负责人：{action['owner_name']}。"
             if action.get("due_at"):
-                text += f"截止时间：{action['due_at']}。"
+                text += f"截止时间：{format_shanghai_time(action['due_at'])}。"
         action_points.append(text)
     return {
         "is_preview": bool(sections.get("is_preview")),
         "status": sections.get("status"),
         "items": [
-            {"title": "工作说明", "points": work_points or ["本周期暂无足够的工作与监测记录。"]},
-            {"title": "大模型变化情况", "points": model_points or ["暂无足够的可比回答证据，不推断模型机制变化。"]},
-            {"title": "下周工作重点", "points": action_points or ["继续跟踪重点问题的品牌提及、排名与作品引用表现。"]},
+            {"title": "工作说明", "points": [executive_weekly_text(p) for p in work_points] or ["本周期暂无足够的工作与监测记录。"]},
+            {"title": "大模型变化情况", "points": [executive_weekly_text(p) for p in model_points] or ["暂无足够的可比回答证据，不推断模型机制变化。"]},
+            {"title": "下周工作重点", "points": [executive_weekly_text(p) for p in action_points] or ["继续跟踪重点问题的品牌提及、排名与作品引用表现。"]},
         ],
     }
