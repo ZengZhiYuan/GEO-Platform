@@ -2,7 +2,18 @@
 
 > 分支：`dev-feat/zzy-week_report_add_some_module_content`
 > 迁移头：`geo_monitoring_0067`（本批唯一新增迁移）
-> 适用模板：`competitive_periodic_v2` 周报；旧报告与无运营材料报告保持原版交付。
+> 适用模板：`competitive_periodic_v2` 周报。2026-11-09 起新报告无人工材料也自动生成三节；旧报告保持原版交付。
+
+## 2026-11-09：默认全自动生成
+
+本节替代下文初版中的「有已确认材料才启用」条件；人工材料接口仍兼容。
+
+- **契约与原型影响：** `POST /projects/{project_id}/reports/periodic` 使用原入参，二期 weekly 新建/强制再生自动包含三节；不要求先调用 `weekly-inputs`，不要求开启确认开关或配置确认者。报告列表/下载响应字段不变，目录默认追加三节。预览也自动展示三节的确定性内容，仍无写入、无 LLM。
+- **来源：** 无人工材料时查询当前项目未删除的 `geo_tracked_work`，按 `published_at` 归入本周或历史集合；缺日期作品单独计数、不猜发布时间。复用现有 Run/Prompt/品牌事实、回答样例、作品引用读路径计算跨期指标并交给受控 LLM。追踪作品按来源域名分组，登记不代表自有投放或全部发布；无数据库依据的专项、人员、承诺日期、实际完成状态不编造。无可比上期时仍提供本期回答样例并说明不足。
+- **生命周期：** 自动来源使用现有扩展快照的 scope schema v2，保存 payload/hash，修订 ID/号为 null；不写人工确认表。旧 scope v1 与已确认材料继续兼容。自动来源在受理时冻结，事实/章节仍沿 accepted → facts_ready → sections_ready 推进；重试复用，fresh 才读取新增数据，旧报告不回填。
+- **LLM 与配置：** 正常出报自动调用既有 `weekly_operations_narrative`，复用 `AGENT_LLM_*`，无需新增配置；模型失败沿用事实/建议降级交付。`WEEKLY_OPERATIONS_CONFIRM_ENABLED` / `_ACTOR_IDS` 仅控制兼容人工材料 POST。
+- **README/部署：** README 与 `.env.example` 已更新。无需新增迁移；仍需已有 `geo_monitoring_0067` 的表/快照列。测试环境需同步更新 API 与 `worker-report`，不能只更新调用端；已生成报告需 fresh 再生。
+- **验证：** 新增无材料出报并调用 LLM、确认关闭不阻断、自动作品筛选/隔离、排队后修改与 fresh、旧报告兼容、无上期样例、自动来源 hash 及无副作用预览测试。使用 SQLite、Fake LLM 与 Fake OSS，不连接真实平台或执行付费 smoke；实际运行结果见本次交付说明。
 
 ## 1. 接口与契约
 

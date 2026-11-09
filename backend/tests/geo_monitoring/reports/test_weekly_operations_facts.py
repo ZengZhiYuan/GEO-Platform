@@ -20,6 +20,7 @@ from app.geo_monitoring.services.weekly_report_inputs import (
 )
 from app.geo_monitoring.weekly_report_input_schemas import WeeklyReportInputSubmit
 from app.geo_monitoring.reports.weekly_operations_facts import (
+    WeeklyOperationsScope,
     build_weekly_operations_facts,
     freeze_weekly_operations_scope,
 )
@@ -143,6 +144,110 @@ def _facts(session_factory, seed, report_id, input_row):
         scope = freeze_weekly_operations_scope(db, report, input_row)
         facts = build_weekly_operations_facts(db, report, scope, {})
         return scope, facts.to_payload()
+
+
+def test_automatic_source_freezes_project_works_without_confirmation(
+    session_factory, facts_seed
+):
+    report_id = _create_report(session_factory, facts_seed)
+    with session_factory() as db:
+        works = []
+        for index, (published_at, deleted, project_id) in enumerate([
+            (UTC_START, False, facts_seed["project_id"]),
+            (UTC_START - timedelta(days=2), False, facts_seed["project_id"]),
+            (None, False, facts_seed["project_id"]),
+            (UTC_END, False, facts_seed["project_id"]),
+            (UTC_START, True, facts_seed["project_id"]),
+            (UTC_START, False, facts_seed["project_id"] + 999),
+        ]):
+            url = f"https://example.com/automatic-{index}"
+            work = TrackedWork(
+                project_id=project_id, title=f"登记作品{index}",
+                source_url=url, normalized_url=url, normalized_domain="example.com",
+                url_match_hash=str(index).ljust(64, "0"), url_match_version=1,
+                source_type="news_media", link_status="normal",
+                published_at=published_at, is_deleted=deleted,
+            )
+            db.add(work)
+            works.append(work)
+        db.commit()
+        report = db.get(GeoReport, report_id)
+        scope = freeze_weekly_operations_scope(db, report)
+        assert scope.input_revision_id is None
+        restored = WeeklyOperationsScope.from_payload(scope.to_payload())
+        assert restored == scope
+        # 排队期间修改不能进入已经受理的这一代。
+        works[0].published_at = UTC_END
+        works[0].title = "受理之后的修改"
+        db.commit()
+        facts = build_weekly_operations_facts(db, report, restored, {}).to_payload()
+        assert facts["input"]["source"] == "database"
+        pubs = facts["chapter4"]["publications"]
+        assert pubs["published_total"] == 1
+        assert pubs["promoted_work_count"] == 2
+        assert pubs["headline"] == "本周已登记追踪作品 1 篇"
+        assert pubs["undated_work_count"] == 1
+        assert not facts["chapter6"]["confirmed_actions"]
+        assert facts["chapter5"]["groups"]
+
+
+def test_automatic_source_hash_mismatch_is_rejected(session_factory, facts_seed):
+    from app.geo_monitoring.reports.weekly_operations_facts import WeeklyOperationsScopeError
+
+    report_id = _create_report(session_factory, facts_seed)
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        scope = freeze_weekly_operations_scope(db, report)
+        tampered = scope.to_payload()
+        tampered["automatic_payload"]["publication_coverage"] = "complete"
+        with pytest.raises(WeeklyOperationsScopeError, match="hash"):
+            build_weekly_operations_facts(
+                db, report, WeeklyOperationsScope.from_payload(tampered), {}
+            )
+
+
+def test_automatic_source_without_previous_period_keeps_current_samples(
+    session_factory, facts_seed
+):
+    with session_factory() as db:
+        for run_id in facts_seed["previous_run_ids"]:
+            db.get(MonitorRun, run_id).is_deleted = True
+        db.commit()
+    report_id = _create_report(session_factory, facts_seed)
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        scope = freeze_weekly_operations_scope(db, report)
+        facts = build_weekly_operations_facts(db, report, scope, {}).to_payload()
+    groups = facts["chapter5"]["groups"]
+    assert groups
+    assert all(group["samples"]["current"] for group in groups)
+    assert all(not group["samples"]["baseline"] for group in groups)
+    assert all(group["delta_mention_pp"] is None for group in groups)
+    assert all(not group["direction_conclusion_allowed"] for group in groups)
+
+
+def test_automatic_incomparable_group_disallows_direction_with_paired_samples(
+    session_factory, facts_seed, monkeypatch
+):
+    from app.geo_monitoring.reports import weekly_operations_facts as facts_mod
+
+    with session_factory() as db:
+        for run_id in facts_seed["previous_run_ids"]:
+            db.get(MonitorRun, run_id).prompt_set_version = 99
+        db.commit()
+    report_id = _create_report(session_factory, facts_seed)
+    # 配对数量充足也不能越过统计范围不可比的边界。
+    monkeypatch.setattr(facts_mod, "_group_samples", lambda *args, **kwargs: (
+        {"current": [], "baseline": []}, {"current": 6, "baseline": 6, "paired": 6},
+    ))
+    with session_factory() as db:
+        report = db.get(GeoReport, report_id)
+        scope = freeze_weekly_operations_scope(db, report)
+        facts = build_weekly_operations_facts(db, report, scope, {}).to_payload()
+    groups = facts["chapter5"]["groups"]
+    assert groups
+    assert all(not group["comparable"] for group in groups)
+    assert all(not group["direction_conclusion_allowed"] for group in groups)
 
 
 def test_overlapping_baselines_aggregate_independently(
