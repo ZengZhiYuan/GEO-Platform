@@ -8,7 +8,7 @@ from typing import Annotated, Any
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator, model_validator
 
 
 SCHEMA_VERSION = "1.0"
@@ -261,20 +261,34 @@ _WeeklySummaryPoint = Annotated[
 ]
 
 
-class WeeklyOperationsNarrativeOutput(BaseModel):
-    """周报目录下的运营复盘归纳；保留旧字段以兼容冻结结果。"""
-
+class WeeklyWorkNarrativeOutput(BaseModel):
+    """工作说明独立输出。"""
     model_config = ConfigDict(extra="forbid")
-
     chapter4_summary: str = Field(default="", max_length=2000)
     chapter4_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
+
+
+class WeeklyChangesNarrativeOutput(BaseModel):
+    """大模型变化情况独立输出。"""
+    model_config = ConfigDict(extra="forbid")
     chapter5_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
     groups: list[WeeklyOperationsNarrativeGroup] = Field(
         default_factory=list, max_length=6
     )
+
+
+class WeeklyActionsNarrativeOutput(BaseModel):
+    """下周工作重点独立输出。"""
+    model_config = ConfigDict(extra="forbid")
     suggestions: list[WeeklyOperationsNarrativeSuggestion] = Field(
         default_factory=list, max_length=10
     )
+
+
+class WeeklyOperationsNarrativeOutput(WeeklyWorkNarrativeOutput, WeeklyChangesNarrativeOutput, WeeklyActionsNarrativeOutput):
+    """合并三个已校验结果，旧字段及旧快照保持兼容。"""
+    _module_statuses: dict[str, str] = PrivateAttr(default_factory=dict)
+    _module_models: dict[str, str | None] = PrivateAttr(default_factory=dict)
 
 
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
@@ -287,4 +301,7 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "report_source_optimization_plan": ReportSourceOptimizationPlanOutput,
     "report_source_optimization_issue": ReportSourceOptimizationIssueOutput,
     "weekly_operations_narrative": WeeklyOperationsNarrativeOutput,
+    "weekly_operations_work": WeeklyWorkNarrativeOutput,
+    "weekly_operations_changes": WeeklyChangesNarrativeOutput,
+    "weekly_operations_actions": WeeklyActionsNarrativeOutput,
 }

@@ -354,7 +354,10 @@ class FakeLLM:
         if self.failure is not None:
             return self.failure
         return AgentLLMResult(
-            parsed=self.parsed,
+            parsed=request.output_schema.model_validate({
+                key: value for key, value in self.parsed.model_dump(mode="json").items()
+                if key in request.output_schema.model_fields
+            }),
             prompt_version="1.0.0",
             input_metadata={},
             model="fake-weekly-model",
@@ -475,7 +478,7 @@ def test_summary_always_keeps_sample_and_projection_limits():
     work = " ".join(summary["items"][0]["points"])
     model = " ".join(summary["items"][1]["points"])
     assert "共享可用样本" in work and "部分" in work
-    assert "2026-08-12T00:00:00Z" in work
+    assert "2026-08-12 08:00:00（上海时间）" in work
     assert "样本不足" in model and "不下方向性结论" in model
 
 
@@ -600,9 +603,111 @@ def test_generate_with_fake_llm_valid_output():
     fake = FakeLLM(parsed=_valid_narrative())
     narrative = asyncio.run(generate_weekly_operations_narrative(facts, fake))
     assert narrative is not None
-    assert fake.requests[0].template_key == "weekly_operations_narrative"
+    assert {r.template_key for r in fake.requests} == {"weekly_operations_work", "weekly_operations_changes", "weekly_operations_actions"}
     assert "fact_pack_json" in fake.requests[0].variables
     assert "untrusted" in fake.requests[0].variables["fact_pack_json"].lower()
+
+
+def test_three_modules_run_concurrently_with_separate_contracts():
+    from app.geo_monitoring.agents.llm import AgentLLMResult
+
+    class ConcurrentLLM:
+        def __init__(self):
+            self.requests = []
+            self.started = asyncio.Event()
+
+        async def generate_structured(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 3:
+                self.started.set()
+            await asyncio.wait_for(self.started.wait(), timeout=0.2)
+            return AgentLLMResult(
+                parsed=request.output_schema(), model="fake-parallel", prompt_version="1.0",
+                input_metadata={}, prompt_tokens=None, completion_tokens=None, raw_text="",
+            )
+
+    async def run():
+        client = ConcurrentLLM()
+        result = await generate_weekly_operations_narrative(_facts(), client)
+        return result, client
+
+    result, client = asyncio.run(run())
+    assert result is not None
+    assert len(client.requests) == 3
+    assert len({r.template_key for r in client.requests}) == 3
+    assert len({r.request_id for r in client.requests}) == 3
+    assert len({r.output_schema for r in client.requests}) == 3
+    packs = {r.template_key: json.loads(r.variables["fact_pack_json"]) for r in client.requests}
+    assert "chapter5" not in packs["weekly_operations_work"]
+    assert "chapter4" not in packs["weekly_operations_changes"]
+    assert "chapter6" not in packs["weekly_operations_work"]
+    assert all(pack["report"]["period_start"] == "2026-08-10 00:00:00（上海时间）" for pack in packs.values())
+
+
+def test_failed_module_does_not_discard_successful_modules():
+    from app.geo_monitoring.agents.llm import AgentLLMResult
+
+    class PartialLLM:
+        async def generate_structured(self, request):
+            if request.template_key == "weekly_operations_changes":
+                raise TimeoutError("one module timed out")
+            data = {"chapter4_points": ["本周围绕夜游场景梳理监测事实。"]} if request.template_key == "weekly_operations_work" else {
+                "suggestions": [{"owner_role": "monitoring_team", "deliverable": "持续核查夜游回答", "retest_metric": "提及率"}],
+            }
+            return AgentLLMResult(
+                parsed=request.output_schema.model_validate(data), model="fake-partial", prompt_version="1.0",
+                input_metadata={}, prompt_tokens=None, completion_tokens=None, raw_text="",
+            )
+
+    result = asyncio.run(generate_weekly_operations_narrative(_facts(), PartialLLM()))
+    assert result is not None
+    sections = build_weekly_operations_sections(_facts(), result)
+    assert sections["status"] == "partial"
+    assert sections["chapter4"]["points"] == ["本周围绕夜游场景梳理监测事实。"]
+    assert any(item["deliverable"] == "持续核查夜游回答" for item in sections["chapter6"]["actions"])
+
+
+def test_module_cannot_inject_another_modules_output():
+    from app.geo_monitoring.agents.llm import AgentLLMResult
+
+    class WrongContractLLM:
+        async def generate_structured(self, request):
+            if request.template_key == "weekly_operations_work":
+                parsed = WeeklyOperationsNarrativeOutput(chapter5_points=["不应从工作说明串入的文字。"])
+            else:
+                parsed = request.output_schema()
+            return AgentLLMResult(
+                parsed=parsed, model="fake-contract", prompt_version="1.0", input_metadata={},
+                prompt_tokens=None, completion_tokens=None, raw_text="",
+            )
+
+    result = asyncio.run(generate_weekly_operations_narrative(_facts(), WrongContractLLM()))
+    assert result is not None
+    assert result._module_statuses["weekly_operations_work"] == "degraded"
+    assert result.chapter5_points == []
+
+
+def test_executive_summary_uses_shanghai_time_and_business_labels_without_mutation():
+    from copy import deepcopy
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    sections = build_weekly_operations_sections(_facts())
+    sections["chapter4"]["cross_stats"].update(
+        projection_status="partial", calculated_through="2026-11-08T16:30:00Z",
+    )
+    sections["chapter4"]["points"] = ["请关注 `mention_rate` 和 top3_rate，复盘时间 2026-11-08T16:30:00Z。"]
+    sections["chapter5"]["points"] = ["average_rank 与 custom_internal_field 需要结合样例分析。"]
+    sections["chapter6"]["actions"][0]["due_at"] = "2026-11-09T08:00:00+08:00"
+    original = deepcopy(sections)
+    summary = build_weekly_operations_summary(sections)
+    visible = " ".join(point for item in summary["items"] for point in item["points"])
+    assert "2026-11-09 00:30:00（上海时间）" in visible
+    assert "2026-11-09 08:00:00（上海时间）" in visible
+    assert "mention_rate" not in visible and "top3_rate" not in visible
+    assert "average_rank" not in visible and "custom_internal_field" not in visible
+    assert "提及率" in visible and "平均排名" in visible
+    assert "T16:30" not in visible and "Z" not in visible
+    assert sections == original
 
 
 def test_generate_degrades_on_timeout_and_invalid_output():
@@ -617,7 +722,10 @@ def test_generate_degrades_on_timeout_and_invalid_output():
     invalid = _valid_narrative()
     invalid.groups[0].items[0].evidence_key = "observation:not-real"
     fake = FakeLLM(parsed=invalid)
-    assert asyncio.run(generate_weekly_operations_narrative(facts, fake)) is None
+    result = asyncio.run(generate_weekly_operations_narrative(facts, fake))
+    assert result is not None
+    assert result._module_statuses["weekly_operations_changes"] == "degraded"
+    assert result._module_statuses["weekly_operations_work"] == "ready"
 
 
 def test_generate_degrades_on_llm_failure_result():

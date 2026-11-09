@@ -1312,7 +1312,7 @@ def _forbid_report_llm(monkeypatch) -> None:
             pass
 
         async def generate_structured(self, request):
-            assert request.template_key == "weekly_operations_narrative", (
+            assert request.template_key in {"weekly_operations_work", "weekly_operations_changes", "weekly_operations_actions"}, (
                 "2.6 与无候选场景不得调用第 3 章 LLM"
             )
             return AgentLLMResult(

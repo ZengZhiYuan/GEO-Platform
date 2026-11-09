@@ -220,7 +220,7 @@
   {% if weekly_operations_summary %}
   <section class="weekly-operations-summary" aria-label="周报总结">
     {% if weekly_operations_summary.is_preview %}<p class="src">实时预览：展示当前事实与建议；正式报告包含自动归纳的总结。</p>{% endif %}
-    {% if weekly_operations_summary.status == 'degraded' and not weekly_operations_summary.is_preview %}<p class="src">本次展示已验证的监测事实与工作建议。</p>{% endif %}
+    {% if weekly_operations_summary.status in ['degraded', 'partial'] and not weekly_operations_summary.is_preview %}<p class="src">本次说明结合已验证的监测事实与工作建议。</p>{% endif %}
     {% for item in weekly_operations_summary['items'] %}
     <h4 class="weekly-summary-title">{{ item.title }}</h4>
     <ul class="weekly-summary-points">
