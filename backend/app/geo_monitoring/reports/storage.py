@@ -794,6 +794,8 @@ def _ensure_weekly_operations_sections(
     )
     from app.geo_monitoring.reports.weekly_operations_narrative import (
         build_weekly_operations_sections,
+        WEEKLY_OPERATIONS_MODULE_KEYS,
+        WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION,
     )
 
     started_at = time.monotonic()
@@ -869,9 +871,16 @@ def _ensure_weekly_operations_sections(
         "phase": "sections_ready",
         "sections": sections,
         "narrative": {
-            "schema_version": "1.0",
-            "status": "ready" if narrative is not None else "degraded",
+            "schema_version": WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION,
+            "status": sections["status"],
             "model": model_name,
+            "modules": {
+                key: {
+                    "status": narrative._module_statuses.get(key, "ready") if narrative is not None else "degraded",
+                    "model": narrative._module_models.get(key) if narrative is not None else None,
+                }
+                for key in WEEKLY_OPERATIONS_MODULE_KEYS
+            },
             "generated_at": now_store().isoformat(),
         },
     }
@@ -891,7 +900,7 @@ def _ensure_weekly_operations_sections(
         final_payload["narrative"]["status"],
         final_payload["narrative"]["model"],
         len(sections.get("chapter5", {}).get("groups") or []),
-        0 if narrative is not None else 1,
+        sum(item["status"] != "ready" for item in final_payload["narrative"]["modules"].values()),
         int((time.monotonic() - started_at) * 1000),
     )
     return sections

@@ -25,6 +25,7 @@ from app.geo_monitoring.reports.storage import (
 from app.geo_monitoring.reports.template_registry import COMPETITIVE_PERIODIC_V2
 from app.geo_monitoring.reports.weekly_operations_narrative import (
     build_weekly_operations_sections,
+    WEEKLY_OPERATIONS_MODULE_KEYS,
 )
 from app.geo_monitoring.services.weekly_report_inputs import (
     append_weekly_report_input,
@@ -91,8 +92,11 @@ class FakeWeeklyLLM:
 
         self.call_count += 1
         self.requests.append(request)
-        if request.template_key == "weekly_operations_narrative":
-            parsed = self.narrative
+        if request.template_key in WEEKLY_OPERATIONS_MODULE_KEYS:
+            parsed = request.output_schema.model_validate({
+                key: value for key, value in self.narrative.model_dump(mode="json").items()
+                if key in request.output_schema.model_fields
+            })
         elif request.template_key == "report_source_optimization_plan":
             facts = json.loads(request.variables["fact_snapshot_json"])
             keys = [str(item["source_key"]) for item in facts["source_candidates"]]
@@ -292,9 +296,44 @@ def test_work_summary_automatically_mentions_new_poi_from_answer_evidence(
     work = html.split('<h4 class="weekly-summary-title">工作说明</h4>')[1].split('<h4 class="weekly-summary-title">大模型变化情况</h4>')[0]
     assert "新观察到「百度地图 POI/地点信息表述」" in work
     assert "上期可比回答未检出" in work
-    request = next(r for r in llm.requests if r.template_key == "weekly_operations_narrative")
+    request = next(r for r in llm.requests if r.template_key == "weekly_operations_work")
     fact_pack = json.loads(request.variables["fact_pack_json"])
     assert any(hint["key"] == "baidu_poi_text" for hint in fact_pack["chapter4"]["answer_elements"])
+
+
+def test_parallel_modules_release_transactions_close_client_and_audit_each_part(
+    session_factory, ops_seed, monkeypatch
+):
+    import asyncio
+
+    report_id, _ = _trigger(session_factory, ops_seed)
+    with session_factory() as db:
+        class LifecycleLLM(FakeWeeklyLLM):
+            active = 0
+            closed = 0
+
+            async def generate_structured(self, request):
+                assert not db.in_transaction()
+                self.active += 1
+                await asyncio.sleep(0)
+                try:
+                    return await super().generate_structured(request)
+                finally:
+                    self.active -= 1
+
+            async def aclose(self):
+                assert self.active == 0
+                self.closed += 1
+
+        llm = LifecycleLLM()
+        monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", lambda: llm)
+        result = process_report_generation(db, report_id, oss_client=FakeOSS())
+    assert result.status == "completed", result.error_message
+    assert llm.closed == 1
+    audit = result.report_weekly_operations_snapshot["narrative"]
+    assert audit["schema_version"] == "2.0"
+    assert set(audit["modules"]) == set(WEEKLY_OPERATIONS_MODULE_KEYS)
+    assert all(item["status"] == "ready" and item["model"] == "fake-weekly-model" for item in audit["modules"].values())
 
 
 def test_revision_after_acceptance_is_not_used_until_fresh(
@@ -545,7 +584,7 @@ def test_report_without_input_automatically_calls_llm_and_renders_chapters(
     assert '<h4 class="weekly-summary-title">下周工作重点</h4>' in html
     assert "基于本周监测结果自动归纳工作重点。" in html
     assert out.report_weekly_operations_snapshot["sections"]["status"] == "ready"
-    assert any(r.template_key == "weekly_operations_narrative" for r in llm.requests)
+    assert sum(r.template_key in WEEKLY_OPERATIONS_MODULE_KEYS for r in llm.requests) == 3
 
 
 def test_automatic_fresh_reads_new_works_and_old_generation_stays_frozen(
@@ -572,7 +611,7 @@ def test_automatic_fresh_reads_new_works_and_old_generation_stays_frozen(
     fresh = _process(session_factory, fresh_id, FakeOSS(), llm, monkeypatch)
     assert fresh.status == "completed"
     assert fresh.report_weekly_operations_snapshot["facts"]["chapter4"]["publications"]["published_total"] == 1
-    assert sum(r.template_key == "weekly_operations_narrative" for r in llm.requests) == 2
+    assert sum(r.template_key in WEEKLY_OPERATIONS_MODULE_KEYS for r in llm.requests) == 6
     retry_llm = FakeWeeklyLLM()
     _process(session_factory, fresh_id, FakeOSS(), retry_llm, monkeypatch)
     assert retry_llm.requests == []
@@ -592,7 +631,7 @@ def test_legacy_report_without_operations_snapshot_keeps_original_chapters(
     out = _process(session_factory, report_id, oss, llm, monkeypatch)
     assert out.status == "completed"
     assert '<h4 class="weekly-summary-title">工作说明</h4>' not in oss.uploads[0][1].decode("utf-8")
-    assert not any(r.template_key == "weekly_operations_narrative" for r in llm.requests)
+    assert not any(r.template_key in WEEKLY_OPERATIONS_MODULE_KEYS for r in llm.requests)
 
 
 def test_preview_without_input_is_automatic_without_writes_or_llm(
