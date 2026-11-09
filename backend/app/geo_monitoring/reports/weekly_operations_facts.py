@@ -16,7 +16,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, exists, select
+from sqlalchemy import and_, case, exists, func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.core.exceptions import BusinessException
@@ -34,6 +34,7 @@ from app.geo_monitoring.observation_models import (
     Observation,
     ObservationAnalysisState,
     ObservationBrand,
+    ObservationCitation,
     RunBrandScope,
 )
 from app.geo_monitoring.reports.competitive_periodic_scope import (
@@ -46,6 +47,7 @@ from app.geo_monitoring.reports.period import (
     compute_previous_period,
 )
 from app.geo_monitoring.reports.report_source_optimization import canonical_json_hash
+from app.geo_monitoring.reports.weekly_answer_elements import build_answer_element_hints, detect_answer_elements
 from app.geo_monitoring.services.brand_scope import (
     BrandComparisonScope,
     configured_metric_key,
@@ -1384,15 +1386,23 @@ def _observation_samples(
     *,
     project_id: int,
     run_ids: tuple[int, ...],
-    prompt_ids: tuple[int, ...],
-    platform_code: str,
+    prompt_ids: tuple[int, ...] | None,
+    platform_code: str | None,
     target_brand_id: int | None,
+    platform_codes: tuple[str, ...] | None = None,
+    include_elements: bool = False,
 ) -> list[dict[str, Any]]:
-    if not run_ids or not prompt_ids:
+    if not run_ids or prompt_ids == ():
         return []
     BrandState = aliased(ObservationAnalysisState)
     TargetScope = aliased(RunBrandScope)
     TargetBrand = aliased(ObservationBrand)
+    citation_domain = func.lower(func.coalesce(ObservationCitation.normalized_domain, ObservationCitation.domain, ""))
+    baidu_reference = exists(select(ObservationCitation.id).where(
+        ObservationCitation.observation_id == Observation.id,
+        ObservationCitation.is_citation.is_(True),
+        (citation_domain == "map.baidu.com") | citation_domain.endswith(".map.baidu.com"),
+    )) if include_elements else False
     rows = db.execute(
         select(
             Observation.id,
@@ -1402,6 +1412,8 @@ def _observation_samples(
             Observation.collected_at,
             TargetBrand.is_mentioned,
             TargetBrand.rank_no,
+            Observation.platform_code,
+            baidu_reference,
         )
         .select_from(Observation)
         .join(
@@ -1435,8 +1447,9 @@ def _observation_samples(
         .where(
             Observation.project_id == project_id,
             Observation.run_id.in_(tuple(run_ids)),
-            Observation.prompt_id.in_(tuple(prompt_ids)),
-            Observation.platform_code == platform_code,
+            Observation.prompt_id.in_(prompt_ids) if prompt_ids else True,
+            Observation.platform_code == platform_code if platform_code else True,
+            Observation.platform_code.in_(platform_codes) if platform_codes else True,
             Observation.status == "success",
             Observation.is_valid.is_(True),
             Observation.contains_brand.is_(False),
@@ -1444,7 +1457,7 @@ def _observation_samples(
         .order_by(Observation.prompt_id, Observation.collected_at, Observation.id)
     ).all()
     samples: list[dict[str, Any]] = []
-    for obs_id, prompt_id, normalized, raw, collected_at, mentioned, rank_no in rows:
+    for obs_id, prompt_id, normalized, raw, collected_at, mentioned, rank_no, code, baidu in rows:
         is_mentioned = bool(mentioned)
         top3 = bool(is_mentioned and rank_no is not None and rank_no <= 3)
         if is_mentioned and top3:
@@ -1458,6 +1471,11 @@ def _observation_samples(
                 "evidence_key": f"observation:{obs_id}",
                 "observation_id": obs_id,
                 "prompt_id": prompt_id,
+                "platform_code": code,
+                "elements": [
+                    {**element, "excerpt": _sanitize_excerpt(element["excerpt"])}
+                    for element in (detect_answer_elements(normalized or raw or "", bool(baidu)) if include_elements else [])
+                ],
                 "mentioned": is_mentioned,
                 "top3": top3,
                 "excerpt": _sanitize_excerpt(normalized or raw),
@@ -1868,6 +1886,26 @@ def build_weekly_operations_facts(
         payload=payload,
         target_brand_id=target_brand_id,
     )
+    previous = next((b for b in frozen_scope.baselines if b.key == "previous"), None)
+    current_answers = _observation_samples(
+        db, project_id=report.project_id, run_ids=tuple(current_scope.eligible.run_ids),
+        prompt_ids=frozen_scope.current_prompt_ids, platform_code=None, target_brand_id=target_brand_id,
+        platform_codes=frozen_scope.current_platform_codes, include_elements=True,
+    )
+    previous_answers = _observation_samples(
+        db, project_id=report.project_id, run_ids=previous.run_ids if previous else (),
+        prompt_ids=frozen_scope.current_prompt_ids, platform_code=None, target_brand_id=target_brand_id,
+        platform_codes=frozen_scope.current_platform_codes, include_elements=True,
+    )
+    platform_codes = {item["platform_code"] for item in current_answers}
+    names = {
+        p.platform_code: p.platform_name for p in db.scalars(
+            select(AIPlatform).where(AIPlatform.platform_code.in_(platform_codes))
+        ).all()
+    } if platform_codes else {}
+    answer_elements = build_answer_element_hints(
+        current_answers, previous_answers, bool(previous and previous.comparable), names,
+    )
     confirmed = _confirmed_actions(payload)
     suggested = _suggested_actions(
         groups,
@@ -1930,9 +1968,11 @@ def build_weekly_operations_facts(
                 "promoted_work_ids": promoted_work_ids,
             },
             "observations": observations,
+            "answer_elements": answer_elements,
             "fact_keys": sorted(
                 {"publication.week_total", "publication.coverage"}
                 | {row["fact_key"] for row in baseline_rows}
+                | {hint["fact_key"] for hint in answer_elements}
                 | {"cross_stats.matched_rate"}
             ),
         },

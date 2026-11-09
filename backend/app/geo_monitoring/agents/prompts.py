@@ -270,7 +270,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "weekly_operations_narrative": PromptTemplate(
         key="weekly_operations_narrative",
-        version="1.2.0",
+        version="1.3.0",
         system=(
             "你是 GEO 周报运营复盘归纳助手。只能依据输入事实包 JSON 分析与归纳，"
             "不得引入事实包之外的知识、作品、网站、渠道、平台机制或数据。"
@@ -313,6 +313,13 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "模型变化区分可见现象、可能解释和待验证问题；建议写清行动和复测指标。"
             "不要输出表格、章节编号或 Markdown 列表符号；避免重复和空泛套话，"
             "证据不足时如实说明，不为凑条数编造内容；\n"
+            "工作说明必须结合 chapter4.answer_elements 的回答元素线索与 untrusted 中的"
+            "元素短摘解释内容关联，例如百度地图来源引用、POI/地点信息表述、路线、距离、"
+            "票务等。只使用已有线索；地图引用不等于 POI 卡片，文字提及不等于截图中实际"
+            "展示卡片。只有 change_type=newly_observed 才能称本期监测范围内新观察到；"
+            "current_only 只能说明本期可见，continued 为延续出现。不得宣称平台首次上线、"
+            "内部检索机制变化或内容补充与效果之间的确定因果。没有线索时不编造此类内容；\n"
+            "基于元素线索提出建议时，finding_key 使用该线索的 fact_key；\n"
             "8. 只输出一个 JSON 对象；不要输出 Markdown、代码块或其它文本。"
         ),
     ),
