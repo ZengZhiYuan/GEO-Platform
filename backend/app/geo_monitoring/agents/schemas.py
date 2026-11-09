@@ -203,6 +203,73 @@ class ReportSourceOptimizationCheckpoint(BaseModel):
     )
 
 
+VALID_WEEKLY_OPERATIONS_OWNER_ROLES = frozenset(
+    {"brand_side", "optimization_team", "monitoring_team"}
+)
+VALID_WEEKLY_OPERATIONS_TAGS = frozenset(
+    {
+        "distance",
+        "route",
+        "age",
+        "budget",
+        "season",
+        "weather",
+        "activity",
+        "ticket",
+        "poi_card",
+        "other",
+    }
+)
+
+
+class WeeklyOperationsNarrativeItem(BaseModel):
+    """单条回答证据的受控标签；evidence_key 必须来自事实包。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_key: str = Field(min_length=1, max_length=64)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+
+
+class WeeklyOperationsNarrativeGroup(BaseModel):
+    """单个平台 × 核心词组的受控归纳。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    group_key: str = Field(min_length=1, max_length=128)
+    visible_change: str = Field(min_length=1, max_length=1000)
+    possible_explanation: str = Field(default="", max_length=1000)
+    verification_note: str = Field(default="", max_length=1000)
+    items: list[WeeklyOperationsNarrativeItem] = Field(
+        default_factory=list, max_length=24
+    )
+
+
+class WeeklyOperationsNarrativeSuggestion(BaseModel):
+    """自动建议：只允许受控角色，不得携带真实人员或承诺日期。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_key: str | None = Field(default=None, max_length=255)
+    owner_role: Literal["brand_side", "optimization_team", "monitoring_team"]
+    deliverable: str = Field(min_length=1, max_length=500)
+    retest_metric: str = Field(min_length=1, max_length=500)
+
+
+class WeeklyOperationsNarrativeOutput(BaseModel):
+    """周报运营复盘归纳输出（第 4～6 章）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chapter4_summary: str = Field(default="", max_length=2000)
+    groups: list[WeeklyOperationsNarrativeGroup] = Field(
+        default_factory=list, max_length=6
+    )
+    suggestions: list[WeeklyOperationsNarrativeSuggestion] = Field(
+        default_factory=list, max_length=10
+    )
+
+
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
@@ -212,4 +279,5 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "extract_brand_sentiment_phrases": BrandSentimentPhrasesLLMOutput,
     "report_source_optimization_plan": ReportSourceOptimizationPlanOutput,
     "report_source_optimization_issue": ReportSourceOptimizationIssueOutput,
+    "weekly_operations_narrative": WeeklyOperationsNarrativeOutput,
 }

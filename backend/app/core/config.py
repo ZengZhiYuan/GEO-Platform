@@ -541,6 +541,11 @@ class Settings(BaseSettings):
     REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED: bool = True
     REPORT_SOURCE_OPTIMIZATION_LLM_TIMEOUT_SECONDS: int = Field(default=90, gt=0)
     REPORT_SOURCE_OPTIMIZATION_LLM_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=5)
+    # 周报运营复盘材料的确认入口：与项目访问权限分离。默认关闭（fail-closed），
+    # 部署前由业务显式开启并配置可确认的操作者；鉴权启用时空名单拒绝全部确认。
+    WEEKLY_OPERATIONS_CONFIRM_ENABLED: bool = False
+    # 逗号分隔的可确认操作者 actor_id 列表（鉴权启用时生效）。
+    WEEKLY_OPERATIONS_CONFIRM_ACTOR_IDS: str = ""
 
     # OSS 报告存储（新报告统一 OSS-only）。
     # 登录时按 Postman 同口径运行时加密：账号密码 + RSA 公钥 → AES 请求体 + encrypt-key。
@@ -720,6 +725,20 @@ class Settings(BaseSettings):
 
     def lookup_api_auth_token(self, token: str) -> ApiAuthTokenEntry | None:
         return self.api_auth_token_index().get(token.strip())
+
+    @property
+    def weekly_operations_confirm_actor_ids(self) -> frozenset[int]:
+        """周报材料确认操作者白名单（逗号分隔的 actor_id；非法项忽略）。"""
+        ids: set[int] = set()
+        for raw in (self.WEEKLY_OPERATIONS_CONFIRM_ACTOR_IDS or "").split(","):
+            value = raw.strip()
+            if not value:
+                continue
+            try:
+                ids.add(int(value))
+            except ValueError:
+                continue
+        return frozenset(ids)
 
     # 校验数据库 URL 必须为 postgresql 或 sqlite
     @field_validator("DATABASE_URL")

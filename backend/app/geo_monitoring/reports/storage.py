@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
+import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -80,6 +82,8 @@ from app.geo_monitoring.services.tenant_access import (
     stamp_tenant_fields,
 )
 from app.models.base import BaseModel
+
+logger = logging.getLogger(__name__)
 
 RETAIN_MARKER = -1
 _VALID_FORMATS = frozenset({"md", "html", "pdf"})
@@ -246,6 +250,15 @@ class GeoReport(BaseModel):
         JSON_VALUE, nullable=True
     )
     report_work_citation_history_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    # 周报运营复盘扩展快照（第 4～6 章）：受理时冻结输入修订与基准范围，
+    # 生成中按阶段（accepted → facts_ready → sections_ready）整包更新；
+    # hash 是整包规范 JSON SHA-256。旧报告保持 NULL，不回填。
+    report_weekly_operations_snapshot: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
+    report_weekly_operations_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True
     )
 
@@ -661,12 +674,237 @@ def _ensure_report_work_citation_history_snapshot(
     return payload
 
 
+class WeeklyOperationsSnapshotError(RuntimeError):
+    """周报运营复盘扩展快照损坏或 hash 不一致（数据完整性错误）。"""
+
+
+class WeeklyOperationsClaimLost(RuntimeError):
+    """本次 Worker 已失去报告认领（被回收或已被其它 Worker 完成）。"""
+
+
+class _CapturingLLM:
+    """包装 Agent LLM 客户端并记录实际模型名，不改变调用契约。"""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.last_model: str | None = None
+
+    async def generate_structured(self, request):
+        result = await self.inner.generate_structured(request)
+        model = getattr(result, "model", None)
+        if model:
+            self.last_model = str(model)
+        return result
+
+
+def _commit_weekly_operations_snapshot(
+    db: Session,
+    report: GeoReport,
+    *,
+    expected_hash: str | None,
+    payload: dict[str, Any],
+    claim_token: datetime,
+) -> bool:
+    """以未上传状态与旧快照 hash 为条件整包更新扩展快照。
+
+    条件不满足（其它 Worker 已推进、报告已完成或已上传）时返回 False，调用方
+    必须停止本次写入与交付，绝不覆盖别的 Worker 结果。``claim_token`` 只表示
+    本次调用来自持有 Worker 认领的生成路径，不直接参与 SQL 比较。
+    """
+    new_hash = canonical_json_hash(payload)
+    # 以旧快照 hash 作为阶段链的 CAS 条件：另一 Worker 已推进到更新阶段时，
+    # 本次写入必然失败；已上传（oss_id 非空）或已非 generating 时同样停止。
+    # 不比较 updated_at：本 Worker 在生成过程中的其它进度写入会刷新该列，
+    # 比较它会把自身写误判为失锁；阶段 hash 链已保证不会覆盖更新状态。
+    conditions = [
+        GeoReport.id == report.id,
+        GeoReport.status == "generating",
+        GeoReport.oss_id.is_(None),
+        (
+            GeoReport.report_weekly_operations_hash == expected_hash
+            if expected_hash is not None
+            else GeoReport.report_weekly_operations_hash.is_(None)
+        ),
+    ]
+    result = db.execute(
+        update(GeoReport)
+        .where(*conditions)
+        .values(
+            report_weekly_operations_snapshot=payload,
+            report_weekly_operations_hash=new_hash,
+        )
+    )
+    db.commit()
+    if result.rowcount == 0:
+        db.rollback()
+        return False
+    db.refresh(report)
+    return True
+
+
+def _weekly_scope_from_snapshot(snapshot: dict[str, Any]):
+    from app.geo_monitoring.reports.weekly_operations_facts import (
+        WeeklyOperationsScope,
+    )
+
+    scope_payload = snapshot.get("scope")
+    if not isinstance(scope_payload, dict):
+        raise WeeklyOperationsSnapshotError("周报运营复盘快照缺少冻结范围")
+    try:
+        return WeeklyOperationsScope.from_payload(scope_payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WeeklyOperationsSnapshotError("周报运营复盘冻结范围格式非法") from exc
+
+
+def _generate_weekly_narrative(facts):
+    """事务外生成受控归纳；未配置或调用失败时返回 (None, None) 走降级。"""
+    from app.geo_monitoring.agents.llm import UnconfiguredAgentLLMClient
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        generate_weekly_operations_narrative,
+    )
+
+    client = _resolve_report_llm_client()
+    if isinstance(client, UnconfiguredAgentLLMClient):
+        return None, None
+    capturing = _CapturingLLM(client)
+
+    async def _run():
+        try:
+            return await generate_weekly_operations_narrative(facts, capturing)
+        finally:
+            await client.aclose()
+
+    narrative = asyncio.run(_run())
+    return narrative, capturing.last_model
+
+
+def _ensure_weekly_operations_sections(
+    db: Session,
+    report: GeoReport,
+    context: dict[str, Any],
+    *,
+    claim_token: datetime | None,
+) -> dict[str, Any] | None:
+    """推进 accepted → facts_ready → sections_ready，并返回可渲染展示模型。
+
+    同一代失败重试只复用已物化的 facts / sections；fresh 新版本由新行自行冻结。
+    """
+    from app.geo_monitoring.reports.weekly_operations_facts import (
+        build_weekly_operations_facts,
+    )
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_sections,
+    )
+
+    started_at = time.monotonic()
+    snapshot = report.report_weekly_operations_snapshot
+    if snapshot is None:
+        return None
+    if claim_token is None:
+        raise WeeklyOperationsSnapshotError("周报运营复盘快照缺少 Worker 认领标记")
+    if report.status != "generating" or report.oss_id:
+        raise WeeklyOperationsClaimLost("报告已不在本 Worker 认领状态")
+    if not isinstance(snapshot, dict):
+        raise WeeklyOperationsSnapshotError("周报运营复盘快照格式非法")
+    if canonical_json_hash(snapshot) != report.report_weekly_operations_hash:
+        raise WeeklyOperationsSnapshotError("周报运营复盘快照 hash 不一致")
+    # 捕获本次读取到的旧 hash：后续即使 ORM 会话因其它 Worker 写入而被同步，
+    # CAS 仍以本 Worker 实际读取的状态为基线，不会覆盖更新阶段。
+    accepted_hash = report.report_weekly_operations_hash
+    phase = snapshot.get("phase")
+    if phase not in {"accepted", "facts_ready", "sections_ready"}:
+        raise WeeklyOperationsSnapshotError("周报运营复盘快照阶段非法")
+    if phase == "sections_ready":
+        sections = snapshot.get("sections")
+        if not isinstance(sections, dict):
+            raise WeeklyOperationsSnapshotError("周报运营复盘快照缺少可渲染内容")
+        return sections
+
+    frozen_scope = _weekly_scope_from_snapshot(snapshot)
+    facts_payload = snapshot.get("facts")
+    if not isinstance(facts_payload, dict):
+        facts = build_weekly_operations_facts(db, report, frozen_scope, context)
+        facts_payload = facts.to_payload()
+        next_payload = {
+            **snapshot,
+            "phase": "facts_ready",
+            "facts": facts_payload,
+            "facts_frozen_at": now_store().isoformat(),
+        }
+        if not _commit_weekly_operations_snapshot(
+            db,
+            report,
+            expected_hash=accepted_hash,
+            payload=next_payload,
+            claim_token=claim_token,
+        ):
+            raise WeeklyOperationsClaimLost("周报运营复盘事实阶段写入失败")
+        snapshot = next_payload
+        facts_hash = canonical_json_hash(next_payload)
+        chapter4 = facts_payload.get("chapter4") or {}
+        logger.info(
+            "event=weekly_operations_facts_ready report_id=%s input_revision_id=%s "
+            "metric_rows=%s groups=%s publication_coverage=%s duration_ms=%s",
+            report.id,
+            frozen_scope.input_revision_id,
+            len(chapter4.get("baseline_metrics") or []),
+            len((facts_payload.get("chapter5") or {}).get("groups") or []),
+            (chapter4.get("publications") or {}).get("coverage"),
+            int((time.monotonic() - started_at) * 1000),
+        )
+    else:
+        from app.geo_monitoring.reports.weekly_operations_facts import (
+            WeeklyOperationsFacts,
+        )
+
+        facts = WeeklyOperationsFacts(payload=facts_payload)
+        facts_hash = canonical_json_hash(snapshot)
+
+    # 释放本轮读取事务后再调用外部 LLM；调用期间不持有数据库事务。
+    db.rollback()
+    narrative, model_name = _generate_weekly_narrative(facts)
+    sections = build_weekly_operations_sections(facts, narrative)
+    final_payload = {
+        **snapshot,
+        "phase": "sections_ready",
+        "sections": sections,
+        "narrative": {
+            "schema_version": "1.0",
+            "status": "ready" if narrative is not None else "degraded",
+            "model": model_name,
+            "generated_at": now_store().isoformat(),
+        },
+    }
+    if not _commit_weekly_operations_snapshot(
+        db,
+        report,
+        expected_hash=facts_hash,
+        payload=final_payload,
+        claim_token=claim_token,
+    ):
+        raise WeeklyOperationsClaimLost("周报运营复盘章节阶段写入失败")
+    logger.info(
+        "event=weekly_operations_sections_ready report_id=%s input_revision_id=%s "
+        "narrative_status=%s model=%s groups=%s degraded_count=%s duration_ms=%s",
+        report.id,
+        frozen_scope.input_revision_id,
+        final_payload["narrative"]["status"],
+        final_payload["narrative"]["model"],
+        len(sections.get("chapter5", {}).get("groups") or []),
+        0 if narrative is not None else 1,
+        int((time.monotonic() - started_at) * 1000),
+    )
+    return sections
+
+
 # 二期模板专用渲染：确定性 context -> 自包含 HTML ->（按报告行 format）UTF-8 字节
 # 或 Chromium-only PDF。数据语义（fresh v4 冻结范围 / legacy replay 继承）与产物
 # 格式相互独立：前者由本行 scope 来源决定，后者由 ``report.format`` 决定。
 # 快照与完整度在渲染时落 ORM 字段，随 oss_id 同一短事务提交；
 # Chromium 失败异常上抛（进入既有失败/重试），绝不调用 ReportLab 兜底。
-def _render_competitive_periodic_content(db: Session, report: GeoReport) -> bytes:
+def _render_competitive_periodic_content(
+    db: Session, report: GeoReport, *, claim_token: datetime | None = None
+) -> bytes:
     if report.period_start is None or report.period_end is None:
         raise BusinessException(message="周期报告缺少周期边界", code=40060)
     validate_template_for_report(report.template_code, report.report_type, report.format)
@@ -697,6 +935,14 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
             report.data_scope_snapshot if uses_frozen_scope else None
         ),
     )
+    # 周报运营复盘（第 4～6 章）：受理时已冻结 scope；此处首次物化 facts，
+    # 再于事务外生成受控归纳并按阶段整包更新快照。旧报告两列为 NULL 时跳过。
+    if report.report_weekly_operations_snapshot is not None:
+        weekly_sections = _ensure_weekly_operations_sections(
+            db, report, context, claim_token=claim_token
+        )
+        if weekly_sections is not None:
+            context["weekly_operations_sections"] = weekly_sections
     # 报告 LLM 信源优化分析：冻结输入 → 事务外调用 → 校验结果；失败上抛进入 failed。
     # legacy replay 复用来源复制结果；fresh v4 首次生成并持久化自身结果（重试读回）。
     _ensure_competitive_report_llm_result(db, report, context=context)
@@ -729,9 +975,13 @@ def _render_competitive_periodic_content(db: Session, report: GeoReport) -> byte
 
 
 # 按报告类型与格式渲染报告内容字节（不写本地文件、不调用 OSS）。
-def _render_report_content(db: Session, report: GeoReport) -> bytes:
+def _render_report_content(
+    db: Session, report: GeoReport, *, claim_token: datetime | None = None
+) -> bytes:
     if report.template_code == COMPETITIVE_PERIODIC_V2:
-        return _render_competitive_periodic_content(db, report)
+        return _render_competitive_periodic_content(
+            db, report, claim_token=claim_token
+        )
     if report.report_type == "single_run":
         if report.run_id is None:
             raise BusinessException(message="报告缺少 run_id", code=40060)
@@ -828,7 +1078,7 @@ def process_report_generation(
             oss_client.confirm(biz_id=str(report.id), oss_id=report.oss_id)
         else:
             # 渲染（不写本地文件）；PeriodicReportNoData 在此抛出
-            content = _render_report_content(db, report)
+            content = _render_report_content(db, report, claim_token=now)
             oss_id = oss_client.upload(
                 file_name=report.file_name,
                 content=content,
@@ -846,6 +1096,11 @@ def process_report_generation(
         report.error_message = None
         _advance_run_report_status(db, report)
         db.commit()
+    except WeeklyOperationsClaimLost:
+        # 认领已被回收或其它 Worker 已推进：不得把对方报告标记失败或覆盖产物
+        db.rollback()
+        db.refresh(report)
+        return report
     except PeriodicReportNoData:
         report.status = "failed"
         report.error_message = "周期内无可用分析数据，跳过生成"
