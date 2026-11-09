@@ -42,12 +42,22 @@ from app.geo_monitoring.reports.weekly_operations_facts import (
 logger = logging.getLogger(__name__)
 
 WEEKLY_OPERATIONS_NARRATIVE_TEMPLATE_KEY = "weekly_operations_narrative"
-WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION = "1.0"
+WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION = "1.1"
 
 _ALLOWED_OWNER_ROLES = frozenset(VALID_WEEKLY_OPERATIONS_OWNER_ROLES)
 _ALLOWED_TAGS = frozenset(VALID_WEEKLY_OPERATIONS_TAGS)
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _DECIMAL_RE = re.compile(r"(?<![\w.])(-?\d+\.\d+)(?![\w.])")
+_COUNT_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)\s*(?:篇|条|个|组|次|份|项|家|张)")
+_SUMMARY_NUMBER_RE = re.compile(
+    r"\d|(?:百分之|千分之|万分之)[零〇一二两三四五六七八九十百千万亿点]+"
+    r"|[零〇一二两三四五六七八九十百千万亿]+\s*(?:篇|条|个|组|次|份|项|家|张|成|百分点|百分比)"
+)
+_SUMMARY_TREND_TERMS = (
+    "上升", "下降", "提升", "降低", "增长", "减少", "增加", "改善", "恶化",
+    "回升", "回落", "高于", "低于", "更多", "更少", "升高", "提高", "下滑",
+    "翻倍", "翻番", "好转", "走高", "走低", "变好", "变差",
+)
 _URL_MARKERS = ("http://", "https://", "javascript:", "data:", "file://")
 _MECHANISM_CLAIM_MARKERS = (
     "平台已确认",
@@ -175,6 +185,11 @@ def _validate_text(
             raise WeeklyOperationsNarrativeValidationError(
                 f"模型输出包含事实包外数字（{field}）"
             )
+    for match in _COUNT_RE.finditer(value):
+        if _normalized_number(match.group(1)) not in allowed_numbers:
+            raise WeeklyOperationsNarrativeValidationError(
+                f"模型输出包含事实包外计数（{field}）"
+            )
     if not platform_confirmed:
         for marker in _MECHANISM_CLAIM_MARKERS:
             if marker in value:
@@ -214,6 +229,21 @@ def validate_weekly_operations_narrative(
     )
     allowed_numbers = _allowed_numbers(payload)
     platform_confirmed = _has_platform_confirmation(payload)
+    for field_name in ("chapter4_points", "chapter5_points"):
+        for point in getattr(narrative, field_name):
+            # 自由归纳不能通过复用“其它指标的合法数字”改写归属或方向。
+            # 数字、差值和趋势事实句由渲染适配器从冻结字段生成。
+            prose = re.sub(r"top\s*3", "", point, flags=re.IGNORECASE)
+            for group in groups.values():
+                for label in (group.get("platform_name"), group.get("core_keyword")):
+                    if label:
+                        prose = prose.replace(str(label), "")
+            if _SUMMARY_NUMBER_RE.search(prose) or any(term in point for term in _SUMMARY_TREND_TERMS):
+                raise WeeklyOperationsNarrativeValidationError("总结中的数字和趋势结论必须由服务端事实生成")
+            _validate_text(
+                point, field=field_name, allowed_numbers=allowed_numbers,
+                platform_confirmed=platform_confirmed,
+            )
     seen_groups: set[str] = set()
     for group in narrative.groups:
         if group.group_key not in groups:
@@ -645,12 +675,14 @@ def build_weekly_operations_sections(
         "source": (payload.get("input") or {}).get("source", "confirmed_input"),
         "chapter4": {
             "summary": narrative.chapter4_summary if narrative is not None else "",
+            "points": list(narrative.chapter4_points) if narrative is not None else [],
             "publications": publications,
             "cross_stats": cross,
             "baseline_metrics": chapter4.get("baseline_metrics") or [],
             "observations": chapter4.get("observations") or [],
         },
         "chapter5": {
+            "points": list(narrative.chapter5_points) if narrative is not None else [],
             "groups": groups,
             "direction_policy": (
                 "任一侧可配对样本少于 5 条时只展示样例观察"
@@ -659,4 +691,109 @@ def build_weekly_operations_sections(
         "chapter6": {
             "actions": _merged_actions(payload, narrative),
         },
+    }
+
+
+def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
+    """旧快照、预览或归纳降级时，将既有事实转换成总结文字。"""
+    points = [line.strip() for line in (chapter.get("summary") or "").splitlines() if line.strip()]
+    pubs = chapter.get("publications") or {}
+    if pubs:
+        publication = pubs.get("headline") or "本周发布登记暂无足够信息"
+        channels = [f"{row['channel_code']} {row['count']} 篇" for row in pubs.get("channel_distribution", [])]
+        if channels:
+            publication += "，其中" + "、".join(channels)
+        points.append(publication + "。")
+        for campaign in pubs.get("campaign_distribution") or []:
+            text = f"{campaign['name']}本周计入 {campaign['count']} 篇"
+            total = campaign.get("cross_week_count")
+            text += f"，跨周合计 {total} 篇。" if total is not None else "，跨周范围不完整，暂不汇总。"
+            points.append(text)
+        if pubs.get("undated_work_count"):
+            points.append(f"另有 {pubs['undated_work_count']} 篇追踪作品缺少发布时间，未计入本周发布登记。")
+    for row in (chapter.get("baseline_metrics") or [])[:6]:
+        current, baseline = row.get("current") or {}, row.get("baseline") or {}
+        text = (
+            f"{row['platform_name']}「{row['core_keyword']}」本期提及率 {_pct(current.get('mention_rate'))}，"
+            f"Top3 提及率 {_pct(current.get('top3_rate'))}；"
+            f"{row['baseline_label']}基准提及率 {_pct(baseline.get('mention_rate'))}，"
+            f"Top3 提及率 {_pct(baseline.get('top3_rate'))}。"
+        )
+        if row.get("comparable") and row.get("delta_mention_pp") is not None:
+            text += f"提及率变化 {row['delta_mention_pp']} 个百分点"
+            if row.get("delta_top3_pp") is not None:
+                text += f"，Top3 提及率变化 {row['delta_top3_pp']} 个百分点"
+            text += "。"
+        else:
+            text += (row.get("reason_text") or "暂无可比基准") + "，不计算跨期差值。"
+        points.append(text)
+    cross = chapter.get("cross_stats") or {}
+    projection = cross.get("projection_status")
+    if projection == "partial":
+        text = "引用统计仅覆盖部分共享可用样本，不能视为全周期结果"
+        if cross.get("calculated_through"):
+            text += f"，可用数据截至 {cross['calculated_through']}"
+        points.append(text + "。")
+    elif projection == "unavailable":
+        points.append("引用统计当前不可用，不据此判断全周期引用效果。")
+    if projection != "unavailable" and pubs.get("matched_answer_count") is not None:
+        scope_label = "共享可用样本中" if projection == "partial" else "本期"
+        points.append(
+            f"{scope_label}有 {pubs['matched_answer_count']} 条回答匹配到已登记作品，"
+            f"匹配回答的 Top3 占比为 {_pct(cross.get('matched_top3_rate'))}；"
+            f"该统计范围的 Top3 占比为 {_pct(cross.get('top3_rate'))}，两者分别统计。"
+        )
+    for observation in chapter.get("observations") or []:
+        label = observation.get("claim_status_label") or "运营观察"
+        points.append(f"{label} · {observation.get('platform_code', '')}：{observation['description']}")
+    return points
+
+
+def build_weekly_operations_summary(sections: dict[str, Any]) -> dict[str, Any]:
+    """只读适配新旧 sections；不回写快照或重新调用模型。"""
+    chapter4, chapter5 = sections.get("chapter4") or {}, sections.get("chapter5") or {}
+    # 数字与范围说明始终存在，不允许新模型 points 把确定性旁证整体替换。
+    work_points = _legacy_work_summary({**chapter4, "summary": ""})
+    work_points.extend(chapter4.get("points") or [
+        line.strip() for line in (chapter4.get("summary") or "").splitlines() if line.strip()
+    ])
+    model_points = list(chapter5.get("points") or [])
+    if not model_points:
+        for group in chapter5.get("groups") or []:
+            if not group.get("direction_conclusion_allowed"):
+                continue
+            text = f"{group['platform_name']}「{group['core_keyword']}」：{group['visible_change']}"
+            if group.get("possible_explanation"):
+                text += " 可能解释：" + group["possible_explanation"]
+            if group.get("verification_note"):
+                text += " 待验证：" + group["verification_note"]
+            if group.get("direction_note"):
+                text += " " + group["direction_note"]
+            model_points.append(text)
+    for group in chapter5.get("groups") or []:
+        if not group.get("direction_conclusion_allowed"):
+            reason = group.get("reason_text") or "可配对样本不足"
+            model_points.append(
+                f"{group['platform_name']}「{group['core_keyword']}」本期提及率 {group.get('current_rate', '—')}，"
+                f"Top3 提及率 {group.get('current_top3_rate', '—')}；{reason}，"
+                "仅展示当前事实和样例，不下方向性结论。"
+            )
+    action_points = []
+    for action in (sections.get("chapter6") or {}).get("actions") or []:
+        role = action.get("owner_role_label") or OWNER_ROLE_LABELS.get(action.get("owner_role"), "工作建议")
+        text = f"{role}：{action['deliverable']}。复测指标：{action['retest_metric']}。"
+        if action.get("status") == "confirmed":
+            if action.get("owner_name"):
+                text += f"负责人：{action['owner_name']}。"
+            if action.get("due_at"):
+                text += f"截止时间：{action['due_at']}。"
+        action_points.append(text)
+    return {
+        "is_preview": bool(sections.get("is_preview")),
+        "status": sections.get("status"),
+        "items": [
+            {"title": "工作说明", "points": work_points or ["本周期暂无足够的工作与监测记录。"]},
+            {"title": "大模型变化情况", "points": model_points or ["暂无足够的可比回答证据，不推断模型机制变化。"]},
+            {"title": "下周工作重点", "points": action_points or ["继续跟踪重点问题的品牌提及、排名与作品引用表现。"]},
+        ],
     }

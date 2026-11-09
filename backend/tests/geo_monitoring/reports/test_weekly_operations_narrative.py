@@ -330,6 +330,120 @@ def test_deterministic_sections_without_narrative():
     assert all(item["owner_name"] is None and item["due_at"] is None for item in suggested)
 
 
+def test_summary_prefers_llm_points_and_keeps_action_details():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    narrative = WeeklyOperationsNarrativeOutput.model_validate({
+        **_valid_narrative().model_dump(),
+        "chapter4_points": ["本周围绕夜游场景持续完善内容。", "路线信息覆盖仍有补充空间。"],
+        "chapter5_points": ["回答样例聚焦夜间路线表述。", "平台内部机制仍需一手证据验证。"],
+    })
+    sections = build_weekly_operations_sections(_facts(), narrative)
+    summary = build_weekly_operations_summary(sections)
+    assert [item["title"] for item in summary["items"]] == [
+        "工作说明", "大模型变化情况", "下周工作重点",
+    ]
+    assert all(point in summary["items"][0]["points"] for point in narrative.chapter4_points)
+    assert "本周发布 0 篇" in " ".join(summary["items"][0]["points"])
+    assert summary["items"][1]["points"] == narrative.chapter5_points
+    actions = " ".join(summary["items"][2]["points"])
+    assert "补齐西湖夜游路线资料" in actions
+    assert "夜游问题路线提及率" in actions
+
+
+def test_summary_converts_legacy_sections_without_new_points():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    sections = build_weekly_operations_sections(_facts())
+    sections["chapter4"].pop("points", None)
+    sections["chapter5"].pop("points", None)
+    before = json.dumps(sections, ensure_ascii=False, sort_keys=True)
+    summary = build_weekly_operations_summary(sections)
+    work_text = " ".join(summary["items"][0]["points"])
+    assert "本周发布 0 篇" in work_text
+    assert "88.07%" in work_text
+    assert "14.95" in work_text
+    assert all(item["points"] for item in summary["items"])
+    assert json.dumps(sections, ensure_ascii=False, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("field", ["chapter4_points", "chapter5_points"])
+@pytest.mark.parametrize("text", [
+    "提及率达到 99.99%。", "本周发布 9999 篇内容。",
+    "详见 https://internal.example.com/secret", "平台已确认内部检索机制已生效。",
+])
+def test_summary_points_keep_existing_safety_checks(field, text):
+    narrative = WeeklyOperationsNarrativeOutput.model_validate({
+        **_valid_narrative().model_dump(), field: [text],
+    })
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(_facts(), narrative)
+
+
+@pytest.mark.parametrize("point", [
+    "本周发布 92 篇。", "本期 Top3 提及率 88.07%。", "提及率上升 28.74 个百分点。",
+])
+def test_summary_cannot_reassign_known_numbers_or_reverse_direction(point):
+    payload = _facts_payload()
+    payload["chapter4"]["baseline_metrics"][0]["delta_mention_pp"] = "-28.74"
+    narrative = WeeklyOperationsNarrativeOutput(chapter4_points=[point])
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(payload, narrative)
+
+
+@pytest.mark.parametrize("point", ["提及率为百分之九十九。", "品牌提及率明显升高。"])
+def test_summary_rejects_chinese_percent_and_trend_variants(point):
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(_facts(), WeeklyOperationsNarrativeOutput(
+            chapter4_points=[point],
+        ))
+
+
+def test_summary_always_keeps_sample_and_projection_limits():
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    payload = _facts_payload()
+    group = payload["chapter5"]["groups"][0]
+    group["direction_conclusion_allowed"] = False
+    group["sample_counts"]["paired"] = 2
+    payload["chapter4"]["cross_stats"].update(
+        projection_status="partial", calculated_through="2026-08-12T00:00:00Z",
+    )
+    narrative = WeeklyOperationsNarrativeOutput(
+        chapter4_points=["本周围绕夜间路线观察内容覆盖。"],
+        chapter5_points=["回答样例关注交通接驳。"],
+    )
+    summary = build_weekly_operations_summary(build_weekly_operations_sections(payload, narrative))
+    work = " ".join(summary["items"][0]["points"])
+    model = " ".join(summary["items"][1]["points"])
+    assert "共享可用样本" in work and "部分" in work
+    assert "2026-08-12T00:00:00Z" in work
+    assert "样本不足" in model and "不下方向性结论" in model
+
+
+def test_summary_rejects_unsupported_direction_and_keeps_unavailable_status():
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    payload = _facts_payload()
+    payload["chapter5"]["groups"][0]["direction_conclusion_allowed"] = False
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(payload, WeeklyOperationsNarrativeOutput(
+            chapter5_points=["品牌表现持续改善。"],
+        ))
+    sections = build_weekly_operations_sections(payload)
+    sections["chapter4"]["cross_stats"]["projection_status"] = "unavailable"
+    sections["chapter4"]["observations"][0]["claim_status_label"] = "待验证假设"
+    summary = build_weekly_operations_summary(sections)
+    text = " ".join(summary["items"][0]["points"])
+    assert "引用统计当前不可用" in text
+    assert "本期有" not in text
+    assert "待验证假设" in text
+
+
 def test_unknown_keys_and_injected_claims_rejected():
     facts = _facts()
     base = _valid_narrative()
