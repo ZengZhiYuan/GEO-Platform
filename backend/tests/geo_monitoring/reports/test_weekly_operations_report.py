@@ -273,6 +273,30 @@ def test_weekly_summary_is_bullets_between_toc_and_first_chapter(
         assert f'href="#s{chapter}"' not in html
 
 
+def test_work_summary_automatically_mentions_new_poi_from_answer_evidence(
+    session_factory, ops_seed, monkeypatch
+):
+    from app.geo_monitoring.observation_models import Observation
+
+    with session_factory() as db:
+        for row in db.scalars(select(Observation).where(
+            Observation.run_id.in_(ops_seed["current_run_ids"]), Observation.platform_code == "qwen",
+        )).all():
+            row.normalized_text = "普通文旅回答。" * 80 + "补充百度地图 POI 地点信息。"
+        db.commit()
+    report_id, _ = _trigger(session_factory, ops_seed)
+    llm, oss = FakeWeeklyLLM(), FakeOSS()
+    out = _process(session_factory, report_id, oss, llm, monkeypatch)
+    assert out.status == "completed", out.error_message
+    html = oss.uploads[0][1].decode("utf-8")
+    work = html.split('<h4 class="weekly-summary-title">工作说明</h4>')[1].split('<h4 class="weekly-summary-title">大模型变化情况</h4>')[0]
+    assert "新观察到「百度地图 POI/地点信息表述」" in work
+    assert "上期可比回答未检出" in work
+    request = next(r for r in llm.requests if r.template_key == "weekly_operations_narrative")
+    fact_pack = json.loads(request.variables["fact_pack_json"])
+    assert any(hint["key"] == "baidu_poi_text" for hint in fact_pack["chapter4"]["answer_elements"])
+
+
 def test_revision_after_acceptance_is_not_used_until_fresh(
     session_factory, ops_seed, monkeypatch
 ):
