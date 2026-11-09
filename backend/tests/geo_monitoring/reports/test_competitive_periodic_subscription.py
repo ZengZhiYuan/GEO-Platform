@@ -197,7 +197,7 @@ def test_subscription_prompt_ids_flow_into_report_snapshot(
         ).scalars().first()
     assert row is not None
     assert row.data_scope_snapshot["prompt_ids"] == [1, 2]
-    # 未配置 prompt_ids 的订阅 → 默认全量（快照无 prompt_ids）
+    # 未配置 prompt_ids 的订阅 → 默认全量（v4 快照 prompt_ids=null）
     plain = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as sf:
         upsert_template_subscription(
@@ -215,7 +215,8 @@ def test_subscription_prompt_ids_flow_into_report_snapshot(
                 GeoReport.template_code == "competitive_periodic_v2",
             )
         ).scalars().first()
-    assert row2.data_scope_snapshot is None or "prompt_ids" not in (row2.data_scope_snapshot or {})
+    assert row2.data_scope_snapshot.get("prompt_ids") is None
+    assert row2.report_weekly_operations_snapshot is not None
 
 
 def test_subscription_batch_no_data_skipped(db, session_factory, monkeypatch):

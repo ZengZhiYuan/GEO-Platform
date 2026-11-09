@@ -411,7 +411,7 @@ def preview_periodic_report_for_project(
         payload.period_start,
         payload.period_end,
     )
-    # 实时预览：只读最新已确认运营材料，构建确定性事实与展示模型；
+    # 实时预览：从数据库自动读取事实，兼容既有运营材料；
     # 不创建报告、不写快照、不投递 Worker、不调用 LLM。
     if payload.report_type == "weekly":
         from types import SimpleNamespace
@@ -430,26 +430,25 @@ def preview_periodic_report_for_project(
         input_row = get_latest_weekly_report_input(
             db, project_id, payload.period_start, payload.period_end
         )
-        if input_row is not None:
-            preview_report = SimpleNamespace(
-                id=None,
-                project_id=project_id,
-                report_type=payload.report_type,
-                template_code=payload.template_code,
-                period_start=payload.period_start,
-                period_end=payload.period_end,
-                generation_no=1,
-                data_scope_snapshot=None,
-            )
-            frozen_scope = freeze_weekly_operations_scope(
-                db, preview_report, input_row
-            )
-            facts = build_weekly_operations_facts(
-                db, preview_report, frozen_scope, context
-            )
-            context["weekly_operations_sections"] = (
-                build_weekly_operations_sections(facts, is_preview=True)
-            )
+        preview_report = SimpleNamespace(
+            id=None,
+            project_id=project_id,
+            report_type=payload.report_type,
+            template_code=payload.template_code,
+            period_start=payload.period_start,
+            period_end=payload.period_end,
+            generation_no=1,
+            data_scope_snapshot=None,
+        )
+        frozen_scope = freeze_weekly_operations_scope(
+            db, preview_report, input_row
+        )
+        facts = build_weekly_operations_facts(
+            db, preview_report, frozen_scope, context
+        )
+        context["weekly_operations_sections"] = (
+            build_weekly_operations_sections(facts, is_preview=True)
+        )
     html = render_competitive_html(context)
     # 交互 HTML 预览的完整加固响应头；单 Run structured 预览保持原状（设计非目标）
     return HTMLResponse(content=html, headers=dict(_PERIODIC_PREVIEW_HEADERS))

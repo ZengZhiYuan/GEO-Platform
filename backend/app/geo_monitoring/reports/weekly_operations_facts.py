@@ -1,7 +1,7 @@
 """周报运营复盘第 4～6 章：冻结基准与确定性事实构建。
 
 职责边界：
-- 受理阶段只冻结输入修订、报告周期、当前范围与各基准 Run/Prompt/端点范围；
+- 受理阶段冻结自动来源或输入修订、报告周期及各基准 Run/Prompt/端点范围；
 - 生成阶段按冻结范围一次性取数，复用现有品牌指标引擎、观察范围与作品引用
   读路径，输出可 JSON 序列化的版本化事实包；
 - 所有比率由分子/分母重算，无分母返回 ``None``；百分点差在展示舍入前计算；
@@ -27,6 +27,7 @@ from app.geo_monitoring.models import (
     MonitorProject,
     MonitorRun,
     Prompt,
+    TrackedWork,
     WorkCitationEvent,
 )
 from app.geo_monitoring.observation_models import (
@@ -44,6 +45,7 @@ from app.geo_monitoring.reports.period import (
     PERIODIC_REPORT_TIMEZONE,
     compute_previous_period,
 )
+from app.geo_monitoring.reports.report_source_optimization import canonical_json_hash
 from app.geo_monitoring.services.brand_scope import (
     BrandComparisonScope,
     configured_metric_key,
@@ -206,8 +208,8 @@ class WeeklyOperationsScope:
     period_start: datetime
     period_end: datetime
     timezone: str
-    input_revision_id: int
-    input_revision_no: int
+    input_revision_id: int | None
+    input_revision_no: int | None
     input_hash: str
     cutoff_at: datetime
     current_run_ids: tuple[int, ...]
@@ -215,6 +217,7 @@ class WeeklyOperationsScope:
     current_platform_codes: tuple[str, ...] | None
     baselines: tuple[WeeklyOperationsBaseline, ...]
     cross_week_revisions: tuple[dict[str, Any], ...] = ()
+    automatic_payload: dict[str, Any] | None = None
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -241,6 +244,7 @@ class WeeklyOperationsScope:
             ),
             "baselines": [baseline.to_payload() for baseline in self.baselines],
             "cross_week_revisions": list(self.cross_week_revisions),
+            "automatic_payload": self.automatic_payload,
         }
 
     @classmethod
@@ -254,8 +258,14 @@ class WeeklyOperationsScope:
             period_start=datetime.fromisoformat(payload["period_start"]),
             period_end=datetime.fromisoformat(payload["period_end"]),
             timezone=str(payload.get("timezone") or PERIODIC_REPORT_TIMEZONE),
-            input_revision_id=int(payload["input_revision_id"]),
-            input_revision_no=int(payload["input_revision_no"]),
+            input_revision_id=(
+                int(payload["input_revision_id"])
+                if payload["input_revision_id"] is not None else None
+            ),
+            input_revision_no=(
+                int(payload["input_revision_no"])
+                if payload["input_revision_no"] is not None else None
+            ),
             input_hash=str(payload["input_hash"]),
             cutoff_at=datetime.fromisoformat(payload["cutoff_at"]),
             current_run_ids=tuple(int(v) for v in payload["current_run_ids"]),
@@ -274,6 +284,7 @@ class WeeklyOperationsScope:
                 for item in payload.get("baselines") or ()
             ),
             cross_week_revisions=tuple(payload.get("cross_week_revisions") or ()),
+            automatic_payload=payload.get("automatic_payload"),
         )
 
 
@@ -544,17 +555,57 @@ def _resolve_cross_week_revisions(
     return tuple(resolved)
 
 
+def _automatic_weekly_payload(db: Session, report) -> dict[str, Any]:
+    """从本项目追踪作品组装事实；不创建人工材料或推断自有投放归属。"""
+    works = db.execute(
+        select(
+            TrackedWork.id, TrackedWork.title, TrackedWork.source_url,
+            TrackedWork.normalized_domain, TrackedWork.published_at,
+        ).where(
+            TrackedWork.project_id == report.project_id,
+            TrackedWork.is_deleted.is_(False),
+            (TrackedWork.published_at < report.period_end)
+            | TrackedWork.published_at.is_(None),
+        ).order_by(TrackedWork.id)
+    ).all()
+    publications = []
+    historical_ids = []
+    undated = 0
+    for work in works:
+        if work.published_at is None:
+            undated += 1
+            continue
+        if from_store(work.published_at) < from_store(report.period_start):
+            historical_ids.append(work.id)
+            continue
+        publications.append({
+            "entry_key": f"tracked-work-{work.id}",
+            "channel_code": work.normalized_domain,
+            "title": work.title,
+            "publication_url": work.source_url,
+            "published_at": from_store(work.published_at).isoformat(),
+            "status": "published",
+            "tracked_work_id": work.id,
+        })
+    return {
+        "publication_coverage": "partial",
+        "publications": publications,
+        "legacy_promoted_work_ids": historical_ids,
+        "undated_work_count": undated,
+    }
+
+
 def freeze_weekly_operations_scope(
     db: Session,
     report,
-    input_revision: WeeklyReportInput,
+    input_revision: WeeklyReportInput | None = None,
 ) -> WeeklyOperationsScope:
-    """受理阶段冻结输入修订、当前范围与全部基准范围（只读，不写库）。"""
-    if input_revision.project_id != report.project_id:
+    """冻结自动数据库事实或兼容的人工修订、当前范围与全部基准（只读）。"""
+    if input_revision is not None and input_revision.project_id != report.project_id:
         raise WeeklyOperationsScopeError(
             "运营材料不属于当前报告项目", fields=["input_revision_id"]
         )
-    if (
+    if input_revision is not None and (
         not _same_instant(input_revision.period_start, report.period_start)
         or not _same_instant(input_revision.period_end, report.period_end)
     ):
@@ -588,7 +639,10 @@ def freeze_weekly_operations_scope(
         report_type, report.period_start
     )
     baselines: list[WeeklyOperationsBaseline] = []
-    payload = input_revision.payload or {}
+    payload = (
+        input_revision.payload or {} if input_revision is not None
+        else _automatic_weekly_payload(db, report)
+    )
     refs = list(payload.get("baseline_refs") or [])
     previous_ref = next(
         (ref for ref in refs if ref.get("kind") == "previous" or ref.get("key") == "previous"),
@@ -724,7 +778,7 @@ def freeze_weekly_operations_scope(
         baselines.append(baseline)
 
     scope = WeeklyOperationsScope(
-        schema_version=WEEKLY_OPERATIONS_SCOPE_SCHEMA_VERSION,
+        schema_version=WEEKLY_OPERATIONS_SCOPE_SCHEMA_VERSION if input_revision else 2,
         report_id=getattr(report, "id", None),
         project_id=report.project_id,
         generation_no=int(getattr(report, "generation_no", 1) or 1),
@@ -732,14 +786,15 @@ def freeze_weekly_operations_scope(
         period_start=to_store(report.period_start),
         period_end=to_store(report.period_end),
         timezone=timezone,
-        input_revision_id=input_revision.id,
-        input_revision_no=input_revision.revision_no,
-        input_hash=input_revision.payload_hash,
+        input_revision_id=input_revision.id if input_revision else None,
+        input_revision_no=input_revision.revision_no if input_revision else None,
+        input_hash=(input_revision.payload_hash if input_revision else canonical_json_hash(payload)),
         cutoff_at=now_store(),
         current_run_ids=tuple(current_summary.run_ids),
         current_prompt_ids=prompt_ids,
         current_platform_codes=current_platform_codes,
         baselines=tuple(baselines),
+        automatic_payload=payload if input_revision is None else None,
     )
     cross = _resolve_cross_week_revisions(db, scope=scope, payload=payload)
     return WeeklyOperationsScope(
@@ -1044,7 +1099,10 @@ def _publication_facts(
     published = _published_entries(payload)
     coverage = str(payload.get("publication_coverage") or "unknown")
     published_total = len(published)
-    if coverage == "complete" and published_total == 0:
+    automatic = scope.automatic_payload is not None
+    if automatic:
+        headline = f"本周已登记追踪作品 {published_total} 篇"
+    elif coverage == "complete" and published_total == 0:
         headline = "本周发布 0 篇"
     elif coverage == "unknown":
         headline = "投放量待核实"
@@ -1108,6 +1166,8 @@ def _publication_facts(
 
     trackable = sum(1 for item in published if item.get("tracked_work_id"))
     return {
+        "source": "database" if automatic else "confirmed_input",
+        "undated_work_count": payload.get("undated_work_count", 0),
         "coverage": coverage,
         "headline": headline,
         "published_total": published_total,
@@ -1526,6 +1586,15 @@ def _select_chapter5_groups(
     ranked.sort(key=lambda item: (-item[2], str(item[0][1]), str(item[0][0])))
     selected_cells = [item[0] for item in ranked[:MAX_AUTO_GROUPS]]
 
+    # 没有可比上期时仍选取当前有样本的组，供模型归纳单期可见现象。
+    if scope.automatic_payload is not None:
+        for cell in sorted(by_cell, key=lambda key: (str(key[1]), str(key[0]))):
+            if len(selected_cells) >= MAX_AUTO_GROUPS:
+                break
+            row = best_row(by_cell[cell])
+            if cell not in selected_cells and row and row["current"].get("mention_denominator"):
+                selected_cells.append(cell)
+
     # 运营标记重点组：观察关联了 Prompt 与平台
     focus_keys: list[tuple[Any, str]] = []
     prompt_ids = {
@@ -1572,7 +1641,8 @@ def _select_chapter5_groups(
             target_brand_id=target_brand_id,
         )
         direction_allowed = (
-            sample_counts["paired"] >= MIN_PAIRED_SAMPLES_FOR_CONCLUSION
+            row["comparable"]
+            and sample_counts["paired"] >= MIN_PAIRED_SAMPLES_FOR_CONCLUSION
         )
         groups.append(
             {
@@ -1684,15 +1754,18 @@ def _suggested_actions(
                 ),
             )
     matched_rate = cross_stats.get("matched_rate")
+    automatic = publication_facts.get("source") == "database"
     if cross_stats.get("denominator") and matched_rate is not None:
         if Decimal(matched_rate) < Decimal("0.5"):
             add(
                 finding_key="cross_stats.matched_rate",
                 owner_role="brand_side",
-                deliverable="核查投放稿的可引用性与落地页信息完整性",
-                retest_metric="匹配投放稿的回答 Top3 占比",
+                deliverable=("核查追踪作品的可引用性与落地页信息完整性" if automatic
+                             else "核查投放稿的可引用性与落地页信息完整性"),
+                retest_metric=("匹配追踪作品的回答 Top3 占比" if automatic
+                               else "匹配投放稿的回答 Top3 占比"),
             )
-    if publication_facts["coverage"] in {"partial", "unknown"}:
+    if not automatic and publication_facts["coverage"] in {"partial", "unknown"}:
         add(
             finding_key="publication.coverage",
             owner_role="monitoring_team",
@@ -1703,7 +1776,8 @@ def _suggested_actions(
         add(
             finding_key=None,
             owner_role="monitoring_team",
-            deliverable="补充本周运营证据，继续观察",
+            deliverable=("持续监测重点问题与追踪作品的引用表现" if automatic
+                         else "补充本周运营证据，继续观察"),
             retest_metric="下一周期品牌提及率与 Top3 提及率",
         )
     return suggestions
@@ -1724,16 +1798,21 @@ def build_weekly_operations_facts(
     if frozen_scope.report_id is not None and report.id is not None:
         if frozen_scope.report_id != report.id:
             raise WeeklyOperationsScopeError("冻结范围与报告不一致")
-    input_row = db.get(WeeklyReportInput, frozen_scope.input_revision_id)
-    if input_row is None or input_row.project_id != report.project_id:
-        raise WeeklyOperationsScopeError(
-            "运营材料修订不存在或不属于当前项目", fields=["input_revision_id"]
-        )
-    if input_row.payload_hash != frozen_scope.input_hash:
-        raise WeeklyOperationsScopeError(
-            "运营材料内容与冻结 hash 不一致", fields=["input_hash"]
-        )
-    payload = input_row.payload or {}
+    if frozen_scope.input_revision_id is None:
+        payload = frozen_scope.automatic_payload
+        if not isinstance(payload, dict) or canonical_json_hash(payload) != frozen_scope.input_hash:
+            raise WeeklyOperationsScopeError("自动来源与冻结 hash 不一致", fields=["input_hash"])
+    else:
+        input_row = db.get(WeeklyReportInput, frozen_scope.input_revision_id)
+        if input_row is None or input_row.project_id != report.project_id:
+            raise WeeklyOperationsScopeError(
+                "运营材料修订不存在或不属于当前项目", fields=["input_revision_id"]
+            )
+        if input_row.payload_hash != frozen_scope.input_hash:
+            raise WeeklyOperationsScopeError(
+                "运营材料内容与冻结 hash 不一致", fields=["input_hash"]
+            )
+        payload = input_row.payload or {}
 
     current_scope, brand_scope = _resolve_current_scope(
         db, report, frozen_scope.report_type, frozen_scope.timezone
@@ -1835,9 +1914,10 @@ def build_weekly_operations_facts(
             "timezone": frozen_scope.timezone,
         },
         "input": {
-            "revision_id": input_row.id,
-            "revision_no": input_row.revision_no,
-            "input_hash": input_row.payload_hash,
+            "source": "database" if frozen_scope.automatic_payload is not None else "confirmed_input",
+            "revision_id": frozen_scope.input_revision_id,
+            "revision_no": frozen_scope.input_revision_no,
+            "input_hash": frozen_scope.input_hash,
             "cutoff_at": frozen_scope.cutoff_at.isoformat(),
             "publication_coverage": payload.get("publication_coverage"),
         },

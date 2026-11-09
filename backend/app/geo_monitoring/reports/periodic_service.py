@@ -849,10 +849,10 @@ def _latest_weekly_input(db: Session, project_id: int, request):
 def _attach_weekly_operations_scope(
     db: Session, project_id: int, request, report: GeoReport
 ) -> None:
-    """受理阶段冻结运营材料修订与基准范围（短事务内，不投递 Worker）。"""
-    input_row = _latest_weekly_input(db, project_id, request)
-    if input_row is None:
+    """受理阶段冻结自动来源或既有材料及基准范围（短事务内，不投递 Worker）。"""
+    if request.template_code != COMPETITIVE_PERIODIC_V2 or request.report_type != "weekly":
         return
+    input_row = _latest_weekly_input(db, project_id, request)
     if not is_fresh_scope_snapshot(report.data_scope_snapshot):
         # 启用三节的报告必须携带受理时物化的 v4 范围；不回退选最近 Run
         raise BusinessException(
@@ -960,8 +960,8 @@ def _trigger_fresh_force_regenerated(
         report = _create_fresh_generation(
             db, project_id, request, source, snapshot, generation_no=next_no
         )
-        _attach_weekly_operations_scope(db, project_id, request, report)
         try:
+            _attach_weekly_operations_scope(db, project_id, request, report)
             db.commit()
         except IntegrityError as exc:
             db.rollback()
@@ -1078,10 +1078,9 @@ def _trigger_default_flow(
         )
 
     try:
-        input_row = _latest_weekly_input(db, project_id, request)
-        if input_row is not None:
-            # 启用运营复盘三节：受理时物化 v4 范围并冻结材料，后续排队期间的新修订
-            # 不进入本报告；需要新材料时走 fresh 生成下一代版本。
+        if request.template_code == COMPETITIVE_PERIODIC_V2 and request.report_type == "weekly":
+            # 二期周报默认启用三节：受理时冻结 v4 范围和已有数据库事实，
+            # 兼容既有材料；排队期间的新事实通过 fresh 进入下一代。
             snapshot = _fresh_scope_snapshot(db, project_id, request)
             if snapshot is None:
                 return PeriodicReportTriggerResult(project_id, "no_data", None)

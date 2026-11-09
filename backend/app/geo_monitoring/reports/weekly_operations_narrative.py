@@ -332,7 +332,7 @@ def _restricted_fact_pack(payload: dict[str, Any]) -> dict[str, Any]:
         "input": {
             key: value
             for key, value in (payload.get("input") or {}).items()
-            if key in {"revision_no", "cutoff_at", "publication_coverage"}
+            if key in {"source", "revision_no", "cutoff_at", "publication_coverage"}
         },
         "baselines": payload.get("baselines") or [],
         "untrusted_note": (
@@ -642,6 +642,7 @@ def build_weekly_operations_sections(
         "status": "ready" if narrative is not None else "degraded",
         "degraded_reason": None if narrative is not None else "narrative_unavailable",
         "is_preview": is_preview,
+        "source": (payload.get("input") or {}).get("source", "confirmed_input"),
         "chapter4": {
             "summary": narrative.chapter4_summary if narrative is not None else "",
             "publications": publications,
