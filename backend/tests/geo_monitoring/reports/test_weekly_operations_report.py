@@ -442,19 +442,102 @@ def test_preview_reads_input_without_writes_or_llm(
         )
 
 
-def test_report_without_input_keeps_original_chapters(
+def test_report_without_input_automatically_calls_llm_and_renders_chapters(
+    session_factory, ops_seed, monkeypatch
+):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WEEKLY_OPERATIONS_CONFIRM_ENABLED", "false")
+    get_settings.cache_clear()
+    assert get_settings().WEEKLY_OPERATIONS_CONFIRM_ENABLED is False
+    report_id, _ = _trigger(session_factory, ops_seed)
+    with session_factory() as db:
+        assert db.get(GeoReport, report_id).report_weekly_operations_snapshot is not None
+        assert db.scalar(select(func.count()).select_from(WeeklyReportInput)) == 0
+    oss = FakeOSS()
+    llm = FakeWeeklyLLM(narrative=WeeklyOperationsNarrativeOutput(
+        chapter4_summary="基于本周监测结果自动归纳工作重点。"
+    ))
+    out = _process(
+        session_factory, report_id, oss, llm, monkeypatch
+    )
+    assert out.status == "completed"
+    html = oss.uploads[0][1].decode("utf-8")
+    assert "4. 工作说明" in html
+    assert "5. 大模型变化情况" in html
+    assert "6. 下周工作重点" in html
+    assert "基于本周监测结果自动归纳工作重点。" in html
+    assert out.report_weekly_operations_snapshot["sections"]["status"] == "ready"
+    assert any(r.template_key == "weekly_operations_narrative" for r in llm.requests)
+
+
+def test_automatic_fresh_reads_new_works_and_old_generation_stays_frozen(
+    session_factory, ops_seed, monkeypatch
+):
+    from app.geo_monitoring.models import TrackedWork
+
+    first_id, _ = _trigger(session_factory, ops_seed)
+    with session_factory() as db:
+        url = "https://example.com/late-weekly-work"
+        db.add(TrackedWork(
+            project_id=ops_seed["project_id"], title="晚登记作品", source_url=url,
+            normalized_url=url, normalized_domain="example.com",
+            url_match_hash="a" * 64, url_match_version=1,
+            source_type="news_media", link_status="normal", published_at=UTC_START,
+        ))
+        db.commit()
+    llm = FakeWeeklyLLM()
+    old = _process(session_factory, first_id, FakeOSS(), llm, monkeypatch)
+    assert old.status == "completed"
+    assert old.report_weekly_operations_snapshot["facts"]["chapter4"]["publications"]["published_total"] == 0
+    fresh_id, action = _trigger(session_factory, ops_seed, force=True)
+    assert action == "regenerated"
+    fresh = _process(session_factory, fresh_id, FakeOSS(), llm, monkeypatch)
+    assert fresh.status == "completed"
+    assert fresh.report_weekly_operations_snapshot["facts"]["chapter4"]["publications"]["published_total"] == 1
+    assert sum(r.template_key == "weekly_operations_narrative" for r in llm.requests) == 2
+    retry_llm = FakeWeeklyLLM()
+    _process(session_factory, fresh_id, FakeOSS(), retry_llm, monkeypatch)
+    assert retry_llm.requests == []
+
+
+def test_legacy_report_without_operations_snapshot_keeps_original_chapters(
     session_factory, ops_seed, monkeypatch
 ):
     report_id, _ = _trigger(session_factory, ops_seed)
     with session_factory() as db:
-        assert db.get(GeoReport, report_id).report_weekly_operations_snapshot is None
+        report = db.get(GeoReport, report_id)
+        report.report_weekly_operations_snapshot = None
+        report.report_weekly_operations_hash = None
+        db.commit()
     oss = FakeOSS()
-    out = _process(
-        session_factory, report_id, oss, FakeWeeklyLLM(), monkeypatch
-    )
+    llm = FakeWeeklyLLM()
+    out = _process(session_factory, report_id, oss, llm, monkeypatch)
     assert out.status == "completed"
-    html = oss.uploads[0][1].decode("utf-8")
-    assert "4. 工作说明" not in html
+    assert "4. 工作说明" not in oss.uploads[0][1].decode("utf-8")
+    assert not any(r.template_key == "weekly_operations_narrative" for r in llm.requests)
+
+
+def test_preview_without_input_is_automatic_without_writes_or_llm(
+    client, session_factory, ops_seed, monkeypatch
+):
+    def fail():
+        raise AssertionError("preview must not resolve an LLM client")
+
+    monkeypatch.setattr(storage_mod, "_resolve_report_llm_client", fail)
+    resp = client.post(
+        f"/api/geo-monitoring/projects/{ops_seed['project_id']}/reports/periodic/preview",
+        json={
+            "report_type": "weekly", "period_start": UTC_START.isoformat(),
+            "period_end": UTC_END.isoformat(), "template_code": COMPETITIVE_PERIODIC_V2,
+        },
+    )
+    assert resp.status_code == 200
+    assert "4. 工作说明" in resp.text
+    assert "实时预览" in resp.text
+    with session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(WeeklyReportInput)) == 0
+        assert db.scalar(select(func.count()).select_from(GeoReport)) == 0
 
 
 def test_html_escapes_operations_free_text(

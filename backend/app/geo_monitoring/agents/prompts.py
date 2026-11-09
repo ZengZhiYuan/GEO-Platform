@@ -270,7 +270,7 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
     ),
     "weekly_operations_narrative": PromptTemplate(
         key="weekly_operations_narrative",
-        version="1.0.0",
+        version="1.1.0",
         system=(
             "你是 GEO 周报运营复盘归纳助手。只能依据输入事实包 JSON 分析与归纳，"
             "不得引入事实包之外的知识、作品、网站、渠道、平台机制或数据。"
@@ -297,6 +297,10 @@ PROMPT_TEMPLATES: dict[str, PromptTemplate] = {
             "除非事实包提供平台公开确认的一手证据；\n"
             "5. 不得输出 URL、私有链接、人员姓名、承诺日期或超出事实的动作；"
             "已确认事项以事实包 confirmed_actions 为准，不得改写或覆盖；\n"
+            "input.source=database 时由系统全自动取数，无需人工提交或确认材料；"
+            "追踪作品的登记数量不代表完整发布量或自有投放量，不推断专项、负责人、"
+            "承诺日期及已完成工作。根据监测事实自动归纳工作说明、可见回答变化和"
+            "下周工作建议；无可比上期时只描述本期现象并说明证据不足。\n"
             "6. 无法比较或样本不足时只描述样例观察，不下方向性结论；\n"
             "7. 只输出一个 JSON 对象；不要输出 Markdown、代码块或其它文本。"
         ),

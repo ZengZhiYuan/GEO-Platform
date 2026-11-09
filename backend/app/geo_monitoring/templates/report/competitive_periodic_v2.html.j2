@@ -851,20 +851,22 @@
   {% endif %}
 
   {% if weekly_operations_sections %}
+  {% set automatic_ops = weekly_operations_sections.source == 'database' %}
   {% set coverage_labels = {'complete': '完整', 'partial': '部分', 'unknown': '未知', 'unavailable': '不可用'} %}
   {% set projection_labels = {'complete': '完整', 'partial': '部分可用', 'unavailable': '不可用'} %}
   {% set action_status_labels = {'confirmed': '已确认', 'suggested': '自动建议'} %}
   <!-- 4 工作说明 -->
   <h2 id="s4">4. 工作说明</h2>
-  {% if weekly_operations_sections.is_preview %}<p class="note">实时预览：读取该周期最新已确认运营材料，不写入报告、不调用模型；已发布报告以版本下载为准。</p>{% endif %}
-  {% if weekly_operations_sections.status == 'degraded' %}<p class="sec-note">受控归纳暂不可用，本节展示确定性事实与已确认事项。</p>{% endif %}
+  {% if weekly_operations_sections.is_preview %}<p class="note">实时预览：自动读取当前数据库事实，不写入报告、不调用模型；已发布报告以版本下载为准。</p>{% endif %}
+  {% if automatic_ops %}<p class="sec-note">本节由系统根据监测数据与已登记追踪作品自动生成。作品登记不代表自有投放或完整发布台账，工作重点为自动建议。</p>{% endif %}
+  {% if weekly_operations_sections.status == 'degraded' %}<p class="sec-note">受控归纳暂不可用，本节展示确定性事实与{{ '自动建议' if automatic_ops else '已确认事项' }}。</p>{% endif %}
   {% if weekly_operations_sections.chapter4.summary %}<p>{{ weekly_operations_sections.chapter4.summary }}</p>{% endif %}
 
-  <h3>4.1 本周发布与投放</h3>
+  <h3>4.1 {{ '本周追踪作品登记' if automatic_ops else '本周发布与投放' }}</h3>
   {% set pubs = weekly_operations_sections.chapter4.publications %}
   <p><strong>{{ pubs.headline }}</strong>　材料覆盖：{{ coverage_labels.get(pubs.coverage, '未知') }}</p>
   <table>
-    <thead><tr><th style="width:30%">发布渠道</th><th class="num">已核验发布数</th></tr></thead>
+    <thead><tr><th style="width:30%">{{ '来源域名' if automatic_ops else '发布渠道' }}</th><th class="num">{{ '本周发布的登记作品数' if automatic_ops else '已核验发布数' }}</th></tr></thead>
     <tbody>
       {% for row in pubs.channel_distribution %}
       <tr><td>{{ row.channel_code }}</td><td class="num">{{ row.count }}</td></tr>
@@ -892,12 +894,13 @@
     <thead><tr><th style="width:40%">口径</th><th class="num">数值</th></tr></thead>
     <tbody>
       <tr><td>可关联追踪作品的发布</td><td class="num">{{ pubs.trackable_publication_count }}</td></tr>
-      <tr><td>纳入引用效果集合的投放作品</td><td class="num">{{ pubs.promoted_work_count }}</td></tr>
-      <tr><td>本周期被引用的投放作品</td><td class="num">{{ pubs.cited_work_count }}</td></tr>
-      <tr><td>匹配到投放作品的回答</td><td class="num">{{ pubs.matched_answer_count if pubs.matched_answer_count is not none else '—' }}</td></tr>
+      <tr><td>纳入引用效果集合的{{ '追踪作品' if automatic_ops else '投放作品' }}</td><td class="num">{{ pubs.promoted_work_count }}</td></tr>
+      <tr><td>本周期被引用的{{ '追踪作品' if automatic_ops else '投放作品' }}</td><td class="num">{{ pubs.cited_work_count }}</td></tr>
+      <tr><td>匹配到{{ '追踪作品' if automatic_ops else '投放作品' }}的回答</td><td class="num">{{ pubs.matched_answer_count if pubs.matched_answer_count is not none else '—' }}</td></tr>
     </tbody>
   </table>
   <p class="sec-note">发布总量、可关联追踪作品、被引作品与匹配回答分别统计，不互相替代。</p>
+  {% if automatic_ops and pubs.undated_work_count %}<p class="sec-note">另有 {{ pubs.undated_work_count }} 篇登记作品缺少发布时间，未计入本周发布登记及引用效果集合。</p>{% endif %}
 
   <h3>4.2 基准指标对比</h3>
   <p class="sec-note">每个基准独立聚合；不可比时保留两期值，差值为空。</p>
@@ -924,23 +927,23 @@
     </tbody>
   </table>
 
-  <h3>4.3 投放匹配与回答排名</h3>
+  <h3>4.3 {{ '追踪作品' if automatic_ops else '投放' }}匹配与回答排名</h3>
   {% set cross = weekly_operations_sections.chapter4.cross_stats %}
   <p class="sec-note">引用范围：{{ projection_labels.get(cross.projection_status, '不可用') }}；独立分母仅覆盖共享可用样本。</p>
   <table>
     <thead><tr><th style="width:30%">四格</th><th class="num">回答数</th></tr></thead>
     <tbody>
-      <tr><td>匹配投放稿且 Top3</td><td class="num">{{ cross.matched_top3 if cross.matched_top3 is not none else '—' }}</td></tr>
-      <tr><td>匹配投放稿且未进 Top3</td><td class="num">{{ cross.matched_not_top3 if cross.matched_not_top3 is not none else '—' }}</td></tr>
-      <tr><td>未匹配投放稿且 Top3</td><td class="num">{{ cross.unmatched_top3 if cross.unmatched_top3 is not none else '—' }}</td></tr>
-      <tr><td>未匹配投放稿且未进 Top3</td><td class="num">{{ cross.unmatched_not_top3 if cross.unmatched_not_top3 is not none else '—' }}</td></tr>
+      <tr><td>匹配{{ '追踪作品' if automatic_ops else '投放稿' }}且 Top3</td><td class="num">{{ cross.matched_top3 if cross.matched_top3 is not none else '—' }}</td></tr>
+      <tr><td>匹配{{ '追踪作品' if automatic_ops else '投放稿' }}且未进 Top3</td><td class="num">{{ cross.matched_not_top3 if cross.matched_not_top3 is not none else '—' }}</td></tr>
+      <tr><td>未匹配{{ '追踪作品' if automatic_ops else '投放稿' }}且 Top3</td><td class="num">{{ cross.unmatched_top3 if cross.unmatched_top3 is not none else '—' }}</td></tr>
+      <tr><td>未匹配{{ '追踪作品' if automatic_ops else '投放稿' }}且未进 Top3</td><td class="num">{{ cross.unmatched_not_top3 if cross.unmatched_not_top3 is not none else '—' }}</td></tr>
       <tr><td>有效回答分母</td><td class="num">{{ cross.denominator if cross.denominator is not none else '—' }}</td></tr>
       <tr><td>匹配稿 Top3 占比</td><td class="num">{{ cross.matched_top3_rate | pct or '—' }}</td></tr>
       <tr><td>整体 Top3 占比</td><td class="num">{{ cross.top3_rate | pct or '—' }}</td></tr>
     </tbody>
   </table>
   {% if cross.calculated_through %}<p class="sec-note">可用数据截至：{{ cross.calculated_through }}</p>{% endif %}
-  <p class="sec-note">一份回答命中多篇投放稿只计一次；整体 Top3 与匹配稿 Top3 分开展示。</p>
+  <p class="sec-note">一份回答命中多篇{{ '追踪作品' if automatic_ops else '投放稿' }}只计一次；整体 Top3 与匹配稿 Top3 分开展示。</p>
 
   <h3>4.4 运营观察</h3>
   {% for item in weekly_operations_sections.chapter4.observations %}
@@ -950,7 +953,7 @@
     {% if item.evidence_ref %}<p>证据：已归档（请在应用内查询，报告不携带访问凭证）</p>{% endif %}
   </div>
   {% else %}
-  <p class="sec-note">本周期运营未提交观察材料。</p>
+  <p class="sec-note">{{ '回答样例与变化分析见下节。' if automatic_ops else '本周期运营未提交观察材料。' }}</p>
   {% endfor %}
 
   <!-- 5 大模型变化情况 -->
@@ -993,7 +996,7 @@
 
   <!-- 6 下周工作重点 -->
   <h2 id="s6">6. 下周工作重点</h2>
-  <p class="note">已确认事项优先展示；自动建议保持建议状态，不填写真实人员与承诺日期。</p>
+  <p class="note">{{ '系统根据监测事实自动生成下周工作建议；未在记录中确认的人员与承诺日期留空。' if automatic_ops else '已确认事项优先展示；自动建议保持建议状态，不填写真实人员与承诺日期。' }}</p>
   <table>
     <thead><tr><th style="width:9%">状态</th><th style="width:12%">负责人类型</th><th style="width:10%">负责人</th><th style="width:28%">交付物</th><th style="width:12%">截止时间</th><th>复测指标</th></tr></thead>
     <tbody>

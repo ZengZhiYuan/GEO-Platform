@@ -54,9 +54,12 @@ def test_periodic_api_v2_creates_weekly_report(
     assert body["data"]["action"] == "created"
     report = body["data"]["report"]
     assert report["template_code"] == "competitive_periodic_v2"
-    # 完整度与范围快照在 worker 渲染时落库，创建期为 None
-    assert report["data_completeness"] is None
-    assert report["data_scope_snapshot"] is None
+    # 自动三节在受理时冻结范围，Worker 只消费该版本自己的范围。
+    assert report["data_completeness"] == "complete"
+    assert report["data_scope_snapshot"]["scope_schema_version"] == 4
+    with session_factory() as db:
+        row = db.get(GeoReport, report["id"])
+        assert row.report_weekly_operations_snapshot["scope"]["input_revision_id"] is None
     assert "品牌竞争分析报告" in report["file_name"]
     assert sent == [report["id"]]
 
