@@ -687,8 +687,9 @@ def test_html_escapes_operations_free_text(
     assert "&lt;script&gt;" in html
 
 
+@pytest.mark.parametrize("with_insights", [False, True])
 def test_songcheng_synthetic_numbers_render_in_template(
-    session_factory, ops_seed
+    session_factory, ops_seed, with_insights
 ):
     """宋城合成样例：固定数字由服务端事实渲染，不依赖模型。"""
     from app.geo_monitoring.reports.competitive_periodic_context import (
@@ -820,7 +821,15 @@ def test_songcheng_synthetic_numbers_render_in_template(
         },
         "actions": {"confirmed": [], "suggested": []},
     }
-    sections = build_weekly_operations_sections(facts_payload)
+    narrative = WeeklyOperationsNarrativeOutput.model_validate({
+        "chapter4_insights": [
+            {"fact_keys": ["metric:1:deepseek:month_end"], "metric": "mention_rate",
+             "explanation": "夜游场景的品牌覆盖形成支撑，仍需结合回答内容复测。"},
+            {"fact_keys": ["metric:1:doubao:milestone"], "metric": "mention_rate",
+             "explanation": "亲子场景仍是后续内容补充的重点。"},
+        ],
+    }) if with_insights else None
+    sections = build_weekly_operations_sections(facts_payload, narrative)
     with session_factory() as db:
         context = build_competitive_periodic_context(
             db,
@@ -831,18 +840,24 @@ def test_songcheng_synthetic_numbers_render_in_template(
         )
     context["weekly_operations_sections"] = sections
     html = render_competitive_html(context)
+    work = html.split('<h4 class="weekly-summary-title">工作说明</h4>')[1].split('<h4 class="weekly-summary-title">大模型变化情况</h4>')[0]
     for text in (
         "133",
-        "36",
         "58",
         "230",
-        "31",
-        "+14.95",
-        "-28.74",
-        "91.43%",
-        "补齐路线资料",
+        "品牌提及覆盖扩大",
+        "上升 14.95 个百分点",
+        "品牌提及覆盖收窄",
+        "下降 28.74 个百分点",
+        "105 条回答匹配到已登记作品，其中 96 条进入 Top3",
     ):
-        assert text in html, text
+        assert text in work, text
+    assert "补齐路线资料" in html
+    assert "基准提及率" not in work and "91.43%" not in work
+    assert work.count("<li>") == 4
+    if with_insights:
+        assert "夜游场景的品牌覆盖形成支撑" in work
+        assert "亲子场景仍是后续内容补充的重点" in work
 
 
 def test_old_and_fresh_versions_keep_separate_oss_artifacts(

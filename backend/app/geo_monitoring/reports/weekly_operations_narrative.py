@@ -237,12 +237,31 @@ def validate_weekly_operations_narrative(
     )
     allowed_numbers = _allowed_numbers(payload)
     platform_confirmed = _has_platform_confirmation(payload)
-    for field_name in ("chapter4_points", "chapter5_points"):
-        for point in getattr(narrative, field_name):
+    metric_rows = {
+        row["fact_key"]: row
+        for row in (payload.get("chapter4") or {}).get("baseline_metrics") or []
+        if row.get("fact_key")
+    }
+    seen_insights = set()
+    for insight in narrative.chapter4_insights:
+        if len(set(insight.fact_keys)) != len(insight.fact_keys) or any(key not in metric_rows for key in insight.fact_keys):
+            raise WeeklyOperationsNarrativeValidationError("工作结论引用了未知或重复指标事实")
+        rows = [metric_rows[key] for key in insight.fact_keys]
+        identities = {(row.get("platform_code"), row.get("core_keyword")) for row in rows}
+        if len(identities) != 1 or identities & seen_insights:
+            raise WeeklyOperationsNarrativeValidationError("工作结论不能合并不同平台/意图或重复同一组")
+        seen_insights.update(identities)
+    summary_texts = (
+        ("chapter4_points", narrative.chapter4_points),
+        ("chapter5_points", narrative.chapter5_points),
+        ("chapter4_insights", [item.explanation for item in narrative.chapter4_insights]),
+    )
+    for field_name, texts in summary_texts:
+        for point in texts:
             # 自由归纳不能通过复用“其它指标的合法数字”改写归属或方向。
             # 数字、差值和趋势事实句由渲染适配器从冻结字段生成。
             prose = re.sub(r"top\s*3", "", point, flags=re.IGNORECASE)
-            for group in groups.values():
+            for group in [*groups.values(), *metric_rows.values()]:
                 for label in (group.get("platform_name"), group.get("core_keyword")):
                     if label:
                         prose = prose.replace(str(label), "")
@@ -501,7 +520,19 @@ async def generate_weekly_operations_narrative(
     jobs = (
         (WEEKLY_OPERATIONS_MODULE_KEYS[0], WeeklyWorkNarrativeOutput, {
             **common, "chapter4": pack["chapter4"], "baselines": pack["baselines"],
-            "untrusted": {key: untrusted[key] for key in ("operations", "answer_element_excerpts")},
+            "untrusted": {
+                **{key: untrusted[key] for key in ("operations", "answer_element_excerpts")},
+                "answer_samples": [
+                    {
+                        "platform_code": group["platform_code"], "core_keyword": group["core_keyword"],
+                        "side": side, "baseline_label": group["baseline_label"],
+                        "evidence_key": sample["evidence_key"], "excerpt": _sanitize_excerpt(sample["excerpt"]),
+                    }
+                    for group in pack["chapter5"]["groups"]
+                    for side in ("current", "baseline")
+                    for sample in group["samples"][side][:3]
+                ],
+            },
         }),
         (WEEKLY_OPERATIONS_MODULE_KEYS[1], WeeklyChangesNarrativeOutput, {
             **common, "chapter5": pack["chapter5"], "baselines": pack["baselines"],
@@ -750,6 +781,7 @@ def build_weekly_operations_sections(
         "chapter4": {
             "summary": narrative.chapter4_summary if narrative is not None else "",
             "points": list(narrative.chapter4_points) if narrative is not None else [],
+            "insights": [item.model_dump(mode="json") for item in narrative.chapter4_insights] if narrative is not None else [],
             "publications": publications,
             "cross_stats": cross,
             "baseline_metrics": chapter4.get("baseline_metrics") or [],
@@ -769,39 +801,90 @@ def build_weekly_operations_sections(
     }
 
 
+def _work_delta(row: dict[str, Any], metric: str) -> Decimal | None:
+    """仅从同一条可比冻结事实读取差值，缺分母时不下方向判断。"""
+    if not row.get("comparable"):
+        return None
+    if any((row.get(side) or {}).get(metric) is None for side in ("current", "baseline")):
+        return None
+    value = _normalized_number(row.get("delta_top3_pp" if metric == "top3_rate" else "delta_mention_pp"))
+    return Decimal(value) if value is not None else None
+
+
+def _work_metric_points(chapter: dict[str, Any]) -> list[str]:
+    rows = chapter.get("baseline_metrics") or []
+    by_key = {row["fact_key"]: row for row in rows if row.get("fact_key")}
+    selected = []
+    for insight in chapter.get("insights") or []:
+        sources = [by_key[key] for key in insight["fact_keys"] if key in by_key]
+        if sources:
+            first = sources[0]
+            sources += [row for row in rows if row.get("fact_key") not in insight["fact_keys"]
+                        and (row.get("platform_code"), row.get("core_keyword")) ==
+                        (first.get("platform_code"), first.get("core_keyword"))]
+            selected.append((sources, insight["metric"], insight["explanation"]))
+    if not selected:
+        # 按平台和意图合并两期基准，优先幅度最大的变化，不依赖数据库行顺序。
+        grouped = defaultdict(list)
+        for row in rows:
+            grouped[(row.get("platform_code"), row.get("core_keyword"))].append(row)
+        candidates = []
+        for sources in grouped.values():
+            metric = max(("mention_rate", "top3_rate"), key=lambda name: max(
+                (abs(_work_delta(row, name) or Decimal(0)) for row in sources), default=Decimal(0),
+            ))
+            score = max((abs(_work_delta(row, metric) or Decimal(0)) for row in sources), default=Decimal(0))
+            candidates.append((score, sources, metric))
+        selected = [(sources, metric, "") for _, sources, metric in sorted(candidates, key=lambda item: -item[0])[:3]]
+    points = []
+    for sources, metric, explanation in selected:
+        first = sources[0]
+        label = "Top3 提及率" if metric == "top3_rate" else "提及率"
+        coverage = "前列推荐覆盖" if metric == "top3_rate" else "品牌提及覆盖"
+        deltas = [_work_delta(row, metric) for row in sources]
+        signs = {delta.compare(Decimal(0)) for delta in deltas if delta is not None}
+        if None in deltas or not signs:
+            conclusion = "可比依据不足，暂不判断整体变化"
+        elif Decimal(1) in signs and Decimal(-1) in signs:
+            conclusion = "不同基准下表现分化"
+        elif Decimal(1) in signs:
+            conclusion = coverage + "扩大"
+        elif Decimal(-1) in signs:
+            conclusion = coverage + "收窄"
+        else:
+            conclusion = coverage + "持平"
+        evidence = f"{label} {_pct((first.get('current') or {}).get(metric))}"
+        for row, delta in zip(sources, deltas):
+            baseline = row["baseline_label"]
+            if delta is None:
+                evidence += f"；{baseline}：{row.get('reason_text') or '暂无可比数据'}，不计算跨期差值"
+            elif delta == 0:
+                evidence += f"，较{baseline}持平"
+            else:
+                direction = "上升" if delta > 0 else "下降"
+                evidence += f"，较{baseline}{direction} {abs(delta):.2f} 个百分点"
+        text = f"{first['platform_name']}「{first['core_keyword']}」{conclusion}：{evidence}。"
+        if explanation:
+            text += explanation
+        points.append(text)
+    return points
+
+
 def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
-    """旧快照、预览或归纳降级时，将既有事实转换成总结文字。"""
+    """新旧快照共用的精简工作说明；判断和支撑数据放在同一段。"""
     points = [line.strip() for line in (chapter.get("summary") or "").splitlines() if line.strip()]
     pubs = chapter.get("publications") or {}
     if pubs:
         publication = pubs.get("headline") or "本周发布登记暂无足够信息"
-        channels = [f"{row['channel_code']} {row['count']} 篇" for row in pubs.get("channel_distribution", [])]
+        channels = [f"{row['channel_code']} {row['count']} 篇" for row in sorted(
+            pubs.get("channel_distribution") or [], key=lambda row: -row["count"],
+        )[:2]]
         if channels:
-            publication += "，其中" + "、".join(channels)
-        points.append(publication + "。")
-        for campaign in pubs.get("campaign_distribution") or []:
-            text = f"{campaign['name']}本周计入 {campaign['count']} 篇"
-            total = campaign.get("cross_week_count")
-            text += f"，跨周合计 {total} 篇。" if total is not None else "，跨周范围不完整，暂不汇总。"
-            points.append(text)
+            publication += "，主要登记渠道为" + "、".join(channels)
         if pubs.get("undated_work_count"):
-            points.append(f"另有 {pubs['undated_work_count']} 篇追踪作品缺少发布时间，未计入本周发布登记。")
-    for row in (chapter.get("baseline_metrics") or [])[:6]:
-        current, baseline = row.get("current") or {}, row.get("baseline") or {}
-        text = (
-            f"{row['platform_name']}「{row['core_keyword']}」本期提及率 {_pct(current.get('mention_rate'))}，"
-            f"Top3 提及率 {_pct(current.get('top3_rate'))}；"
-            f"{row['baseline_label']}基准提及率 {_pct(baseline.get('mention_rate'))}，"
-            f"Top3 提及率 {_pct(baseline.get('top3_rate'))}。"
-        )
-        if row.get("comparable") and row.get("delta_mention_pp") is not None:
-            text += f"提及率变化 {row['delta_mention_pp']} 个百分点"
-            if row.get("delta_top3_pp") is not None:
-                text += f"，Top3 提及率变化 {row['delta_top3_pp']} 个百分点"
-            text += "。"
-        else:
-            text += (row.get("reason_text") or "暂无可比基准") + "，不计算跨期差值。"
-        points.append(text)
+            publication += f"；另有 {pubs['undated_work_count']} 篇追踪作品缺少发布时间，未计入本周发布登记"
+        points.append(publication + "。")
+    points.extend(_work_metric_points(chapter))
     cross = chapter.get("cross_stats") or {}
     projection = cross.get("projection_status")
     if projection == "partial":
@@ -811,17 +894,24 @@ def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
         points.append(text + "。")
     elif projection == "unavailable":
         points.append("引用统计当前不可用，不据此判断全周期引用效果。")
-    if projection != "unavailable" and pubs.get("matched_answer_count") is not None:
+    if projection != "unavailable" and pubs.get("matched_answer_count"):
         scope_label = "共享可用样本中" if projection == "partial" else "本期"
+        matched = cross.get("matched_top3")
+        if matched is not None:
+            all_top3 = cross.get("matched_not_top3") == 0 and matched == pubs["matched_answer_count"]
+            conclusion = "已匹配作品的回答均进入前列推荐" if all_top3 else "作品已获引用，前列推荐仍有空间"
+            evidence = f"{pubs['matched_answer_count']} 条回答匹配到已登记作品，其中 {matched} 条进入 Top3"
+        else:
+            conclusion = "作品已获引用，前列推荐表现需持续复测"
+            evidence = f"{pubs['matched_answer_count']} 条回答匹配到已登记作品，匹配回答的 Top3 占比为 {_pct(cross.get('matched_top3_rate'))}"
         points.append(
-            f"{scope_label}有 {pubs['matched_answer_count']} 条回答匹配到已登记作品，"
-            f"匹配回答的 Top3 占比为 {_pct(cross.get('matched_top3_rate'))}；"
-            f"该统计范围的 Top3 占比为 {_pct(cross.get('top3_rate'))}，两者分别统计。"
+            f"{conclusion}：{scope_label}{evidence}；匹配不代表投放导致推荐。"
         )
-    for observation in chapter.get("observations") or []:
+    for observation in ([] if chapter.get("insights") else (chapter.get("observations") or [])[:1]):
         label = observation.get("claim_status_label") or "运营观察"
         points.append(f"{label} · {observation.get('platform_code', '')}：{observation['description']}")
-    for hint in (chapter.get("answer_elements") or [])[:6]:
+    element_points = []
+    for hint in (chapter.get("answer_elements") or [])[:2]:
         prefix = f"{hint['platform_name']}的监测回答"
         if hint["change_type"] == "newly_observed":
             text = f"{prefix}本期新观察到「{hint['label']}」，上期可比回答未检出同类线索"
@@ -829,18 +919,21 @@ def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
             text = f"{prefix}本期继续可见「{hint['label']}」，上期也有同类线索"
         else:
             text = f"{prefix}本期可见「{hint['label']}」，可比上期或同问题覆盖不足，不能判断是否新增"
-        points.append(text + "；仅限本次监测范围，不代表平台上线或内部机制改变。")
+        element_points.append(text)
+    if element_points:
+        points.append("；".join(element_points) + "。仅限本次监测范围，不代表平台上线或内部机制改变。")
     return points
 
 
 def build_weekly_operations_summary(sections: dict[str, Any]) -> dict[str, Any]:
     """只读适配新旧 sections；不回写快照或重新调用模型。"""
     chapter4, chapter5 = sections.get("chapter4") or {}, sections.get("chapter5") or {}
-    # 数字与范围说明始终存在，不允许新模型 points 把确定性旁证整体替换。
+    # 结论绑定所选事实，程序填入关键数据，避免明细与模型解释各自重复。
     work_points = _legacy_work_summary({**chapter4, "summary": ""})
-    work_points.extend(chapter4.get("points") or [
-        line.strip() for line in (chapter4.get("summary") or "").splitlines() if line.strip()
-    ])
+    if not chapter4.get("insights"):
+        work_points.extend((chapter4.get("points") or [
+            line.strip() for line in (chapter4.get("summary") or "").splitlines() if line.strip()
+        ])[:2])
     model_points = list(chapter5.get("points") or [])
     if not model_points:
         for group in chapter5.get("groups") or []:
