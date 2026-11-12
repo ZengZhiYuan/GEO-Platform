@@ -422,10 +422,125 @@ def test_summary_converts_legacy_sections_without_new_points():
     summary = build_weekly_operations_summary(sections)
     work_text = " ".join(summary["items"][0]["points"])
     assert "本周发布 0 篇" in work_text
-    assert "88.07%" in work_text
-    assert "14.95" in work_text
+    assert "65.00%" in work_text
+    assert "15.00" in work_text
     assert all(item["points"] for item in summary["items"])
     assert json.dumps(sections, ensure_ascii=False, sort_keys=True) == before
+
+
+def _focused_narrative(**changes):
+    insight = {
+        "fact_keys": ["metric:1:deepseek:milestone"],
+        "metric": "top3_rate",
+        "explanation": "夜游内容与推荐场景相契合，仍需持续复测。",
+        **changes,
+    }
+    return WeeklyOperationsNarrativeOutput.model_validate({"chapter4_insights": [insight]})
+
+
+def test_work_conclusion_keeps_only_its_supporting_metric_and_explanation():
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    narrative = _focused_narrative()
+    result = asyncio.run(generate_weekly_operations_narrative(_facts(), FakeLLM(parsed=narrative)))
+    sections = build_weekly_operations_sections(_facts(), result)
+    points = build_weekly_operations_summary(sections)["items"][0]["points"]
+    point = next(p for p in points if "DeepSeek" in p)
+    assert "前列推荐覆盖扩大" in point
+    assert "Top3 提及率 65.00%" in point and "上升 15.00 个百分点" in point
+    assert "夜游内容与推荐场景相契合" in point
+    assert "88.07%" not in point and "50.00%" not in point
+    assert sum("DeepSeek" in p for p in points) == 1
+    assert "匹配到已登记作品" not in " ".join(points)  # 没有匹配回答时不堆零值统计
+
+
+def test_work_conclusion_keeps_opposite_baseline_directions_in_one_point():
+    from copy import deepcopy
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    payload = _facts_payload()
+    previous = deepcopy(payload["chapter4"]["baseline_metrics"][0])
+    previous.update(fact_key="metric:1:deepseek:previous", baseline_label="上周", delta_top3_pp="-5.00")
+    previous["baseline"]["top3_rate"] = "0.7000"
+    payload["chapter4"]["baseline_metrics"].append(previous)
+    narrative = _focused_narrative(fact_keys=[previous["fact_key"], "metric:1:deepseek:milestone"])
+    points = build_weekly_operations_summary(build_weekly_operations_sections(payload, narrative))["items"][0]["points"]
+    point = next(p for p in points if "DeepSeek" in p)
+    assert "较上周下降 5.00 个百分点" in point
+    assert "较里程碑上升 15.00 个百分点" in point
+    assert "不同基准下表现分化" in point
+    assert point.count("65.00%") == 1
+
+    # 即使模型只选择有利基准，程序也保留同组反向基准，防止片面归纳。
+    focused = build_weekly_operations_summary(build_weekly_operations_sections(payload, _focused_narrative()))
+    assert "较上周下降 5.00 个百分点" in " ".join(focused["items"][0]["points"])
+
+
+def test_work_reference_conclusion_requires_complete_consistent_counts():
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    payload = _facts_payload()
+    payload["chapter4"]["publications"]["matched_answer_count"] = 105
+    payload["chapter4"]["cross_stats"].pop("matched_not_top3")
+    text = " ".join(build_weekly_operations_summary(build_weekly_operations_sections(payload))["items"][0]["points"])
+    assert "均进入" not in text
+
+
+@pytest.mark.parametrize("changes", [
+    {"fact_keys": ["metric:unknown"]},
+    {"fact_keys": ["metric:1:deepseek:milestone"] * 2},
+    {"explanation": "提及率达到 88.07%。"},
+    {"explanation": "品牌提及率持续上升。"},
+    {"explanation": "回答中出现百度地图 POI 卡片。"},
+])
+def test_work_insights_reject_unknown_duplicate_or_unsupported_claims(changes):
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(_facts(), _focused_narrative(**changes))
+
+
+def test_work_insights_cannot_merge_different_platforms_or_intents():
+    from copy import deepcopy
+
+    payload = _facts_payload()
+    other = deepcopy(payload["chapter4"]["baseline_metrics"][0])
+    other.update(fact_key="metric:2:qwen:previous", platform_code="qwen", core_keyword="亲子游")
+    payload["chapter4"]["baseline_metrics"].append(other)
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(payload, _focused_narrative(
+            fact_keys=["metric:1:deepseek:milestone", other["fact_key"]],
+        ))
+
+
+def test_work_fallback_prioritizes_changes_instead_of_listing_all_metrics():
+    from copy import deepcopy
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    payload = _facts_payload()
+    original = payload["chapter4"]["baseline_metrics"][0]
+    for i in range(8):
+        row = deepcopy(original)
+        row.update(fact_key=f"metric:{i + 2}:qwen:previous", core_keyword=f"场景{i}",
+                   platform_name="通义千问", platform_code="qwen", delta_mention_pp="+0.10", delta_top3_pp="+0.20")
+        payload["chapter4"]["baseline_metrics"].append(row)
+    points = build_weekly_operations_summary(build_weekly_operations_sections(payload))["items"][0]["points"]
+    assert len(points) <= 6
+    assert sum("百分点" in p for p in points) == 3
+    assert any("前列推荐覆盖扩大" in p and "15.00" in p for p in points)
+    assert "基准提及率" not in " ".join(points)
+
+
+def test_work_insight_without_comparable_baseline_keeps_limit_and_no_direction():
+    from app.geo_monitoring.reports.weekly_operations_narrative import build_weekly_operations_summary
+
+    payload = _facts_payload()
+    row = payload["chapter4"]["baseline_metrics"][0]
+    row.update(comparable=False, reason_text="问题集版本不同")
+    row["current"]["top3_rate"] = None
+    points = build_weekly_operations_summary(build_weekly_operations_sections(payload, _focused_narrative()))["items"][0]["points"]
+    text = " ".join(points)
+    assert "问题集版本不同" in text and "不计算跨期差值" in text
+    assert "15.00" not in text and "覆盖扩大" not in text
+    assert "Top3 提及率 —" in text
 
 
 @pytest.mark.parametrize("field", ["chapter4_points", "chapter5_points"])
@@ -641,6 +756,9 @@ def test_three_modules_run_concurrently_with_separate_contracts():
     assert "chapter5" not in packs["weekly_operations_work"]
     assert "chapter4" not in packs["weekly_operations_changes"]
     assert "chapter6" not in packs["weekly_operations_work"]
+    samples = packs["weekly_operations_work"]["untrusted"]["answer_samples"]
+    assert samples[0]["platform_code"] == "deepseek" and samples[0]["core_keyword"] == "夜游"
+    assert samples[0]["side"] == "current" and "目标品牌夜间路线" in samples[0]["excerpt"]
     assert all(pack["report"]["period_start"] == "2026-08-10 00:00:00（上海时间）" for pack in packs.values())
 
 
