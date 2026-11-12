@@ -118,6 +118,15 @@ archive_sha256 `c79a7ee3…e57850`），由 `../scripts/import-upstream.ps1` 导
 
 ---
 
+## 依赖升级（2026-11-12，CVE-2026-97054）
+
+- **背景**：Jenkins 构建在「Link Check Proxy Image」的 govulncheck 门禁报 `57 affecting / 2 module-level`，全部指向同一 OSV `GO-2026-6859`（CVE-2026-97054，`net/http` MaxBytesReader 头部竞态导致 HTTP/1 服务崩溃）。该公告于 2026-11-11 发布，晚于上次 2026-11-05 漏洞库快照，故上次通过的构建在新库下阻断；受影响范围含 `1.27.0-0`–`1.27.4` 之前的标准库，锁定 builder go1.27.3 落在区间内。
+- **变更范围**：仅 `ops/link-check-proxy/images.lock.json` 的 builder 升为 `golang@sha256:5e8afd493a7124a8586e134d9b532731161d4b9becf9dee5a5956b107426f93d`（OCI image index / manifest-list，`go version` = go1.27.4）；runtime distroless 与本批漏洞无关，未动。`fork/go.mod`、`go.sum` 与 `vendor/` 无变化，goproxy `ConnectClientConnHandler` 钩子与 versioninfo `DirtyBuild=false` 定制不受影响。
+- **发布影响**：无 API、数据库、配置或采集生命周期变更。builder 锁引用变化使镜像复用判定（label 比对）落回冷构建，重新产出代理镜像 digest；govulncheck 与 Trivy 门禁阈值不变，不增加漏洞忽略项。
+- **验证**：锁定 builder go1.27.4 下 `govulncheck@v1.7.0` 从 57 affecting 清零（`affecting=0`、`module_level=0`，漏洞库 2026-11-11）；确定性 race 全量 + 四项本地 cmd 安全测试 + `go vet ./...` 全绿；冷构建镜像后 Syft/Trivy 扫描 0 HIGH/CRITICAL（扫描结果总计 0 条），`--version` 输出 `rev-17fd4ea` 且无 `-dirty`，`healthcheck` 对不可达目标按预期非零退出。该 rev 对应本文档条目写入前的 fork 指纹；PATCHES.md 本身是指纹输入，故本条目的任何后续文字调整都会刷新 FORK_REV，只改变版本身份串，不影响上述门禁结论。
+
+---
+
 ## 说明
 
 - 基线一致性：任何重新执行 `../scripts/import-upstream.ps1` 都会将 `fork/` 重置回上游基线（仅保留本 PATCHES.md）；实施补丁后重跑导入会丢失补丁，需先导出补丁再重放。
