@@ -261,11 +261,23 @@ _WeeklySummaryPoint = Annotated[
 ]
 
 
+class WeeklyWorkInsight(BaseModel):
+    """重点结论的事实定位；数值与方向由服务端填入。"""
+
+    model_config = ConfigDict(extra="forbid")
+    fact_keys: list[Annotated[str, StringConstraints(min_length=1, max_length=255)]] = Field(
+        min_length=1, max_length=2,
+    )
+    metric: Literal["mention_rate", "top3_rate"]
+    explanation: str = Field(min_length=1, max_length=120)
+
+
 class WeeklyWorkNarrativeOutput(BaseModel):
     """工作说明独立输出。"""
     model_config = ConfigDict(extra="forbid")
     chapter4_summary: str = Field(default="", max_length=2000)
     chapter4_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
+    chapter4_insights: list[WeeklyWorkInsight] = Field(default_factory=list, max_length=3)
 
 
 class WeeklyChangesNarrativeOutput(BaseModel):

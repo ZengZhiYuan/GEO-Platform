@@ -345,8 +345,16 @@ _WEEKLY_EXECUTIVE_RULES = (
 )
 for _key, _instructions in {
     "weekly_operations_work": (
-        "只生成工作说明。输出 chapter4_points（通常3～6条解释性总结），chapter4_summary 可留空。"
-        "基于 chapter4 的发布登记、基准指标、引用效果和回答元素，说明工作重点与内容关联。"
+        "只生成工作说明，以数据变化得出业务判断，不逐项展示指标。"
+        "输出 chapter4_insights，选择最值得关注的1～3个平台与意图，每项含 fact_keys、metric、explanation。"
+        "fact_keys 逐字取自 chapter4.baseline_metrics 的 fact_key，同项最多两个基准，必须属于同平台同意图。"
+        "metric 只能为 mention_rate 或 top3_rate，选择最能支撑判断的指标。"
+        "explanation 用一两句精简解释回答场景与推荐的关联或当前缺口，最多120字；"
+        "结合有证据的回答元素与 untrusted.answer_samples 中同平台同意图的回答短摘，"
+        "区分观察与可能解释，不编造投放动作或把引用写成效果因果。"
+        "程序会在同一段先生成方向判断及所选指标的本期值、基准变化，解释不重复数字或方向词。"
+        "多基准走势相反时同时选择，不片面报喜或报忧。证据不足时少写或返回空数组。"
+        "chapter4_points 返回空数组，chapter4_summary 留空，不写空泛工作汇报或重复发布/引用统计。"
         "不要输出 groups、chapter5_points 或 suggestions。"
     ),
     "weekly_operations_changes": (
@@ -364,7 +372,7 @@ for _key, _instructions in {
     ),
 }.items():
     PROMPT_TEMPLATES[_key] = PromptTemplate(
-        key=_key, version="2.0.0", system=_WEEKLY_EXECUTIVE_SYSTEM,
+        key=_key, version="2.1.0" if _key == "weekly_operations_work" else "2.0.0", system=_WEEKLY_EXECUTIVE_SYSTEM,
         user="事实包 JSON（结构化时间均为上海时间）：\n{fact_pack_json}\n\n" + _instructions + _WEEKLY_EXECUTIVE_RULES,
     )
 
