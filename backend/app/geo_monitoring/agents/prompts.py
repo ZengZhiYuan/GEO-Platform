@@ -382,9 +382,18 @@ for _key, _instructions in {
     ),
     "weekly_operations_actions": (
         "只生成下周工作重点。输出 platform_actions，每项含 platform_code、problems、strategies。"
-        "platform_code 只能逐字使用 chapter5.platform_findings 中已有平台，每个平台最多出现一次；"
-        "problems 写一至两条该平台当前最需要解决的文章内容问题（缺少什么内容、内容与哪个核心词或场景不匹配），可参考 untrusted.citation_titles 中该核心词的引用文章侧重；"
-        "strategies 写一至两条与 problems 对应的内容与营销策略。"
+        "platform_code 必须逐字复制 chapter5.platform_findings 中的完整 platform_code"
+        "（例如 molizhishu_xxx_xxx），不得使用平台中文名、简称或自行改写；每个平台最多出现一次。"
+        "problems 写一至两条该平台当前最需要解决的文章内容问题，必须结合该平台 weak_keywords 的"
+        "核心词与 reason（如 Top3 提及率下降、提及率偏低、引用来源结构变化），"
+        "说明缺少什么内容、与哪个用户场景不匹配，不要只写「内容不足」；"
+        "若该平台没有 weak_keywords，则结合 source_shift_highlights 说明来源结构或内容匹配问题。"
+        "strategies 是本模块重点，必须写成可执行的营销动作，而不是内容补齐清单："
+        "写清做什么内容、投放到什么渠道或来源、面向什么用户问题。"
+        "例如围绕亲子夜游制作路线与票务清单，在内容社区或 OTA 攻略频道发布，"
+        "并在标题和首段直接回应用户问题；禁止只写「补齐内容」「提升质量」「加强优化」"
+        "等空泛表述。至少一条策略要结合该平台的 source_shift_highlights 或"
+        " untrusted.citation_titles 中的引用文章侧重。"
         "所有工作均由品牌方完善，不写责任方、负责人、团队分工、承诺日期或数字；"
         "不得虚构平台机制或已实现效果，不要输出 suggestions 或其它部分。"
     ),
