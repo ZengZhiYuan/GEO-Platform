@@ -227,9 +227,14 @@ def _validate_text(
                 )
 
 
-def _reject_numbers(value: str, *, field: str) -> None:
-    """新归纳字段只承载解释；任何数字都由服务端事实句展示。"""
-    if _SUMMARY_NUMBER_RE.search(value):
+def _reject_numbers(value: str, *, field: str, allow_top3: bool = False) -> None:
+    """新归纳字段只承载解释；阿拉伯数字一律由服务端事实句展示。
+
+    只拦阿拉伯数字，避免把「一站式」「第一时间」等中文数量表达误判为
+    统计数字；``Top3`` 是指标名称而非数值，允许在业务文案中出现。
+    """
+    candidate = re.sub(r"top\s*3", "", value, flags=re.IGNORECASE) if allow_top3 else value
+    if re.search(r"\d", candidate):
         raise WeeklyOperationsNarrativeValidationError(
             f"归纳文字包含应由服务端展示的数字（{field}）"
         )
@@ -258,6 +263,7 @@ def _validate_qualitative_text(
     allowed_numbers: set[str],
     platform_confirmed: bool,
     reject_numbers: bool = True,
+    allow_top3: bool = False,
     reject_trends: bool = False,
     reject_achieved: bool = False,
     reject_owner: bool = False,
@@ -265,7 +271,7 @@ def _validate_qualitative_text(
     if not value:
         return
     if reject_numbers:
-        _reject_numbers(value, field=field)
+        _reject_numbers(value, field=field, allow_top3=allow_top3)
     if reject_trends:
         _reject_trend_terms(value, field=field)
     if reject_achieved:
@@ -288,6 +294,115 @@ def _validate_qualitative_text(
         allowed_numbers=allowed_numbers,
         platform_confirmed=platform_confirmed,
     )
+
+
+def _alias_key(value: str) -> str:
+    """平台标识比较键：忽略大小写与所有空白，避免模型多写空格导致失配。"""
+    return re.sub(r"\s+", "", str(value)).casefold()
+
+
+def _platform_alias_map(payload: dict[str, Any]) -> dict[str, str]:
+    """平台 code / 展示名 / 去除 molizhishu_ 前缀的 code -> 稳定 platform_code。
+
+    模型有时会返回平台中文名或省略内部前缀；归一化后再做严格校验，
+    避免单个平台标识不规范导致整个行动模块降级。
+    """
+    chapter4 = payload.get("chapter4") or {}
+    chapter5 = payload.get("chapter5") or {}
+    pairs: list[tuple[str, str | None]] = []
+    for row in chapter4.get("baseline_metrics") or []:
+        if row.get("platform_code"):
+            pairs.append((str(row["platform_code"]), row.get("platform_name")))
+    for item in chapter5.get("source_shares") or []:
+        if item.get("platform_code"):
+            pairs.append((str(item["platform_code"]), item.get("platform_name")))
+    for item in chapter5.get("platform_findings") or []:
+        if item.get("platform_code"):
+            pairs.append((str(item["platform_code"]), item.get("platform_name")))
+    aliases: dict[str, str] = {}
+    for code, name in pairs:
+        for value in (code, name):
+            if not value:
+                continue
+            aliases.setdefault(str(value).strip(), code)
+            aliases.setdefault(_alias_key(value), code)
+        if code.startswith("molizhishu_"):
+            bare = code[len("molizhishu_"):]
+            aliases.setdefault(bare, code)
+            aliases.setdefault(_alias_key(bare), code)
+    return aliases
+
+
+def _sanitize_platform_actions(
+    payload: dict[str, Any], actions: list[Any]
+) -> list[Any]:
+    """逐项收敛平台行动：平台名/简写归一、去重、每类最多两条、丢弃非法文案。
+
+    单条平台建议不合格不应连累其它平台；全部不合格时返回空列表，
+    由确定性降级文案兜底。
+    """
+    if not actions:
+        return []
+    aliases = _platform_alias_map(payload)
+    allowed_numbers = _allowed_numbers(payload)
+    platform_confirmed = _has_platform_confirmation(payload)
+
+    def keep_texts(texts: list[str], *, minimum: int) -> list[str]:
+        kept: list[str] = []
+        for text in texts[:2]:
+            if len(text.strip()) < minimum:
+                continue
+            try:
+                _validate_qualitative_text(
+                    text,
+                    field="platform_actions",
+                    allowed_numbers=allowed_numbers,
+                    platform_confirmed=platform_confirmed,
+                    reject_owner=True,
+                    allow_top3=True,
+                )
+            except WeeklyOperationsNarrativeValidationError:
+                continue
+            kept.append(text)
+        return kept
+
+    sanitized: list[Any] = []
+    seen: set[str] = set()
+    for item in actions:
+        raw_code = item.platform_code.strip()
+        code = aliases.get(raw_code) or aliases.get(_alias_key(raw_code))
+        if not code or code in seen:
+            continue
+        # 过短的问题/策略通常是“内容不足”“补充内容”等空泛表述；
+        # 丢弃后由确定性平台缺口文案生成更具体的策略。
+        problems = keep_texts(list(item.problems), minimum=6)
+        strategies = keep_texts(list(item.strategies), minimum=10)
+        if not problems or not strategies:
+            continue
+        seen.add(code)
+        sanitized.append(
+            item.model_copy(
+                update={
+                    "platform_code": code,
+                    "problems": problems,
+                    "strategies": strategies,
+                }
+            )
+        )
+    return sanitized
+
+
+def sanitize_weekly_operations_narrative(
+    facts: WeeklyOperationsFacts | dict[str, Any],
+    narrative: WeeklyOperationsNarrativeOutput,
+) -> WeeklyOperationsNarrativeOutput:
+    payload = _as_payload(facts)
+    if not narrative.platform_actions:
+        return narrative
+    sanitized = _sanitize_platform_actions(payload, narrative.platform_actions)
+    if sanitized == narrative.platform_actions:
+        return narrative
+    return narrative.model_copy(update={"platform_actions": sanitized})
 
 
 def _known_fact_keys(payload: dict[str, Any]) -> set[str]:
@@ -453,6 +568,7 @@ def validate_weekly_operations_narrative(
         allowed_numbers=allowed_numbers,
         platform_confirmed=platform_confirmed,
         reject_achieved=True,
+        allow_top3=True,
     )
     _validate_element_claims(payload, narrative.publication_significance)
     _validate_qualitative_text(
@@ -486,6 +602,7 @@ def validate_weekly_operations_narrative(
         allowed_numbers=allowed_numbers,
         platform_confirmed=platform_confirmed,
         reject_achieved=True,
+        allow_top3=True,
     )
     seen_platforms: set[str] = set()
     for item in narrative.platform_actions:
@@ -498,6 +615,10 @@ def validate_weekly_operations_narrative(
                 "下周工作重点重复了同一平台"
             )
         seen_platforms.add(item.platform_code)
+        if not item.problems or not item.strategies:
+            raise WeeklyOperationsNarrativeValidationError(
+                "下周工作重点缺少问题或策略"
+            )
         for index, text in enumerate([*item.problems, *item.strategies]):
             _validate_qualitative_text(
                 text,
@@ -505,6 +626,7 @@ def validate_weekly_operations_narrative(
                 allowed_numbers=allowed_numbers,
                 platform_confirmed=platform_confirmed,
                 reject_owner=True,
+                allow_top3=True,
             )
     return narrative
 
@@ -755,20 +877,14 @@ async def generate_weekly_operations_narrative(
             },
         }),
         (WEEKLY_OPERATIONS_MODULE_KEYS[2], WeeklyActionsNarrativeOutput, {
-            **common, "chapter6": pack["chapter6"],
+            **common,
             "publications": pack["publications"],
-            "monitoring_findings": pack["chapter4"],
-            "chapter5": {
-                key: pack["chapter5"][key]
-                for key in ("platform_findings", "source_shares", "citation_content")
-            },
+            # 只给行动需要的平台缺口、来源变化提示与引用标题；
+            # 不重复传完整指标和已确认事项，避免模型照抄补齐清单或责任方。
+            "chapter5": {"platform_findings": pack["chapter5"]["platform_findings"]},
             "untrusted": {
-                key: untrusted[key]
-                for key in (
-                    "publication_titles",
-                    "citation_titles",
-                    "operations",
-                )
+                "publication_titles": untrusted["publication_titles"],
+                "citation_titles": untrusted["citation_titles"],
             },
         }),
     )
@@ -788,11 +904,20 @@ async def generate_weekly_operations_narrative(
             if not isinstance(result, AgentLLMResult):
                 return key, None, None
             component = schema.model_validate(result.parsed.model_dump(mode="json"))
+            if isinstance(component, WeeklyActionsNarrativeOutput):
+                component.platform_actions = _sanitize_platform_actions(
+                    payload, component.platform_actions
+                )
             candidate = WeeklyOperationsNarrativeOutput.model_validate(component.model_dump(mode="json"))
             validate_weekly_operations_narrative(payload, candidate)
             return key, component.model_dump(mode="json"), result.model
-        except (AgentLLMError, ValidationError, WeeklyOperationsNarrativeValidationError):
-            logger.warning("weekly operations module failed or rejected module=%s", key)
+        except (AgentLLMError, ValidationError, WeeklyOperationsNarrativeValidationError) as exc:
+            reason = str(exc) if isinstance(exc, WeeklyOperationsNarrativeValidationError) else type(exc).__name__
+            logger.warning(
+                "weekly operations module failed or rejected module=%s reason=%s",
+                key,
+                reason,
+            )
         except Exception:  # noqa: BLE001 - 单模块异常不丢弃其它模块结果
             logger.warning("weekly operations module call failed module=%s", key, exc_info=True)
         return key, None, None
@@ -979,6 +1104,7 @@ def build_weekly_operations_sections(
     """构造只含可公开渲染字段的第 4～6 章展示模型。"""
     payload = _as_payload(facts)
     if narrative is not None:
+        narrative = sanitize_weekly_operations_narrative(payload, narrative)
         validate_weekly_operations_narrative(payload, narrative)
     chapter4 = payload.get("chapter4") or {}
     chapter5 = payload.get("chapter5") or {}
@@ -1004,6 +1130,13 @@ def build_weekly_operations_sections(
         {
             str(item["platform_code"]): item.get("platform_name") or item["platform_code"]
             for item in chapter5.get("source_shares") or []
+            if item.get("platform_code")
+        }
+    )
+    platform_names.update(
+        {
+            str(item["platform_code"]): item.get("platform_name") or item["platform_code"]
+            for item in chapter5.get("platform_findings") or []
             if item.get("platform_code")
         }
     )
@@ -1046,6 +1179,7 @@ def build_weekly_operations_sections(
             "points": list(narrative.chapter5_points) if narrative is not None else [],
             "groups": groups,
             "source_shares": chapter5.get("source_shares") or [],
+            "platform_findings": chapter5.get("platform_findings") or [],
             "citation_keywords": [
                 item["core_keyword"]
                 for item in chapter5.get("citation_content") or []
@@ -1300,19 +1434,66 @@ def _new_chapter5_subsections(chapter5: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _fallback_platform_points(
+    chapter5: dict[str, Any], *, exclude: set[str] | None = None
+) -> list[str]:
+    """无模型行动建议时，由确定性缺口生成可读的问题与策略，而非只列补齐清单。"""
+    points: list[str] = []
+    exclude = exclude or set()
+    for finding in chapter5.get("platform_findings") or []:
+        if finding.get("platform_code") in exclude:
+            continue
+        name = finding.get("platform_name") or finding.get("platform_code")
+        weak = finding.get("weak_keywords") or []
+        shifts = finding.get("source_shift_highlights") or []
+        if weak:
+            item = weak[0]
+            keyword = item.get("core_keyword") or "重点场景"
+            reason = item.get("reason") or "表现偏低"
+            problem = f"「{keyword}」{reason}，回答内容对用户决策信息的覆盖不足"
+            if "Top3" in reason:
+                strategy = (
+                    f"围绕「{keyword}」补充路线、票务、交通与场景化攻略等可被引用的结构化内容，"
+                    "在标题和首段直接回应用户问题，提升进入前列推荐的概率"
+                )
+            else:
+                strategy = (
+                    f"围绕「{keyword}」补齐问答式内容与权威站点收录，"
+                    "覆盖用户决策所需的关键信息，提升被检索与提及的概率"
+                )
+            if shifts:
+                strategy += (
+                    f"；结合{shifts[0]['label']}的来源变化，优先在对应渠道补充可引用内容"
+                )
+            points.append(f"{name}：问题——{problem}。策略——{strategy}。")
+        elif shifts:
+            labels = "、".join(item["label"] for item in shifts[:2])
+            points.append(
+                f"{name}：问题——引用来源结构变化明显，现有内容与主要来源的偏好不匹配。"
+                f"策略——优先围绕{labels}补充可被引用的内容，并调整发布渠道与选题结构。"
+            )
+    return points
+
+
 def _platform_action_points(chapter5: dict[str, Any], actions: list[dict[str, Any]]) -> list[str]:
-    """下周工作重点：按平台输出问题与策略；降级时复用确定性建议但不写责任方。"""
+    """下周工作重点：按平台输出问题与策略；降级时由确定性缺口生成可读策略。"""
     platform_actions = chapter5.get("platform_actions") or []
-    if platform_actions:
-        points = []
-        for item in platform_actions:
-            name = item.get("platform_name") or item.get("platform_code")
-            problems = "；".join(item.get("problems") or [])
-            strategies = "；".join(item.get("strategies") or [])
-            points.append(f"{name}：问题——{problems}。策略——{strategies}。")
+    points: list[str] = []
+    covered: set[str] = set()
+    for item in platform_actions:
+        name = item.get("platform_name") or item.get("platform_code")
+        problems = "；".join(item.get("problems") or [])
+        strategies = "；".join(item.get("strategies") or [])
+        points.append(f"{name}：问题——{problems}。策略——{strategies}。")
+        if item.get("platform_code"):
+            covered.add(str(item["platform_code"]))
+    # 模型只覆盖部分平台时，用确定性缺口补齐其余平台，避免有问题的平台没有建议。
+    points.extend(_fallback_platform_points(chapter5, exclude=covered))
+    if points:
         return points
     return [
-        f"{action['deliverable']}。复测指标：{action['retest_metric']}。"
+        f"{action['deliverable']}；同步补充可被引用的结构化内容与站点收录。"
+        f"复测指标：{action['retest_metric']}。"
         for action in actions
     ]
 
