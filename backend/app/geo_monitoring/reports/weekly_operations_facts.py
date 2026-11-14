@@ -2368,6 +2368,11 @@ def build_weekly_operations_facts(
         (item for item in frozen_scope.baselines if item.key == "previous"), None
     )
     brand_words = _target_brand_words(db, report.project_id, target_brand_id)
+    for row in baseline_rows:
+        row["is_brand_keyword"] = bool(
+            row.get("core_keyword_id") is not None
+            and _is_brand_keyword(row.get("core_keyword") or "", brand_words)
+        )
     top3_matrix = _top3_matrix(db, baseline_rows, brand_words)
     previous_scope = (
         _scope_for_baseline(db, report.project_id, previous, brand_scope)
@@ -2442,6 +2447,11 @@ def build_weekly_operations_facts(
         payload=payload,
         target_brand_id=target_brand_id,
     )
+    for group in groups:
+        group["is_brand_keyword"] = bool(
+            group.get("core_keyword_id") is not None
+            and _is_brand_keyword(group.get("core_keyword") or "", brand_words)
+        )
     current_answers = _observation_samples(
         db, project_id=report.project_id, run_ids=tuple(current_scope.eligible.run_ids),
         prompt_ids=frozen_scope.current_prompt_ids, platform_code=None, target_brand_id=target_brand_id,

@@ -446,6 +446,13 @@ def validate_weekly_operations_narrative(
         if len(set(insight.fact_keys)) != len(insight.fact_keys) or any(key not in metric_rows for key in insight.fact_keys):
             raise WeeklyOperationsNarrativeValidationError("工作结论引用了未知或重复指标事实")
         rows = [metric_rows[key] for key in insight.fact_keys]
+        if any(
+            row.get("is_brand_keyword") or row.get("core_keyword_id") is None
+            for row in rows
+        ):
+            raise WeeklyOperationsNarrativeValidationError(
+                "工作结论只能使用非品牌核心词"
+            )
         identities = {(row.get("platform_code"), row.get("core_keyword")) for row in rows}
         if len(identities) != 1 or identities & seen_insights:
             raise WeeklyOperationsNarrativeValidationError("工作结论不能合并不同平台/意图或重复同一组")
@@ -684,7 +691,9 @@ def _restricted_fact_pack(payload: dict[str, Any]) -> dict[str, Any]:
         groups.append(
             {
                 "group_key": group["group_key"],
+                "core_keyword_id": group.get("core_keyword_id"),
                 "core_keyword": group["core_keyword"],
+                "is_brand_keyword": bool(group.get("is_brand_keyword")),
                 "platform_code": group["platform_code"],
                 "platform_name": group["platform_name"],
                 "baseline_key": group["baseline_key"],
@@ -782,7 +791,13 @@ def _restricted_fact_pack(payload: dict[str, Any]) -> dict[str, Any]:
                 }
                 for hint in chapter4.get("answer_elements") or []
             ],
-            "baseline_metrics": chapter4.get("baseline_metrics") or [],
+            # 工作说明只允许选择非品牌核心词的结论；品牌词与未归类事实不下发给模型。
+            "baseline_metrics": [
+                row
+                for row in chapter4.get("baseline_metrics") or []
+                if row.get("core_keyword_id") is not None
+                and not row.get("is_brand_keyword")
+            ],
             "top3_matrix": chapter4.get("top3_matrix") or [],
             "publications": chapter4.get("publications") or {},
             "cross_stats": cross_stats,
@@ -859,6 +874,8 @@ async def generate_weekly_operations_narrative(
                         "evidence_key": sample["evidence_key"], "excerpt": _sanitize_excerpt(sample["excerpt"]),
                     }
                     for group in pack["chapter5"]["groups"]
+                    if group.get("core_keyword_id") is not None
+                    and not group.get("is_brand_keyword")
                     for side in ("current", "baseline")
                     for sample in group["samples"][side][:3]
                 ],
@@ -1218,7 +1235,13 @@ def _work_delta(row: dict[str, Any], metric: str) -> Decimal | None:
 
 
 def _work_metric_points(chapter: dict[str, Any]) -> list[str]:
-    rows = chapter.get("baseline_metrics") or []
+    # 工作说明正文只输出非品牌核心词的结论数据。
+    rows = [
+        row
+        for row in chapter.get("baseline_metrics") or []
+        if row.get("core_keyword_id") is not None
+        and not row.get("is_brand_keyword")
+    ]
     by_key = {row["fact_key"]: row for row in rows if row.get("fact_key")}
     selected = []
     for insight in chapter.get("insights") or []:
