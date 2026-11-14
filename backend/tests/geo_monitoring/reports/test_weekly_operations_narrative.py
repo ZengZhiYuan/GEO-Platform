@@ -1107,6 +1107,208 @@ def test_next_week_actions_are_grouped_by_platform_without_owner_roles():
     assert "品牌方" not in visible and "优化团队" not in visible and "监测团队" not in visible
 
 
+def test_platform_actions_are_normalized_and_invalid_items_do_not_drop_all():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+        sanitize_weekly_operations_narrative,
+    )
+
+    payload = _new_facts_payload()
+    narrative = WeeklyOperationsNarrativeOutput.model_validate(
+        {
+            "platform_actions": [
+                {
+                    # 模型可能返回展示名而不是内部 code。
+                    "platform_code": " 豆包 ",
+                    "problems": ["Top3提及率偏低，缺少路线信息", "内容不足", "第三条应被截断"],
+                    "strategies": ["围绕亲子路线制作攻略", "同步补充内容社区攻略"],
+                },
+                {
+                    "platform_code": "unknown-platform",
+                    "problems": ["未知平台"],
+                    "strategies": ["未知策略"],
+                },
+                {
+                    "platform_code": "doubao",
+                    "problems": ["重复平台"],
+                    "strategies": ["重复策略"],
+                },
+                {
+                    # 数字/责任方文案单项不合格，不应连累同模块其它平台。
+                    "platform_code": "DeepSeek",
+                    "problems": ["需品牌方补充 2 篇内容"],
+                    "strategies": ["补充内容"],
+                },
+                {
+                    "platform_code": "deepseek",
+                    "problems": ["内容不足"],
+                    "strategies": ["补充内容"],
+                },
+                {
+                    "platform_code": "deepseek",
+                    "problems": ["亲子场景内容覆盖不足"],
+                    "strategies": ["围绕亲子场景补充结构化攻略，并投放到内容社区"],
+                },
+            ]
+        }
+    )
+    sanitized = sanitize_weekly_operations_narrative(payload, narrative)
+    assert [item.platform_code for item in sanitized.platform_actions] == [
+        "doubao",
+        "deepseek",
+    ]
+    assert sanitized.platform_actions[0].problems == [
+        "Top3提及率偏低，缺少路线信息",
+    ]
+    summary = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload, sanitized)
+    )
+    actions = summary["items"][2]["points"]
+    assert actions[0].startswith("豆包：问题——Top3提及率偏低")
+    assert "策略——围绕亲子路线制作攻略；同步补充内容社区攻略。" in actions[0]
+    assert actions[1].startswith("DeepSeek：问题——亲子场景内容覆盖不足")
+
+
+def test_actions_schema_tolerates_object_form_and_drops_missing_code():
+    from app.geo_monitoring.agents.schemas import WeeklyActionsNarrativeOutput
+
+    parsed = WeeklyActionsNarrativeOutput.model_validate(
+        {
+            "platform_actions": {
+                "doubao": {
+                    "problems": ["夜游内容缺少路线细节"],
+                    "strategies": ["补充可引用的路线攻略"],
+                },
+                "broken": "not-a-dict",
+            }
+        }
+    )
+    assert [item.platform_code for item in parsed.platform_actions] == ["doubao"]
+
+    mixed = WeeklyActionsNarrativeOutput.model_validate(
+        {
+            "platform_actions": [
+                {"problems": ["缺少平台标识"], "strategies": ["补充内容"]},
+                {
+                    "platform_code": "deepseek",
+                    "problems": ["亲子场景内容覆盖不足"],
+                    "strategies": ["围绕亲子场景补充结构化攻略"],
+                },
+            ]
+        }
+    )
+    assert [item.platform_code for item in mixed.platform_actions] == ["deepseek"]
+
+
+def test_actions_fill_platforms_missing_from_model_with_deterministic_strategy():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    payload["chapter5"]["platform_findings"][1]["weak_keywords"] = [
+        {
+            "core_keyword": "夜游",
+            "reason": "提及率偏低",
+            "mention_rate": "0.3000",
+            "top3_rate": "0.1000",
+            "delta_mention_pp": "-5.00",
+            "delta_top3_pp": "-2.00",
+        }
+    ]
+    narrative = _new_narrative(
+        platform_actions=[
+            {
+                "platform_code": "doubao",
+                "problems": ["夜游内容缺少路线与票务细节"],
+                "strategies": ["补充可引用的路线与票务攻略"],
+            }
+        ]
+    )
+    points = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload, narrative)
+    )["items"][2]["points"]
+    assert points[0].startswith("豆包：问题——夜游内容缺少路线与票务细节")
+    assert points[1].startswith("DeepSeek：问题——「夜游」提及率偏低")
+    assert "补齐问答式内容与权威站点收录" in points[1]
+
+
+def test_platform_actions_accept_molizhishu_full_codes_names_and_short_codes():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        sanitize_weekly_operations_narrative,
+    )
+
+    payload = _new_facts_payload()
+    code = "molizhishu_doubao_mobile"
+    payload["chapter5"]["platform_findings"] = [
+        {
+            "platform_code": code,
+            "platform_name": "豆包移动端",
+            "weak_keywords": [
+                {
+                    "core_keyword": "夜游",
+                    "reason": "Top3提及率较上周下降",
+                    "mention_rate": "1.0000",
+                    "top3_rate": "0.1000",
+                    "delta_mention_pp": "0.00",
+                    "delta_top3_pp": "-20.00",
+                }
+            ],
+            "source_shift_highlights": [],
+        }
+    ]
+    payload["chapter5"]["source_shares"] = [
+        {
+            "platform_code": code,
+            "platform_name": "豆包移动端",
+            "current_total": 10,
+            "baseline_total": 10,
+            "comparable": True,
+            "rows": [],
+        }
+    ]
+    narrative = WeeklyOperationsNarrativeOutput.model_validate(
+        {
+            "platform_actions": [
+                {
+                    "platform_code": "豆包移动端",
+                    "problems": ["Top3提及率下降，回答缺少路线信息"],
+                    "strategies": ["围绕夜游场景制作路线与票务攻略，投放到内容社区"],
+                },
+                {
+                    "platform_code": "doubao_mobile",
+                    "problems": ["Top3提及率下降，回答缺少路线信息"],
+                    "strategies": ["围绕夜游场景制作路线与票务攻略，投放到内容社区"],
+                },
+            ]
+        }
+    )
+    sanitized = sanitize_weekly_operations_narrative(payload, narrative)
+    assert [item.platform_code for item in sanitized.platform_actions] == [code]
+    assert sanitized.platform_actions[0].problems == [
+        "Top3提及率下降，回答缺少路线信息"
+    ]
+
+
+def test_fallback_actions_use_platform_findings_instead_of_generic_fill_list():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    findings = payload["chapter5"]["platform_findings"]
+    findings[0]["source_shift_highlights"] = [
+        {"label": "新闻/行业媒体", "delta_pp": "+8.00"}
+    ]
+    summary = build_weekly_operations_summary(build_weekly_operations_sections(payload))
+    actions = " ".join(summary["items"][2]["points"])
+    assert "问题——「夜游」Top3提及率偏低" in actions
+    assert "补充路线、票务、交通" in actions
+    assert "结合新闻/行业媒体" in actions
+    assert "补齐「夜游」在豆包的回答覆盖内容" not in actions
+    assert "复测指标" not in actions
+
+
 def test_new_sections_degrade_to_deterministic_lines_without_narrative():
     from app.geo_monitoring.reports.weekly_operations_narrative import (
         build_weekly_operations_summary,
@@ -1125,7 +1327,8 @@ def test_new_sections_degrade_to_deterministic_lines_without_narrative():
     )
     assert "暂无可核对依据" in " ".join(model["subsections"][2]["points"])
     actions = " ".join(summary["items"][2]["points"])
-    assert "复测指标" in actions
+    assert "问题——" in actions and "策略——" in actions
+    assert "补充路线、票务、交通" in actions
     assert "优化团队" not in actions and "负责人" not in actions
 
 
