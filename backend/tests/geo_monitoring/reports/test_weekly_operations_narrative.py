@@ -250,6 +250,164 @@ def _facts_payload(*, coverage="complete"):
     }
 
 
+def _new_facts_payload():
+    """事实 schema 2：Top3 矩阵、来源占比、引用标题与平台缺口。"""
+    payload = _facts_payload()
+    payload["schema_version"] = 2
+    payload["chapter4"]["publications"].update(
+        {
+            "headline": "本周已登记追踪作品 2 篇",
+            "published_total": 2,
+            "channel_distribution": [{"channel_code": "wechat", "count": 2}],
+        }
+    )
+    payload["chapter4"]["publication_titles"] = [
+        {"title": "杭州亲子游路线攻略", "channel_code": "wechat"},
+        {"title": "西湖夜游票务指南", "channel_code": "wechat"},
+    ]
+    payload["chapter4"]["top3_matrix"] = [
+        {
+            "core_keyword_id": 1,
+            "core_keyword": "夜游",
+            "baseline_key": "previous",
+            "baseline_label": "紧邻上期",
+            "platforms": [
+                {
+                    "platform_code": "doubao",
+                    "platform_name": "豆包",
+                    "current_top3_rate": "0.3974",
+                    "baseline_top3_rate": "0.2211",
+                    "delta_top3_pp": "+17.63",
+                    "current_top3_denominator": 92,
+                    "baseline_top3_denominator": 90,
+                    "comparable": True,
+                    "reason_text": None,
+                },
+                {
+                    "platform_code": "deepseek",
+                    "platform_name": "DeepSeek",
+                    "current_top3_rate": "0.5455",
+                    "baseline_top3_rate": "0.7703",
+                    "delta_top3_pp": "-22.48",
+                    "current_top3_denominator": 92,
+                    "baseline_top3_denominator": 90,
+                    "comparable": True,
+                    "reason_text": None,
+                },
+            ],
+        }
+    ]
+    payload["chapter5"]["source_shares"] = [
+        {
+            "platform_code": "doubao",
+            "platform_name": "豆包",
+            "current_total": 100,
+            "baseline_total": 100,
+            "rows": [
+                {
+                    "source_type": "news_media",
+                    "label": "新闻/行业媒体",
+                    "current_count": 40,
+                    "baseline_count": 22,
+                    "current_rate": "0.3953",
+                    "baseline_rate": "0.2182",
+                    "delta_pp": "+17.71",
+                },
+                {
+                    "source_type": "content_social",
+                    "label": "内容社区/社交媒体",
+                    "current_count": 20,
+                    "baseline_count": 30,
+                    "current_rate": "0.2000",
+                    "baseline_rate": "0.3000",
+                    "delta_pp": "-10.00",
+                },
+            ],
+        }
+    ]
+    payload["chapter5"]["citation_content"] = [
+        {
+            "core_keyword_id": 1,
+            "core_keyword": "夜游",
+            "current_total": 12,
+            "baseline_total": 9,
+            "current_titles": [
+                {
+                    "title": "西湖夜游路线与票务指南",
+                    "site_name": "示例站点",
+                    "source_type_label": "新闻/行业媒体",
+                    "count": 5,
+                }
+            ],
+            "baseline_titles": [
+                {
+                    "title": "杭州景点推荐",
+                    "site_name": "示例站点",
+                    "source_type_label": "新闻/行业媒体",
+                    "count": 4,
+                }
+            ],
+        }
+    ]
+    payload["chapter5"]["platform_findings"] = [
+        {
+            "platform_code": "doubao",
+            "platform_name": "豆包",
+            "weak_keywords": [
+                {
+                    "core_keyword": "夜游",
+                    "reason": "Top3提及率偏低",
+                    "mention_rate": "0.8807",
+                    "top3_rate": "0.1125",
+                    "delta_mention_pp": None,
+                    "delta_top3_pp": None,
+                }
+            ],
+            "source_shift_highlights": [],
+        },
+        {
+            "platform_code": "deepseek",
+            "platform_name": "DeepSeek",
+            "weak_keywords": [],
+            "source_shift_highlights": [],
+        },
+    ]
+    return payload
+
+
+def _new_narrative(**overrides):
+    data = {
+        "publication_significance": (
+            "本周内容旨在补强亲子游路线与票务信息，"
+            "帮助提升相关问题下的品牌推荐覆盖。"
+        ),
+        "source_analysis": (
+            "回答更依赖新闻与内容社区来源，品牌内容需要同步补充可被引用的结构化信息。"
+        ),
+        "content_focus_changes": [
+            {
+                "core_keyword": "夜游",
+                "focus_change": "引用文章从通用景点介绍转向夜间路线与票务细节。",
+            }
+        ],
+        "publication_reinforcement": "发布内容主要用于补强夜间路线与亲子场景的信息缺口。",
+        "platform_actions": [
+            {
+                "platform_code": "doubao",
+                "problems": ["夜游内容缺少路线与票务细节"],
+                "strategies": ["补充可引用的路线与票务攻略"],
+            },
+            {
+                "platform_code": "deepseek",
+                "problems": ["亲子场景内容覆盖不足"],
+                "strategies": ["围绕亲子路线整理结构化内容"],
+            },
+        ],
+    }
+    data.update(overrides)
+    return WeeklyOperationsNarrativeOutput.model_validate(data)
+
+
 def _element_facts(change="newly_observed", key="baidu_poi_text"):
     payload = _facts_payload()
     payload["chapter4"]["answer_elements"] = [{
@@ -861,3 +1019,176 @@ def test_generate_degrades_on_llm_failure_result():
     assert asyncio.run(
         generate_weekly_operations_narrative(facts, FakeLLM(failure=failure))
     ) is None
+
+
+def test_top3_module_renders_non_brand_keyword_rows_under_work_section():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    summary = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload)
+    )
+    work = summary["items"][0]
+    assert work["title"] == "工作说明"
+    assert work["subsections"][0]["title"] == "Top3率（以上周数据为基准）"
+    assert work["subsections"][0]["plain"] is True
+    assert work["subsections"][0]["points"] == [
+        "夜游：豆包 22.11%→39.74%；DeepSeek 77.03%→54.55%。"
+    ]
+
+
+def test_publication_significance_follows_publication_registration():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    narrative = _new_narrative()
+    points = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload, narrative)
+    )["items"][0]["points"]
+    publication_index = next(
+        index for index, point in enumerate(points) if "本周已登记追踪作品 2 篇" in point
+    )
+    assert points[publication_index + 1] == narrative.publication_significance
+
+
+def test_model_change_section_uses_sources_focus_and_publication_gaps_only():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    narrative = _new_narrative()
+    section = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload, narrative)
+    )["items"][1]
+    assert section["title"] == "大模型变化情况"
+    assert section["points"] == []
+    assert [sub["title"] for sub in section["subsections"]] == [
+        "各平台引用来源占比变化",
+        "核心词引用内容侧重变化",
+        "发布内容补强方向",
+    ]
+    source_points = section["subsections"][0]["points"]
+    assert (
+        "豆包（本期引用 100 篇）：新闻/行业媒体 21.82%→39.53%；"
+        "内容社区/社交媒体 30.00%→20.00%。" in source_points
+    )
+    assert narrative.source_analysis in source_points
+    assert section["subsections"][1]["points"] == [
+        "夜游：引用文章从通用景点介绍转向夜间路线与票务细节。"
+    ]
+    assert section["subsections"][2]["points"] == [narrative.publication_reinforcement]
+    visible = " ".join(
+        point for sub in section["subsections"] for point in sub["points"]
+    )
+    assert "88.07%" not in visible and "65.00%" not in visible
+    assert "提及率" not in visible and "Top3" not in visible
+
+
+def test_next_week_actions_are_grouped_by_platform_without_owner_roles():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    narrative = _new_narrative()
+    section = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload, narrative)
+    )["items"][2]
+    assert section["points"] == [
+        "豆包：问题——夜游内容缺少路线与票务细节。策略——补充可引用的路线与票务攻略。",
+        "DeepSeek：问题——亲子场景内容覆盖不足。策略——围绕亲子路线整理结构化内容。",
+    ]
+    visible = " ".join(section["points"])
+    assert "品牌方" not in visible and "优化团队" not in visible and "监测团队" not in visible
+
+
+def test_new_sections_degrade_to_deterministic_lines_without_narrative():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    summary = build_weekly_operations_summary(
+        build_weekly_operations_sections(payload, narrative=None)
+    )
+    model = summary["items"][1]
+    source_points = model["subsections"][0]["points"]
+    assert any("新闻/行业媒体 21.82%→39.53%" in point for point in source_points)
+    assert "本期暂不归纳变化含义" in " ".join(source_points)
+    assert "本期引用标题样例不足以归纳" in " ".join(
+        model["subsections"][1]["points"]
+    )
+    assert "暂无可核对依据" in " ".join(model["subsections"][2]["points"])
+    actions = " ".join(summary["items"][2]["points"])
+    assert "复测指标" in actions
+    assert "优化团队" not in actions and "负责人" not in actions
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"source_analysis": "新闻媒体来源占比达到 39.53%。"},
+        {"source_analysis": "新闻媒体来源明显上升。"},
+        {"content_focus_changes": [{"core_keyword": "未知词", "focus_change": "内容更聚焦。"}]},
+        {"content_focus_changes": [{"core_keyword": "夜游", "focus_change": "新增 3 篇路线文章。"}]},
+        {"publication_significance": "本周内容已提升品牌推荐覆盖。"},
+        {"publication_reinforcement": "发布内容已实现信息补强。"},
+        {"platform_actions": [{"platform_code": "unknown", "problems": ["内容不足"], "strategies": ["补充内容"]}]},
+        {"platform_actions": [{"platform_code": "doubao", "problems": ["需品牌方补充 2 篇内容"], "strategies": ["补充内容"]}]},
+    ],
+)
+def test_new_fields_reject_numbers_unknown_keys_and_owner_claims(overrides):
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(
+            _new_facts_payload(), _new_narrative(**overrides)
+        )
+
+
+def test_changes_and_actions_prompts_receive_new_restricted_facts():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        _restricted_fact_pack,
+    )
+
+    payload = _new_facts_payload()
+    pack = _restricted_fact_pack(payload)
+    assert pack["chapter4"]["top3_matrix"][0]["core_keyword"] == "夜游"
+    assert pack["chapter5"]["source_shares"][0]["platform_code"] == "doubao"
+    assert pack["chapter5"]["citation_content"][0]["core_keyword"] == "夜游"
+    assert pack["chapter5"]["platform_findings"][0]["platform_code"] == "doubao"
+    assert "current_titles" not in pack["chapter5"]["citation_content"][0]
+    assert pack["untrusted"]["publication_titles"][0]["title"] == "杭州亲子游路线攻略"
+    assert pack["untrusted"]["citation_titles"][0]["titles"][0]["title"] == "西湖夜游路线与票务指南"
+
+    facts = WeeklyOperationsFacts(payload=payload)
+    fake = FakeLLM(parsed=_new_narrative())
+    asyncio.run(generate_weekly_operations_narrative(facts, fake))
+    packs = {
+        request.template_key: json.loads(request.variables["fact_pack_json"])
+        for request in fake.requests
+    }
+    work = packs["weekly_operations_work"]
+    assert "chapter5" not in work
+    assert work["untrusted"]["publication_titles"]
+    changes = packs["weekly_operations_changes"]
+    assert "chapter4" not in changes
+    assert changes["chapter5"]["source_shares"]
+    assert changes["chapter5"]["citation_content"]
+    assert changes["untrusted"]["publication_titles"]
+    assert changes["untrusted"]["citation_titles"]
+    actions = packs["weekly_operations_actions"]
+    assert actions["chapter5"]["platform_findings"]
+    assert actions["untrusted"]["publication_titles"]
+    assert actions["untrusted"]["citation_titles"]
+
+
+def test_new_prompt_versions_are_recorded():
+    from app.geo_monitoring.agents.prompts import get_prompt_template
+
+    assert get_prompt_template("weekly_operations_work").version == "2.2.0"
+    assert get_prompt_template("weekly_operations_changes").version == "3.0.0"
+    assert get_prompt_template("weekly_operations_actions").version == "3.0.0"

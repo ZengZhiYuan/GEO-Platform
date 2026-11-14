@@ -278,6 +278,15 @@ class WeeklyWorkNarrativeOutput(BaseModel):
     chapter4_summary: str = Field(default="", max_length=2000)
     chapter4_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
     chapter4_insights: list[WeeklyWorkInsight] = Field(default_factory=list, max_length=3)
+    publication_significance: str = Field(default="", max_length=300)
+
+
+class WeeklyContentFocusChange(BaseModel):
+    """单个核心词的引用文章内容侧重变化；关键词必须来自事实包。"""
+
+    model_config = ConfigDict(extra="forbid")
+    core_keyword: str = Field(min_length=1, max_length=100)
+    focus_change: str = Field(min_length=1, max_length=500)
 
 
 class WeeklyChangesNarrativeOutput(BaseModel):
@@ -287,6 +296,24 @@ class WeeklyChangesNarrativeOutput(BaseModel):
     groups: list[WeeklyOperationsNarrativeGroup] = Field(
         default_factory=list, max_length=6
     )
+    source_analysis: str = Field(default="", max_length=600)
+    content_focus_changes: list[WeeklyContentFocusChange] = Field(
+        default_factory=list, max_length=12
+    )
+    publication_reinforcement: str = Field(default="", max_length=400)
+
+
+class WeeklyPlatformAction(BaseModel):
+    """单个平台的文章内容问题与对应营销策略；不携带责任方。"""
+
+    model_config = ConfigDict(extra="forbid")
+    platform_code: str = Field(min_length=1, max_length=64)
+    problems: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    ] = Field(min_length=1, max_length=2)
+    strategies: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    ] = Field(min_length=1, max_length=2)
 
 
 class WeeklyActionsNarrativeOutput(BaseModel):
@@ -294,6 +321,9 @@ class WeeklyActionsNarrativeOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     suggestions: list[WeeklyOperationsNarrativeSuggestion] = Field(
         default_factory=list, max_length=10
+    )
+    platform_actions: list[WeeklyPlatformAction] = Field(
+        default_factory=list, max_length=12
     )
 
 
