@@ -49,7 +49,7 @@ from app.geo_monitoring.reports.weekly_report_business_copy import (
 logger = logging.getLogger(__name__)
 
 WEEKLY_OPERATIONS_NARRATIVE_TEMPLATE_KEY = "weekly_operations_narrative"
-WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION = "2.0"
+WEEKLY_OPERATIONS_NARRATIVE_SCHEMA_VERSION = "3.0"
 WEEKLY_OPERATIONS_MODULE_KEYS = ("weekly_operations_work", "weekly_operations_changes", "weekly_operations_actions")
 
 _ALLOWED_OWNER_ROLES = frozenset(VALID_WEEKLY_OPERATIONS_OWNER_ROLES)
@@ -73,6 +73,26 @@ _MECHANISM_CLAIM_MARKERS = (
     "确认了内部检索",
     "内部检索已证实",
     "平台机制已生效",
+)
+_ACHIEVED_RESULT_MARKERS = (
+    "已提升",
+    "已上升",
+    "已增长",
+    "已改善",
+    "已提高",
+    "已经提升",
+    "已经上升",
+    "明显提升",
+    "显著提升",
+    "已实现",
+    "已带来",
+)
+_OWNER_ATTRIBUTION_MARKERS = (
+    "品牌方",
+    "优化团队",
+    "监测团队",
+    "负责人",
+    "责任方",
 )
 _DEFAULT_VERIFICATION_NOTE = (
     "平台内部检索机制与候选入池需一手证据确认；本节仅描述可见回答变化。"
@@ -105,6 +125,7 @@ _UNTRUSTED_NUMBER_KEYS = frozenset(
         "name",
         "purpose",
         "prompt_text",
+        "site_name",
     }
 )
 
@@ -204,6 +225,69 @@ def _validate_text(
                 raise WeeklyOperationsNarrativeValidationError(
                     f"模型输出将待验证机制写成已确认（{field}）"
                 )
+
+
+def _reject_numbers(value: str, *, field: str) -> None:
+    """新归纳字段只承载解释；任何数字都由服务端事实句展示。"""
+    if _SUMMARY_NUMBER_RE.search(value):
+        raise WeeklyOperationsNarrativeValidationError(
+            f"归纳文字包含应由服务端展示的数字（{field}）"
+        )
+
+
+def _reject_trend_terms(value: str, *, field: str) -> None:
+    if any(term in value for term in _SUMMARY_TREND_TERMS):
+        raise WeeklyOperationsNarrativeValidationError(
+            f"归纳文字包含应由服务端展示的趋势结论（{field}）"
+        )
+
+
+def _reject_markers(
+    value: str, markers: tuple[str, ...], *, field: str, message: str
+) -> None:
+    if any(marker in value for marker in markers):
+        raise WeeklyOperationsNarrativeValidationError(
+            f"{message}（{field}）"
+        )
+
+
+def _validate_qualitative_text(
+    value: str,
+    *,
+    field: str,
+    allowed_numbers: set[str],
+    platform_confirmed: bool,
+    reject_numbers: bool = True,
+    reject_trends: bool = False,
+    reject_achieved: bool = False,
+    reject_owner: bool = False,
+) -> None:
+    if not value:
+        return
+    if reject_numbers:
+        _reject_numbers(value, field=field)
+    if reject_trends:
+        _reject_trend_terms(value, field=field)
+    if reject_achieved:
+        _reject_markers(
+            value,
+            _ACHIEVED_RESULT_MARKERS,
+            field=field,
+            message="发布意义不能写成已实现效果",
+        )
+    if reject_owner:
+        _reject_markers(
+            value,
+            _OWNER_ATTRIBUTION_MARKERS,
+            field=field,
+            message="下周工作重点不能指定责任方",
+        )
+    _validate_text(
+        value,
+        field=field,
+        allowed_numbers=allowed_numbers,
+        platform_confirmed=platform_confirmed,
+    )
 
 
 def _known_fact_keys(payload: dict[str, Any]) -> set[str]:
@@ -341,6 +425,87 @@ def validate_weekly_operations_narrative(
         platform_confirmed=platform_confirmed,
     )
     _validate_element_claims(payload, narrative.chapter4_summary)
+
+    chapter5 = payload.get("chapter5") or {}
+    citation_keywords = {
+        str(item.get("core_keyword"))
+        for item in chapter5.get("citation_content") or []
+        if item.get("core_keyword")
+    }
+    known_platforms = {
+        str(row["platform_code"])
+        for row in (payload.get("chapter4") or {}).get("baseline_metrics") or []
+        if row.get("platform_code")
+    }
+    known_platforms |= {
+        str(item["platform_code"])
+        for item in chapter5.get("source_shares") or []
+        if item.get("platform_code")
+    }
+    known_platforms |= {
+        str(item["platform_code"])
+        for item in chapter5.get("platform_findings") or []
+        if item.get("platform_code")
+    }
+    _validate_qualitative_text(
+        narrative.publication_significance,
+        field="publication_significance",
+        allowed_numbers=allowed_numbers,
+        platform_confirmed=platform_confirmed,
+        reject_achieved=True,
+    )
+    _validate_element_claims(payload, narrative.publication_significance)
+    _validate_qualitative_text(
+        narrative.source_analysis,
+        field="source_analysis",
+        allowed_numbers=allowed_numbers,
+        platform_confirmed=platform_confirmed,
+        reject_trends=True,
+    )
+    seen_keywords: set[str] = set()
+    for item in narrative.content_focus_changes:
+        keyword = item.core_keyword.strip()
+        if keyword not in citation_keywords:
+            raise WeeklyOperationsNarrativeValidationError(
+                "引用内容变化引用了未知核心词"
+            )
+        if keyword in seen_keywords:
+            raise WeeklyOperationsNarrativeValidationError(
+                "引用内容变化重复了同一核心词"
+            )
+        seen_keywords.add(keyword)
+        _validate_qualitative_text(
+            item.focus_change,
+            field="content_focus_changes",
+            allowed_numbers=allowed_numbers,
+            platform_confirmed=platform_confirmed,
+        )
+    _validate_qualitative_text(
+        narrative.publication_reinforcement,
+        field="publication_reinforcement",
+        allowed_numbers=allowed_numbers,
+        platform_confirmed=platform_confirmed,
+        reject_achieved=True,
+    )
+    seen_platforms: set[str] = set()
+    for item in narrative.platform_actions:
+        if item.platform_code not in known_platforms:
+            raise WeeklyOperationsNarrativeValidationError(
+                "下周工作重点引用了未知平台"
+            )
+        if item.platform_code in seen_platforms:
+            raise WeeklyOperationsNarrativeValidationError(
+                "下周工作重点重复了同一平台"
+            )
+        seen_platforms.add(item.platform_code)
+        for index, text in enumerate([*item.problems, *item.strategies]):
+            _validate_qualitative_text(
+                text,
+                field=f"platform_actions[{index}]",
+                allowed_numbers=allowed_numbers,
+                platform_confirmed=platform_confirmed,
+                reject_owner=True,
+            )
     return narrative
 
 
@@ -462,7 +627,31 @@ def _restricted_fact_pack(payload: dict[str, Any]) -> dict[str, Any]:
                 for item in chapter4.get("observations") or []
                 if item.get("description")
             ],
+            "publication_titles": [
+                {"title": _sanitize_excerpt(item.get("title")), "channel_code": item.get("channel_code")}
+                for item in chapter4.get("publication_titles") or []
+                if item.get("title")
+            ],
+            "citation_titles": [
+                {
+                    "core_keyword": item.get("core_keyword"),
+                    "side": side,
+                    "titles": [
+                        {
+                            "title": title.get("title"),
+                            "site_name": title.get("site_name"),
+                            "source_type_label": title.get("source_type_label"),
+                            "count": title.get("count"),
+                        }
+                        for title in item.get(f"{side}_titles") or []
+                    ],
+                }
+                for item in chapter5.get("citation_content") or []
+                for side in ("current", "baseline")
+                if item.get(f"{side}_titles")
+            ],
         },
+        "publications": chapter4.get("publications") or {},
         "chapter4": {
             "answer_elements": [
                 {
@@ -472,6 +661,7 @@ def _restricted_fact_pack(payload: dict[str, Any]) -> dict[str, Any]:
                 for hint in chapter4.get("answer_elements") or []
             ],
             "baseline_metrics": chapter4.get("baseline_metrics") or [],
+            "top3_matrix": chapter4.get("top3_matrix") or [],
             "publications": chapter4.get("publications") or {},
             "cross_stats": cross_stats,
             # 观察描述可能含运营自由文本，只以最小字段进入事实区；正文统一放在
@@ -487,6 +677,17 @@ def _restricted_fact_pack(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "chapter5": {
             "groups": groups,
+            "source_shares": chapter5.get("source_shares") or [],
+            # 标题样本只放在 untrusted 区，事实区只保留核心词与计数。
+            "citation_content": [
+                {
+                    key: value
+                    for key, value in item.items()
+                    if key not in {"current_titles", "baseline_titles"}
+                }
+                for item in chapter5.get("citation_content") or []
+            ],
+            "platform_findings": chapter5.get("platform_findings") or [],
             "allowed_tags": chapter5.get("allowed_tags") or sorted(_ALLOWED_TAGS),
             "tag_labels": chapter5.get("tag_labels") or {},
         },
@@ -521,7 +722,14 @@ async def generate_weekly_operations_narrative(
         (WEEKLY_OPERATIONS_MODULE_KEYS[0], WeeklyWorkNarrativeOutput, {
             **common, "chapter4": pack["chapter4"], "baselines": pack["baselines"],
             "untrusted": {
-                **{key: untrusted[key] for key in ("operations", "answer_element_excerpts")},
+                **{
+                    key: untrusted[key]
+                    for key in (
+                        "operations",
+                        "answer_element_excerpts",
+                        "publication_titles",
+                    )
+                },
                 "answer_samples": [
                     {
                         "platform_code": group["platform_code"], "core_keyword": group["core_keyword"],
@@ -535,14 +743,33 @@ async def generate_weekly_operations_narrative(
             },
         }),
         (WEEKLY_OPERATIONS_MODULE_KEYS[1], WeeklyChangesNarrativeOutput, {
-            **common, "chapter5": pack["chapter5"], "baselines": pack["baselines"],
-            "answer_elements": pack["chapter4"]["answer_elements"],
-            "untrusted": {"answer_excerpts": untrusted["answer_excerpts"]},
+            **common, "baselines": pack["baselines"],
+            "publications": pack["publications"],
+            "chapter5": {
+                key: pack["chapter5"][key]
+                for key in ("source_shares", "citation_content", "platform_findings")
+            },
+            "untrusted": {
+                "publication_titles": untrusted["publication_titles"],
+                "citation_titles": untrusted["citation_titles"],
+            },
         }),
         (WEEKLY_OPERATIONS_MODULE_KEYS[2], WeeklyActionsNarrativeOutput, {
             **common, "chapter6": pack["chapter6"],
-            "monitoring_findings": pack["chapter4"], "answer_evidence": pack["chapter5"],
-            "untrusted": untrusted,
+            "publications": pack["publications"],
+            "monitoring_findings": pack["chapter4"],
+            "chapter5": {
+                key: pack["chapter5"][key]
+                for key in ("platform_findings", "source_shares", "citation_content")
+            },
+            "untrusted": {
+                key: untrusted[key]
+                for key in (
+                    "publication_titles",
+                    "citation_titles",
+                    "operations",
+                )
+            },
         }),
     )
 
@@ -768,8 +995,31 @@ def build_weekly_operations_sections(
         )
     cross = dict(chapter4.get("cross_stats") or {})
     publications = dict(chapter4.get("publications") or {})
+    platform_names = {
+        str(row["platform_code"]): row["platform_name"]
+        for row in chapter4.get("baseline_metrics") or []
+        if row.get("platform_code") and row.get("platform_name")
+    }
+    platform_names.update(
+        {
+            str(item["platform_code"]): item.get("platform_name") or item["platform_code"]
+            for item in chapter5.get("source_shares") or []
+            if item.get("platform_code")
+        }
+    )
+    platform_actions = []
+    if narrative is not None:
+        platform_actions = [
+            {
+                **item.model_dump(mode="json"),
+                "platform_name": platform_names.get(
+                    item.platform_code, item.platform_code
+                ),
+            }
+            for item in narrative.platform_actions
+        ]
     return {
-        "schema_version": 1,
+        "schema_version": int(payload.get("schema_version") or 1),
         "status": (
             "degraded" if narrative is None else
             "partial" if "degraded" in narrative._module_statuses.values() else "ready"
@@ -782,6 +1032,10 @@ def build_weekly_operations_sections(
             "summary": narrative.chapter4_summary if narrative is not None else "",
             "points": list(narrative.chapter4_points) if narrative is not None else [],
             "insights": [item.model_dump(mode="json") for item in narrative.chapter4_insights] if narrative is not None else [],
+            "publication_significance": (
+                narrative.publication_significance if narrative is not None else ""
+            ),
+            "top3_matrix": chapter4.get("top3_matrix") or [],
             "publications": publications,
             "cross_stats": cross,
             "baseline_metrics": chapter4.get("baseline_metrics") or [],
@@ -791,6 +1045,24 @@ def build_weekly_operations_sections(
         "chapter5": {
             "points": list(narrative.chapter5_points) if narrative is not None else [],
             "groups": groups,
+            "source_shares": chapter5.get("source_shares") or [],
+            "citation_keywords": [
+                item["core_keyword"]
+                for item in chapter5.get("citation_content") or []
+                if item.get("core_keyword")
+            ],
+            "source_analysis": (
+                narrative.source_analysis if narrative is not None else ""
+            ),
+            "content_focus_changes": (
+                [item.model_dump(mode="json") for item in narrative.content_focus_changes]
+                if narrative is not None
+                else []
+            ),
+            "publication_reinforcement": (
+                narrative.publication_reinforcement if narrative is not None else ""
+            ),
+            "platform_actions": platform_actions,
             "direction_policy": (
                 "任一侧可配对样本少于 5 条时只展示样例观察"
             ),
@@ -870,7 +1142,9 @@ def _work_metric_points(chapter: dict[str, Any]) -> list[str]:
     return points
 
 
-def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
+def _legacy_work_summary(
+    chapter: dict[str, Any], publication_significance: str = ""
+) -> list[str]:
     """新旧快照共用的精简工作说明；判断和支撑数据放在同一段。"""
     points = [line.strip() for line in (chapter.get("summary") or "").splitlines() if line.strip()]
     pubs = chapter.get("publications") or {}
@@ -884,6 +1158,8 @@ def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
         if pubs.get("undated_work_count"):
             publication += f"；另有 {pubs['undated_work_count']} 篇追踪作品缺少发布时间，未计入本周发布登记"
         points.append(publication + "。")
+        if publication_significance:
+            points.append(publication_significance)
     points.extend(_work_metric_points(chapter))
     cross = chapter.get("cross_stats") or {}
     projection = cross.get("projection_status")
@@ -925,52 +1201,206 @@ def _legacy_work_summary(chapter: dict[str, Any]) -> list[str]:
     return points
 
 
+def _top3_matrix_lines(matrix: list[dict[str, Any]]) -> list[str]:
+    """非品牌核心词的平台 Top3 提及率：紧邻上期 -> 本期。"""
+    lines: list[str] = []
+    for entry in matrix:
+        parts: list[str] = []
+        for platform in entry.get("platforms") or []:
+            current = platform.get("current_top3_rate")
+            if current is None:
+                continue
+            name = platform.get("platform_name") or platform.get("platform_code")
+            baseline = platform.get("baseline_top3_rate")
+            if baseline is None:
+                parts.append(f"{name} {_pct(current)}（上周不可比）")
+            else:
+                parts.append(f"{name} {_pct(baseline)}→{_pct(current)}")
+        if parts:
+            lines.append(f"{entry['core_keyword']}：" + "；".join(parts) + "。")
+    return lines
+
+
+def _source_share_lines(platforms: list[dict[str, Any]]) -> list[str]:
+    """各平台引用来源占比变化；只展示变化最明显的三个来源类型。"""
+    lines: list[str] = []
+    for platform in platforms:
+        rows = [
+            row
+            for row in platform.get("rows") or []
+            if row.get("current_count") or row.get("baseline_count")
+        ]
+        rows.sort(
+            key=lambda row: (
+                -abs(Decimal(row["delta_pp"])) if row.get("delta_pp") is not None else Decimal(0),
+                -(row.get("current_count") or 0),
+                row.get("label") or "",
+            )
+        )
+        parts: list[str] = []
+        for row in rows[:3]:
+            label = row.get("label") or row.get("source_type")
+            current = row.get("current_rate")
+            baseline = row.get("baseline_rate")
+            if baseline is not None:
+                parts.append(f"{label} {_pct(baseline)}→{_pct(current)}")
+            elif platform.get("comparable") is False:
+                parts.append(f"{label} {_pct(current)}（上周不可比）")
+            else:
+                parts.append(f"{label} {_pct(current)}（上期无引用）")
+        if not parts:
+            continue
+        name = platform.get("platform_name") or platform.get("platform_code")
+        lines.append(
+            f"{name}（本期引用 {platform.get('current_total') or 0} 篇）："
+            + "；".join(parts)
+            + "。"
+        )
+    return lines
+
+
+def _new_chapter5_subsections(chapter5: dict[str, Any]) -> list[dict[str, Any]]:
+    """大模型变化情况：来源结构、引用内容侧重与发布补强三个子模块。"""
+    source_points = _source_share_lines(chapter5.get("source_shares") or [])
+    if chapter5.get("source_analysis"):
+        source_points.append(chapter5["source_analysis"])
+    elif source_points:
+        source_points.append("来源占比事实如上，本期暂不归纳变化含义。")
+    else:
+        source_points.append("本期暂无可用引用来源数据，暂不分析来源占比变化。")
+    focus_changes = chapter5.get("content_focus_changes") or []
+    if focus_changes:
+        focus_points = [
+            f"{item['core_keyword']}：{item['focus_change']}"
+            for item in focus_changes
+            if item.get("core_keyword") and item.get("focus_change")
+        ]
+    elif chapter5.get("citation_keywords"):
+        focus_points = ["本期引用标题样例不足以归纳各核心词内容侧重变化。"]
+    else:
+        focus_points = ["本期暂无足够引用标题样例，暂不归纳内容侧重变化。"]
+    reinforcement = chapter5.get("publication_reinforcement")
+    return [
+        {
+            "title": "各平台引用来源占比变化",
+            "points": [executive_weekly_text(point) for point in source_points],
+        },
+        {
+            "title": "核心词引用内容侧重变化",
+            "points": [executive_weekly_text(point) for point in focus_points],
+        },
+        {
+            "title": "发布内容补强方向",
+            "points": [
+                executive_weekly_text(
+                    reinforcement or "本期发布内容补强方向暂无可核对依据。"
+                )
+            ],
+        },
+    ]
+
+
+def _platform_action_points(chapter5: dict[str, Any], actions: list[dict[str, Any]]) -> list[str]:
+    """下周工作重点：按平台输出问题与策略；降级时复用确定性建议但不写责任方。"""
+    platform_actions = chapter5.get("platform_actions") or []
+    if platform_actions:
+        points = []
+        for item in platform_actions:
+            name = item.get("platform_name") or item.get("platform_code")
+            problems = "；".join(item.get("problems") or [])
+            strategies = "；".join(item.get("strategies") or [])
+            points.append(f"{name}：问题——{problems}。策略——{strategies}。")
+        return points
+    return [
+        f"{action['deliverable']}。复测指标：{action['retest_metric']}。"
+        for action in actions
+    ]
+
+
 def build_weekly_operations_summary(sections: dict[str, Any]) -> dict[str, Any]:
     """只读适配新旧 sections；不回写快照或重新调用模型。"""
     chapter4, chapter5 = sections.get("chapter4") or {}, sections.get("chapter5") or {}
+    schema_version = int(sections.get("schema_version") or 1)
     # 结论绑定所选事实，程序填入关键数据，避免明细与模型解释各自重复。
-    work_points = _legacy_work_summary({**chapter4, "summary": ""})
+    work_points = _legacy_work_summary(
+        {**chapter4, "summary": ""},
+        chapter4.get("publication_significance") or "",
+    )
     if not chapter4.get("insights"):
         work_points.extend((chapter4.get("points") or [
             line.strip() for line in (chapter4.get("summary") or "").splitlines() if line.strip()
         ])[:2])
-    model_points = list(chapter5.get("points") or [])
-    if not model_points:
+    work_subsections: list[dict[str, Any]] = []
+    top3_lines = _top3_matrix_lines(chapter4.get("top3_matrix") or [])
+    if top3_lines:
+        work_subsections.append(
+            {
+                "title": "Top3率（以上周数据为基准）",
+                "plain": True,
+                "points": [executive_weekly_text(point) for point in top3_lines],
+            }
+        )
+    if schema_version >= 2:
+        model_points: list[str] = []
+        model_subsections = _new_chapter5_subsections(chapter5)
+    else:
+        model_subsections = []
+        model_points = list(chapter5.get("points") or [])
+        if not model_points:
+            for group in chapter5.get("groups") or []:
+                if not group.get("direction_conclusion_allowed"):
+                    continue
+                text = f"{group['platform_name']}「{group['core_keyword']}」：{group['visible_change']}"
+                if group.get("possible_explanation"):
+                    text += " 可能解释：" + group["possible_explanation"]
+                if group.get("verification_note"):
+                    text += " 待验证：" + group["verification_note"]
+                if group.get("direction_note"):
+                    text += " " + group["direction_note"]
+                model_points.append(text)
         for group in chapter5.get("groups") or []:
             if not group.get("direction_conclusion_allowed"):
-                continue
-            text = f"{group['platform_name']}「{group['core_keyword']}」：{group['visible_change']}"
-            if group.get("possible_explanation"):
-                text += " 可能解释：" + group["possible_explanation"]
-            if group.get("verification_note"):
-                text += " 待验证：" + group["verification_note"]
-            if group.get("direction_note"):
-                text += " " + group["direction_note"]
-            model_points.append(text)
-    for group in chapter5.get("groups") or []:
-        if not group.get("direction_conclusion_allowed"):
-            reason = group.get("reason_text") or "可配对样本不足"
-            model_points.append(
-                f"{group['platform_name']}「{group['core_keyword']}」本期提及率 {group.get('current_rate', '—')}，"
-                f"Top3 提及率 {group.get('current_top3_rate', '—')}；{reason}，"
-                "仅展示当前事实和样例，不下方向性结论。"
-            )
-    action_points = []
-    for action in (sections.get("chapter6") or {}).get("actions") or []:
-        role = action.get("owner_role_label") or OWNER_ROLE_LABELS.get(action.get("owner_role"), "工作建议")
-        text = f"{role}：{action['deliverable']}。复测指标：{action['retest_metric']}。"
-        if action.get("status") == "confirmed":
-            if action.get("owner_name"):
-                text += f"负责人：{action['owner_name']}。"
-            if action.get("due_at"):
-                text += f"截止时间：{format_shanghai_time(action['due_at'])}。"
-        action_points.append(text)
+                reason = group.get("reason_text") or "可配对样本不足"
+                model_points.append(
+                    f"{group['platform_name']}「{group['core_keyword']}」本期提及率 {group.get('current_rate', '—')}，"
+                    f"Top3 提及率 {group.get('current_top3_rate', '—')}；{reason}，"
+                    "仅展示当前事实和样例，不下方向性结论。"
+                )
+    actions = (sections.get("chapter6") or {}).get("actions") or []
+    action_points: list[str] = []
+    if schema_version >= 2:
+        action_points = _platform_action_points(chapter5, actions)
+    else:
+        for action in actions:
+            role = action.get("owner_role_label") or OWNER_ROLE_LABELS.get(action.get("owner_role"), "工作建议")
+            text = f"{role}：{action['deliverable']}。复测指标：{action['retest_metric']}。"
+            if action.get("status") == "confirmed":
+                if action.get("owner_name"):
+                    text += f"负责人：{action['owner_name']}。"
+                if action.get("due_at"):
+                    text += f"截止时间：{format_shanghai_time(action['due_at'])}。"
+            action_points.append(text)
     return {
         "is_preview": bool(sections.get("is_preview")),
         "status": sections.get("status"),
         "items": [
-            {"title": "工作说明", "points": [executive_weekly_text(p) for p in work_points] or ["本周期暂无足够的工作与监测记录。"]},
-            {"title": "大模型变化情况", "points": [executive_weekly_text(p) for p in model_points] or ["暂无足够的可比回答证据，不推断模型机制变化。"]},
-            {"title": "下周工作重点", "points": [executive_weekly_text(p) for p in action_points] or ["继续跟踪重点问题的品牌提及、排名与作品引用表现。"]},
+            {
+                "title": "工作说明",
+                "points": [executive_weekly_text(p) for p in work_points]
+                or ["本周期暂无足够的工作与监测记录。"],
+                "subsections": work_subsections,
+            },
+            {
+                "title": "大模型变化情况",
+                "points": [executive_weekly_text(p) for p in model_points]
+                or ([] if model_subsections else ["暂无足够的可比回答证据，不推断模型机制变化。"]),
+                "subsections": model_subsections,
+            },
+            {
+                "title": "下周工作重点",
+                "points": [executive_weekly_text(p) for p in action_points]
+                or ["继续跟踪重点问题的品牌提及、排名与作品引用表现。"],
+                "subsections": [],
+            },
         ],
     }

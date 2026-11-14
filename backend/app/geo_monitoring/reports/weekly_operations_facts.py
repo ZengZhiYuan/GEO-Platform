@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -23,6 +24,8 @@ from app.core.exceptions import BusinessException
 from app.core.timezone import from_store, now_store, to_store
 from app.geo_monitoring.models import (
     AIPlatform,
+    Brand,
+    BrandAlias,
     CoreKeyword,
     MonitorProject,
     MonitorRun,
@@ -48,10 +51,12 @@ from app.geo_monitoring.reports.period import (
 )
 from app.geo_monitoring.reports.report_source_optimization import canonical_json_hash
 from app.geo_monitoring.reports.weekly_answer_elements import build_answer_element_hints, detect_answer_elements
+from app.geo_monitoring.services.brand_matcher import normalize_brand_match_text
 from app.geo_monitoring.services.brand_scope import (
     BrandComparisonScope,
     configured_metric_key,
 )
+from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.metric_engine import (
     aggregate_brand_metrics_by_period_filters,
 )
@@ -73,7 +78,7 @@ from app.geo_monitoring.services.work_citation_tracking import (
 from app.geo_monitoring.weekly_report_input_models import WeeklyReportInput
 
 WEEKLY_OPERATIONS_SCOPE_SCHEMA_VERSION = 1
-WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION = 1
+WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION = 2
 WEEKLY_OPERATIONS_SNAPSHOT_SCHEMA_VERSION = 1
 
 # 样本与选组上限（方案 §4.2）
@@ -82,6 +87,13 @@ MAX_TOTAL_GROUPS = 6
 MAX_SAMPLES_PER_PERIOD = 12
 MIN_PAIRED_SAMPLES_FOR_CONCLUSION = 5
 MAX_OBSERVATION_EXCERPT_CHARS = 160
+MAX_CITATION_KEYWORDS = 12
+MAX_CITATION_TITLES_PER_PERIOD = 10
+MAX_PUBLICATION_TITLES = 20
+MAX_PLATFORM_WEAK_KEYWORDS = 3
+MAX_SOURCE_SHIFT_HIGHLIGHTS = 2
+MAX_TITLE_CHARS = 120
+MAX_SITE_NAME_CHARS = 60
 
 _METRIC_MENTION = "mention_rate"
 _METRIC_TOP3 = "top3_rate"
@@ -1040,6 +1052,519 @@ def _baseline_metric_rows(
     return rows
 
 
+# ---------- Top3 矩阵、引用来源与引用内容 ----------
+
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+
+def _sanitize_title(value: str | None) -> str:
+    """标题是不可信自由文本：去链接、去控制字符、收敛空白并截断。"""
+    if not value:
+        return ""
+    cleaned = _URL_RE.sub("", value)
+    cleaned = "".join(
+        char for char in cleaned if char.isprintable() or char in "\n\t"
+    )
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > MAX_TITLE_CHARS:
+        cleaned = cleaned[: MAX_TITLE_CHARS - 1] + "…"
+    return cleaned
+
+
+def _sanitize_site_name(value: str | None) -> str:
+    if not value:
+        return ""
+    cleaned = _URL_RE.sub("", value)
+    cleaned = " ".join(
+        "".join(char for char in cleaned if char.isprintable()).split()
+    )
+    return cleaned[:MAX_SITE_NAME_CHARS]
+
+
+def _target_brand_words(
+    db: Session, project_id: int, brand_id: int | None
+) -> set[str]:
+    """目标品牌标准名与启用别名；用于排除品牌词本身的核心词。"""
+    if brand_id is None:
+        return set()
+    words: set[str] = set()
+    brand = db.get(Brand, brand_id)
+    if (
+        brand is not None
+        and brand.project_id == project_id
+        and not brand.is_deleted
+        and brand.brand_name
+    ):
+        words.add(brand.brand_name)
+    aliases = db.execute(
+        select(BrandAlias.alias_name).where(
+            BrandAlias.brand_id == brand_id,
+            BrandAlias.enabled.is_(True),
+            BrandAlias.is_deleted.is_(False),
+        )
+    ).scalars().all()
+    words.update(alias for alias in aliases if alias)
+    return {
+        normalized
+        for normalized in (normalize_brand_match_text(word) for word in words)
+        if normalized
+    }
+
+
+def _is_brand_keyword(keyword: str, brand_words: set[str]) -> bool:
+    normalized = normalize_brand_match_text(keyword or "")
+    if not normalized:
+        return False
+    for word in brand_words:
+        if normalized == word:
+            return True
+        if len(word) >= 2 and word in normalized:
+            return True
+        if len(normalized) >= 2 and normalized in word:
+            return True
+    return False
+
+
+def _top3_matrix(
+    db: Session,
+    baseline_rows: list[dict[str, Any]],
+    brand_words: set[str],
+) -> list[dict[str, Any]]:
+    """非品牌核心词 × 平台的 Top3 提及率：紧邻上期 -> 本期。"""
+    grouped: dict[int, dict[str, Any]] = {}
+    platform_codes: set[str] = set()
+    for row in baseline_rows:
+        if row.get("baseline_key") != "previous":
+            continue
+        keyword_id = row.get("core_keyword_id")
+        if keyword_id is None or _is_brand_keyword(row.get("core_keyword") or "", brand_words):
+            continue
+        current = row.get("current") or {}
+        if current.get("top3_rate") is None:
+            continue
+        entry = grouped.setdefault(
+            int(keyword_id), {"core_keyword": row["core_keyword"], "platforms": []}
+        )
+        comparable = bool(row.get("comparable"))
+        baseline = row.get("baseline") or {}
+        entry["platforms"].append(
+            {
+                "platform_code": row["platform_code"],
+                "platform_name": row["platform_name"],
+                "current_top3_rate": current.get("top3_rate"),
+                "baseline_top3_rate": baseline.get("top3_rate") if comparable else None,
+                "delta_top3_pp": row.get("delta_top3_pp") if comparable else None,
+                "current_top3_denominator": current.get("top3_denominator"),
+                "baseline_top3_denominator": (
+                    baseline.get("top3_denominator") if comparable else None
+                ),
+                "comparable": comparable,
+                "reason_text": row.get("reason_text"),
+            }
+        )
+        platform_codes.add(str(row["platform_code"]))
+    if not grouped:
+        return []
+    keyword_order = {
+        row.id: (row.sort_order, row.id)
+        for row in db.execute(
+            select(CoreKeyword.id, CoreKeyword.sort_order).where(
+                CoreKeyword.id.in_(tuple(grouped))
+            )
+        ).all()
+    }
+    platform_order = {
+        row.platform_code: row.id
+        for row in db.execute(
+            select(AIPlatform.platform_code, AIPlatform.id).where(
+                AIPlatform.platform_code.in_(tuple(platform_codes))
+            )
+        ).all()
+    }
+    matrix: list[dict[str, Any]] = []
+    for keyword_id in sorted(
+        grouped, key=lambda value: keyword_order.get(value, (0, value))
+    ):
+        entry = grouped[keyword_id]
+        entry["platforms"].sort(
+            key=lambda item: (
+                platform_order.get(item["platform_code"], 10**9),
+                item["platform_code"],
+            )
+        )
+        matrix.append(
+            {
+                "core_keyword_id": keyword_id,
+                "core_keyword": entry["core_keyword"],
+                "baseline_key": "previous",
+                "baseline_label": "紧邻上期",
+                "platforms": entry["platforms"],
+            }
+        )
+    return matrix
+
+
+def _citation_source_counts(
+    db: Session, *, project_id: int, scope: ObservationScope | None
+) -> dict[str, dict[str, int]]:
+    """平台 × 展示来源类型的引用条数；只统计有效、非品牌导向回答。"""
+    if scope is None or not scope.eligible.run_ids:
+        return {}
+    conditions = [
+        Observation.project_id == project_id,
+        Observation.run_id.in_(tuple(scope.eligible.run_ids)),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.contains_brand.is_(False),
+        ObservationCitation.is_citation.is_(True),
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
+    rows = db.execute(
+        select(Observation.platform_code, ObservationCitation.source_type)
+        .select_from(Observation)
+        .join(
+            ObservationCitation,
+            ObservationCitation.observation_id == Observation.id,
+        )
+        .where(*conditions)
+    ).all()
+    counts: dict[str, dict[str, int]] = {}
+    for platform_code, source_type in rows:
+        code, _label = resolve_display_source_type(source_type)
+        per_platform = counts.setdefault(str(platform_code or ""), {})
+        per_platform[code] = per_platform.get(code, 0) + 1
+    return counts
+
+
+def _source_share_facts(
+    db: Session,
+    *,
+    project_id: int,
+    current_scope: ObservationScope,
+    baseline_scope: ObservationScope | None,
+    baseline_comparable: bool,
+) -> list[dict[str, Any]]:
+    """各平台引用来源占比：紧邻上期 -> 本期；比率为无分母时的 None。"""
+    current_counts = _citation_source_counts(
+        db, project_id=project_id, scope=current_scope
+    )
+    baseline_counts = (
+        _citation_source_counts(db, project_id=project_id, scope=baseline_scope)
+        if baseline_comparable
+        else {}
+    )
+    platform_codes = set(current_counts) | set(baseline_counts)
+    if not platform_codes:
+        return []
+    platform_meta = {
+        row.platform_code: row
+        for row in db.execute(
+            select(AIPlatform.platform_code, AIPlatform.platform_name, AIPlatform.id)
+            .where(AIPlatform.platform_code.in_(tuple(platform_codes)))
+        ).all()
+    }
+    facts: list[dict[str, Any]] = []
+    ordered = sorted(
+        platform_codes,
+        key=lambda code: (
+            getattr(platform_meta.get(code), "id", 10**9),
+            code,
+        ),
+    )
+    for code in ordered:
+        current = current_counts.get(code) or {}
+        baseline = baseline_counts.get(code) or {}
+        current_total = sum(current.values())
+        baseline_total = sum(baseline.values())
+        if current_total == 0 and baseline_total == 0:
+            continue
+        rows: list[dict[str, Any]] = []
+        for source_code in sorted(set(current) | set(baseline)):
+            current_count = int(current.get(source_code, 0))
+            baseline_count = int(baseline.get(source_code, 0))
+            current_rate = (
+                Decimal(current_count) / Decimal(current_total)
+                if current_total
+                else None
+            )
+            baseline_rate = (
+                Decimal(baseline_count) / Decimal(baseline_total)
+                if baseline_total
+                else None
+            )
+            rows.append(
+                {
+                    "source_type": source_code,
+                    "label": resolve_display_source_type(source_code)[1],
+                    "current_count": current_count,
+                    "baseline_count": baseline_count,
+                    "current_rate": _rate_text(current_rate),
+                    "baseline_rate": _rate_text(baseline_rate),
+                    "delta_pp": _pp_delta(current_rate, baseline_rate),
+                }
+            )
+        rows.sort(
+            key=lambda item: (
+                -abs(Decimal(item["delta_pp"])) if item["delta_pp"] is not None else Decimal(0),
+                -item["current_count"],
+                item["label"],
+            )
+        )
+        meta = platform_meta.get(code)
+        facts.append(
+            {
+                "platform_code": code,
+                "platform_name": getattr(meta, "platform_name", code) if meta else code,
+                "current_total": current_total,
+                "baseline_total": baseline_total,
+                "comparable": baseline_comparable,
+                "rows": rows,
+            }
+        )
+    return facts
+
+
+def _citation_title_rows(
+    db: Session, *, project_id: int, scope: ObservationScope | None
+) -> list[tuple[int | None, str | None, str | None, str | None]]:
+    if scope is None or not scope.eligible.run_ids:
+        return []
+    conditions = [
+        Observation.project_id == project_id,
+        Observation.run_id.in_(tuple(scope.eligible.run_ids)),
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.contains_brand.is_(False),
+        ObservationCitation.is_citation.is_(True),
+    ]
+    if scope.prompt_ids is not None:
+        conditions.append(Observation.prompt_id.in_(scope.prompt_ids or (-1,)))
+    if scope.platform_codes is not None:
+        conditions.append(
+            Observation.platform_code.in_(scope.platform_codes or ("__none__",))
+        )
+    return [
+        (keyword_id, title, site_name, source_type)
+        for keyword_id, title, site_name, source_type in db.execute(
+            select(
+                Prompt.core_keyword_id,
+                ObservationCitation.title,
+                ObservationCitation.site_name,
+                ObservationCitation.source_type,
+            )
+            .select_from(Observation)
+            .join(
+                ObservationCitation,
+                ObservationCitation.observation_id == Observation.id,
+            )
+            .join(Prompt, Prompt.id == Observation.prompt_id)
+            .where(*conditions)
+        ).all()
+    ]
+
+
+def _aggregate_titles(
+    rows: list[tuple[int | None, str | None, str | None, str | None]]
+) -> dict[int, list[dict[str, Any]]]:
+    grouped: dict[int, dict[str, dict[str, Any]]] = {}
+    for keyword_id, title, site_name, source_type in rows:
+        if keyword_id is None:
+            continue
+        sanitized = _sanitize_title(title)
+        if not sanitized:
+            continue
+        entry = grouped.setdefault(int(keyword_id), {})
+        key = sanitized.casefold()
+        item = entry.get(key)
+        if item is None:
+            entry[key] = {
+                "title": sanitized,
+                "site_name": _sanitize_site_name(site_name),
+                "source_type_label": resolve_display_source_type(source_type)[1],
+                "count": 1,
+            }
+        else:
+            item["count"] += 1
+    return {
+        keyword_id: sorted(
+            items.values(), key=lambda item: (-item["count"], item["title"])
+        )[:MAX_CITATION_TITLES_PER_PERIOD]
+        for keyword_id, items in grouped.items()
+    }
+
+
+def _citation_content_facts(
+    db: Session,
+    *,
+    project_id: int,
+    current_scope: ObservationScope,
+    baseline_scope: ObservationScope | None,
+    brand_words: set[str],
+) -> list[dict[str, Any]]:
+    """非品牌核心词的引用标题样例；标题作为不可信材料进入模型输入。"""
+    current_grouped = _aggregate_titles(
+        _citation_title_rows(db, project_id=project_id, scope=current_scope)
+    )
+    baseline_grouped = _aggregate_titles(
+        _citation_title_rows(db, project_id=project_id, scope=baseline_scope)
+    )
+    keyword_ids = set(current_grouped) | set(baseline_grouped)
+    if not keyword_ids:
+        return []
+    keywords = {
+        row.id: row
+        for row in db.execute(
+            select(CoreKeyword.id, CoreKeyword.keyword, CoreKeyword.sort_order).where(
+                CoreKeyword.id.in_(tuple(keyword_ids))
+            )
+        ).all()
+    }
+    candidates = []
+    for keyword_id in keyword_ids:
+        keyword = keywords.get(keyword_id)
+        if keyword is None or _is_brand_keyword(keyword.keyword, brand_words):
+            continue
+        current_titles = current_grouped.get(keyword_id, [])
+        baseline_titles = baseline_grouped.get(keyword_id, [])
+        candidates.append(
+            (
+                len(current_titles) + len(baseline_titles),
+                keyword.sort_order,
+                keyword_id,
+                keyword.keyword,
+                current_titles,
+                baseline_titles,
+            )
+        )
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return [
+        {
+            "core_keyword_id": keyword_id,
+            "core_keyword": keyword,
+            "current_total": sum(item["count"] for item in current_titles),
+            "baseline_total": sum(item["count"] for item in baseline_titles),
+            "current_titles": current_titles,
+            "baseline_titles": baseline_titles,
+        }
+        for _score, _sort, keyword_id, keyword, current_titles, baseline_titles in candidates[
+            :MAX_CITATION_KEYWORDS
+        ]
+        if current_titles or baseline_titles
+    ]
+
+
+def _platform_findings(
+    baseline_rows: list[dict[str, Any]],
+    source_shares: list[dict[str, Any]],
+    brand_words: set[str],
+) -> list[dict[str, Any]]:
+    """各平台可核对的文章内容缺口与来源结构提示，供下周工作建议定位。"""
+    weak: dict[str, list[dict[str, Any]]] = {}
+    names: dict[str, str] = {}
+    for row in baseline_rows:
+        if row.get("baseline_key") != "previous" or row.get("core_keyword_id") is None:
+            continue
+        if _is_brand_keyword(row.get("core_keyword") or "", brand_words):
+            continue
+        current = row.get("current") or {}
+        if (
+            current.get("mention_denominator") is None
+            and current.get("top3_denominator") is None
+        ):
+            continue
+        reasons: list[str] = []
+        severity = Decimal(0)
+        if row.get("delta_mention_pp") is not None:
+            delta = Decimal(row["delta_mention_pp"])
+            if delta <= Decimal("-1.00"):
+                reasons.append("提及率较上周下降")
+                severity += abs(delta)
+        if row.get("delta_top3_pp") is not None:
+            delta = Decimal(row["delta_top3_pp"])
+            if delta <= Decimal("-1.00"):
+                reasons.append("Top3提及率较上周下降")
+                severity += abs(delta)
+        if current.get("top3_rate") is not None:
+            rate = Decimal(current["top3_rate"])
+            if rate < Decimal("0.20"):
+                reasons.append("Top3提及率偏低")
+                severity += (Decimal("0.20") - rate) * 100
+        if current.get("mention_rate") is not None:
+            rate = Decimal(current["mention_rate"])
+            if rate < Decimal("0.50"):
+                reasons.append("提及率偏低")
+                severity += (Decimal("0.50") - rate) * 100
+        if not reasons:
+            continue
+        code = str(row["platform_code"])
+        names[code] = row["platform_name"]
+        weak.setdefault(code, []).append(
+            {
+                "core_keyword": row["core_keyword"],
+                "reason": "、".join(reasons),
+                "mention_rate": current.get("mention_rate"),
+                "top3_rate": current.get("top3_rate"),
+                "delta_mention_pp": row.get("delta_mention_pp"),
+                "delta_top3_pp": row.get("delta_top3_pp"),
+                "_severity": severity,
+            }
+        )
+    shifts: dict[str, list[dict[str, Any]]] = {}
+    for platform in source_shares:
+        code = platform["platform_code"]
+        names.setdefault(code, platform["platform_name"])
+        highlights = [
+            row
+            for row in platform.get("rows") or []
+            if row.get("delta_pp") is not None
+            and abs(Decimal(row["delta_pp"])) >= Decimal("2.00")
+        ]
+        highlights.sort(key=lambda row: -abs(Decimal(row["delta_pp"])))
+        if highlights:
+            shifts[code] = highlights[:MAX_SOURCE_SHIFT_HIGHLIGHTS]
+    findings: list[dict[str, Any]] = []
+    for code in sorted(
+        set(names) | set(weak) | set(shifts),
+        key=lambda value: (value not in names, value),
+    ):
+        rows = sorted(
+            weak.get(code, []),
+            key=lambda item: (-item["_severity"], item["core_keyword"]),
+        )[:MAX_PLATFORM_WEAK_KEYWORDS]
+        for item in rows:
+            item.pop("_severity", None)
+        findings.append(
+            {
+                "platform_code": code,
+                "platform_name": names.get(code, code),
+                "weak_keywords": rows,
+                "source_shift_highlights": shifts.get(code, []),
+            }
+        )
+    return findings
+
+
+def _publication_title_facts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    titles: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in _published_entries(payload):
+        title = _sanitize_title(item.get("title"))
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        titles.append(
+            {"title": title, "channel_code": item.get("channel_code")}
+        )
+        if len(titles) >= MAX_PUBLICATION_TITLES:
+            break
+    return titles
+
+
 # ---------- 发布台账与交叉统计 ----------
 
 
@@ -1839,6 +2364,37 @@ def build_weekly_operations_facts(
     baseline_rows = _baseline_metric_rows(
         db, frozen_scope, current_scope=current_scope, brand_scope=brand_scope
     )
+    previous = next(
+        (item for item in frozen_scope.baselines if item.key == "previous"), None
+    )
+    brand_words = _target_brand_words(db, report.project_id, target_brand_id)
+    top3_matrix = _top3_matrix(db, baseline_rows, brand_words)
+    previous_scope = (
+        _scope_for_baseline(db, report.project_id, previous, brand_scope)
+        if previous is not None
+        else None
+    )
+    baseline_comparable = bool(
+        previous is not None and previous.comparable and previous_scope is not None
+    )
+    source_shares = _source_share_facts(
+        db,
+        project_id=report.project_id,
+        current_scope=current_scope,
+        baseline_scope=previous_scope,
+        baseline_comparable=baseline_comparable,
+    )
+    citation_content = _citation_content_facts(
+        db,
+        project_id=report.project_id,
+        current_scope=current_scope,
+        baseline_scope=previous_scope if baseline_comparable else None,
+        brand_words=brand_words,
+    )
+    platform_findings = _platform_findings(
+        baseline_rows, source_shares, brand_words
+    )
+    publication_titles = _publication_title_facts(payload)
 
     published_work_ids = {
         int(item["tracked_work_id"])
@@ -1886,7 +2442,6 @@ def build_weekly_operations_facts(
         payload=payload,
         target_brand_id=target_brand_id,
     )
-    previous = next((b for b in frozen_scope.baselines if b.key == "previous"), None)
     current_answers = _observation_samples(
         db, project_id=report.project_id, run_ids=tuple(current_scope.eligible.run_ids),
         prompt_ids=frozen_scope.current_prompt_ids, platform_code=None, target_brand_id=target_brand_id,
@@ -1962,6 +2517,8 @@ def build_weekly_operations_facts(
         "baselines": [baseline.to_payload() for baseline in frozen_scope.baselines],
         "chapter4": {
             "baseline_metrics": baseline_rows,
+            "top3_matrix": top3_matrix,
+            "publication_titles": publication_titles,
             "publications": publication_facts,
             "cross_stats": {
                 **cross_stats,
@@ -1978,6 +2535,9 @@ def build_weekly_operations_facts(
         },
         "chapter5": {
             "groups": groups,
+            "source_shares": source_shares,
+            "citation_content": citation_content,
+            "platform_findings": platform_findings,
             "selection": {
                 "max_auto_groups": MAX_AUTO_GROUPS,
                 "max_total_groups": MAX_TOTAL_GROUPS,
