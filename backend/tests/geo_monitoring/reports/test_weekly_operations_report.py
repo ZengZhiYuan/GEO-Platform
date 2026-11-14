@@ -250,6 +250,76 @@ def test_input_freezes_revision_and_renders_chapters(
     assert "补齐西湖夜游路线资料" in html
 
 
+def test_weekly_summary_renders_top3_sources_focus_and_platform_actions(
+    session_factory, ops_seed, monkeypatch
+):
+    from app.geo_monitoring.models import TrackedWork
+
+    with session_factory() as db:
+        url = "https://example.com/weekly-article"
+        db.add(
+            TrackedWork(
+                project_id=ops_seed["project_id"],
+                title="杭州夜游路线与票务攻略",
+                source_url=url,
+                normalized_url=url,
+                normalized_domain="example.com",
+                url_match_hash="b" * 64,
+                url_match_version=1,
+                source_type="news_media",
+                link_status="normal",
+                published_at=UTC_START,
+            )
+        )
+        db.commit()
+    report_id, _ = _trigger(session_factory, ops_seed)
+    narrative = WeeklyOperationsNarrativeOutput.model_validate(
+        {
+            "publication_significance": "本周内容旨在补强夜游路线与票务信息。",
+            "source_analysis": "回答来源结构变化需要结合内容可引用性继续观察。",
+            "content_focus_changes": [
+                {
+                    "core_keyword": "夜游",
+                    "focus_change": "引用标题从通用推荐转向路线与票务细节。",
+                }
+            ],
+            "publication_reinforcement": "发布内容主要用于补强夜间路线信息缺口。",
+            "platform_actions": [
+                {
+                    "platform_code": "qwen",
+                    "problems": ["夜游内容缺少路线细节"],
+                    "strategies": ["补充可引用的路线攻略"],
+                }
+            ],
+        }
+    )
+    oss = FakeOSS()
+    out = _process(
+        session_factory, report_id, oss, FakeWeeklyLLM(narrative=narrative), monkeypatch
+    )
+    assert out.status == "completed", out.error_message
+    html = oss.uploads[0][1].decode("utf-8")
+    work = html.split('<h4 class="weekly-summary-title">工作说明</h4>')[1].split(
+        '<h4 class="weekly-summary-title">大模型变化情况</h4>'
+    )[0]
+    assert "Top3率（以上周数据为基准）" in work
+    assert "本周内容旨在补强夜游路线与票务信息。" in work
+    model = html.split('<h4 class="weekly-summary-title">大模型变化情况</h4>')[1].split(
+        '<h4 class="weekly-summary-title">下周工作重点</h4>'
+    )[0]
+    assert "各平台引用来源占比变化" in model
+    assert "核心词引用内容侧重变化" in model
+    assert "发布内容补强方向" in model
+    assert "引用标题从通用推荐转向路线与票务细节。" in model
+    assert "提及率" not in model and "Top3" not in model
+    actions = html.split('<h4 class="weekly-summary-title">下周工作重点</h4>')[1].split(
+        "</section>"
+    )[0]
+    assert "问题——夜游内容缺少路线细节" in actions
+    assert "策略——补充可引用的路线攻略" in actions
+    assert "优化团队" not in actions and "负责人" not in actions
+
+
 def test_weekly_summary_is_bullets_between_toc_and_first_chapter(
     session_factory, ops_seed, monkeypatch
 ):
@@ -331,7 +401,7 @@ def test_parallel_modules_release_transactions_close_client_and_audit_each_part(
     assert result.status == "completed", result.error_message
     assert llm.closed == 1
     audit = result.report_weekly_operations_snapshot["narrative"]
-    assert audit["schema_version"] == "2.0"
+    assert audit["schema_version"] == "3.0"
     assert set(audit["modules"]) == set(WEEKLY_OPERATIONS_MODULE_KEYS)
     assert all(item["status"] == "ready" and item["model"] == "fake-weekly-model" for item in audit["modules"].values())
 
