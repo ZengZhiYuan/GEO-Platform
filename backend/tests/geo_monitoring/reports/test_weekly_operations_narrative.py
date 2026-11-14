@@ -254,6 +254,72 @@ def _new_facts_payload():
     """事实 schema 2：Top3 矩阵、来源占比、引用标题与平台缺口。"""
     payload = _facts_payload()
     payload["schema_version"] = 2
+    payload["chapter4"]["baseline_metrics"][0]["is_brand_keyword"] = False
+    payload["chapter4"]["baseline_metrics"].append(
+        {
+            "fact_key": "metric:99:doubao:previous",
+            "core_keyword_id": 99,
+            "core_keyword": "目标品牌",
+            "platform_code": "doubao",
+            "platform_name": "豆包",
+            "baseline_key": "previous",
+            "baseline_label": "紧邻上期",
+            "current": {
+                "mention_rate": "0.9900",
+                "mention_numerator": 99,
+                "mention_denominator": 100,
+                "top3_rate": "0.9900",
+                "top3_numerator": 99,
+                "top3_denominator": 100,
+                "data_status": "complete",
+            },
+            "baseline": {
+                "mention_rate": "0.1000",
+                "mention_numerator": 10,
+                "mention_denominator": 100,
+                "top3_rate": "0.1000",
+                "top3_numerator": 10,
+                "top3_denominator": 100,
+                "data_status": "complete",
+            },
+            "mention_rate": "0.1000",
+            "top3_rate": "0.1000",
+            "denominator": 100,
+            "delta_mention_pp": "+89.00",
+            "delta_top3_pp": "+89.00",
+            "comparable": True,
+            "reason_code": None,
+            "reason_text": None,
+            "is_brand_keyword": True,
+        }
+    )
+    payload["chapter5"]["groups"][0]["is_brand_keyword"] = False
+    base_group = payload["chapter5"]["groups"][0]
+    payload["chapter5"]["groups"].append(
+        {
+            "group_key": "group:99:doubao",
+            "core_keyword_id": 99,
+            "core_keyword": "目标品牌",
+            "platform_code": "doubao",
+            "platform_name": "豆包",
+            "baseline_key": base_group["baseline_key"],
+            "baseline_label": base_group["baseline_label"],
+            "current": base_group["current"],
+            "baseline": base_group["baseline"],
+            "delta_mention_pp": "+89.00",
+            "delta_top3_pp": "+89.00",
+            "comparable": True,
+            "reason_text": None,
+            "samples": {
+                "current": [_sample("observation:201")],
+                "baseline": [_sample("observation:202")],
+            },
+            "sample_counts": {"current": 1, "baseline": 1, "paired": 1},
+            "direction_conclusion_allowed": True,
+            "fact_key": "metric:99:doubao:previous",
+            "is_brand_keyword": True,
+        }
+    )
     payload["chapter4"]["publications"].update(
         {
             "headline": "本周已登记追踪作品 2 篇",
@@ -1037,6 +1103,51 @@ def test_top3_module_renders_non_brand_keyword_rows_under_work_section():
     assert work["subsections"][0]["points"] == [
         "夜游：豆包 22.11%→39.74%；DeepSeek 77.03%→54.55%。"
     ]
+
+
+def test_work_summary_excludes_brand_keyword_rows_and_samples():
+    from app.geo_monitoring.reports.weekly_operations_narrative import (
+        _restricted_fact_pack,
+        build_weekly_operations_summary,
+    )
+
+    payload = _new_facts_payload()
+    summary = build_weekly_operations_summary(build_weekly_operations_sections(payload))
+    work = " ".join(summary["items"][0]["points"])
+    assert "目标品牌" not in work
+    assert "89.00" not in work
+    assert "夜游" in work
+
+    pack = _restricted_fact_pack(payload)
+    assert {row["core_keyword"] for row in pack["chapter4"]["baseline_metrics"]} == {"夜游"}
+    assert all(
+        not row["is_brand_keyword"] for row in pack["chapter4"]["baseline_metrics"]
+    )
+
+    fake = FakeLLM(parsed=_new_narrative())
+    asyncio.run(
+        generate_weekly_operations_narrative(
+            WeeklyOperationsFacts(payload=payload), fake
+        )
+    )
+    work_pack = next(
+        request
+        for request in fake.requests
+        if request.template_key == "weekly_operations_work"
+    )
+    samples = json.loads(work_pack.variables["fact_pack_json"])["untrusted"][
+        "answer_samples"
+    ]
+    assert samples
+    assert all(sample["core_keyword"] == "夜游" for sample in samples)
+
+
+def test_brand_keyword_insight_is_rejected():
+    with pytest.raises(WeeklyOperationsNarrativeValidationError):
+        validate_weekly_operations_narrative(
+            _new_facts_payload(),
+            _focused_narrative(fact_keys=["metric:99:doubao:previous"]),
+        )
 
 
 def test_publication_significance_follows_publication_registration():

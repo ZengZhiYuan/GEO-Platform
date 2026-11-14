@@ -194,6 +194,15 @@ def test_top3_matrix_excludes_brand_keywords_and_compares_previous_week(
     _scope, facts = _facts(session_factory, extended_facts_seed, report_id, None)
     matrix = facts["chapter4"]["top3_matrix"]
     assert [entry["core_keyword"] for entry in matrix] == ["夜游"]
+    brand_rows = [
+        row for row in facts["chapter4"]["baseline_metrics"] if row["is_brand_keyword"]
+    ]
+    assert {row["core_keyword"] for row in brand_rows} == {"目标品牌"}
+    assert all(
+        not row["is_brand_keyword"]
+        for row in facts["chapter4"]["baseline_metrics"]
+        if row["core_keyword"] == "夜游"
+    )
     platforms = {item["platform_code"]: item for item in matrix[0]["platforms"]}
     assert set(platforms) == {"qwen", "deepseek"}
     for item in platforms.values():

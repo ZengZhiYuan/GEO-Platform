@@ -346,6 +346,8 @@ _WEEKLY_EXECUTIVE_RULES = (
 for _key, _instructions in {
     "weekly_operations_work": (
         "只生成工作说明，以数据变化得出业务判断，不逐项展示指标。"
+        "工作说明只分析非品牌核心词：不得选择品牌名/品牌别名核心词或未归类事实，"
+        "chapter4.baseline_metrics 已只保留非品牌核心词。"
         "输出 chapter4_insights，选择最值得关注的1～3个平台与意图，每项含 fact_keys、metric、explanation。"
         "fact_keys 逐字取自 chapter4.baseline_metrics 的 fact_key，同项最多两个基准，必须属于同平台同意图。"
         "metric 只能为 mention_rate 或 top3_rate，选择最能支撑判断的指标。"
