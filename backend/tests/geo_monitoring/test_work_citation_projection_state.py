@@ -100,6 +100,8 @@ def _complete(
         token,
         event_count=event_count,
         coverage_start_at=_FROZEN - timedelta(days=30),
+        coverage_through_at=_FROZEN,
+        completed_projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
         source_generation_snapshot=0,
     )
 
@@ -629,6 +631,8 @@ class TestCompletion:
             "tok-1",
             event_count=5,
             coverage_start_at=_FROZEN - timedelta(days=10),
+            coverage_through_at=_FROZEN,
+            completed_projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
             source_generation_snapshot=7,
         )
         db.commit()

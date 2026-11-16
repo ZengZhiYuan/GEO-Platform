@@ -407,12 +407,26 @@ def _completed_state_is_current(state, meta, current_timezone: str | None) -> bo
     )
 
 
+def _snapshot_is_current_version(state: WorkCitationWorkProjectionState) -> bool:
+    return (
+        state.completed_projection_version
+        == CURRENT_WORK_CITATION_PROJECTION_VERSION
+    )
+
+
 def _map_work_projection_status(
     state: WorkCitationWorkProjectionState, has_snapshot: bool
 ) -> str:
-    """设计 §13.1 状态映射：当前代完成→completed；失败区分 failed/failed_stale；
-    其余未完成状态有旧快照→stale，无快照→processing。"""
-    if state.completed_generation == state.requested_generation:
+    """设计 §13.1 状态映射：当前代且成功快照为当前算法版本→completed；
+    失败区分 failed/failed_stale；其余有旧快照→stale，无快照→processing。
+
+    新请求只更新 ``projection_version``（请求版本），不得把旧成功快照冒充为
+    新口径：completed 判定必须同时核对 ``completed_projection_version``。
+    """
+    if (
+        state.completed_generation == state.requested_generation
+        and _snapshot_is_current_version(state)
+    ):
         return _COMPLETED
     if state.status == _FAILED:
         return "failed_stale" if has_snapshot else "failed"
@@ -456,7 +470,11 @@ def resolve_projection_coverage(
     status = _map_work_projection_status(state, has_snapshot)
     is_current = (
         state.completed_generation == state.requested_generation
-        and (query_scope.is_complete or query_scope.reason == "projection_range_incomplete")
+        and _snapshot_is_current_version(state)
+        and (
+            query_scope.is_complete
+            or query_scope.reason == "projection_range_incomplete"
+        )
     )
 
     start_utc = _boundary_utc(period_start)
@@ -466,22 +484,26 @@ def resolve_projection_coverage(
         if has_snapshot and state.coverage_start_at is not None
         else None
     )
-    work_completed_at = (
-        _aware(state.completed_at) if state.completed_at is not None else None
+    # 覆盖上界取成功扫描时冻结的上界，不能用任务完成时间（completed_at）冒充；
+    # 共享查询范围水位只可进一步收紧，不得放宽。
+    coverage_through_at = (
+        _aware(state.coverage_through_at)
+        if has_snapshot and state.coverage_through_at is not None
+        else None
     )
-    if coverage_start_at is not None and work_completed_at is not None:
-        bounds = [work_completed_at]
-        if query_scope.calculated_through is not None:
-            bounds.append(query_scope.calculated_through)
-        coverage_through_at = min(bounds)
-    else:
-        coverage_through_at = None
+    if coverage_through_at is not None and query_scope.calculated_through is not None:
+        coverage_through_at = min(
+            coverage_through_at, query_scope.calculated_through
+        )
 
     range_incomplete = False
     if has_snapshot:
         range_incomplete = (
-            start_utc < coverage_start_at
-            or (coverage_through_at is not None and end_utc > coverage_through_at)
+            not _snapshot_is_current_version(state)
+            or coverage_start_at is None
+            or coverage_through_at is None
+            or start_utc < coverage_start_at
+            or end_utc > coverage_through_at
             or query_scope.status == "partial"
         )
     error_code = state.error_code
@@ -561,11 +583,30 @@ def get_projected_summary(
             platform_codes=platform_codes,
         )
         # 概览计数必须排除已软删除作品的残留事件（异步 purge 完成前的窗口）
-        citation_count, cited_work_count, citing_prompt_count = db.execute(
+        actual_event = WorkCitationEvent.actual_matched_citation_count > 0
+        (
+            citation_count,
+            actual_citation_count,
+            cited_work_count,
+            actual_cited_work_count,
+            citing_prompt_count,
+            actual_citing_prompt_count,
+        ) = db.execute(
             select(
                 func.count(WorkCitationEvent.id),
+                func.sum(case((actual_event, 1), else_=0)),
                 func.count(func.distinct(WorkCitationEvent.work_id)),
+                func.count(
+                    func.distinct(
+                        case((actual_event, WorkCitationEvent.work_id))
+                    )
+                ),
                 func.count(func.distinct(WorkCitationEvent.prompt_id)),
+                func.count(
+                    func.distinct(
+                        case((actual_event, WorkCitationEvent.prompt_id))
+                    )
+                ),
             )
             .select_from(WorkCitationEvent)
             .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
@@ -577,6 +618,12 @@ def get_projected_summary(
                 TrackedWork.normalized_domain,
                 func.count(WorkCitationEvent.id),
                 func.count(func.distinct(WorkCitationEvent.work_id)),
+                func.sum(case((actual_event, 1), else_=0)),
+                func.count(
+                    func.distinct(
+                        case((actual_event, WorkCitationEvent.work_id))
+                    )
+                ),
             )
             .select_from(WorkCitationEvent)
             .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
@@ -584,13 +631,23 @@ def get_projected_summary(
             .group_by(TrackedWork.normalized_domain)
         ).all()
         event_by_domain = {
-            str(domain): (int(events), int(cited_works))
-            for domain, events, cited_works in event_source_rows
+            str(domain): (
+                int(events),
+                int(cited_works),
+                int(actual_events or 0),
+                int(actual_cited_works or 0),
+            )
+            for domain, events, cited_works, actual_events, actual_cited_works in (
+                event_source_rows
+            )
         }
     else:
         citation_count = None
+        actual_citation_count = None
         cited_work_count = None
+        actual_cited_work_count = None
         citing_prompt_count = None
+        actual_citing_prompt_count = None
         event_by_domain = {}
 
     work_conditions = [
@@ -652,12 +709,17 @@ def get_projected_summary(
         display_type, display_type_label = resolve_display_source_type(source_type)
         domain_key = str(domain)
         if scope.has_calculated_period:
-            domain_events, domain_cited_works = event_by_domain.get(
-                domain_key, (0, 0)
-            )
+            (
+                domain_events,
+                domain_cited_works,
+                domain_actual_events,
+                domain_actual_cited_works,
+            ) = event_by_domain.get(domain_key, (0, 0, 0, 0))
         else:
             domain_events = None
             domain_cited_works = None
+            domain_actual_events = None
+            domain_actual_cited_works = None
         by_domain[domain_key] = {
             "source_name": source_name or domain_key,
             "normalized_domain": domain_key,
@@ -665,7 +727,9 @@ def get_projected_summary(
             "source_type_label": display_type_label,
             "published_work_count": int(published_works),
             "cited_work_count": domain_cited_works,
+            "actual_cited_work_count": domain_actual_cited_works,
             "citation_count": domain_events,
+            "actual_citation_count": domain_actual_events,
         }
     if scope.has_calculated_period:
         sources = sorted(
@@ -694,8 +758,11 @@ def get_projected_summary(
     return {
         "overview": {
             "cited_work_count": cited_work_count,
+            "actual_cited_work_count": actual_cited_work_count,
             "citation_count": citation_count,
+            "actual_citation_count": actual_citation_count,
             "citing_prompt_count": citing_prompt_count,
+            "actual_citing_prompt_count": actual_citing_prompt_count,
         },
         "source_performance": sources,
     }
@@ -720,12 +787,18 @@ def load_projected_work_analytics(
     summaries = {
         work_id: {
             "citation_count": 0,
+            "actual_citation_count": 0,
             "citing_prompt_count": 0,
+            "actual_citing_prompt_count": 0,
             "first_cited_at": None,
             "last_cited_at": None,
+            "actual_first_cited_at": None,
+            "actual_last_cited_at": None,
             "platforms": [],
             "citing_prompts_preview": [],
+            "actual_citing_prompts_preview": [],
             "remaining_prompt_count": 0,
+            "actual_remaining_prompt_count": 0,
         }
         for work_id in work_ids
     }
@@ -738,15 +811,30 @@ def load_projected_work_analytics(
         work_ids=work_ids,
         run_ids=run_ids,
     )
+    actual_event = WorkCitationEvent.actual_matched_citation_count > 0
     aggregate_rows = db.execute(
         select(
             WorkCitationEvent.work_id,
             func.count(WorkCitationEvent.id).label("citation_count"),
+            func.sum(case((actual_event, 1), else_=0)).label(
+                "actual_citation_count"
+            ),
             func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
                 "citing_prompt_count"
             ),
+            func.count(
+                func.distinct(
+                    case((actual_event, WorkCitationEvent.prompt_id))
+                )
+            ).label("actual_citing_prompt_count"),
             func.min(WorkCitationEvent.business_at).label("first_cited_at"),
             func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+            func.min(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_first_cited_at"),
+            func.max(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_last_cited_at"),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id)
@@ -755,10 +843,19 @@ def load_projected_work_analytics(
         summaries[int(row.work_id)].update(
             {
                 "citation_count": int(row.citation_count),
+                "actual_citation_count": int(row.actual_citation_count or 0),
                 "citing_prompt_count": int(row.citing_prompt_count),
+                "actual_citing_prompt_count": int(
+                    row.actual_citing_prompt_count or 0
+                ),
                 "first_cited_at": _iso_utc(row.first_cited_at),
                 "last_cited_at": _iso_utc(row.last_cited_at),
+                "actual_first_cited_at": _iso_utc(row.actual_first_cited_at),
+                "actual_last_cited_at": _iso_utc(row.actual_last_cited_at),
                 "remaining_prompt_count": int(row.citing_prompt_count),
+                "actual_remaining_prompt_count": int(
+                    row.actual_citing_prompt_count or 0
+                ),
             }
         )
 
@@ -767,6 +864,9 @@ def load_projected_work_analytics(
             WorkCitationEvent.work_id,
             WorkCitationEvent.platform_code,
             func.count(WorkCitationEvent.id).label("citation_count"),
+            func.sum(case((actual_event, 1), else_=0)).label(
+                "actual_citation_count"
+            ),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
@@ -807,7 +907,11 @@ def load_projected_work_analytics(
         work_id = int(row.work_id)
         code = str(row.platform_code)
         summaries[work_id]["platforms"].append(
-            {**platform_map[code], "citation_count": int(row.citation_count)}
+            {
+                **platform_map[code],
+                "citation_count": int(row.citation_count),
+                "actual_citation_count": int(row.actual_citation_count or 0),
+            }
         )
 
     prompt_first = (
@@ -815,30 +919,27 @@ def load_projected_work_analytics(
             WorkCitationEvent.work_id,
             WorkCitationEvent.prompt_id,
             func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+            func.min(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_first_cited_at"),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id, WorkCitationEvent.prompt_id)
         .subquery()
     )
-    ranked_prompts = (
+    prompt_rows = db.execute(
         select(
             prompt_first.c.work_id,
             prompt_first.c.prompt_id,
-            func.row_number()
-            .over(
-                partition_by=prompt_first.c.work_id,
-                order_by=(prompt_first.c.first_cited_at, prompt_first.c.prompt_id),
-            )
-            .label("row_no"),
-        )
-        .subquery()
-    )
-    preview_rows = db.execute(
-        select(ranked_prompts.c.work_id, ranked_prompts.c.prompt_id).where(
-            ranked_prompts.c.row_no == 1
+            prompt_first.c.first_cited_at,
+            prompt_first.c.actual_first_cited_at,
+        ).order_by(
+            prompt_first.c.work_id,
+            prompt_first.c.first_cited_at,
+            prompt_first.c.prompt_id,
         )
     ).all()
-    prompt_ids = {int(row.prompt_id) for row in preview_rows}
+    prompt_ids = {int(row.prompt_id) for row in prompt_rows}
     prompt_map: dict[int, str] = {}
     if prompt_ids:
         prompt_map = {
@@ -847,13 +948,33 @@ def load_projected_work_analytics(
                 select(Prompt.id, Prompt.prompt_text).where(Prompt.id.in_(prompt_ids))
             ).all()
         }
-    for row in preview_rows:
-        work_id = int(row.work_id)
-        prompt_id = int(row.prompt_id)
+    rows_by_work: dict[int, list] = {}
+    for row in prompt_rows:
+        rows_by_work.setdefault(int(row.work_id), []).append(row)
+    for work_id, rows in rows_by_work.items():
+        first_total = rows[0]
         summaries[work_id]["citing_prompts_preview"] = [
-            {"prompt_id": prompt_id, "prompt_text": prompt_map.get(prompt_id, "")}
+            {
+                "prompt_id": int(first_total.prompt_id),
+                "prompt_text": prompt_map.get(int(first_total.prompt_id), ""),
+            }
         ]
         summaries[work_id]["remaining_prompt_count"] = max(
             0, summaries[work_id]["citing_prompt_count"] - 1
         )
+        actual_rows = sorted(
+            (row for row in rows if row.actual_first_cited_at is not None),
+            key=lambda row: (row.actual_first_cited_at, row.prompt_id),
+        )
+        if actual_rows:
+            first_actual = actual_rows[0]
+            summaries[work_id]["actual_citing_prompts_preview"] = [
+                {
+                    "prompt_id": int(first_actual.prompt_id),
+                    "prompt_text": prompt_map.get(int(first_actual.prompt_id), ""),
+                }
+            ]
+            summaries[work_id]["actual_remaining_prompt_count"] = max(
+                0, summaries[work_id]["actual_citing_prompt_count"] - 1
+            )
     return summaries

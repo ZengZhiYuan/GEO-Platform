@@ -73,7 +73,8 @@ from app.geo_monitoring.services.work_citation_tracking import (
 from app.geo_monitoring.weekly_report_input_models import WeeklyReportInput
 
 WEEKLY_OPERATIONS_SCOPE_SCHEMA_VERSION = 1
-WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION = 1
+# v2：作品引用事实增加 actual_ 实际引用口径；范围 schema 不随本需求机械升级。
+WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION = 2
 WEEKLY_OPERATIONS_SNAPSHOT_SCHEMA_VERSION = 1
 
 # 样本与选组上限（方案 §4.2）
@@ -1096,7 +1097,9 @@ def _publication_facts(
     *,
     promoted_work_ids: list[int],
     cited_work_count: int,
+    actual_cited_work_count: int,
     matched_answer_count: int,
+    actual_matched_answer_count: int | None,
 ) -> dict[str, Any]:
     published = _published_entries(payload)
     coverage = str(payload.get("publication_coverage") or "unknown")
@@ -1178,7 +1181,9 @@ def _publication_facts(
         "trackable_publication_count": trackable,
         "promoted_work_count": len(promoted_work_ids),
         "cited_work_count": cited_work_count,
+        "actual_cited_work_count": actual_cited_work_count,
         "matched_answer_count": matched_answer_count,
+        "actual_matched_answer_count": actual_matched_answer_count,
     }
 
 
@@ -1210,6 +1215,9 @@ def _cross_stats(
             "matched_not_top3": None,
             "unmatched_top3": None,
             "unmatched_not_top3": None,
+            "actual_matched_top3": None,
+            "actual_matched_not_top3": None,
+            "actual_matched_count": None,
             "matched_rate": None,
             "matched_top3_rate": None,
             "top3_rate": None,
@@ -1226,6 +1234,14 @@ def _cross_stats(
             WorkCitationEvent.project_id == project_id,
             WorkCitationEvent.observation_id == Observation.id,
             WorkCitationEvent.work_id.in_(tuple(promoted_work_ids) or (-1,)),
+        )
+    )
+    actual_matched_exists = exists(
+        select(WorkCitationEvent.id).where(
+            WorkCitationEvent.project_id == project_id,
+            WorkCitationEvent.observation_id == Observation.id,
+            WorkCitationEvent.work_id.in_(tuple(promoted_work_ids) or (-1,)),
+            WorkCitationEvent.actual_matched_citation_count > 0,
         )
     )
     top3_expr = case(
@@ -1263,6 +1279,7 @@ def _cross_stats(
             Observation.id,
             top3_expr.label("top3"),
             case((matched_exists, 1), else_=0).label("matched"),
+            case((actual_matched_exists, 1), else_=0).label("actual_matched"),
         )
         .select_from(Observation)
         .join(BrandState, and_(*join_conditions))
@@ -1287,10 +1304,24 @@ def _cross_stats(
         )
         .where(*conditions)
     ).all()
-    matched_top3 = sum(1 for _obs_id, top3, matched in rows if matched and top3)
-    matched_not_top3 = sum(1 for _obs_id, top3, matched in rows if matched and not top3)
-    unmatched_top3 = sum(1 for _obs_id, top3, matched in rows if not matched and top3)
-    unmatched_not_top3 = sum(1 for _obs_id, top3, matched in rows if not matched and not top3)
+    matched_top3 = sum(
+        1 for _obs_id, top3, matched, _actual in rows if matched and top3
+    )
+    matched_not_top3 = sum(
+        1 for _obs_id, top3, matched, _actual in rows if matched and not top3
+    )
+    unmatched_top3 = sum(
+        1 for _obs_id, top3, matched, _actual in rows if not matched and top3
+    )
+    unmatched_not_top3 = sum(
+        1 for _obs_id, top3, matched, _actual in rows if not matched and not top3
+    )
+    actual_matched_top3 = sum(
+        1 for _obs_id, top3, _matched, actual in rows if actual and top3
+    )
+    actual_matched_not_top3 = sum(
+        1 for _obs_id, top3, _matched, actual in rows if actual and not top3
+    )
     denominator = len(rows)
     top3_numerator = matched_top3 + unmatched_top3
     matched_total = matched_top3 + matched_not_top3
@@ -1306,6 +1337,9 @@ def _cross_stats(
         "matched_not_top3": matched_not_top3,
         "unmatched_top3": unmatched_top3,
         "unmatched_not_top3": unmatched_not_top3,
+        "actual_matched_top3": actual_matched_top3,
+        "actual_matched_not_top3": actual_matched_not_top3,
+        "actual_matched_count": actual_matched_top3 + actual_matched_not_top3,
         "matched_rate": _rate_text(
             Decimal(matched_total) / Decimal(denominator) if denominator else None
         ),
@@ -1330,20 +1364,25 @@ def _cited_work_count(
     project_id: int,
     scope: WeeklyOperationsScope,
     promoted_work_ids: list[int],
+    *,
+    actual_only: bool = False,
 ) -> int:
     if not promoted_work_ids:
         return 0
-    return len(
-        db.execute(
-            select(WorkCitationEvent.work_id)
-            .where(
-                WorkCitationEvent.project_id == project_id,
-                WorkCitationEvent.work_id.in_(tuple(promoted_work_ids)),
-                WorkCitationEvent.run_id.in_(tuple(scope.current_run_ids) or (-1,)),
-            )
-            .distinct()
-        ).scalars().all()
+    statement = (
+        select(WorkCitationEvent.work_id)
+        .where(
+            WorkCitationEvent.project_id == project_id,
+            WorkCitationEvent.work_id.in_(tuple(promoted_work_ids)),
+            WorkCitationEvent.run_id.in_(tuple(scope.current_run_ids) or (-1,)),
+        )
+        .distinct()
     )
+    if actual_only:
+        statement = statement.where(
+            WorkCitationEvent.actual_matched_citation_count > 0
+        )
+    return len(db.execute(statement).scalars().all())
 
 
 # ---------- 第 5 章样本 ----------
@@ -1862,12 +1901,20 @@ def build_weekly_operations_facts(
     cited_work_count = _cited_work_count(
         db, report.project_id, frozen_scope, promoted_work_ids
     )
+    actual_cited_work_count = _cited_work_count(
+        db,
+        report.project_id,
+        frozen_scope,
+        promoted_work_ids,
+        actual_only=True,
+    )
     matched_answers = (
         (cross_stats["matched_top3"] + cross_stats["matched_not_top3"])
         if cross_stats["matched_top3"] is not None
         and cross_stats["matched_not_top3"] is not None
         else None
     )
+    actual_matched_answers = cross_stats.get("actual_matched_count")
     publication_facts = _publication_facts(
         db,
         frozen_scope,
@@ -1876,7 +1923,9 @@ def build_weekly_operations_facts(
         missing_cross_weeks,
         promoted_work_ids=promoted_work_ids,
         cited_work_count=cited_work_count,
+        actual_cited_work_count=actual_cited_work_count,
         matched_answer_count=matched_answers,
+        actual_matched_answer_count=actual_matched_answers,
     )
 
     groups = _select_chapter5_groups(

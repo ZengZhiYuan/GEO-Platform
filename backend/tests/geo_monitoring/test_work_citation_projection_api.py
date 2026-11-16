@@ -23,7 +23,10 @@ from app.geo_monitoring.observation_models import (
     CURRENT_METRIC_VERSION,
     CURRENT_NORMALIZATION_VERSION,
 )
-from app.geo_monitoring.services.work_citation_projection import replace_run_projection
+from app.geo_monitoring.services.work_citation_projection import (
+    CURRENT_WORK_CITATION_PROJECTION_VERSION,
+    replace_run_projection,
+)
 from tests.geo_monitoring.test_work_citation_tracking_api import (
     _create_project,
     _create_work,
@@ -121,7 +124,7 @@ def _seed_run_state(
                 project_id=project.id,
                 run_id=run_id,
                 status=status,
-                projection_version=1,
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 source_fact_schema_version=run.fact_schema_version,
                 project_timezone_snapshot=project.timezone,
                 processed_at=processed_at,
@@ -150,9 +153,16 @@ def _seed_work_state(
     processed_at: datetime | None = None,
     projected_event_count: int = 0,
     coverage_start_at: datetime | None = datetime(2026, 7, 17, 10, 0, 0),
+    coverage_through_at: datetime | None = datetime(2026, 8, 16, 10, 0, 0),
+    projection_version: int | None = None,
+    completed_projection_version: int | None = None,
     error_code: str | None = None,
     dispatch_token: str | None = None,
 ) -> None:
+    if projection_version is None:
+        projection_version = CURRENT_WORK_CITATION_PROJECTION_VERSION
+    if completed_projection_version is None:
+        completed_projection_version = CURRENT_WORK_CITATION_PROJECTION_VERSION
     """播种/改写作品投影状态行：已存在（如 create_works 已建行）则原地更新，否则插入。"""
     with session_factory() as db:
         existing = db.execute(
@@ -173,6 +183,9 @@ def _seed_work_state(
             existing.dispatch_token = dispatch_token
             existing.projected_event_count = projected_event_count
             existing.coverage_start_at = coverage_start_at
+            existing.coverage_through_at = coverage_through_at
+            existing.projection_version = projection_version
+            existing.completed_projection_version = completed_projection_version
             existing.processed_at = (
                 processed_at if processed_at is not None else completed_at
             )
@@ -191,11 +204,13 @@ def _seed_work_state(
                     completed_generation=completed_generation,
                     window_start_at=window_start_at,
                     requested_at=requested_at,
-                    projection_version=1,
+                    projection_version=projection_version,
                     dispatch_not_before=requested_at,
                     dispatch_token=dispatch_token,
                     projected_event_count=projected_event_count,
                     coverage_start_at=coverage_start_at,
+                    coverage_through_at=coverage_through_at,
+                    completed_projection_version=completed_projection_version,
                     processed_at=(
                         processed_at if processed_at is not None else completed_at
                     ),
@@ -333,6 +348,71 @@ def test_works_projection_status_mapping(
         assert item["citation_summary"] is not None
         assert item["citation_summary"]["citation_count"] == expected_summary_count
         assert item["citation_summary"]["citing_prompt_count"] == 0
+
+
+def test_version_upgrade_request_does_not_relabel_old_snapshot(
+    client, session_factory, project_id, monkeypatch
+):
+    """新请求只更新请求版本；旧成功快照必须保持 stale，不得宣称为新口径完成。"""
+    work = _create_work(client, project_id, url="https://example.com/old-snapshot")
+    _seed_work_state(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        status="pending",
+        requested_generation=2,
+        completed_generation=1,
+        projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+        completed_projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION - 1,
+    )
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params=_common_params(),
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    projection = response["data"]["items"][0]["projection"]
+    assert projection["has_snapshot"] is True
+    assert projection["status"] == "stale"
+    assert projection["is_current"] is False
+    assert projection["is_complete"] is False
+    assert projection["error_code"] == "projection_range_incomplete"
+
+
+def test_coverage_uses_scanned_end_not_finished_time(
+    client, session_factory, project_id, monkeypatch
+):
+    """覆盖上界取成功扫描冻结上界，不能用 completed_at（处理完成时间）冒充。"""
+    work = _create_work(client, project_id, url="https://example.com/scanned-end")
+    _seed_work_state(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        coverage_through_at=datetime(2026, 8, 1, 0, 0, 0),
+        completed_at=datetime(2026, 8, 16, 10, 5, 0),
+    )
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params=_common_params(),
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    projection = response["data"]["items"][0]["projection"]
+    assert projection["coverage_through_at"] == "2026-08-01T00:00:00+00:00"
+    assert projection["is_complete"] is False
+    assert projection["error_code"] == "projection_range_incomplete"
 
 
 def _replace_run_projection(session_factory, run_id: int) -> None:
@@ -1558,7 +1638,7 @@ def test_trend_zero_fill_and_prompt_dedup(
                 project_id=project_id,
                 run_id=run.id,
                 status="completed",
-                projection_version=1,
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 source_fact_schema_version=run.fact_schema_version,
                 project_timezone_snapshot=project.timezone,
                 processed_at=datetime.now(),

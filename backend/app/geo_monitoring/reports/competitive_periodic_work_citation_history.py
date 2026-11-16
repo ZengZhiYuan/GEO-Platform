@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BusinessException
@@ -43,7 +43,8 @@ from app.geo_monitoring.services.observation_scope import (
 )
 
 # 2.6 冻结快照独立版本化：不复用（也不升级）data_scope_snapshot 的 scope_schema_version。
-WORK_CITATION_HISTORY_SCHEMA_VERSION = "1.0"
+# 2.0 新增总/实际双口径；1.0 历史快照保持原字段、原值与旧实际引用口径。
+WORK_CITATION_HISTORY_SCHEMA_VERSION = "2.0"
 
 # 快照缺失 / 损坏 / 身份不一致统一按既有 40923 终止，绝不回退实时历史查询。
 WORK_CITATION_HISTORY_UNAVAILABLE_MESSAGE = (
@@ -61,8 +62,8 @@ _MAX_ERROR_FIELDS = 8
 # ---------- 快照 Schema ----------
 
 
-class WorkCitationHistoryRow(BaseModel):
-    """2.6 单篇作品卡片：可见字段与 2.4 对齐，不重复展示“非上周新发”标签。"""
+class WorkCitationHistoryRowV1(BaseModel):
+    """2.6 单篇作品卡片（V1 历史快照，原字段与原实际引用口径）。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -80,14 +81,43 @@ class WorkCitationHistoryRow(BaseModel):
     last_cited_at: str
 
     @model_validator(mode="after")
-    def validate_question_count(self) -> "WorkCitationHistoryRow":
+    def validate_question_count(self) -> "WorkCitationHistoryRowV1":
         if self.question_count != len(self.questions):
             raise ValueError("question_count_mismatch")
         return self
 
 
-class WorkCitationHistorySection(BaseModel):
-    """2.6 章节业务数据：计数与明细必须自洽。"""
+class WorkCitationHistoryRowV2(WorkCitationHistoryRowV1):
+    """V2 作品卡片：总引用为原字段，actual_ 为真实正文引用口径。
+
+    允许总引用 > 0、实际引用 = 0 的仅参考作品；无实际引用时实际时间与
+    实际问题列表必须为空，禁止用 0 伪造时间。
+    """
+
+    actual_citation_count: int = Field(ge=0)
+    actual_last_cited_at: str | None
+    actual_citing_platforms: list[str]
+    actual_question_count: int = Field(ge=0)
+    actual_questions: list[str]
+
+    @model_validator(mode="after")
+    def validate_actual_metrics(self) -> "WorkCitationHistoryRowV2":
+        if self.actual_citation_count > self.citation_count:
+            raise ValueError("actual_citation_count_exceeds_total")
+        if self.actual_question_count != len(self.actual_questions):
+            raise ValueError("actual_question_count_mismatch")
+        if self.actual_citation_count == 0:
+            if (
+                self.actual_last_cited_at is not None
+                or self.actual_citing_platforms
+                or self.actual_questions
+            ):
+                raise ValueError("actual_metrics_present_without_citation")
+        return self
+
+
+class WorkCitationHistorySectionV1(BaseModel):
+    """2.6 章节业务数据（V1）：计数与明细必须自洽。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -95,10 +125,10 @@ class WorkCitationHistorySection(BaseModel):
     as_of: str
     active_tracked_work_count: int = Field(ge=0)
     historically_cited_work_count: int = Field(ge=0)
-    works: list[WorkCitationHistoryRow]
+    works: list[WorkCitationHistoryRowV1]
 
     @model_validator(mode="after")
-    def validate_work_count(self) -> "WorkCitationHistorySection":
+    def validate_work_count(self) -> "WorkCitationHistorySectionV1":
         if self.historically_cited_work_count != len(self.works):
             raise ValueError("historically_cited_work_count_mismatch")
         if len({row.work_id for row in self.works}) != len(self.works):
@@ -106,12 +136,25 @@ class WorkCitationHistorySection(BaseModel):
         return self
 
 
-class WorkCitationHistorySnapshot(BaseModel):
-    """正式报告内部冻结快照：报告身份 + 章节业务数据。
+class WorkCitationHistorySectionV2(WorkCitationHistorySectionV1):
+    """2.6 章节业务数据（V2）：总/实际作品计数分别自洽。"""
 
-    该 JSON 不进入 ``data_scope_snapshot``，不通过普通报告 API 返回，不写日志，
-    也不进入 ``report_llm_input_snapshot``。
-    """
+    historically_cited_work_count: int = Field(ge=0)
+    actual_historically_cited_work_count: int = Field(ge=0)
+    works: list[WorkCitationHistoryRowV2]
+
+    @model_validator(mode="after")
+    def validate_actual_work_count(self) -> "WorkCitationHistorySectionV2":
+        actual_count = sum(
+            1 for row in self.works if row.actual_citation_count > 0
+        )
+        if self.actual_historically_cited_work_count != actual_count:
+            raise ValueError("actual_historically_cited_work_count_mismatch")
+        return self
+
+
+class WorkCitationHistorySnapshotV1(BaseModel):
+    """正式报告内部冻结快照 V1：报告身份 + 章节业务数据。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -119,7 +162,19 @@ class WorkCitationHistorySnapshot(BaseModel):
     project_id: int = Field(ge=1)
     period_end: datetime
     captured_at: datetime
-    section: WorkCitationHistorySection
+    section: WorkCitationHistorySectionV1
+
+
+class WorkCitationHistorySnapshotV2(BaseModel):
+    """正式报告内部冻结快照 V2：总/实际双口径与明确版本标识。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["2.0"]
+    project_id: int = Field(ge=1)
+    period_end: datetime
+    captured_at: datetime
+    section: WorkCitationHistorySectionV2
 
 
 # ---------- 错误构造 ----------
@@ -227,6 +282,23 @@ def _aggregate_cited_works(
                 TrackedWork.created_at,
                 func.count(WorkCitationEvent.id).label("citation_count"),
                 func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+                func.sum(
+                    case(
+                        (
+                            WorkCitationEvent.actual_matched_citation_count > 0,
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("actual_citation_count"),
+                func.max(
+                    case(
+                        (
+                            WorkCitationEvent.actual_matched_citation_count > 0,
+                            WorkCitationEvent.business_at,
+                        )
+                    )
+                ).label("actual_last_cited_at"),
             )
             .select_from(TrackedWork)
             .join(WorkCitationEvent, WorkCitationEvent.work_id == TrackedWork.id)
@@ -246,16 +318,24 @@ def _load_platform_names(db: Session, codes: set[str]) -> dict[str, str]:
 
 
 def _load_citing_platforms_by_work(
-    db: Session, conditions: tuple[Any, ...]
+    db: Session,
+    conditions: tuple[Any, ...],
+    *,
+    actual_only: bool = False,
 ) -> dict[int, list[str]]:
     """每作品的引用平台去重：``work_id + platform_code`` 唯一，缺元数据回退 code。"""
-    rows = db.execute(
+    statement = (
         select(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
         .select_from(WorkCitationEvent)
         .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
         .where(*conditions)
         .distinct()
-    ).all()
+    )
+    if actual_only:
+        statement = statement.where(
+            WorkCitationEvent.actual_matched_citation_count > 0
+        )
+    rows = db.execute(statement).all()
     name_map = _load_platform_names(
         db, {str(code) for _work_id, code in rows if code}
     )
@@ -268,10 +348,13 @@ def _load_citing_platforms_by_work(
 
 
 def _load_questions_by_work(
-    db: Session, conditions: tuple[Any, ...]
+    db: Session,
+    conditions: tuple[Any, ...],
+    *,
+    actual_only: bool = False,
 ) -> dict[int, list[str]]:
     """每作品涉及问题：``work_id + prompt_id`` 去重，按首次引用时间稳定排序。"""
-    rows = db.execute(
+    statement = (
         select(
             WorkCitationEvent.work_id,
             WorkCitationEvent.prompt_id,
@@ -286,7 +369,12 @@ def _load_questions_by_work(
             func.min(WorkCitationEvent.business_at),
             WorkCitationEvent.prompt_id,
         )
-    ).all()
+    )
+    if actual_only:
+        statement = statement.where(
+            WorkCitationEvent.actual_matched_citation_count > 0
+        )
+    rows = db.execute(statement).all()
     prompt_ids = {int(row.prompt_id) for row in rows}
     prompt_map: dict[int, str] = {}
     if prompt_ids:
@@ -318,14 +406,22 @@ def _build_section(
     conditions = _history_conditions(project_id, period_end)
     aggregate_rows = _aggregate_cited_works(db, conditions)
     platforms_by_work = _load_citing_platforms_by_work(db, conditions)
+    actual_platforms_by_work = _load_citing_platforms_by_work(
+        db, conditions, actual_only=True
+    )
     questions_by_work = _load_questions_by_work(db, conditions)
+    actual_questions_by_work = _load_questions_by_work(
+        db, conditions, actual_only=True
+    )
 
     rows: list[dict[str, Any]] = []
     sort_keys: list[float] = []
     for row in aggregate_rows:
         work_id = int(row.id)
         questions = questions_by_work.get(work_id) or []
+        actual_questions = actual_questions_by_work.get(work_id) or []
         last_cited_at = row.last_cited_at
+        actual_last_cited_at = row.actual_last_cited_at
         rows.append(
             {
                 "work_id": work_id,
@@ -340,6 +436,18 @@ def _build_section(
                 "citation_count": int(row.citation_count or 0),
                 # 最近引用 = MAX(business_at)，按项目时区格式化
                 "last_cited_at": format_local_datetime(last_cited_at, timezone),
+                "actual_citation_count": int(row.actual_citation_count or 0),
+                "actual_last_cited_at": (
+                    format_local_datetime(actual_last_cited_at, timezone)
+                    if actual_last_cited_at is not None
+                    else None
+                ),
+                "actual_citing_platforms": actual_platforms_by_work.get(
+                    work_id
+                )
+                or [],
+                "actual_question_count": len(actual_questions),
+                "actual_questions": actual_questions,
             }
         )
         # datetime 不能直接取负值：保留 UTC 时间戳数值作为排序键
@@ -362,6 +470,9 @@ def _build_section(
         "as_of": format_local_datetime(period_end, timezone),
         "active_tracked_work_count": _count_active_works(db, project_id),
         "historically_cited_work_count": len(works),
+        "actual_historically_cited_work_count": sum(
+            1 for row in works if int(row["actual_citation_count"]) > 0
+        ),
         "works": works,
     }
 
@@ -384,7 +495,9 @@ def build_work_citation_history_snapshot(
         "captured_at": to_store(now_store()),
         "section": _build_section(db, project_id, period_end, timezone),
     }
-    return WorkCitationHistorySnapshot.model_validate(payload).model_dump(mode="json")
+    return WorkCitationHistorySnapshotV2.model_validate(payload).model_dump(
+        mode="json"
+    )
 
 
 def validate_work_citation_history_snapshot(
@@ -401,8 +514,18 @@ def validate_work_citation_history_snapshot(
         raise work_citation_history_snapshot_error(
             fields=[_SNAPSHOT_FIELD], reason="missing_or_not_a_dict"
         )
+    schema_version = payload.get("schema_version")
+    snapshot_model = {
+        "1.0": WorkCitationHistorySnapshotV1,
+        "2.0": WorkCitationHistorySnapshotV2,
+    }.get(schema_version)
+    if snapshot_model is None:
+        raise work_citation_history_snapshot_error(
+            fields=[f"{_SNAPSHOT_FIELD}.schema_version"],
+            reason="unsupported_schema_version",
+        )
     try:
-        parsed = WorkCitationHistorySnapshot.model_validate(payload)
+        parsed = snapshot_model.model_validate(payload)
     except ValidationError as exc:
         raise work_citation_history_snapshot_error(
             fields=_error_fields(exc), reason=_error_reason(exc)

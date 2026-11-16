@@ -34,11 +34,12 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import Select, and_, func, or_, select, true, update
+from sqlalchemy import Select, and_, case, func, or_, select, true, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.timezone import now_store, store_to_utc
 from app.geo_monitoring.models import (
+    MonitorProject,
     TrackedWork,
     WorkCitationDaily,
     WorkCitationEvent,
@@ -548,17 +549,41 @@ def _collect_reconcile_candidates(
     return work_ids, run_ids, truncated
 
 
+def _aware_equal(left, right) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    return store_to_utc(left) == store_to_utc(right)
+
+
+def _day_fully_in_window(
+    stat_date: date,
+    timezone: str,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> bool:
+    """自然日（项目时区）是否完整落在成功快照覆盖区间 [start, end) 内。"""
+    tz = ZoneInfo(timezone)
+    day_start = datetime.combine(stat_date, datetime.min.time(), tzinfo=tz)
+    day_end = datetime.combine(
+        stat_date + timedelta(days=1), datetime.min.time(), tzinfo=tz
+    )
+    return day_start >= start_utc and day_end <= end_utc
+
+
 def _check_reconcile_batch(
     db: Session,
     work_ids: list[int],
     run_ids: list[int],
 ) -> tuple[int, int]:
-    """比较一批候选的 event count / bucket count / 最早最晚业务时间。
+    """比较一批候选的总/actual 事件、桶、Prompt 去重与时间。
 
     返回 ``(compared_works, compared_runs)``；差异只写 P3 ``reconcile`` 请求
-    或 Run stale 标记，绝不内联重建 Event/Daily。
+    或 Run stale 标记，绝不内联重建 Event/Daily。作品比较范围严格限定在该
+    成功快照声明的覆盖区间，避免把全历史事件数与本轮窗口计数混比；旧版本或
+    缺覆盖上界的快照直接安排重建，不做错误的“全历史”对账。
     """
     from app.geo_monitoring.services.work_citation_projection import (
+        CURRENT_WORK_CITATION_PROJECTION_VERSION,
         mark_run_projection_stale,
     )
     from app.geo_monitoring.services.work_citation_projection_state import (
@@ -583,74 +608,178 @@ def _check_reconcile_batch(
                 select(TrackedWork).where(TrackedWork.id.in_(work_ids))
             ).scalars().all()
         }
-        actual_events = {
-            row.work_id: (row.count, row.min_at, row.max_at)
-            for row in db.execute(
-                select(
-                    WorkCitationEvent.work_id,
-                    func.count().label("count"),
-                    func.min(WorkCitationEvent.business_at).label("min_at"),
-                    func.max(WorkCitationEvent.business_at).label("max_at"),
+        project_timezones = {
+            int(pid): str(tz)
+            for pid, tz in db.execute(
+                select(MonitorProject.id, MonitorProject.timezone).where(
+                    MonitorProject.id.in_(
+                        {work.project_id for work in works.values()}
+                    )
                 )
-                .where(WorkCitationEvent.work_id.in_(work_ids))
-                .group_by(WorkCitationEvent.work_id)
             ).all()
         }
-        daily_agg = {
-            row.work_id: (row.count, row.min_at, row.max_at)
-            for row in db.execute(
-                select(
-                    WorkCitationDaily.work_id,
-                    func.count().label("count"),
-                    func.min(WorkCitationDaily.first_cited_at).label("min_at"),
-                    func.max(WorkCitationDaily.last_cited_at).label("max_at"),
-                )
-                .where(WorkCitationDaily.work_id.in_(work_ids))
-                .group_by(WorkCitationDaily.work_id)
-            ).all()
-        }
-        bucket_keys: dict[int, set[tuple]] = {}
-        for work_id, stat_date, platform_code in db.execute(
-            select(
-                WorkCitationEvent.work_id,
-                WorkCitationEvent.stat_date,
-                WorkCitationEvent.platform_code,
-            )
-            .where(WorkCitationEvent.work_id.in_(work_ids))
-            .distinct()
-        ).all():
-            bucket_keys.setdefault(work_id, set()).add((stat_date, platform_code))
-
+        eligible_states: dict[int, WorkCitationWorkProjectionState] = {}
         for work_id in work_ids:
             state = states.get(work_id)
             work = works.get(work_id)
             if state is None or work is None or state.completed_generation <= 0:
                 continue
             compared_works += 1
-            actual = actual_events.get(work_id)
-            daily = daily_agg.get(work_id)
-            actual_min = actual[1] if actual is not None else None
-            actual_max = actual[2] if actual is not None else None
-            daily_min = daily[1] if daily is not None else None
-            daily_max = daily[2] if daily is not None else None
-            mismatch = (
-                state.projected_event_count != (actual[0] if actual is not None else 0)
-                or len(bucket_keys.get(work_id, ())) != (daily[0] if daily is not None else 0)
-                or (
-                    actual_min is not None
-                    and daily_min is not None
-                    and store_to_utc(actual_min) != store_to_utc(daily_min)
-                )
-                or (
-                    actual_max is not None
-                    and daily_max is not None
-                    and store_to_utc(actual_max) != store_to_utc(daily_max)
-                )
-            )
-            if mismatch:
+            if (
+                state.completed_projection_version
+                != CURRENT_WORK_CITATION_PROJECTION_VERSION
+                or state.coverage_start_at is None
+                or state.coverage_through_at is None
+            ):
                 request_work_projection(
                     db, work, reason="reconcile", operation="rebuild", priority=3
                 )
+                continue
+            eligible_states[work_id] = state
+
+        if eligible_states:
+            ids = list(eligible_states)
+            event_order = (
+                WorkCitationEvent.work_id,
+                WorkCitationEvent.stat_date,
+                WorkCitationEvent.platform_code,
+            )
+            event_rows = db.execute(
+                select(
+                    WorkCitationEvent.work_id,
+                    WorkCitationEvent.stat_date,
+                    WorkCitationEvent.platform_code,
+                    func.count().label("citation_count"),
+                    func.sum(WorkCitationEvent.matched_citation_count).label(
+                        "matched_citation_count"
+                    ),
+                    func.sum(WorkCitationEvent.actual_matched_citation_count).label(
+                        "actual_matched_citation_count"
+                    ),
+                    func.sum(
+                        case(
+                            (
+                                WorkCitationEvent.actual_matched_citation_count > 0,
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("actual_citation_count"),
+                    func.count(
+                        func.distinct(WorkCitationEvent.prompt_id)
+                    ).label("prompt_count"),
+                    func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+                    func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+                    func.min(
+                        case(
+                            (
+                                WorkCitationEvent.actual_matched_citation_count > 0,
+                                WorkCitationEvent.business_at,
+                            )
+                        )
+                    ).label("actual_first_cited_at"),
+                    func.max(
+                        case(
+                            (
+                                WorkCitationEvent.actual_matched_citation_count > 0,
+                                WorkCitationEvent.business_at,
+                            )
+                        )
+                    ).label("actual_last_cited_at"),
+                )
+                .join(
+                    WorkCitationWorkProjectionState,
+                    WorkCitationWorkProjectionState.work_id
+                    == WorkCitationEvent.work_id,
+                )
+                .where(
+                    WorkCitationEvent.work_id.in_(ids),
+                    WorkCitationEvent.business_at
+                    >= WorkCitationWorkProjectionState.coverage_start_at,
+                    WorkCitationEvent.business_at
+                    < WorkCitationWorkProjectionState.coverage_through_at,
+                )
+                .group_by(*event_order)
+            ).all()
+            daily_rows = db.execute(
+                select(WorkCitationDaily).where(
+                    WorkCitationDaily.work_id.in_(ids)
+                )
+            ).scalars().all()
+
+            event_buckets: dict[int, dict[tuple, object]] = {}
+            for row in event_rows:
+                event_buckets.setdefault(int(row.work_id), {})[
+                    (row.stat_date, str(row.platform_code))
+                ] = row
+            daily_buckets: dict[int, dict[tuple, WorkCitationDaily]] = {}
+            for row in daily_rows:
+                daily_buckets.setdefault(int(row.work_id), {})[
+                    (row.stat_date, str(row.platform_code))
+                ] = row
+
+            for work_id, state in eligible_states.items():
+                work = works[work_id]
+                tz_name = project_timezones.get(work.project_id) or "Asia/Shanghai"
+                start_utc = store_to_utc(state.coverage_start_at)
+                through_utc = store_to_utc(state.coverage_through_at)
+                work_events = event_buckets.get(work_id, {})
+                total_events = sum(
+                    int(bucket.citation_count) for bucket in work_events.values()
+                )
+                full_day_events = {
+                    key: bucket
+                    for key, bucket in work_events.items()
+                    if _day_fully_in_window(key[0], tz_name, start_utc, through_utc)
+                }
+                full_day_daily = {
+                    key: bucket
+                    for key, bucket in daily_buckets.get(work_id, {}).items()
+                    if _day_fully_in_window(key[0], tz_name, start_utc, through_utc)
+                }
+                mismatch = state.projected_event_count != total_events
+                if not mismatch:
+                    if set(full_day_events) != set(full_day_daily):
+                        mismatch = True
+                    else:
+                        for key, bucket in full_day_events.items():
+                            daily = full_day_daily[key]
+                            if (
+                                int(daily.citation_count)
+                                != int(bucket.citation_count)
+                                or int(daily.matched_citation_count)
+                                != int(bucket.matched_citation_count or 0)
+                                or int(daily.actual_citation_count)
+                                != int(bucket.actual_citation_count or 0)
+                                or int(daily.actual_matched_citation_count)
+                                != int(bucket.actual_matched_citation_count or 0)
+                                or int(daily.daily_citing_prompt_count)
+                                != int(bucket.prompt_count or 0)
+                                or _aware_equal(
+                                    daily.first_cited_at, bucket.first_cited_at
+                                )
+                                is False
+                                or _aware_equal(
+                                    daily.last_cited_at, bucket.last_cited_at
+                                )
+                                is False
+                                or _aware_equal(
+                                    daily.actual_first_cited_at,
+                                    bucket.actual_first_cited_at,
+                                )
+                                is False
+                                or _aware_equal(
+                                    daily.actual_last_cited_at,
+                                    bucket.actual_last_cited_at,
+                                )
+                                is False
+                            ):
+                                mismatch = True
+                                break
+                if mismatch:
+                    request_work_projection(
+                        db, work, reason="reconcile", operation="rebuild", priority=3
+                    )
 
     if run_ids:
         states = {

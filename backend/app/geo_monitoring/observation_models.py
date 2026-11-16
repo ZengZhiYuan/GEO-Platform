@@ -406,26 +406,25 @@ class ObservationCitation(SegmentIdBaseModel):
             "normalized_domain",
             "observation_id",
         ),
+        # 总引用口径不限制 is_citation：索引覆盖 true / false 全部来源事实。
         Index(
             "ix_geo_observation_citation_match_hash_observation",
             "url_match_version",
             "url_match_hash",
             "observation_id",
-            postgresql_where=text(
-                "is_citation = true AND url_match_hash IS NOT NULL"
-            ),
-            sqlite_where=text("is_citation = 1 AND url_match_hash IS NOT NULL"),
+            postgresql_where=text("url_match_hash IS NOT NULL"),
+            sqlite_where=text("url_match_hash IS NOT NULL"),
         ),
         Index(
             "ix_geo_observation_citation_legacy_url_observation",
             text("substr(normalized_url, 1, 256)"),
             "observation_id",
             postgresql_where=text(
-                "is_citation = true AND url_match_version IS NULL "
+                "url_match_version IS NULL "
                 "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
             ),
             sqlite_where=text(
-                "is_citation = 1 AND url_match_version IS NULL "
+                "url_match_version IS NULL "
                 "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
             ),
         ),
