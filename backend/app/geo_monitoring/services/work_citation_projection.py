@@ -81,7 +81,7 @@ from app.geo_monitoring.services.work_citation_projection_dispatch import (
 
 logger = logging.getLogger(__name__)
 
-CURRENT_WORK_CITATION_PROJECTION_VERSION = 1
+CURRENT_WORK_CITATION_PROJECTION_VERSION = 2
 
 _ANALYSIS_READY = frozenset({"completed", "partial_success"})
 
@@ -112,6 +112,7 @@ _WORK_EVENT_STAGING_DDL = text(
     stat_date date NOT NULL,
     source_collected_at timestamptz,
     matched_citation_count integer NOT NULL,
+    actual_matched_citation_count integer NOT NULL,
     projection_version integer NOT NULL,
     source_fact_schema_version integer NOT NULL
 ) ON COMMIT PRESERVE ROWS"""
@@ -132,6 +133,7 @@ _EVENT_STAGING = Table(
     Column("stat_date", Date, nullable=False),
     Column("source_collected_at", DateTime(timezone=True), nullable=True),
     Column("matched_citation_count", Integer, nullable=False),
+    Column("actual_matched_citation_count", Integer, nullable=False),
     Column("projection_version", Integer, nullable=False),
     Column("source_fact_schema_version", Integer, nullable=False),
 )
@@ -148,6 +150,7 @@ _EVENT_STAGING_SRC_COLUMNS = [
     _EVENT_STAGING.c.stat_date,
     _EVENT_STAGING.c.source_collected_at,
     _EVENT_STAGING.c.matched_citation_count,
+    _EVENT_STAGING.c.actual_matched_citation_count,
     _EVENT_STAGING.c.projection_version,
     _EVENT_STAGING.c.source_fact_schema_version,
 ]
@@ -164,6 +167,7 @@ _EVENT_TARGET_COLUMNS = [
     WorkCitationEvent.__table__.c.stat_date,
     WorkCitationEvent.__table__.c.source_collected_at,
     WorkCitationEvent.__table__.c.matched_citation_count,
+    WorkCitationEvent.__table__.c.actual_matched_citation_count,
     WorkCitationEvent.__table__.c.projection_version,
     WorkCitationEvent.__table__.c.source_fact_schema_version,
 ]
@@ -356,6 +360,16 @@ def _build_run_events(
             func.count(func.distinct(ObservationCitation.id)).label(
                 "matched_citation_count"
             ),
+            func.count(
+                func.distinct(
+                    case(
+                        (
+                            ObservationCitation.is_citation.is_(True),
+                            ObservationCitation.id,
+                        )
+                    )
+                )
+            ).label("actual_matched_citation_count"),
         )
         .select_from(TrackedWorkUrlAlias)
         .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
@@ -382,7 +396,6 @@ def _build_run_events(
             Observation.status == "success",
             Observation.is_valid.is_(True),
             Observation.collected_at.is_not(None),
-            ObservationCitation.is_citation.is_(True),
             MonitorRun.id == run.id,
             MonitorRun.is_deleted.is_(False),
             MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
@@ -418,6 +431,9 @@ def _build_run_events(
                 stat_date=stat_date,
                 source_collected_at=source_collected_at,
                 matched_citation_count=int(row.matched_citation_count),
+                actual_matched_citation_count=int(
+                    row.actual_matched_citation_count
+                ),
                 projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 source_fact_schema_version=run.fact_schema_version,
             )
@@ -452,6 +468,41 @@ def rebuild_daily_buckets(db: Session, keys: set[DailyBucketKey]) -> None:
             ),
             func.min(WorkCitationEvent.business_at).label("first_cited_at"),
             func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+            func.sum(
+                case(
+                    (WorkCitationEvent.actual_matched_citation_count > 0, 1),
+                    else_=0,
+                )
+            ).label("actual_citation_count"),
+            func.sum(WorkCitationEvent.actual_matched_citation_count).label(
+                "actual_matched_citation_count"
+            ),
+            func.count(
+                func.distinct(
+                    case(
+                        (
+                            WorkCitationEvent.actual_matched_citation_count > 0,
+                            WorkCitationEvent.prompt_id,
+                        )
+                    )
+                )
+            ).label("actual_daily_citing_prompt_count"),
+            func.min(
+                case(
+                    (
+                        WorkCitationEvent.actual_matched_citation_count > 0,
+                        WorkCitationEvent.business_at,
+                    )
+                )
+            ).label("actual_first_cited_at"),
+            func.max(
+                case(
+                    (
+                        WorkCitationEvent.actual_matched_citation_count > 0,
+                        WorkCitationEvent.business_at,
+                    )
+                )
+            ).label("actual_last_cited_at"),
         )
         .where(key_condition)
         .group_by(
@@ -491,6 +542,15 @@ def rebuild_daily_buckets(db: Session, keys: set[DailyBucketKey]) -> None:
                 daily_citing_prompt_count=int(row.daily_citing_prompt_count),
                 first_cited_at=row.first_cited_at,
                 last_cited_at=row.last_cited_at,
+                actual_citation_count=int(row.actual_citation_count or 0),
+                actual_matched_citation_count=int(
+                    row.actual_matched_citation_count or 0
+                ),
+                actual_daily_citing_prompt_count=int(
+                    row.actual_daily_citing_prompt_count or 0
+                ),
+                actual_first_cited_at=row.actual_first_cited_at,
+                actual_last_cited_at=row.actual_last_cited_at,
                 projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 rebuilt_at=rebuilt_at,
             )
@@ -578,7 +638,6 @@ def _work_event_where_conditions(
         Observation.status == "success",
         Observation.is_valid.is_(True),
         Observation.collected_at.is_not(None),
-        ObservationCitation.is_citation.is_(True),
         MonitorRun.is_deleted.is_(False),
         MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
         MonitorRun.analysis_status.in_(("completed", "partial_success")),
@@ -619,6 +678,16 @@ def _build_work_events(
             func.count(func.distinct(ObservationCitation.id)).label(
                 "matched_citation_count"
             ),
+            func.count(
+                func.distinct(
+                    case(
+                        (
+                            ObservationCitation.is_citation.is_(True),
+                            ObservationCitation.id,
+                        )
+                    )
+                )
+            ).label("actual_matched_citation_count"),
             MonitorRun.completed_at.label("completed_at"),
             MonitorRun.fact_schema_version.label("fact_schema_version"),
             TrackedWork.tenant_id.label("tenant_id"),
@@ -675,6 +744,9 @@ def _build_work_events(
                     else None
                 ),
                 matched_citation_count=int(row.matched_citation_count),
+                actual_matched_citation_count=int(
+                    row.actual_matched_citation_count
+                ),
                 projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 source_fact_schema_version=int(row.fact_schema_version),
             )
@@ -1064,6 +1136,7 @@ def _event_to_dict(event: WorkCitationEvent) -> dict:
         "stat_date": event.stat_date,
         "source_collected_at": event.source_collected_at,
         "matched_citation_count": event.matched_citation_count,
+        "actual_matched_citation_count": event.actual_matched_citation_count,
         "projection_version": event.projection_version,
         "source_fact_schema_version": event.source_fact_schema_version,
     }
@@ -1098,6 +1171,16 @@ def _work_events_staging_select(
             func.count(func.distinct(ObservationCitation.id)).label(
                 "matched_citation_count"
             ),
+            func.count(
+                func.distinct(
+                    case(
+                        (
+                            ObservationCitation.is_citation.is_(True),
+                            ObservationCitation.id,
+                        )
+                    )
+                )
+            ).label("actual_matched_citation_count"),
             literal(CURRENT_WORK_CITATION_PROJECTION_VERSION).label(
                 "projection_version"
             ),
@@ -1157,6 +1240,16 @@ def _run_events_staging_select(run: MonitorRun, project: MonitorProject):
             func.count(func.distinct(ObservationCitation.id)).label(
                 "matched_citation_count"
             ),
+            func.count(
+                func.distinct(
+                    case(
+                        (
+                            ObservationCitation.is_citation.is_(True),
+                            ObservationCitation.id,
+                        )
+                    )
+                )
+            ).label("actual_matched_citation_count"),
             literal(CURRENT_WORK_CITATION_PROJECTION_VERSION).label(
                 "projection_version"
             ),
@@ -1185,7 +1278,6 @@ def _run_events_staging_select(run: MonitorRun, project: MonitorProject):
             Observation.status == "success",
             Observation.is_valid.is_(True),
             Observation.collected_at.is_not(None),
-            ObservationCitation.is_citation.is_(True),
             MonitorRun.id == run.id,
             MonitorRun.is_deleted.is_(False),
             MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
@@ -1439,7 +1531,21 @@ def replace_work_projection_claim(
                     claim.generation,
                     claim.dispatch_token,
                     event_count=event_count,
-                    coverage_start_at=claim.window_start_at,
+                    coverage_start_at=(
+                        None
+                        if claim.operation == "purge"
+                        else claim.window_start_at
+                    ),
+                    coverage_through_at=(
+                        None
+                        if claim.operation == "purge"
+                        else claim.requested_at
+                    ),
+                    completed_projection_version=(
+                        None
+                        if claim.operation == "purge"
+                        else claim.projection_version
+                    ),
                     source_generation_snapshot=claim.source_generation,
                 )
                 if not completed:

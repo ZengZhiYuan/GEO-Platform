@@ -342,7 +342,8 @@ def test_failed_observation_is_excluded(db) -> None:
     assert _event_count(db, seeded["run_id"]) == 1
 
 
-def test_non_citation_rows_are_excluded(db) -> None:
+def test_non_citation_rows_are_kept_as_reference_only_events(db) -> None:
+    """总口径包含 false 来源；实际口径只统计 true，事件仍按作品×回答唯一。"""
     seeded = _seed_scenario(db)
     with db.begin_nested():
         citations = list(
@@ -351,15 +352,16 @@ def test_non_citation_rows_are_excluded(db) -> None:
         for citation in citations[1:]:
             citation.is_citation = False
 
-    assert replace_run_projection(db, seeded["run_id"]) == 1
+    assert replace_run_projection(db, seeded["run_id"]) == 2
     events = list(
         db.execute(
-            select(WorkCitationEvent).where(
-                WorkCitationEvent.run_id == seeded["run_id"]
-            )
+            select(WorkCitationEvent)
+            .where(WorkCitationEvent.run_id == seeded["run_id"])
+            .order_by(WorkCitationEvent.observation_id)
         ).scalars()
     )
-    assert events[0].matched_citation_count == 1
+    assert [event.matched_citation_count for event in events] == [2, 1]
+    assert [event.actual_matched_citation_count for event in events] == [1, 0]
 
 
 def test_replace_work_projection_builds_historical_events(db) -> None:
@@ -1268,6 +1270,298 @@ def test_run_claim_matches_legacy_replace_run_projection(db, session_factory) ->
     with session_factory() as s:
         assert _event_snapshot(s, seeded["run_id"]) == legacy_events
         assert _daily_snapshot(s, seeded["work_id"]) == legacy_daily
+
+
+def _seed_total_actual_scenario(db) -> dict:
+    """设计第 3 节固定样本：A 总 4/实际 2，B 总 1/实际 0，C 无命中。
+
+    A 额外挂一条同 URL、不同匹配版本的别名；o1 使用历史无哈希 citation，
+    使同一 citation 通过两条别名连接重复命中，验证按 citation_id 去重。
+    """
+    project = MonitorProject(
+        project_name="总实际投影", status="active", timezone="Asia/Shanghai"
+    )
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id,
+        set_name="问题集",
+        version_no="v1",
+        status="active",
+        prompt_count=3,
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompts = [
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code=f"p{index}",
+            prompt_text=f"问题 {index}",
+            enabled=True,
+        )
+        for index in (1, 2, 3)
+    ]
+    db.add_all(prompts)
+    db.flush()
+    db.add_all(
+        [
+            AIPlatform(
+                platform_code="qwen_web",
+                platform_name="通义千问网页",
+                adapter_type="openai_compatible",
+                enabled=True,
+                citation_supported=True,
+            ),
+            AIPlatform(
+                platform_code="doubao_app",
+                platform_name="豆包手机",
+                adapter_type="openai_compatible",
+                enabled=True,
+                citation_supported=True,
+            ),
+        ]
+    )
+    run_specs = [
+        ("RUN-D1", datetime(2026, 8, 10, 18, 30, 0)),
+        ("RUN-D2", datetime(2026, 8, 11, 18, 30, 0)),
+        ("RUN-D3", datetime(2026, 8, 12, 18, 30, 0)),
+    ]
+    runs = []
+    for run_no, completed_at in run_specs:
+        run = MonitorRun(
+            run_no=run_no,
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web", "doubao_app"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(run)
+        db.flush()
+        runs.append(run)
+
+    def _work(title: str, url: str) -> tuple[TrackedWork, object]:
+        key = build_citation_url_match_key(url)
+        assert key is not None
+        work = TrackedWork(
+            project_id=project.id,
+            title=title,
+            source_url=key.normalized_url,
+            normalized_url=key.normalized_url,
+            url_match_version=key.version,
+            url_match_hash=key.sha256,
+            normalized_domain="example.com",
+        )
+        db.add(work)
+        db.flush()
+        db.add(
+            TrackedWorkUrlAlias(
+                project_id=project.id,
+                work_id=work.id,
+                alias_type="submitted",
+                url=key.normalized_url,
+                normalized_url=key.normalized_url,
+                url_match_version=key.version,
+                url_match_hash=key.sha256,
+                discovered_at=datetime(2026, 8, 1),
+            )
+        )
+        return work, key
+
+    work_a, key_a1 = _work("作品 A", "https://example.com/articles/a")
+    key_a2 = build_citation_url_match_key("https://example.com/articles/a-canonical")
+    assert key_a2 is not None
+    db.add(
+        TrackedWorkUrlAlias(
+            project_id=project.id,
+            work_id=work_a.id,
+            alias_type="canonical",
+            url=key_a2.normalized_url,
+            normalized_url=key_a2.normalized_url,
+            url_match_version=key_a2.version,
+            url_match_hash=key_a2.sha256,
+            discovered_at=datetime(2026, 8, 1),
+        )
+    )
+    # 同 URL、不同匹配版本的重复别名：历史无哈希 citation 会同时连接两条别名
+    db.add(
+        TrackedWorkUrlAlias(
+            project_id=project.id,
+            work_id=work_a.id,
+            alias_type="redirect",
+            url=key_a1.normalized_url,
+            normalized_url=key_a1.normalized_url,
+            url_match_version=key_a1.version + 1,
+            url_match_hash=key_a1.sha256,
+            discovered_at=datetime(2026, 8, 1),
+        )
+    )
+    work_b, key_b1 = _work("作品 B", "https://example.com/articles/b")
+    _work("作品 C", "https://example.com/articles/c")
+    db.flush()
+
+    observations: dict[str, Observation] = {}
+    for name, run, prompt, platform, collected_at in (
+        ("o1", runs[0], prompts[0], "qwen_web", datetime(2026, 8, 10, 10, 0, 0)),
+        ("o2", runs[0], prompts[1], "doubao_app", datetime(2026, 8, 10, 11, 0, 0)),
+        ("o3", runs[1], prompts[0], "qwen_web", datetime(2026, 8, 11, 10, 0, 0)),
+        ("o4", runs[2], prompts[2], "doubao_app", datetime(2026, 8, 12, 10, 0, 0)),
+    ):
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompt.id,
+            platform_code=platform,
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            collected_at=collected_at,
+        )
+        db.add(observation)
+        db.flush()
+        observations[name] = observation
+
+    def _citation(
+        observation: Observation,
+        key,
+        *,
+        is_citation: bool,
+        citation_no: int,
+        legacy: bool = False,
+    ) -> None:
+        db.add(
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                citation_no=citation_no,
+                url=key.normalized_url,
+                normalized_url=key.normalized_url,
+                url_match_version=None if legacy else key.version,
+                url_match_hash=None if legacy else key.sha256,
+                is_citation=is_citation,
+            )
+        )
+
+    _citation(observations["o1"], key_a1, is_citation=True, citation_no=1, legacy=True)
+    _citation(observations["o2"], key_a1, is_citation=False, citation_no=1)
+    _citation(observations["o2"], key_b1, is_citation=False, citation_no=2)
+    _citation(observations["o3"], key_a1, is_citation=True, citation_no=1)
+    _citation(observations["o3"], key_a2, is_citation=False, citation_no=2)
+    _citation(observations["o4"], key_a1, is_citation=False, citation_no=1)
+    _citation(observations["o4"], key_a1, is_citation=False, citation_no=2)
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_ids": [run.id for run in runs],
+        "work_a": work_a.id,
+        "work_b": work_b.id,
+        "observations": {name: obs.id for name, obs in observations.items()},
+    }
+
+
+def test_projection_includes_reference_only_and_preserves_actual_counts(
+    db, session_factory
+) -> None:
+    seeded = _seed_total_actual_scenario(db)
+
+    for run_id in seeded["run_ids"]:
+        replace_run_projection(db, run_id)
+    db.commit()
+
+    events = list(
+        db.execute(
+            select(WorkCitationEvent).order_by(
+                WorkCitationEvent.work_id, WorkCitationEvent.business_at
+            )
+        ).scalars()
+    )
+    by_work: dict[int, list[WorkCitationEvent]] = {}
+    for event in events:
+        by_work.setdefault(event.work_id, []).append(event)
+
+    assert len(events) == 5
+    assert len(by_work[seeded["work_a"]]) == 4
+    assert len(by_work[seeded["work_b"]]) == 1
+    assert sum(event.matched_citation_count for event in events) == 7
+    assert sum(event.actual_matched_citation_count for event in events) == 2
+    assert sum(1 for event in events if event.actual_matched_citation_count > 0) == 2
+    assert all(
+        event.projection_version == CURRENT_WORK_CITATION_PROJECTION_VERSION
+        for event in events
+    )
+
+    daily = {
+        (row.work_id, row.stat_date, row.platform_code): row
+        for row in db.execute(select(WorkCitationDaily)).scalars()
+    }
+    a_buckets = {
+        (key[1], key[2]): (
+            row.citation_count,
+            row.matched_citation_count,
+            row.actual_citation_count,
+            row.actual_matched_citation_count,
+        )
+        for key, row in daily.items()
+        if key[0] == seeded["work_a"]
+    }
+    assert len(a_buckets) == 4
+    # run 完成时刻 18:30 UTC 在项目时区为次日；不同平台形成独立日桶
+    assert {date for date, _platform in a_buckets} == {
+        datetime(2026, 8, 11).date(),
+        datetime(2026, 8, 12).date(),
+        datetime(2026, 8, 13).date(),
+    }
+    assert a_buckets[(datetime(2026, 8, 11).date(), "qwen_web")] == (1, 1, 1, 1)
+    assert a_buckets[(datetime(2026, 8, 11).date(), "doubao_app")] == (1, 1, 0, 0)
+    assert a_buckets[(datetime(2026, 8, 12).date(), "qwen_web")] == (1, 2, 1, 1)
+    assert a_buckets[(datetime(2026, 8, 13).date(), "doubao_app")] == (1, 2, 0, 0)
+    day3 = daily[
+        (seeded["work_a"], datetime(2026, 8, 13).date(), "doubao_app")
+    ]
+    assert day3.actual_first_cited_at is None
+    assert day3.actual_last_cited_at is None
+    b_key = next(key for key in daily if key[0] == seeded["work_b"])
+    b_daily = daily[b_key]
+    assert (
+        b_daily.citation_count,
+        b_daily.matched_citation_count,
+        b_daily.actual_citation_count,
+        b_daily.actual_matched_citation_count,
+    ) == (1, 1, 0, 0)
+    assert b_daily.actual_first_cited_at is None
+    assert b_daily.actual_last_cited_at is None
+
+
+def test_projection_mixed_sources_deduplicates_alias_joins(db, session_factory) -> None:
+    seeded = _seed_total_actual_scenario(db)
+
+    replace_work_projection(
+        db, seeded["work_a"], start_at=datetime(2026, 8, 1, 0, 0, 0)
+    )
+    db.commit()
+
+    a_events = list(
+        db.execute(
+            select(WorkCitationEvent)
+            .where(WorkCitationEvent.work_id == seeded["work_a"])
+            .order_by(WorkCitationEvent.business_at)
+        ).scalars()
+    )
+    assert len(a_events) == 4
+    assert [event.matched_citation_count for event in a_events] == [1, 1, 2, 2]
+    assert [event.actual_matched_citation_count for event in a_events] == [1, 0, 1, 0]
 
 
 def test_work_claim_matches_legacy_replace_work_projection(db, session_factory) -> None:

@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.geo_monitoring.models import (
@@ -150,6 +150,7 @@ def _load_sample_facts(
     ]
     if run_ids:
         conditions.append(WorkCitationEvent.run_id.in_(tuple(run_ids)))
+    actual_event = WorkCitationEvent.actual_matched_citation_count > 0
     rows = db.execute(
         select(
             WorkCitationEvent.work_id,
@@ -157,17 +158,40 @@ def _load_sample_facts(
             func.count(func.distinct(WorkCitationEvent.prompt_id)),
             func.min(WorkCitationEvent.business_at),
             func.max(WorkCitationEvent.business_at),
+            func.sum(case((actual_event, 1), else_=0)),
+            func.min(
+                case((actual_event, WorkCitationEvent.business_at))
+            ),
+            func.max(
+                case((actual_event, WorkCitationEvent.business_at))
+            ),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id)
     ).all()
     facts: dict[int, dict[str, Any]] = {}
-    for work_id, event_count, prompt_count, first_at, last_at in rows:
+    for (
+        work_id,
+        event_count,
+        prompt_count,
+        first_at,
+        last_at,
+        actual_event_count,
+        actual_first_at,
+        actual_last_at,
+    ) in rows:
         facts[int(work_id)] = {
             "event_count": int(event_count),
             "prompt_count": int(prompt_count),
             "first_cited_at": first_at.isoformat() if first_at is not None else None,
             "last_cited_at": last_at.isoformat() if last_at is not None else None,
+            "actual_event_count": int(actual_event_count or 0),
+            "actual_first_cited_at": (
+                actual_first_at.isoformat() if actual_first_at is not None else None
+            ),
+            "actual_last_cited_at": (
+                actual_last_at.isoformat() if actual_last_at is not None else None
+            ),
         }
     platform_codes = {
         str(code)
@@ -328,7 +352,11 @@ def _load_citation_samples(
                 "question_count": len(questions),
                 "questions": questions,
                 "citation_count": int(f.get("event_count") or 0),
+                "actual_citation_count": int(f.get("actual_event_count") or 0),
                 "last_cited_at": format_local_datetime(f.get("last_cited_at"), timezone),
+                "actual_last_cited_at": format_local_datetime(
+                    f.get("actual_last_cited_at"), timezone
+                ),
                 "query_scope": scope.status,
             }
         )
@@ -371,13 +399,19 @@ def _load_daily_citation_analytics(
         select(
             WorkCitationDaily.work_id,
             func.sum(WorkCitationDaily.citation_count),
+            func.sum(WorkCitationDaily.actual_citation_count),
         )
         .where(*conditions)
         .group_by(WorkCitationDaily.work_id)
     ).all()
     result: dict[int, dict] = {
-        int(work_id): {"citation_count": int(count or 0), "platform_codes": []}
-        for work_id, count in rows
+        int(work_id): {
+            "citation_count": int(count or 0),
+            "actual_citation_count": int(actual_count or 0),
+            "platform_codes": [],
+            "actual_platform_codes": [],
+        }
+        for work_id, count, actual_count in rows
     }
     platform_rows = db.execute(
         select(WorkCitationDaily.work_id, WorkCitationDaily.platform_code)
@@ -388,8 +422,31 @@ def _load_daily_citation_analytics(
         if platform_code is None:
             continue
         result.setdefault(
-            int(work_id), {"citation_count": 0, "platform_codes": []}
+            int(work_id),
+            {
+                "citation_count": 0,
+                "actual_citation_count": 0,
+                "platform_codes": [],
+                "actual_platform_codes": [],
+            },
         )["platform_codes"].append(str(platform_code))
+    actual_platform_rows = db.execute(
+        select(WorkCitationDaily.work_id, WorkCitationDaily.platform_code)
+        .where(*conditions, WorkCitationDaily.actual_citation_count > 0)
+        .distinct()
+    ).all()
+    for work_id, platform_code in actual_platform_rows:
+        if platform_code is None:
+            continue
+        result.setdefault(
+            int(work_id),
+            {
+                "citation_count": 0,
+                "actual_citation_count": 0,
+                "platform_codes": [],
+                "actual_platform_codes": [],
+            },
+        )["actual_platform_codes"].append(str(platform_code))
     return result
 
 
@@ -403,25 +460,51 @@ def _merge_daily_into_analytics(
     all_codes = {
         code
         for daily in daily_analytics.values()
-        for code in daily["platform_codes"]
+        for code in daily["platform_codes"] + daily["actual_platform_codes"]
     }
     name_map = _load_platform_names(db, all_codes)
     for work_id, daily in daily_analytics.items():
         stat = analytics.setdefault(
             int(work_id),
-            {"citation_count": 0, "citing_prompt_count": 0, "platforms": []},
+            {
+                "citation_count": 0,
+                "actual_citation_count": 0,
+                "citing_prompt_count": 0,
+                "actual_citing_prompt_count": 0,
+                "platforms": [],
+            },
         )
         stat["citation_count"] = max(
             int(stat.get("citation_count") or 0), daily["citation_count"]
         )
+        stat["actual_citation_count"] = max(
+            int(stat.get("actual_citation_count") or 0),
+            daily["actual_citation_count"],
+        )
         existing = {
-            p.get("platform_code") for p in (stat.get("platforms") or [])
+            p.get("platform_code"): p for p in (stat.get("platforms") or [])
         }
         for code in daily["platform_codes"]:
             if code not in existing:
-                stat.setdefault("platforms", []).append(
-                    {"platform_code": code, "platform_name": name_map.get(code, code)}
-                )
+                existing[code] = {
+                    "platform_code": code,
+                    "platform_name": name_map.get(code, code),
+                    "actual_citation_count": 0,
+                }
+                stat.setdefault("platforms", []).append(existing[code])
+        for code in daily["actual_platform_codes"]:
+            target = existing.get(code)
+            if target is None:
+                target = {
+                    "platform_code": code,
+                    "platform_name": name_map.get(code, code),
+                    "actual_citation_count": 0,
+                }
+                stat.setdefault("platforms", []).append(target)
+                existing[code] = target
+            target["actual_citation_count"] = max(
+                int(target.get("actual_citation_count") or 0), 1
+            )
 
 
 def build_work_citation_section(
@@ -531,9 +614,16 @@ def build_work_citation_section(
                     else None
                 ),
                 "citation_count": stat.get("citation_count", 0),
+                "actual_citation_count": stat.get("actual_citation_count", 0),
                 "platforms": ", ".join(
                     p.get("platform_name", p.get("platform_code", ""))
                     for p in (stat.get("platforms") or [])
+                )
+                or "—",
+                "actual_platforms": ", ".join(
+                    p.get("platform_name", p.get("platform_code", ""))
+                    for p in (stat.get("platforms") or [])
+                    if int(p.get("actual_citation_count") or 0) > 0
                 )
                 or "—",
                 "prompts": (
@@ -565,8 +655,11 @@ def build_work_citation_section(
             {
                 "work_count": 0,
                 "cited_work_count": 0,
+                "actual_cited_work_count": 0,
                 "citation_count": 0,
+                "actual_citation_count": 0,
                 "citing_prompt_count": 0,
+                "actual_citing_prompt_count": 0,
                 "source_name": None,
                 "source_type": None,
                 "source_type_name": None,
@@ -582,11 +675,18 @@ def build_work_citation_section(
         if complete_scope:
             stat = analytics.get(work.id) or {}
             count = int(stat.get("citation_count") or 0)
+            actual_count = int(stat.get("actual_citation_count") or 0)
             group["citation_count"] += count
+            group["actual_citation_count"] += actual_count
             if count > 0:
                 group["cited_work_count"] += 1
+            if actual_count > 0:
+                group["actual_cited_work_count"] += 1
             group["citing_prompt_count"] += int(
                 stat.get("citing_prompt_count") or 0
+            )
+            group["actual_citing_prompt_count"] += int(
+                stat.get("actual_citing_prompt_count") or 0
             )
             for platform in stat.get("platforms") or []:
                 code = platform.get("platform_code")
@@ -604,17 +704,31 @@ def build_work_citation_section(
             "cited_work_count": (
                 group["cited_work_count"] if complete_scope else None
             ),
+            "actual_cited_work_count": (
+                group["actual_cited_work_count"] if complete_scope else None
+            ),
             "citation_count": (
                 group["citation_count"] if complete_scope else None
+            ),
+            "actual_citation_count": (
+                group["actual_citation_count"] if complete_scope else None
             ),
             "citation_rate": (
                 None
                 if not complete_scope or group["work_count"] == 0
                 else group["cited_work_count"] / group["work_count"]
             ),
+            "actual_citation_rate": (
+                None
+                if not complete_scope or group["work_count"] == 0
+                else group["actual_cited_work_count"] / group["work_count"]
+            ),
             "platform_codes": sorted(group["platform_codes"]),
             "citing_prompt_count": (
                 group["citing_prompt_count"] if complete_scope else None
+            ),
+            "actual_citing_prompt_count": (
+                group["actual_citing_prompt_count"] if complete_scope else None
             ),
             "data_scope": scope.status,
         }
@@ -632,16 +746,31 @@ def build_work_citation_section(
         for w in works
         if int((analytics.get(w.id) or {}).get("citation_count") or 0) > 0
     )
+    actual_cited_work_count = sum(
+        1
+        for w in works
+        if int((analytics.get(w.id) or {}).get("actual_citation_count") or 0) > 0
+    )
     overview = {
         "work_count": len(works),
         "cited_work_count": cited_work_count,
+        "actual_cited_work_count": actual_cited_work_count,
         "citation_count": sum(
             int((analytics.get(w.id) or {}).get("citation_count") or 0)
+            for w in works
+        ),
+        "actual_citation_count": sum(
+            int((analytics.get(w.id) or {}).get("actual_citation_count") or 0)
             for w in works
         ),
         # 零作品时引用率为 None（无分母不显示为 0%）
         "citation_rate": (
             f"{cited_work_count / len(works):.0%}" if len(works) > 0 else None
+        ),
+        "actual_citation_rate": (
+            f"{actual_cited_work_count / len(works):.0%}"
+            if len(works) > 0
+            else None
         ),
         "query_scope": scope.to_payload(),
         "related_prompt_count": None,  # Prompt 级事实由作品明细覆盖
@@ -763,6 +892,10 @@ def _rule_suggestions(
         suggestions.append("本报告周期内无已发布作品，暂无引用事实可总结。")
         return suggestions
     cited_count = sum(1 for w in works if int(w.get("citation_count") or 0) > 0)
+    actual_citation_count = int(overview.get("actual_citation_count") or 0)
+    actual_cited_count = sum(
+        1 for w in works if int(w.get("actual_citation_count") or 0) > 0
+    )
     if citation_count == 0:
         suggestions.append(
             f"本报告周期发布的 {work_count} 篇作品均未被引用，建议核查作品收录状态与内容相关性。"
@@ -773,6 +906,12 @@ def _rule_suggestions(
             suggestions.append(
                 f"仅 {cited_count}/{work_count} 篇作品被引用（引用率 {rate:.0%}），"
                 f"建议聚焦高引用来源与内容方向。"
+            )
+        if actual_citation_count < citation_count:
+            suggestions.append(
+                f"总引用 {citation_count} 次中仅 {actual_citation_count} 次为正文实际引用"
+                f"（{actual_cited_count}/{work_count} 篇作品），其余为仅参考来源，"
+                f"建议核查参考型提及的内容相关性。"
             )
         if source_stats and source_stats[0].get("citation_count") is not None:
             top = source_stats[0]
@@ -809,7 +948,11 @@ def _summary_sentences(
     sentences: list[str] = []
     work_count = int(overview.get("work_count") or 0)
     citation_count = int(overview.get("citation_count") or 0)
-    sentences.append(f"本报告周期发布作品 {work_count} 篇，共被引用 {citation_count} 次。")
+    actual_citation_count = int(overview.get("actual_citation_count") or 0)
+    sentences.append(
+        f"本报告周期发布作品 {work_count} 篇，共被引用 {citation_count} 次"
+        f"（其中正文实际引用 {actual_citation_count} 次；总引用包含仅参考来源）。"
+    )
     if source_stats and source_stats[0].get("citation_count") is not None:
         top = source_stats[0]
         sentences.append(

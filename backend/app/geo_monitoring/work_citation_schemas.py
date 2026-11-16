@@ -167,6 +167,7 @@ class CitationTrackingDataScope(CitationTrackingPeriod):
     fact_schema_versions: list[int]
     has_observation_data: bool
     has_citation_data: bool
+    actual_has_citation_data: bool
     latest_collected_at: str | None = None
     # 投影读路径新增的水位字段（写/读开关关闭时为 None，不参与序列化）
     projection_status: str | None = None
@@ -183,8 +184,11 @@ class CitationTrackingOverview(BaseModel):
     )
     # 范围统计：unavailable 时统一为 null，绝不伪装为零；库存计数不受影响
     cited_work_count: int | None
+    actual_cited_work_count: int | None
     citation_count: int | None
+    actual_citation_count: int | None
     citing_prompt_count: int | None
+    actual_citing_prompt_count: int | None
 
 
 class SourcePerformanceItem(BaseModel):
@@ -198,7 +202,9 @@ class SourcePerformanceItem(BaseModel):
     published_work_count: int
     # 信源排行中属于请求范围的计数在 unavailable 时同样可空
     cited_work_count: int | None
+    actual_cited_work_count: int | None
     citation_count: int | None
+    actual_citation_count: int | None
 
 
 class CitationTrackingSummaryData(BaseModel):
@@ -228,6 +234,7 @@ class PlatformRead(BaseModel):
 
 class WorkPlatformSummary(PlatformRead):
     citation_count: int
+    actual_citation_count: int
 
 
 class CitingPromptPreview(BaseModel):
@@ -237,12 +244,18 @@ class CitingPromptPreview(BaseModel):
 
 class WorkCitationSummary(BaseModel):
     citation_count: int
+    actual_citation_count: int
     citing_prompt_count: int
+    actual_citing_prompt_count: int
     first_cited_at: str | None = None
     last_cited_at: str | None = None
+    actual_first_cited_at: str | None = None
+    actual_last_cited_at: str | None = None
     platforms: list[WorkPlatformSummary]
     citing_prompts_preview: list[CitingPromptPreview]
+    actual_citing_prompts_preview: list[CitingPromptPreview]
     remaining_prompt_count: int
+    actual_remaining_prompt_count: int
 
 
 class WorkDetailCitationSummary(BaseModel):
@@ -253,12 +266,18 @@ class WorkDetailCitationSummary(BaseModel):
     """
 
     citing_prompt_count: int
+    actual_citing_prompt_count: int
     first_cited_at: str | None = None
     last_cited_at: str | None = None
+    actual_first_cited_at: str | None = None
+    actual_last_cited_at: str | None = None
     platforms: list[WorkPlatformSummary]
     citing_prompts_preview: list[CitingPromptPreview]
+    actual_citing_prompts_preview: list[CitingPromptPreview]
     remaining_prompt_count: int
+    actual_remaining_prompt_count: int
     citation_days: int
+    actual_citation_days: int
 
 
 class TrackedWorkRead(BaseModel):
@@ -370,6 +389,8 @@ class MatchedCitationRead(BaseModel):
     url: str | None = None
     site_name: str | None = None
     quoted_text: str | None = None
+    # 原始来源事实标记：true=正文实际引用，false=仅参考
+    is_citation: bool
     matched_alias_type: str
 
 
@@ -417,6 +438,9 @@ class WorkCitationTrendItem(BaseModel):
     citation_count: int
     citing_prompt_count: int
     matched_citation_count: int
+    actual_citation_count: int
+    actual_citing_prompt_count: int
+    actual_matched_citation_count: int
 
 
 class WorkCitationTrendData(BaseModel):
@@ -435,6 +459,8 @@ class WorkCitationEvidencePage(CitationTrackingPage[WorkCitationItem]):
     projection: WorkProjectionRead | None = None
     # 证据范围总数在 unavailable 时为 null；库存总数保持 int（作品列表分页）
     total: int | None
+    # 整个查询范围的实际引用回答数（不是当前页数量），unavailable 时为 null
+    actual_total: int | None = None
 
 
 CitationTrackingSummaryResponse = ResponseModel[CitationTrackingSummaryData]
