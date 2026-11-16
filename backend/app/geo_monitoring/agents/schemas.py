@@ -278,6 +278,15 @@ class WeeklyWorkNarrativeOutput(BaseModel):
     chapter4_summary: str = Field(default="", max_length=2000)
     chapter4_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
     chapter4_insights: list[WeeklyWorkInsight] = Field(default_factory=list, max_length=3)
+    publication_significance: str = Field(default="", max_length=300)
+
+
+class WeeklyContentFocusChange(BaseModel):
+    """单个核心词的引用文章内容侧重变化；关键词必须来自事实包。"""
+
+    model_config = ConfigDict(extra="forbid")
+    core_keyword: str = Field(min_length=1, max_length=100)
+    focus_change: str = Field(min_length=1, max_length=500)
 
 
 class WeeklyChangesNarrativeOutput(BaseModel):
@@ -287,14 +296,60 @@ class WeeklyChangesNarrativeOutput(BaseModel):
     groups: list[WeeklyOperationsNarrativeGroup] = Field(
         default_factory=list, max_length=6
     )
+    source_analysis: str = Field(default="", max_length=600)
+    content_focus_changes: list[WeeklyContentFocusChange] = Field(
+        default_factory=list, max_length=12
+    )
+    publication_reinforcement: str = Field(default="", max_length=400)
+
+
+class WeeklyPlatformAction(BaseModel):
+    """单个平台的文章内容问题与对应营销策略；不携带责任方。"""
+
+    model_config = ConfigDict(extra="forbid")
+    platform_code: str = Field(min_length=1, max_length=64)
+    problems: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    ] = Field(default_factory=list, max_length=3)
+    strategies: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    ] = Field(default_factory=list, max_length=3)
 
 
 class WeeklyActionsNarrativeOutput(BaseModel):
     """下周工作重点独立输出。"""
+
     model_config = ConfigDict(extra="forbid")
     suggestions: list[WeeklyOperationsNarrativeSuggestion] = Field(
         default_factory=list, max_length=10
     )
+    platform_actions: list[WeeklyPlatformAction] = Field(
+        default_factory=list, max_length=12
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_platform_actions(cls, value: Any) -> Any:
+        """容忍模型把平台行动写成对象或夹带缺少 code 的项，避免整模块降级。"""
+        if not isinstance(value, dict):
+            return value
+        items = value.get("platform_actions")
+        if isinstance(items, dict):
+            items = [
+                {"platform_code": code, **payload}
+                for code, payload in items.items()
+                if isinstance(payload, dict)
+            ]
+        if isinstance(items, list):
+            value = {
+                **value,
+                "platform_actions": [
+                    item
+                    for item in items
+                    if isinstance(item, dict) and item.get("platform_code")
+                ],
+            }
+        return value
 
 
 class WeeklyOperationsNarrativeOutput(WeeklyWorkNarrativeOutput, WeeklyChangesNarrativeOutput, WeeklyActionsNarrativeOutput):

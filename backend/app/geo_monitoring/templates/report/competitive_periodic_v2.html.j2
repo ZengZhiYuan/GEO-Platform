@@ -51,8 +51,11 @@
   nav.toc a { color: var(--accent); text-decoration: none; }
   .weekly-operations-summary { margin: 28px 0 32px; overflow-wrap: anywhere; }
   .weekly-summary-title { font-size: 15px; font-weight: 700; margin: 24px 0 8px; color: var(--navy); }
+  .weekly-summary-subtitle { font-size: 14px; font-weight: 700; margin: 14px 0 4px; color: #1D4F86; }
   .weekly-summary-points { margin: 0 0 20px; padding-left: 22px; line-height: 1.9; }
   .weekly-summary-points li { padding-left: 2px; margin: 10px 0; }
+  .weekly-summary-subplain { margin: 0 0 18px; line-height: 1.9; }
+  .weekly-summary-subplain p { margin: 6px 0; }
 
   /* 模块标题：显眼（背景底 + 字号大于正文） */
   h2 { font-size: 20px; font-weight: 700; color: var(--accent); background: var(--accent-soft); border-left: 5px solid var(--accent); border-radius: 8px; padding: 10px 14px; margin: 36px 0 14px; }
@@ -126,7 +129,7 @@
     .paper { box-shadow: none; margin: 0; max-width: none; padding: 4mm 6mm; border-radius: 0; }
     h2.h2-first { break-before: auto; }
     /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
-    h3, .weekly-summary-title { break-after: avoid; page-break-after: avoid; }
+    h3, .weekly-summary-title, .weekly-summary-subtitle { break-after: avoid; page-break-after: avoid; }
     object, .chart { break-inside: avoid; }
     /* 2.6 卡片尽量不跨页拆断（超长内容自然分页时由 Chromium 处理） */
     .history-citation-card { break-inside: avoid; page-break-inside: avoid; }
@@ -223,11 +226,29 @@
     {% if weekly_operations_summary.status in ['degraded', 'partial'] and not weekly_operations_summary.is_preview %}<p class="src">本次说明结合已验证的监测事实与工作建议。</p>{% endif %}
     {% for item in weekly_operations_summary['items'] %}
     <h4 class="weekly-summary-title">{{ item.title }}</h4>
+    {% if item.points %}
     <ul class="weekly-summary-points">
       {% for point in item.points %}
       <li>{{ point }}</li>
       {% endfor %}
     </ul>
+    {% endif %}
+    {% for sub in item['subsections'] or [] %}
+    <h5 class="weekly-summary-subtitle">{{ sub.title }}</h5>
+    {% if sub.plain %}
+    <div class="weekly-summary-subplain">
+      {% for point in sub.points %}
+      <p>{{ point }}</p>
+      {% endfor %}
+    </div>
+    {% else %}
+    <ul class="weekly-summary-points">
+      {% for point in sub.points %}
+      <li>{{ point }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% endfor %}
     {% endfor %}
   </section>
   {% endif %}

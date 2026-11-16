@@ -146,6 +146,131 @@ def _facts(session_factory, seed, report_id, input_row):
         return scope, facts.to_payload()
 
 
+@pytest.fixture
+def extended_facts_seed(session_factory):
+    seed = seed_competitive_periodic_project(
+        session_factory,
+        report_type="weekly",
+        core_keywords=["夜游", "目标品牌"],
+        prompt_specs=[
+            {"code": "p1", "text": "杭州夜游怎么安排？", "core_keyword": "夜游"},
+            {"code": "p2", "text": "目标品牌怎么样？", "core_keyword": "目标品牌"},
+        ],
+        current_runs=[
+            {
+                "completed_at": WEEK_START + timedelta(days=1, hours=12),
+                "platform_codes": ("qwen", "deepseek"),
+                "target_rank": 5,
+            },
+            {
+                "completed_at": WEEK_START + timedelta(days=3, hours=12),
+                "platform_codes": ("qwen", "deepseek"),
+                "target_rank": 5,
+            },
+        ],
+        previous_runs=[
+            {
+                "completed_at": WEEK_START - timedelta(days=3),
+                "platform_codes": ("qwen", "deepseek"),
+                "target_rank": 2,
+            },
+            {
+                "completed_at": WEEK_START - timedelta(days=1),
+                "platform_codes": ("qwen", "deepseek"),
+                "target_rank": 2,
+            },
+        ],
+    )
+    try:
+        yield seed
+    finally:
+        shutdown_id_generator()
+
+
+def test_top3_matrix_excludes_brand_keywords_and_compares_previous_week(
+    session_factory, extended_facts_seed
+):
+    report_id = _create_report(session_factory, extended_facts_seed)
+    _scope, facts = _facts(session_factory, extended_facts_seed, report_id, None)
+    matrix = facts["chapter4"]["top3_matrix"]
+    assert [entry["core_keyword"] for entry in matrix] == ["夜游"]
+    brand_rows = [
+        row for row in facts["chapter4"]["baseline_metrics"] if row["is_brand_keyword"]
+    ]
+    assert {row["core_keyword"] for row in brand_rows} == {"目标品牌"}
+    assert all(
+        not row["is_brand_keyword"]
+        for row in facts["chapter4"]["baseline_metrics"]
+        if row["core_keyword"] == "夜游"
+    )
+    platforms = {item["platform_code"]: item for item in matrix[0]["platforms"]}
+    assert set(platforms) == {"qwen", "deepseek"}
+    for item in platforms.values():
+        assert item["current_top3_rate"] == "0.0000"
+        assert item["baseline_top3_rate"] == "1.0000"
+        assert item["delta_top3_pp"] == "-100.00"
+
+
+def test_source_shares_group_citations_by_platform_and_source_type(
+    session_factory, extended_facts_seed
+):
+    report_id = _create_report(session_factory, extended_facts_seed)
+    _scope, facts = _facts(session_factory, extended_facts_seed, report_id, None)
+    shares = {
+        item["platform_code"]: item for item in facts["chapter5"]["source_shares"]
+    }
+    assert shares["qwen"]["current_total"] == 4
+    assert shares["qwen"]["baseline_total"] == 4
+    assert shares["qwen"]["rows"][0]["source_type"] == "news_media"
+    assert shares["qwen"]["rows"][0]["current_rate"] == "1.0000"
+    assert shares["deepseek"]["rows"][0]["source_type"] == "enterprise_official"
+    assert shares["deepseek"]["rows"][0]["current_rate"] == "1.0000"
+
+
+def test_citation_content_and_platform_findings_keep_only_non_brand_keywords(
+    session_factory, extended_facts_seed
+):
+    report_id = _create_report(session_factory, extended_facts_seed)
+    _scope, facts = _facts(session_factory, extended_facts_seed, report_id, None)
+    content = facts["chapter5"]["citation_content"]
+    assert [item["core_keyword"] for item in content] == ["夜游"]
+    assert content[0]["current_titles"]
+    assert content[0]["baseline_titles"]
+    findings = {
+        item["platform_code"]: item for item in facts["chapter5"]["platform_findings"]
+    }
+    assert set(findings) == {"qwen", "deepseek"}
+    assert findings["qwen"]["weak_keywords"]
+    assert "Top3提及率较上周下降" in findings["qwen"]["weak_keywords"][0]["reason"]
+
+
+def test_publication_titles_are_sanitized_without_urls():
+    from app.geo_monitoring.reports.weekly_operations_facts import (
+        _publication_title_facts,
+    )
+
+    titles = _publication_title_facts(
+        {
+            "publications": [
+                {
+                    "status": "published",
+                    "title": "杭州夜游攻略 https://private.example.com/a 路线",
+                    "channel_code": "wechat",
+                },
+                {
+                    "status": "published",
+                    "title": "杭州夜游攻略 https://private.example.com/a 路线",
+                    "channel_code": "wechat",
+                },
+                {"status": "draft", "title": "未发布文章", "channel_code": "wechat"},
+            ]
+        }
+    )
+    assert len(titles) == 1
+    assert "https://" not in titles[0]["title"]
+    assert "杭州夜游攻略" in titles[0]["title"]
+
+
 @pytest.mark.parametrize("domain,is_citation,has_reference", [
     ("map.baidu.com", True, True), ("map.baidu.com.evil.example", True, False),
     ("map.baidu.com", False, False),

@@ -346,6 +346,8 @@ _WEEKLY_EXECUTIVE_RULES = (
 for _key, _instructions in {
     "weekly_operations_work": (
         "只生成工作说明，以数据变化得出业务判断，不逐项展示指标。"
+        "工作说明只分析非品牌核心词：不得选择品牌名/品牌别名核心词或未归类事实，"
+        "chapter4.baseline_metrics 已只保留非品牌核心词。"
         "输出 chapter4_insights，选择最值得关注的1～3个平台与意图，每项含 fact_keys、metric、explanation。"
         "fact_keys 逐字取自 chapter4.baseline_metrics 的 fact_key，同项最多两个基准，必须属于同平台同意图。"
         "metric 只能为 mention_rate 或 top3_rate，选择最能支撑判断的指标。"
@@ -354,25 +356,57 @@ for _key, _instructions in {
         "区分观察与可能解释，不编造投放动作或把引用写成效果因果。"
         "程序会在同一段先生成方向判断及所选指标的本期值、基准变化，解释不重复数字或方向词。"
         "多基准走势相反时同时选择，不片面报喜或报忧。证据不足时少写或返回空数组。"
+        "输出 publication_significance：结合 untrusted.publication_titles 中本周已登记文章标题"
+        "与本章监测发现，用一至两句话说明这些文章旨在解决什么问题、补强哪些内容或希望提升哪些指标；"
+        "使用「旨在」「用于」「有助于」等目标语气，不得写成已实现效果（如已提升、已增长、明显改善），"
+        "不复述发布数量，不使用数字、百分比或日期。"
+        "chapter4.top3_matrix 由服务端固定展示，不要重复或改写其中数值。"
         "chapter4_points 返回空数组，chapter4_summary 留空，不写空泛工作汇报或重复发布/引用统计。"
         "不要输出 groups、chapter5_points 或 suggestions。"
     ),
     "weekly_operations_changes": (
-        "只生成大模型变化情况。输出 chapter5_points（通常2～5条解释性总结）和 groups。"
-        "groups 每项只用已有 group_key，含 visible_change、possible_explanation、verification_note、items；"
-        "items 的 evidence_key 和 tags 必须来自该组 samples 和 allowed_tags。"
-        "区分可见回答、可能解释与待验证事项，不能由样例推断内部检索机制。"
-        "不要输出 chapter4_summary、chapter4_points 或 suggestions。"
+        "只生成大模型变化情况，主题固定为：各平台回答引用文章来源占比变化、"
+        "各核心词引用文章内容侧重变化、本周发布文章要补强的内容不足；"
+        "不再输出各平台各核心词的提及率或 Top3 提及率明细。"
+        "输出 source_analysis：一至三句，说明各平台引用来源结构变化对回答内容与品牌可见度的含义。"
+        "来源占比数值、方向与差值由服务端固定事实句展示，这里不重复数字、百分比、日期，"
+        "也不使用上升、下降、提升、降低、增长、减少等趋势结论词，只解释业务含义；"
+        "可写「新闻媒体成为主要来源，品牌内容需要补充可被引用的结构化信息」这类表述。"
+        "输出 content_focus_changes：一至十二项，每项含 core_keyword、focus_change。"
+        "core_keyword 只能逐字使用 chapter5.citation_content 中已有的核心词；"
+        "focus_change 用一句话说明该核心词下当前与上期引用文章侧重内容的差异，"
+        "只能依据提供的引用标题、站点与来源类型归纳，不虚构文章、平台机制或数据，"
+        "不使用数字、百分比、日期或 URL；证据不足时少写或返回空数组。"
+        "输出 publication_reinforcement：一至两句，结合 publications 与 citation_content 说明"
+        "本周已登记文章旨在完善或强化哪些内容不足；使用目标语气，不写已实现效果，"
+        "不使用数字、百分比、日期或 URL。"
+        "不要输出 groups、chapter5_points、chapter4_summary、chapter4_points 或 suggestions。"
     ),
     "weekly_operations_actions": (
-        "只生成下周工作重点。输出 suggestions，每项含 finding_key、owner_role、deliverable、retest_metric。"
-        "根据 monitoring_findings、answer_evidence 及已确认事项提出可执行建议，交付物与复测指标分开。"
-        "finding_key 只能使用已有 fact_key；owner_role 只能为 brand_side、optimization_team、monitoring_team。"
-        "不得改写已确认事项或填写真实人员和承诺日期；不要生成其它部分。"
+        "只生成下周工作重点。输出 platform_actions，每项含 platform_code、problems、strategies。"
+        "platform_code 必须逐字复制 chapter5.platform_findings 中的完整 platform_code"
+        "（例如 molizhishu_xxx_xxx），不得使用平台中文名、简称或自行改写；每个平台最多出现一次。"
+        "problems 写一至两条该平台当前最需要解决的文章内容问题，必须结合该平台 weak_keywords 的"
+        "核心词与 reason（如 Top3 提及率下降、提及率偏低、引用来源结构变化），"
+        "说明缺少什么内容、与哪个用户场景不匹配，不要只写「内容不足」；"
+        "若该平台没有 weak_keywords，则结合 source_shift_highlights 说明来源结构或内容匹配问题。"
+        "strategies 是本模块重点，必须写成可执行的营销动作，而不是内容补齐清单："
+        "写清做什么内容、投放到什么渠道或来源、面向什么用户问题。"
+        "例如围绕亲子夜游制作路线与票务清单，在内容社区或 OTA 攻略频道发布，"
+        "并在标题和首段直接回应用户问题；禁止只写「补齐内容」「提升质量」「加强优化」"
+        "等空泛表述。至少一条策略要结合该平台的 source_shift_highlights 或"
+        " untrusted.citation_titles 中的引用文章侧重。"
+        "所有工作均由品牌方完善，不写责任方、负责人、团队分工、承诺日期或数字；"
+        "不得虚构平台机制或已实现效果，不要输出 suggestions 或其它部分。"
     ),
 }.items():
+    _version = {
+        "weekly_operations_work": "2.2.0",
+        "weekly_operations_changes": "3.0.0",
+        "weekly_operations_actions": "3.0.0",
+    }[_key]
     PROMPT_TEMPLATES[_key] = PromptTemplate(
-        key=_key, version="2.1.0" if _key == "weekly_operations_work" else "2.0.0", system=_WEEKLY_EXECUTIVE_SYSTEM,
+        key=_key, version=_version, system=_WEEKLY_EXECUTIVE_SYSTEM,
         user="事实包 JSON（结构化时间均为上海时间）：\n{fact_pack_json}\n\n" + _instructions + _WEEKLY_EXECUTIVE_RULES,
     )
 
