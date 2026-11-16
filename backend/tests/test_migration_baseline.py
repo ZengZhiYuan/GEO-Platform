@@ -264,6 +264,10 @@ EXPECTED_MIGRATIONS = [
     # 第一期评价词引用溯源：编号来源、解析元数据与当前关联表
     "20261031_0068-geo_monitoring_0065_sentiment_sources.py",
     "20261103_0069-geo_monitoring_0066_sentiment_source_nullable_tenant.py",
+    # 周报运营复盘输入表与报告扩展快照列
+    "20261103_0070-geo_monitoring_0067_weekly_report_inputs.py",
+    # 作品引用总引用与实际引用双指标（事件/日桶/成功快照元数据/匹配索引）
+    "20261114_0071-geo_monitoring_0068_work_citation_total_actual_metrics.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -279,7 +283,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0066"]
+    assert script_directory.get_heads() == ["geo_monitoring_0068"]
 
 
 def test_periodic_html_migration_extends_current_head():
@@ -500,6 +504,11 @@ def test_only_utc_migration_creates_timestamptz_columns():
             "20261017_0065-geo_generate_0012_geo_skeleton_week_config_push.py",
             # 0065 评价词引用溯源关联表：created_at 沿用 now_store timestamptz 约定
             "20261031_0068-geo_monitoring_0065_sentiment_sources.py",
+            # 0067 周报运营复盘输入表：审计/周期时间列沿用 TIMESTAMPTZ 约定
+            "20261103_0070-geo_monitoring_0067_weekly_report_inputs.py",
+            # 0068 作品引用总/实际双指标：日桶实际时间与成功快照覆盖上界
+            # 与既有投影表 TIMESTAMPTZ 约定一致
+            "20261114_0071-geo_monitoring_0068_work_citation_total_actual_metrics.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")

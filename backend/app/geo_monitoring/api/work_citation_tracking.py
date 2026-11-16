@@ -306,19 +306,22 @@ def list_tracked_work_citations(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    items, total, projection, query_scope = service.list_work_citations(
-        db,
-        project_id,
-        work_id,
-        start_at=start_at,
-        end_at=end_at,
-        platform_codes=platform_codes,
-        page=page,
-        page_size=page_size,
+    items, total, actual_total, projection, query_scope = (
+        service.list_work_citations(
+            db,
+            project_id,
+            work_id,
+            start_at=start_at,
+            end_at=end_at,
+            platform_codes=platform_codes,
+            page=page,
+            page_size=page_size,
+        )
     )
     data = {
         "items": items,
         "total": total,
+        "actual_total": actual_total,
         "page": page,
         "page_size": page_size,
         "query_scope": query_scope,

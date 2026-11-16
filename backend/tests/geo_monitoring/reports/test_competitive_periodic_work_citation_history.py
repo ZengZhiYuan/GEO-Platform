@@ -101,6 +101,7 @@ class _WorkBuilder:
         platform_code: str = "qwen",
         prompt_id: int | None = None,
         matched_citation_count: int = 1,
+        actual_matched_citation_count: int = 0,
     ) -> None:
         self._seq += 1
         with self.session_factory() as db:
@@ -117,6 +118,7 @@ class _WorkBuilder:
                     business_at=business_at,
                     stat_date=business_at.date(),
                     matched_citation_count=matched_citation_count,
+                    actual_matched_citation_count=actual_matched_citation_count,
                     projection_version=1,
                     source_fact_schema_version=1,
                 )
@@ -408,7 +410,7 @@ def test_history_snapshot_identity_and_schema(session_factory):
     """快照身份字段与 schema 版本；period_end 归一为 UTC；校验幂等。"""
     seed = _project(session_factory)
     snapshot = _build(session_factory, seed["project_id"])
-    assert snapshot["schema_version"] == WORK_CITATION_HISTORY_SCHEMA_VERSION == "1.0"
+    assert snapshot["schema_version"] == WORK_CITATION_HISTORY_SCHEMA_VERSION == "2.0"
     assert snapshot["project_id"] == seed["project_id"]
     assert snapshot["period_end"] == "2026-09-14T00:00:00Z"
     assert snapshot["captured_at"]
@@ -425,6 +427,106 @@ def test_history_snapshot_identity_and_schema(session_factory):
         )
         == snapshot
     )
+
+
+def test_v2_snapshot_includes_reference_only_work(session_factory):
+    """V2 允许总引用 > 0、实际引用 = 0 的仅参考作品，实际字段保持空。"""
+    seed = _project(session_factory)
+    builder = _WorkBuilder(session_factory, seed["project_id"], seed["prompt_ids"])
+    actual_work = builder.work(title="实际引用作品", suffix="actual")
+    reference_work = builder.work(title="仅参考作品", suffix="reference")
+    builder.event(
+        actual_work,
+        business_at=ACTIVE_CREATED_AT + timedelta(days=1),
+        actual_matched_citation_count=1,
+    )
+    builder.event(
+        actual_work,
+        business_at=ACTIVE_CREATED_AT + timedelta(days=2),
+        actual_matched_citation_count=0,
+    )
+    builder.event(
+        reference_work,
+        business_at=ACTIVE_CREATED_AT + timedelta(days=3),
+        actual_matched_citation_count=0,
+    )
+
+    snapshot = _build(session_factory, seed["project_id"])
+    assert snapshot["schema_version"] == "2.0"
+    section = snapshot["section"]
+    assert section["historically_cited_work_count"] == 2
+    assert section["actual_historically_cited_work_count"] == 1
+    rows = {row["work_title"]: row for row in section["works"]}
+    actual_row = rows["实际引用作品"]
+    reference_row = rows["仅参考作品"]
+    assert actual_row["citation_count"] == 2
+    assert actual_row["actual_citation_count"] == 1
+    assert actual_row["actual_last_cited_at"] is not None
+    assert actual_row["actual_citing_platforms"] == ["通义千问"]
+    assert actual_row["actual_question_count"] == 1
+    assert reference_row["citation_count"] == 1
+    assert reference_row["actual_citation_count"] == 0
+    assert reference_row["actual_last_cited_at"] is None
+    assert reference_row["actual_citing_platforms"] == []
+    assert reference_row["actual_question_count"] == 0
+    assert reference_row["actual_questions"] == []
+    # 快照校验幂等：构建输出可直接回灌
+    assert (
+        validate_work_citation_history_snapshot(
+            snapshot, project_id=seed["project_id"], period_end=PERIOD_END
+        )
+        == snapshot
+    )
+
+
+def test_v1_snapshot_preserves_original_values_and_version(session_factory):
+    """V1 历史快照仍可校验，原字段与原实际引用口径不被改写。"""
+    seed = _project(session_factory)
+    payload = _valid_payload(seed["project_id"])
+
+    validated = validate_work_citation_history_snapshot(
+        payload, project_id=seed["project_id"], period_end=PERIOD_END
+    )
+
+    assert validated == payload
+    assert validated["schema_version"] == "1.0"
+    assert validated["section"]["works"][0]["citation_count"] == 6
+    assert "actual_citation_count" not in validated["section"]["works"][0]
+    assert (
+        validated["section"]["works"][0]["questions"] == [_QUESTION_LEAK]
+    )
+
+
+def test_v1_snapshot_hash_unchanged_after_v2_backfill(session_factory):
+    """V2 历史事实扩容不回写 V1 父快照：原值、原版本与规范 hash 保持不变。"""
+    from app.geo_monitoring.reports.report_source_optimization import (
+        canonical_json_hash,
+    )
+
+    seed = _project(session_factory)
+    payload = _valid_payload(seed["project_id"])
+    validated_before = validate_work_citation_history_snapshot(
+        payload, project_id=seed["project_id"], period_end=PERIOD_END
+    )
+    hash_before = canonical_json_hash(validated_before)
+
+    # 模拟补入仅参考来源后重新构建：新快照为 V2，但 V1 冻结值不漂移
+    builder = _WorkBuilder(session_factory, seed["project_id"], seed["prompt_ids"])
+    work_id = builder.work(title="新参考作品", suffix="new-reference")
+    builder.event(
+        work_id,
+        business_at=ACTIVE_CREATED_AT + timedelta(days=1),
+        actual_matched_citation_count=0,
+    )
+    new_snapshot = _build(session_factory, seed["project_id"])
+    assert new_snapshot["schema_version"] == "2.0"
+
+    validated_after = validate_work_citation_history_snapshot(
+        payload, project_id=seed["project_id"], period_end=PERIOD_END
+    )
+    assert canonical_json_hash(validated_after) == hash_before
+    assert validated_after["section"]["works"][0]["citation_count"] == 6
+    assert validated_after["section"]["works"][0]["last_cited_at"] == "2026-09-12 09:30:00"
 
 
 def test_history_section_returns_independent_copy(session_factory):

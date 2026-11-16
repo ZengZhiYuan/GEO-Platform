@@ -228,13 +228,17 @@ def complete_work_projection(
     token: str,
     *,
     event_count: int,
-    coverage_start_at: datetime,
+    coverage_start_at: datetime | None,
+    coverage_through_at: datetime | None,
+    completed_projection_version: int | None,
     source_generation_snapshot: int,
 ) -> bool:
     """CAS 完成当前代投影；只有最新一代 + 同 token + running 才可写。
 
     零事件成功是合法快照：``completed_generation = generation > 0`` 即存在快照，
-    与事件行数无关。完成后清空 token/租约/重试时间/错误码。
+    与事件行数无关。``coverage_through_at`` 必须来自认领时冻结的扫描上界
+    （``claim.requested_at``），不得用任务完成时间冒充。purge 完成时传三个
+    ``None``，同步清理覆盖元数据。完成后清空 token/租约/重试时间/错误码。
     """
     now = now_utc()
     result = db.execute(
@@ -252,6 +256,8 @@ def complete_work_projection(
             processed_at=now,
             projected_event_count=event_count,
             coverage_start_at=coverage_start_at,
+            coverage_through_at=coverage_through_at,
+            completed_projection_version=completed_projection_version,
             source_generation_snapshot=source_generation_snapshot,
             dispatch_token=None,
             lease_until=None,
@@ -261,6 +267,122 @@ def complete_work_projection(
         .execution_options(synchronize_session=False)
     )
     return result.rowcount == 1
+
+
+def complete_work_projection_from_backfill(
+    db: Session,
+    work: TrackedWork,
+    *,
+    expected_generation: int | None,
+    expected_source_generation: int,
+    expected_alias_fingerprint: str,
+    coverage_start_at: datetime,
+    coverage_through_at: datetime,
+    event_count: int,
+    projection_version: int,
+) -> bool:
+    """历史回填受控发布：核对代次、来源代数与别名指纹后写成功快照。
+
+    与正常 Actor 完成共用同一状态字段语义，但不消费 dispatch token：
+    调用方必须在同一事务内先完成该作品事件/日桶重建与双口径对账。
+    存在有效租约、更新请求（代次变化）、删除/purge 或来源/指纹变化时返回
+    ``False``，绝不覆盖其他任务或把未验证快照标为完成。
+    """
+    from app.geo_monitoring.services.work_citation_projection import (
+        _load_alias_fingerprint,
+    )
+
+    now = now_utc()
+    locked_work = db.execute(
+        select(TrackedWork)
+        .where(
+            TrackedWork.id == work.id,
+            TrackedWork.project_id == work.project_id,
+            TrackedWork.is_deleted.is_(False),
+        )
+        .with_for_update()
+    ).scalar_one_or_none()
+    if locked_work is None:
+        return False
+
+    state = db.execute(
+        select(WorkCitationWorkProjectionState)
+        .where(WorkCitationWorkProjectionState.work_id == work.id)
+        .with_for_update()
+    ).scalar_one_or_none()
+
+    if state is None:
+        if expected_generation is not None:
+            # 运行开始时存在状态行，发布时消失：拒绝凭猜测发布。
+            return False
+    else:
+        if expected_generation is None:
+            return False
+        if state.requested_generation != expected_generation:
+            return False
+        if state.operation == "purge":
+            return False
+        if (
+            state.status in (_DISPATCHED, _RUNNING)
+            and state.lease_until is not None
+            and store_to_utc(state.lease_until) > now
+        ):
+            return False
+
+    source_generation = db.execute(
+        select(WorkCitationProjectProjectionState.source_generation)
+        .where(WorkCitationProjectProjectionState.project_id == work.project_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if int(source_generation or 0) != expected_source_generation:
+        return False
+    if (
+        _load_alias_fingerprint(db, work.project_id, work.id)
+        != expected_alias_fingerprint
+    ):
+        return False
+
+    if state is None:
+        state = WorkCitationWorkProjectionState(
+            project_id=work.project_id,
+            work_id=work.id,
+            operation="rebuild",
+            request_reason="backfill",
+            priority=3,
+            status=_COMPLETED,
+            requested_generation=1,
+            completed_generation=1,
+            window_start_at=coverage_start_at,
+            requested_at=coverage_through_at,
+            projection_version=projection_version,
+            dispatch_not_before=None,
+            projected_event_count=event_count,
+            coverage_start_at=coverage_start_at,
+            coverage_through_at=coverage_through_at,
+            completed_projection_version=projection_version,
+            source_generation_snapshot=expected_source_generation,
+            completed_at=now,
+            processed_at=now,
+        )
+        db.add(state)
+        db.flush()
+        return True
+
+    state.status = _COMPLETED
+    state.completed_generation = state.requested_generation
+    state.projected_event_count = event_count
+    state.coverage_start_at = coverage_start_at
+    state.coverage_through_at = coverage_through_at
+    state.completed_projection_version = projection_version
+    state.source_generation_snapshot = expected_source_generation
+    state.completed_at = now
+    state.processed_at = now
+    state.dispatch_token = None
+    state.lease_until = None
+    state.next_retry_at = None
+    state.error_code = None
+    db.flush()
+    return True
 
 
 def _compute_next_retry_at(
