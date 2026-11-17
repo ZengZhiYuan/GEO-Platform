@@ -86,6 +86,7 @@ def _seed_completed_watermark(
     *,
     work_ids: list[int],
     processed_at: datetime = datetime(2026, 8, 7, 16, 0, 0),
+    pending_after: bool = False,
 ) -> None:
     """事件落库 + 项目连续 Run 水位（processed_at）+ 作品 completed 状态。"""
     with session_factory() as db:
@@ -101,6 +102,8 @@ def _seed_completed_watermark(
     )
     for work_id in work_ids:
         _seed_work_state(session_factory, project_id=project_id, work_id=work_id)
+    if pending_after:
+        _seed_second_run_with_state(session_factory, project_id, status="pending")
 
 
 def _seed_run_state(
@@ -390,6 +393,13 @@ def test_coverage_uses_scanned_end_not_finished_time(
 ):
     """覆盖上界取成功扫描冻结上界，不能用 completed_at（处理完成时间）冒充。"""
     work = _create_work(client, project_id, url="https://example.com/scanned-end")
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"],
+        url="https://example.com/scanned-end",
+    )
+    with session_factory() as db:
+        run_id = db.scalar(select(MonitorRun.id).where(MonitorRun.project_id == project_id))
+    _seed_run_state(session_factory, run_id=run_id, status="pending", processed_at=None)
     _seed_work_state(
         session_factory,
         project_id=project_id,
@@ -481,7 +491,8 @@ def test_works_out_of_range_shared_partial_scope_reconciles_across_pages(
         url="https://example.com/coverage-out-of-range-0",
     )
     _seed_completed_watermark(
-        session_factory, project_id, work_ids=[work["id"] for work in works]
+        session_factory, project_id, work_ids=[work["id"] for work in works],
+        pending_after=True,
     )
     with session_factory() as db:
         for work in works:
@@ -520,7 +531,7 @@ def test_works_out_of_range_shared_partial_scope_reconciles_across_pages(
     )
     assert projection["coverage_start_at"] == "2026-07-17T10:00:00+00:00"
     assert projection["coverage_through_at"] == "2026-08-07T16:00:00+00:00"
-    assert projection["is_current"] is True
+    assert projection["is_current"] is False
     assert projection["is_complete"] is False
     assert projection["error_code"] == "projection_range_incomplete"
     assert summary_scope["status"] == "partial"
@@ -693,7 +704,9 @@ def test_allow_partial_does_not_change_results_and_is_deprecated(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     works_url = (
@@ -857,8 +870,8 @@ def test_works_zero_overlap_after_watermark_is_complete_empty_set(
     projection = item["projection"]
     assert projection["status"] == "completed"
     assert projection["has_snapshot"] is True
-    assert projection["is_complete"] is False
-    assert projection["error_code"] == "projection_range_incomplete"
+    assert projection["is_complete"] is True
+    assert projection["error_code"] is None
     assert data["query_scope"]["status"] == "complete"
     assert item["citation_summary"] is not None
     assert item["citation_summary"]["citation_count"] == 0
@@ -1018,7 +1031,9 @@ def test_works_list_batch_reads_states_and_watermark_without_n_plus_1(
         and "geo_work_citation_work_projection_state" not in statement
         and statement.strip().upper().startswith("SELECT")
     ]
-    assert len(work_state_selects) == 1, work_state_selects
+    # 一次初始化起点聚合 + 一次当前页状态，数量不随作品数增长。
+    assert len(work_state_selects) == 2, work_state_selects
+    assert sum("min(" in statement.lower() for statement in work_state_selects) == 1
     assert len(run_state_selects) == 1, run_state_selects
 
 
@@ -1870,7 +1885,6 @@ def test_export_evidence_isolated_by_work_when_observation_hits_two_works(
     from app.core.id_generator_runtime import next_segment_id
     from app.geo_monitoring.observation_models import Observation, ObservationCitation
     from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
-    from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 
     url_a = "https://example.com/export-a"
     url_b = "https://example.com/export-b"
@@ -1879,7 +1893,7 @@ def test_export_evidence_isolated_by_work_when_observation_hits_two_works(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work_a["id"], url=url_a
     )
-    work_b = _create_work(client, project_id, url=url_b, title="作品B")
+    _create_work(client, project_id, url=url_b, title="作品B")
 
     with session_factory() as db:
         run = db.execute(
@@ -2230,7 +2244,9 @@ def test_scope_resolution_logs_structured_event_without_sensitive_fields(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     caplog.set_level(
         logging.INFO,
@@ -2259,7 +2275,7 @@ def test_scope_resolution_logs_structured_event_without_sensitive_fields(
         "calculated_start=",
         "calculated_end=",
         "status=partial",
-        "reason=projection_range_incomplete",
+        "reason=projection_pending",
         "calculated_through=",
         "duration_ms=",
         "watermark_lag_seconds=",
@@ -2288,7 +2304,9 @@ def test_detail_shares_partial_scope_with_summary_and_works(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2444,7 +2462,9 @@ def test_trend_shares_partial_scope_and_zero_fills_only_calculated_period(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2553,7 +2573,9 @@ def test_evidence_shares_partial_scope_and_clips_rows_to_calculated_period(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2593,7 +2615,9 @@ def test_evidence_platform_filter_keeps_scope_and_filters_rows(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2676,7 +2700,9 @@ def test_export_partial_range_details_only_actual_period(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
