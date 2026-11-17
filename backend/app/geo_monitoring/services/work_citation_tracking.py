@@ -1704,7 +1704,6 @@ def get_summary(
     if _projection_read_enabled():
         from app.geo_monitoring.services.work_citation_projection_read import (
             get_projected_summary,
-            get_projection_scope,
             resolve_citation_query_scope,
             serialize_projection_scope,
         )
@@ -1721,9 +1720,7 @@ def get_summary(
         )
         overview = projected["overview"]
         sources = projected["source_performance"]
-        projection_scope = get_projection_scope(
-            db, project_id, start_at=period_start, end_at=period_end
-        )
+        projection_scope = query_scope.run_projection_scope
     else:
         from app.geo_monitoring.services.work_citation_projection_read import (
             realtime_complete_scope,
