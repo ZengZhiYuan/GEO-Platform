@@ -687,12 +687,17 @@ def test_shared_scope_complete_empty_when_no_qualified_run(
     assert scope["calculated_period"] == scope["requested_period"]
     assert works["data"]["query_scope"] == scope
     assert summary["data"]["overview"]["citation_count"] == 0
+    assert summary["data"]["overview"]["actual_citation_count"] == 0
     assert summary["data"]["overview"]["cited_work_count"] == 0
+    assert summary["data"]["overview"]["actual_cited_work_count"] == 0
     assert summary["data"]["overview"]["citing_prompt_count"] == 0
+    assert summary["data"]["overview"]["actual_citing_prompt_count"] == 0
     item = works["data"]["items"][0]
     assert item["citation_summary"] is not None
     assert item["citation_summary"]["citation_count"] == 0
+    assert item["citation_summary"]["actual_citation_count"] == 0
     assert item["citation_summary"]["citing_prompt_count"] == 0
+    assert item["citation_summary"]["actual_citing_prompt_count"] == 0
 
 
 def test_allow_partial_does_not_change_results_and_is_deprecated(
@@ -2772,3 +2777,47 @@ def test_export_unavailable_leaves_stats_cells_empty(
     header = {name: index for index, name in enumerate(summary[0])}
     assert summary[1][header["引用次数"]] in ("", None)
     assert len(list(workbook["引用明细"].iter_rows(values_only=True))) == 1
+
+
+def test_complete_zero_events_summary_actual_citation_count_is_zero_not_null(
+    client, session_factory, project_id, monkeypatch
+):
+    """complete 且区间内无任何事件：全部范围统计必须是真实 0，不得为 null。
+
+    回归：投影读路径概览用 ``SUM(CASE ...)`` 聚合，空结果集时 SQL 返回 NULL，
+    曾把 ``actual_citation_count`` 原样透出为 null，违反接口文档「仅 unavailable
+    时为 null」的契约；同响应的其他实际口径字段（count/distinct 聚合）都为 0。
+    """
+    _create_work(client, project_id, url="https://example.com/zero-events-summary")
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        summary = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert summary["code"] == 0, summary
+    scope = summary["data"]["query_scope"]
+    assert scope["status"] == "complete"
+    assert scope["is_complete"] is True
+
+    overview = summary["data"]["overview"]
+    # 两个口径都必须是数字 0；只有 unavailable 才允许 null
+    assert overview["citation_count"] == 0
+    assert overview["actual_citation_count"] == 0
+    assert isinstance(overview["actual_citation_count"], int)
+    assert overview["cited_work_count"] == 0
+    assert overview["actual_cited_work_count"] == 0
+    assert overview["citing_prompt_count"] == 0
+    assert overview["actual_citing_prompt_count"] == 0
+
+    # 信源排行里的同名实际口径字段也必须是数字（此前已正确）
+    source = summary["data"]["source_performance"][0]
+    assert source["citation_count"] == 0
+    assert source["actual_citation_count"] == 0
+    assert isinstance(source["actual_citation_count"], int)
