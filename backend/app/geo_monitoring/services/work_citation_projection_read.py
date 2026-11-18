@@ -725,6 +725,14 @@ def get_projected_summary(
             .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
             .where(*conditions, TrackedWork.is_deleted.is_(False))
         ).one()
+        # 空结果集时 SUM 返回 NULL，而 CITATION 区间完整（complete）必须是真实零值；
+        # 仅 unavailable 才允许 null。与实时回退路径保持一致，逐项归一到整数。
+        citation_count = int(citation_count or 0)
+        actual_citation_count = int(actual_citation_count or 0)
+        cited_work_count = int(cited_work_count or 0)
+        actual_cited_work_count = int(actual_cited_work_count or 0)
+        citing_prompt_count = int(citing_prompt_count or 0)
+        actual_citing_prompt_count = int(actual_citing_prompt_count or 0)
 
         event_source_rows = db.execute(
             select(
