@@ -29,6 +29,7 @@ from app.geo_generate.services.skeleton.preparation import (
 from app.geo_generate.services.skeleton.reconciliation import (
     reconcile_skeleton_tasks as _reconcile_skeleton_tasks_service,
 )
+from app.scheduler.execution_store import record_business_outcome
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,42 @@ def _open_session() -> Session:
     if _session_factory is not None:
         return _session_factory()
     return SessionLocal()
+
+
+def _record_batch_outcome(
+    execution_log_id: int | None,
+    *,
+    status: str,
+    payload: dict,
+    error_code=None,
+    expected_count: int | None = None,
+) -> None:
+    if execution_log_id is None:
+        return
+    try:
+        db = _open_session()
+        try:
+            record_business_outcome(
+                db,
+                int(execution_log_id),
+                status=status,
+                now=now_store(),
+                expected_count=(
+                    int(payload.get("enqueued", 0))
+                    if expected_count is None
+                    else expected_count
+                ),
+                error_code=error_code,
+                detail=payload,
+            )
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 - 观测证据失败不得改变批次结果
+        logger.exception(
+            "skeleton batch business outcome recording failed "
+            "execution_log_id=%s",
+            execution_log_id,
+        )
 
 
 def skeleton_classify_actor_time_limit_ms(settings: object | None = None) -> int:
@@ -218,7 +255,10 @@ def analyze_skeleton_run(task_id: int) -> None:
 
 
 @dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
-def run_skeleton_analysis_batch(planned_fire_time: str | None = None) -> dict:
+def run_skeleton_analysis_batch(
+    planned_fire_time: str | None = None,
+    execution_log_id: int | None = None,
+) -> dict:
     """扫 active 项目：按间隔天数幂等建 pending run 并投递短 Planner。"""
     db = _open_session()
     try:
@@ -226,16 +266,28 @@ def run_skeleton_analysis_batch(planned_fire_time: str | None = None) -> dict:
             db,
             dispatch=_dispatch_prepare,
             now=_planned_fire_time(planned_fire_time),
+            schedule_execution_log_id=execution_log_id,
         )
         payload = asdict(counts)
         logger.info("[骨架分析] 批次调度完成 counts=%s", payload)
+        _record_batch_outcome(
+            execution_log_id, status="dispatched", payload=payload
+        )
         return payload
+    except Exception as exc:
+        _record_batch_outcome(
+            execution_log_id,
+            status="failed",
+            payload={},
+            error_code=type(exc).__name__,
+        )
+        raise
     finally:
         db.close()
 
 
 @dramatiq.actor(queue_name="skeleton_analysis", max_retries=0)
-def reconcile_skeleton_tasks() -> dict:
+def reconcile_skeleton_tasks(execution_log_id: int | None = None) -> dict:
     """周期修复：补投、回收 lease、stale Planner、计数与遗漏 finalize。"""
     cfg = get_settings()
     task_limit = int(
@@ -244,14 +296,30 @@ def reconcile_skeleton_tasks() -> dict:
     run_limit = int(
         getattr(cfg, "GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE", 50) or 50
     )
-    result = _reconcile_skeleton_tasks_service(
-        _open_session,
-        now=now_store(),
-        dispatch_tasks=_dispatch_bound_tasks,
-        dispatch_planner=_dispatch_prepare,
-        task_limit=task_limit,
-        run_limit=run_limit,
-    )
-    payload = asdict(result)
-    logger.info("[骨架分析] reconciliation 完成 counts=%s", payload)
-    return payload
+    try:
+        result = _reconcile_skeleton_tasks_service(
+            _open_session,
+            now=now_store(),
+            dispatch_tasks=_dispatch_bound_tasks,
+            dispatch_planner=_dispatch_prepare,
+            task_limit=task_limit,
+            run_limit=run_limit,
+        )
+        payload = asdict(result)
+        logger.info("[骨架分析] reconciliation 完成 counts=%s", payload)
+        _record_batch_outcome(
+            execution_log_id,
+            status="completed",
+            payload=payload,
+            expected_count=1,
+        )
+        return payload
+    except Exception as exc:
+        _record_batch_outcome(
+            execution_log_id,
+            status="failed",
+            payload={},
+            error_code=type(exc).__name__,
+            expected_count=1,
+        )
+        raise

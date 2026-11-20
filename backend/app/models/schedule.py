@@ -141,6 +141,10 @@ class GeoScheduleExecutionLog(BaseModel):
             "schedule_id",
             "planned_fire_time",
         ),
+        Index(
+            "ix_geo_schedule_execution_log_planned_fire_time",
+            "planned_fire_time",
+        ),
         Index("ix_geo_schedule_execution_log_status", "status", "created_at"),
         # §6.5 新索引
         Index(
@@ -205,4 +209,20 @@ class GeoScheduleExecutionLog(BaseModel):
     )
     lease_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # 业务结果证据（核心业务结果监控）。新执行日志创建时写 ``pending``；
+    # 旧日志保持 NULL，观测层据此区分“历史无证据”与“新任务处理中/超时”。
+    # 调度日志 ``status`` 仍是投递/执行原始状态，二者不互相覆盖。
+    business_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    business_finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    business_expected_count: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    business_error_code: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    business_detail: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
     )

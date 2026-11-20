@@ -594,3 +594,46 @@ def test_dispatched_maintenance_ignores_legacy_schedule_enabled_setting(
         schedule_timezone="Asia/Shanghai",
     )
     assert result.lease_acquired is True
+
+
+def test_schedule_execution_log_purge_records_completed_business_outcome(
+    db, session_factory, monkeypatch
+):
+    """维护 Actor 完成后写 business_status=completed，调度 status 不被改写。"""
+    from app.worker.actors import schedule_tasks as schedule_tasks_actor
+
+    planned = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+    schedule = GeoSchedule(
+        name="purge",
+        task_type="schedule_execution_log_purge",
+        scope_type="global",
+        managed_by="platform",
+        trigger_type="cron",
+        cron_expr="30 3 * * *",
+        timezone="UTC",
+        enabled=True,
+        misfire_policy="fire_once",
+    )
+    db.add(schedule)
+    db.commit()
+    log = GeoScheduleExecutionLog(
+        schedule_id=schedule.id,
+        planned_fire_time=planned,
+        actual_fire_time=planned,
+        status="success",
+        business_status="pending",
+        idempotency_key=f"schedule:{schedule.id}:{planned.isoformat()}",
+        attempt_count=1,
+    )
+    db.add(log)
+    db.commit()
+
+    monkeypatch.setattr(schedule_tasks_actor, "SessionLocal", session_factory)
+    schedule_tasks_actor.run_schedule_execution_log_purge.fn(log.id)
+
+    with session_factory() as inner:
+        stored = inner.get(GeoScheduleExecutionLog, log.id)
+        assert stored.status == "success"
+        assert stored.business_status == "completed"
+        assert stored.business_finished_at is not None
+        assert stored.business_expected_count == 1

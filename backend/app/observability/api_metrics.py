@@ -64,9 +64,28 @@ def normalize_method(method: str | None) -> str:
     return normalized if normalized in KNOWN_METHODS else "OTHER"
 
 
-def normalize_status_class(status_code: int) -> str:
+def normalize_status_class(status_code: int | None) -> str:
+    if status_code is None:
+        return "other"
     value = f"{int(status_code) // 100}xx"
     return value if value in STATUS_CLASSES else "other"
+
+
+def normalize_status_code(status_code: int | None) -> str:
+    """把实际 HTTP 状态码归一化为受控标签值。
+
+    ``None`` 表示响应尚未开始（取消/断开/异常），不得伪造为 500；
+    100–599 保留精确状态码，其余归一化为 ``other``。
+    """
+    if status_code is None:
+        return "none"
+    try:
+        value = int(status_code)
+    except (TypeError, ValueError):
+        return "other"
+    if 100 <= value <= 599:
+        return str(value)
+    return "other"
 
 
 MAX_BUSINESS_CODE = 99999
@@ -130,8 +149,9 @@ class ApiMetrics:
         self.registry = CollectorRegistry(auto_describe=False)
         self.requests = Counter(
             "geo_api_requests_total",
-            "HTTP requests by method, route template and HTTP status class.",
-            ["method", "route", "status_class"],
+            "HTTP requests by method, route template, HTTP status class and "
+            "exact HTTP status code (none when no response was started).",
+            ["method", "route", "status_class", "status_code"],
             registry=self.registry,
         )
         self.request_duration = Histogram(
@@ -237,7 +257,8 @@ class ApiMetricsMiddleware:
 
         method = normalize_method(scope.get("method"))
         started = time.perf_counter()
-        status_code = 500
+        # None 表示响应尚未开始；不得把取消/断开/未返回响应伪造成 500。
+        status_code: int | None = None
         response_started = False
         disconnected = False
         failure: BaseException | None = None
@@ -265,8 +286,9 @@ class ApiMetricsMiddleware:
         finally:
             duration = time.perf_counter() - started
             route = route_template_from_scope(scope)
-            if failure is not None and not response_started:
-                status_code = 500
+            if not response_started:
+                # 保留 None：没有实际 HTTP 响应，不伪造状态码。
+                status_code = None
             reason: str | None = None
             if isinstance(failure, asyncio.CancelledError):
                 reason = "cancelled"
@@ -292,13 +314,16 @@ class ApiMetricsMiddleware:
         self,
         method: str,
         route: str,
-        status_code: int,
+        status_code: int | None,
         duration: float,
         reason: str | None,
     ) -> None:
         try:
             self.metrics.requests.labels(
-                method, route, normalize_status_class(status_code)
+                method,
+                route,
+                normalize_status_class(status_code),
+                normalize_status_code(status_code),
             ).inc()
         except Exception:  # noqa: BLE001
             logger.exception("api request counter recording failed")
