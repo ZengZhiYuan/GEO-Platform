@@ -107,6 +107,7 @@ def create_skeleton_run(
     now: datetime | None = None,
     settings: Any | None = None,
     trigger_type: Literal["manual", "scheduled"] = "manual",
+    schedule_execution_log_id: int | None = None,
 ) -> SkeletonAnalysisRun:
     """创建 pending run 并快照参数；flush 不 commit。"""
     project = db.get(MonitorProject, project_id)
@@ -171,6 +172,7 @@ def create_skeleton_run(
         # top_n 列保留（无迁移），语义改为「本次候选信源数」= 白名单长度
         top_n=len(source_domain_whitelist),
         params=params,
+        schedule_execution_log_id=schedule_execution_log_id,
     )
 
 
@@ -259,6 +261,7 @@ def enqueue_skeleton_batch(
     dispatch: Callable[[int], None],
     now: datetime | None = None,
     settings: Any | None = None,
+    schedule_execution_log_id: int | None = None,
 ) -> SkeletonBatchEnqueueResult:
     """扫 active 项目逐个建 pending run 并 dispatch。
 
@@ -298,6 +301,7 @@ def enqueue_skeleton_batch(
                 now=moment,
                 settings=cfg,
                 trigger_type="scheduled",
+                schedule_execution_log_id=schedule_execution_log_id,
             )
             db.commit()
             run_id = int(run.id)

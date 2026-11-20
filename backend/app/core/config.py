@@ -576,6 +576,49 @@ class Settings(BaseSettings):
     OBSERVABILITY_STALL_PROVIDER_BATCH_SECONDS: int = Field(default=7200, ge=60)
     OBSERVABILITY_STALL_PROJECTION_PENDING_SECONDS: int = Field(default=1800, ge=60)
     OBSERVABILITY_STALL_WORK_TRACKING_DUE_SECONDS: int = Field(default=3600, ge=60)
+    # 核心业务结果监控（每日 Run / 每周报告 / 全部定时任务）。
+    # 日 Run 查询回看：覆盖昨日 00:00 前后创建的计划 Run 与手动 Run。
+    OBSERVABILITY_DAILY_RUN_LOOKBACK_HOURS: int = Field(default=72, ge=24, le=168)
+    # 计划触发后允许创建 Run 的宽限；超过仍无 Run 记为 missed。
+    OBSERVABILITY_RUN_CREATION_GRACE_SECONDS: int = Field(
+        default=300, ge=30, le=3600
+    )
+    OBSERVABILITY_RUN_COLLECTION_TIMEOUT_SECONDS: int = Field(
+        default=14400, ge=300, le=86400
+    )
+    OBSERVABILITY_RUN_ANALYSIS_TIMEOUT_SECONDS: int = Field(
+        default=14400, ge=300, le=86400
+    )
+    OBSERVABILITY_WEEKLY_REPORT_TIMEOUT_SECONDS: int = Field(
+        default=21600, ge=300, le=172800
+    )
+    # 定时任务执行次数统计窗口；最新计划状态另按 latest lookback 计算。
+    OBSERVABILITY_SCHEDULE_EXECUTION_LOOKBACK_HOURS: int = Field(
+        default=48, ge=1, le=168
+    )
+    OBSERVABILITY_SCHEDULE_LATEST_LOOKBACK_DAYS: int = Field(
+        default=35, ge=1, le=365
+    )
+    OBSERVABILITY_SCHEDULE_DISPATCH_GRACE_SECONDS: int = Field(
+        default=300, ge=30, le=3600
+    )
+    OBSERVABILITY_MAX_SCHEDULES: int = Field(default=2000, ge=1, le=50000)
+    OBSERVABILITY_MAX_RUNS: int = Field(default=20000, ge=1, le=200000)
+    OBSERVABILITY_MAX_EXECUTION_LOGS: int = Field(
+        default=50000, ge=1, le=500000
+    )
+    OBSERVABILITY_MAX_SLOTS_PER_SCHEDULE: int = Field(
+        default=5000, ge=1, le=100000
+    )
+    # 每任务允许完成时限默认值与覆盖（task_type=seconds,...）。
+    OBSERVABILITY_TASK_DEFAULT_TIMEOUT_SECONDS: int = Field(
+        default=21600, ge=300, le=604800
+    )
+    OBSERVABILITY_TASK_TIMEOUT_OVERRIDES: str = (
+        "monitor_run=28800,optimization_analysis=86400,"
+        "skeleton_analysis=86400,competitive_subscription=21600,"
+        "failed_collection_backfill=21600"
+    )
 
     # 报告
     REPORT_STORAGE_DIR: str = "./data/reports"

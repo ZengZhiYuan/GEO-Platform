@@ -33,6 +33,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import sessionmaker
 
 from app.core.timezone import as_utc, now_utc
+from app.observability.core_results import collect_core_results_snapshot
 from app.geo_monitoring.models import (
     MonitorRun,
     ProviderBatch,
@@ -779,4 +780,7 @@ def collect_business_snapshot(
             lambda: _work_tracking_metrics(db, moment, runtime),
         ):
             _merge(snapshot, collector())
+        snapshot["core_results"] = collect_core_results_snapshot(
+            db, now=moment, settings=runtime
+        )
     return snapshot

@@ -338,7 +338,9 @@ def test_queries_are_bounded_and_skip_large_json_columns(session_factory):
         event.remove(engine, "before_cursor_execute", _capture)
 
     selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert len(selects) <= 15
+    # 核心结果监控在既有业务快照上增加固定数量的聚合 SELECT；仍是常数级，
+    # 不做逐 Run/N+1 查询。
+    assert len(selects) <= 30
     joined = "\n".join(selects).lower()
     for forbidden in ("result_json", "raw_status_json", "raw_result_json"):
         assert forbidden not in joined

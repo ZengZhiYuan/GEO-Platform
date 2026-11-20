@@ -111,7 +111,7 @@ def handle_fact_integrity_audit(
     if candidate_id is None:
         return ScheduleExecutionResult(status="skipped", skip_reason="no_candidates")
 
-    dispatch_actor_message(run_fact_integrity_audit)
+    dispatch_actor_message(run_fact_integrity_audit, context.execution_log_id)
     return ScheduleExecutionResult(
         status="success",
         details=MappingProxyType({"dispatched": True, "queue": "analysis"}),
@@ -127,7 +127,9 @@ def handle_llm_failure_log_purge(
             status="skipped", skip_reason="feature_disabled"
         )
 
-    dispatch_actor_message(run_llm_failure_log_purge)
+    dispatch_actor_message(
+        run_llm_failure_log_purge, context.execution_log_id
+    )
     return ScheduleExecutionResult(
         status="success",
         details=MappingProxyType({"dispatched": True, "queue": "maintenance"}),
@@ -138,7 +140,9 @@ def handle_schedule_execution_log_purge(
     context: ScheduleTaskContext, *, session_factory
 ) -> ScheduleExecutionResult:
     """调度执行日志清理：投递 maintenance 队列 Actor。"""
-    dispatch_actor_message(run_schedule_execution_log_purge)
+    dispatch_actor_message(
+        run_schedule_execution_log_purge, context.execution_log_id
+    )
     return ScheduleExecutionResult(
         status="success",
         details=MappingProxyType({"dispatched": True, "queue": "maintenance"}),
@@ -180,7 +184,9 @@ def handle_projection_recovery(
             context.schedule_timezone, where="context.schedule_timezone"
         )
     dispatch_actor_message(
-        run_work_citation_projection_recovery, maintenance_timezone
+        run_work_citation_projection_recovery,
+        maintenance_timezone,
+        context.execution_log_id,
     )
     return ScheduleExecutionResult(
         status="success",
@@ -220,6 +226,7 @@ def handle_work_citation_daily_maintenance(
         run_work_citation_daily_maintenance_task,
         context.planned_fire_time.astimezone(timezone.utc).isoformat(),
         schedule_timezone,
+        context.execution_log_id,
     )
     return ScheduleExecutionResult(
         status="success",
@@ -245,6 +252,7 @@ def handle_failed_collection_backfill(
         run_failed_collection_backfill_scan,
         context.planned_fire_time.astimezone(timezone.utc).isoformat(),
         schedule_timezone,
+        context.execution_log_id,
     )
     return ScheduleExecutionResult(
         status="success",

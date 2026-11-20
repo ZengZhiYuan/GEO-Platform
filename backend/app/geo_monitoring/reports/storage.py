@@ -148,6 +148,10 @@ class GeoReport(BaseModel):
         Index("ix_geo_report_project_run", "project_id", "run_id"),
         Index("ix_geo_report_tenant", "tenant_id"),
         Index("ix_geo_report_supersedes", "supersedes_report_id"),
+        Index(
+            "ix_geo_report_schedule_execution_log",
+            "schedule_execution_log_id",
+        ),
     )
 
     project_id: Mapped[int] = mapped_column(
@@ -160,6 +164,11 @@ class GeoReport(BaseModel):
         BigInteger,
         ForeignKey("geo_monitor_run.id", ondelete="CASCADE"),
         nullable=True,
+    )
+    # 计划触发生成关联（核心业务结果监控）：仅订阅批次新建的报告写入；
+    # 手动生成/历史报告保持 NULL。执行日志清理后不反推或回填。
+    schedule_execution_log_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, default=None
     )
     # 报告类型：single_run（手工单 Run）/ weekly / monthly / quarterly / yearly
     report_type: Mapped[str] = mapped_column(

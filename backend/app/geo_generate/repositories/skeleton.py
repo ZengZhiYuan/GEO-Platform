@@ -158,6 +158,7 @@ def create_run(
     window_end: datetime,
     top_n: int,
     params: dict | None,
+    schedule_execution_log_id: int | None = None,
 ) -> SkeletonAnalysisRun:
     row = SkeletonAnalysisRun(
         project_id=project_id,
@@ -166,6 +167,7 @@ def create_run(
         window_end=window_end,
         top_n=top_n,
         params=params,
+        schedule_execution_log_id=schedule_execution_log_id,
     )
     db.add(row)
     db.flush()
