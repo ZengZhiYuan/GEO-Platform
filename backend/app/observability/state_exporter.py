@@ -20,6 +20,18 @@ from prometheus_client.registry import Collector
 
 from app.core.timezone import now_utc
 from app.observability.business_state import collect_business_snapshot
+from app.observability.core_results import (
+    ANALYSIS_STATUSES,
+    COLLECTION_STATUSES,
+    DAILY_NOT_COMPLETED_REASONS,
+    DAILY_OUTCOMES,
+    REPORT_STATUSES,
+    RUN_STATUSES,
+    UNKNOWN_REASONS,
+    WEEKLY_NOT_COMPLETED_REASONS,
+    WEEKLY_OUTCOMES,
+    WEEKLY_SKIPPED_REASONS,
+)
 from app.observability.http_server import MetricsHTTPServer
 from app.observability.queue_state import QueueSnapshot, collect_queue_snapshot
 
@@ -224,6 +236,7 @@ class _StateCollector(Collector):
         yield from self._health_families(state, stale)
         yield from self._queue_families(state)
         yield from self._business_families(state)
+        yield from self._core_result_families(state)
 
     def _health_families(
         self, state: dict[str, Any], stale: bool
@@ -298,6 +311,406 @@ class _StateCollector(Collector):
             "Message ids in the Dramatiq dead-letter sorted set (.XQ).",
             ["queue"],
             dead,
+        )
+
+    def _core_result_families(self, state: dict[str, Any]) -> Iterable[Metric]:
+        snapshot: dict[str, Any] | None = state["business"]
+        if snapshot is None:
+            return
+        core = snapshot.get("core_results")
+        if not core:
+            return
+        daily = core.get("daily_runs") or {}
+        for window in ("today", "yesterday"):
+            data = daily.get(window)
+            if data is None:
+                continue
+            labels = [window]
+            yield _gauge(
+                "geo_daily_run_expected",
+                "Scheduled monitor_run slots expected in the Beijing natural day.",
+                ["window"],
+                [(labels, float(data.get("expected", 0)))],
+            )
+            yield _gauge(
+                "geo_daily_run_created",
+                "MonitorRun rows attributed to the Beijing natural day.",
+                ["window"],
+                [(labels, float(data.get("created", 0)))],
+            )
+            yield _gauge(
+                "geo_daily_run_scheduled_created",
+                "Scheduled MonitorRun rows attributed by planned fire time.",
+                ["window"],
+                [(labels, float(data.get("scheduled_created", 0)))],
+            )
+            yield _gauge(
+                "geo_daily_run_collection_completed",
+                "Runs whose collection stage status is completed.",
+                ["window"],
+                [(labels, float(data.get("collection_completed", 0)))],
+            )
+            yield _gauge(
+                "geo_daily_run_analysis_completed",
+                "Runs whose analysis stage status is completed.",
+                ["window"],
+                [(labels, float(data.get("analysis_completed", 0)))],
+            )
+            yield _gauge(
+                "geo_daily_run_completed",
+                "Runs whose total status is completed; other terminal states are separate.",
+                ["window"],
+                [(labels, float(data.get("completed", 0)))],
+            )
+            status_counts = data.get("status_counts") or {}
+            yield _gauge(
+                "geo_daily_run_status",
+                "Run total status distribution for the Beijing natural day.",
+                ["window", "status"],
+                [
+                    ((window, status), float(status_counts.get(status, 0)))
+                    for status in RUN_STATUSES
+                ],
+            )
+            collection_counts = data.get("collection_status_counts") or {}
+            yield _gauge(
+                "geo_daily_run_collection_status",
+                "Run collection stage status distribution.",
+                ["window", "status"],
+                [
+                    ((window, status), float(collection_counts.get(status, 0)))
+                    for status in COLLECTION_STATUSES
+                ],
+            )
+            analysis_counts = data.get("analysis_status_counts") or {}
+            yield _gauge(
+                "geo_daily_run_analysis_status",
+                "Run analysis stage status distribution.",
+                ["window", "status"],
+                [
+                    ((window, status), float(analysis_counts.get(status, 0)))
+                    for status in ANALYSIS_STATUSES
+                ],
+            )
+            not_completed = data.get("not_completed") or {}
+            yield _gauge(
+                "geo_daily_run_not_completed",
+                "Runs/slots not fully completed by reason.",
+                ["window", "reason"],
+                [
+                    ((window, reason), float(not_completed.get(reason, 0)))
+                    for reason in DAILY_NOT_COMPLETED_REASONS
+                ],
+            )
+            unknown = data.get("unknown") or {}
+            yield _gauge(
+                "geo_daily_run_unknown",
+                "Unknown daily run evidence by reason; unknown is not zero.",
+                ["window", "reason"],
+                [
+                    ((window, reason), float(unknown.get(reason, 0)))
+                    for reason in UNKNOWN_REASONS
+                ],
+            )
+            outcome = data.get("outcome", "unknown")
+            yield _gauge(
+                "geo_daily_run_outcome",
+                "Daily run outcome: empty/all_completed/in_progress/anomaly/unknown.",
+                ["window", "outcome"],
+                [
+                    ((window, candidate), 1.0 if candidate == outcome else 0.0)
+                    for candidate in DAILY_OUTCOMES
+                ],
+            )
+            yield _gauge(
+                "geo_daily_run_evidence_complete",
+                "1 when schedule/run evidence was fully readable within limits.",
+                ["window"],
+                [(labels, float(data.get("evidence_complete", 0)))],
+            )
+            for key, metric_name in (
+                ("window_start", "geo_daily_run_window_start_timestamp_seconds"),
+                ("window_end", "geo_daily_run_window_end_timestamp_seconds"),
+            ):
+                value = data.get(key)
+                if value is not None:
+                    yield _gauge(
+                        metric_name,
+                        "Beijing natural day window boundary in Unix seconds.",
+                        ["window"],
+                        [(labels, float(value))],
+                    )
+
+        weekly = core.get("weekly_reports") or {}
+        for window in ("this_week", "last_week"):
+            data = weekly.get(window)
+            if data is None:
+                continue
+            labels = [window]
+            yield _gauge(
+                "geo_weekly_report_schedule_expected",
+                "Weekly report schedule fires expected in the generation week.",
+                ["generation_week"],
+                [(labels, float(data.get("schedule_expected", 0)))],
+            )
+            yield _gauge(
+                "geo_weekly_report_schedule_created",
+                "Weekly report schedule execution logs in the generation week.",
+                ["generation_week"],
+                [(labels, float(data.get("schedule_created", 0)))],
+            )
+            yield _gauge(
+                "geo_weekly_report_expected",
+                "Reports expected by the scheduled batch.",
+                ["generation_week"],
+                [(labels, float(data.get("expected", 0)))],
+            )
+            yield _gauge(
+                "geo_weekly_report_created",
+                "Reports actually created/reused by the scheduled batch.",
+                ["generation_week"],
+                [(labels, float(data.get("created", 0)))],
+            )
+            yield _gauge(
+                "geo_weekly_report_completed",
+                "Reports whose final business status is completed.",
+                ["generation_week"],
+                [(labels, float(data.get("completed", 0)))],
+            )
+            status_counts = data.get("status_counts") or {}
+            yield _gauge(
+                "geo_weekly_report_status",
+                "Weekly report final status distribution.",
+                ["generation_week", "status"],
+                [
+                    ((window, status), float(status_counts.get(status, 0)))
+                    for status in REPORT_STATUSES
+                ],
+            )
+            not_completed = data.get("not_completed") or {}
+            yield _gauge(
+                "geo_weekly_report_not_completed",
+                "Weekly reports not completed by reason.",
+                ["generation_week", "reason"],
+                [
+                    ((window, reason), float(not_completed.get(reason, 0)))
+                    for reason in WEEKLY_NOT_COMPLETED_REASONS
+                ],
+            )
+            skipped = data.get("skipped") or {}
+            yield _gauge(
+                "geo_weekly_report_skipped",
+                "Projects skipped by the scheduled report batch.",
+                ["generation_week", "reason"],
+                [
+                    ((window, reason), float(skipped.get(reason, 0)))
+                    for reason in WEEKLY_SKIPPED_REASONS
+                ],
+            )
+            unknown = data.get("unknown") or {}
+            yield _gauge(
+                "geo_weekly_report_unknown",
+                "Unknown weekly report evidence by reason; unknown is not zero.",
+                ["generation_week", "reason"],
+                [
+                    ((window, reason), float(unknown.get(reason, 0)))
+                    for reason in UNKNOWN_REASONS
+                ],
+            )
+            outcome = data.get("outcome", "unknown")
+            yield _gauge(
+                "geo_weekly_report_outcome",
+                "Weekly report outcome: empty/all_completed/in_progress/"
+                "not_yet_due/skipped/anomaly/unknown.",
+                ["generation_week", "outcome"],
+                [
+                    ((window, candidate), 1.0 if candidate == outcome else 0.0)
+                    for candidate in WEEKLY_OUTCOMES
+                ],
+            )
+            yield _gauge(
+                "geo_weekly_report_evidence_complete",
+                "1 when scheduled trigger/report evidence was fully readable.",
+                ["generation_week"],
+                [(labels, float(data.get("evidence_complete", 0)))],
+            )
+            for key, metric_name in (
+                (
+                    "generation_start",
+                    "geo_weekly_report_generation_period_start_timestamp_seconds",
+                ),
+                (
+                    "generation_end",
+                    "geo_weekly_report_generation_period_end_timestamp_seconds",
+                ),
+                (
+                    "content_start",
+                    "geo_weekly_report_content_period_start_timestamp_seconds",
+                ),
+                (
+                    "content_end",
+                    "geo_weekly_report_content_period_end_timestamp_seconds",
+                ),
+            ):
+                value = data.get(key)
+                if value is not None:
+                    yield _gauge(
+                        metric_name,
+                        "Weekly report generation/content period boundary in Unix seconds.",
+                        ["generation_week"],
+                        [(labels, float(value))],
+                    )
+
+        schedule_tasks = core.get("schedule_tasks") or {}
+        tasks = schedule_tasks.get("tasks") or []
+        info_rows = []
+        expected_rows = []
+        state_rows = []
+        latest_rows = []
+        next_rows = []
+        unfinished_rows = []
+        unfinished_execution_rows = []
+        skipped_rows = []
+        unknown_rows = []
+        for task in tasks:
+            task_type = str(task.get("task_type") or "unknown")
+            schedule_id = str(task.get("schedule_id") or "")
+            base = (task_type, schedule_id)
+            info_rows.append(
+                (
+                    base
+                    + (
+                        _label_text(task.get("schedule_name")),
+                        _label_text(task.get("task_class")),
+                    ),
+                    1.0,
+                )
+            )
+            expected_rows.append((base, float(task.get("expected", 0))))
+            state_rows.append(
+                (base + (str(task.get("state") or "unknown"),), 1.0)
+            )
+            if task.get("latest_expected") is not None:
+                latest_rows.append((base, float(task["latest_expected"])))
+            if task.get("next_expected") is not None:
+                next_rows.append((base, float(task["next_expected"])))
+            unfinished_rows.append((base, float(task.get("unfinished", 0))))
+            for reason, count in sorted(
+                (task.get("unfinished_executions") or {}).items()
+            ):
+                unfinished_execution_rows.append(
+                    (base + (str(reason),), float(count))
+                )
+            for reason, count in sorted(
+                (task.get("skipped_executions") or {}).items()
+            ):
+                skipped_rows.append((base + (str(reason),), float(count)))
+            for reason, count in sorted((task.get("unknown") or {}).items()):
+                unknown_rows.append((base + (str(reason),), float(count)))
+
+        yield _gauge(
+            "geo_schedule_task_info",
+            "Active scheduled task identity; bounded to current schedules.",
+            ["task_type", "schedule_id", "schedule_name", "task_class"],
+            info_rows,
+        )
+        yield _gauge(
+            "geo_schedule_task_expected",
+            "Expected execution slots in the configured execution window.",
+            ["task_type", "schedule_id"],
+            expected_rows,
+        )
+        yield _gauge(
+            "geo_schedule_task_state",
+            "Latest expected slot unified state (one state series per task).",
+            ["task_type", "schedule_id", "state"],
+            state_rows,
+        )
+        if latest_rows:
+            yield _gauge(
+                "geo_schedule_task_latest_expected_timestamp_seconds",
+                "Latest expected fire time in Unix seconds.",
+                ["task_type", "schedule_id"],
+                latest_rows,
+            )
+        if next_rows:
+            yield _gauge(
+                "geo_schedule_task_next_expected_timestamp_seconds",
+                "Next expected fire time in Unix seconds.",
+                ["task_type", "schedule_id"],
+                next_rows,
+            )
+        yield _gauge(
+            "geo_schedule_task_unfinished",
+            "1 when the task has any unfinished execution or latest bad state.",
+            ["task_type", "schedule_id"],
+            unfinished_rows,
+        )
+        if unfinished_execution_rows:
+            yield _gauge(
+                "geo_schedule_task_unfinished_executions",
+                "Unfinished execution count by reason in the execution window.",
+                ["task_type", "schedule_id", "reason"],
+                unfinished_execution_rows,
+            )
+        if skipped_rows:
+            yield _gauge(
+                "geo_schedule_task_skipped_executions",
+                "Skipped execution count by skip reason.",
+                ["task_type", "schedule_id", "reason"],
+                skipped_rows,
+            )
+        if unknown_rows:
+            yield _gauge(
+                "geo_schedule_task_unknown",
+                "Unknown task evidence count by reason.",
+                ["task_type", "schedule_id", "reason"],
+                unknown_rows,
+            )
+        summary = schedule_tasks.get("summary") or {}
+        for metric_name, key, help_text in (
+            (
+                "geo_schedule_unfinished_tasks",
+                "unfinished_tasks",
+                "Distinct active tasks with at least one unfinished execution.",
+            ),
+            (
+                "geo_schedule_unfinished_executions",
+                "unfinished_executions",
+                "Unfinished scheduled execution count (same task may accumulate).",
+            ),
+            (
+                "geo_schedule_in_progress_executions",
+                "in_progress_executions",
+                "Scheduled executions currently within their allowed processing time.",
+            ),
+            (
+                "geo_schedule_not_yet_due_tasks",
+                "not_yet_due_tasks",
+                "Active tasks whose latest expected slot is not due yet.",
+            ),
+            (
+                "geo_schedule_skipped_executions",
+                "skipped_executions",
+                "Scheduled executions skipped by stable skip reason.",
+            ),
+            (
+                "geo_schedule_unknown_tasks",
+                "unknown_tasks",
+                "Scheduled executions whose evidence is unknown.",
+            ),
+        ):
+            yield _gauge(
+                metric_name,
+                help_text,
+                [],
+                [("", float(summary.get(key, 0)))],
+            )
+        yield _gauge(
+            "geo_schedule_task_evidence_complete",
+            "1 when schedule/log/child evidence was fully readable within limits.",
+            [],
+            [("", float(summary.get("evidence_complete", 0)))],
         )
 
     def _business_families(self, state: dict[str, Any]) -> Iterable[Metric]:
@@ -441,6 +854,14 @@ class _StateCollector(Collector):
                 [],
                 [("", float(lag))],
             )
+
+
+def _label_text(value: object, limit: int = 100) -> str:
+    """任务名称/类型标签去除控制字符并限长，避免异常文本或超长值。"""
+    text = "".join(
+        character for character in str(value or "") if character.isprintable()
+    )
+    return text[:limit]
 
 
 def _gauge(

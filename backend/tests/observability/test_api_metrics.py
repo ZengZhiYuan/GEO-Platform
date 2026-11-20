@@ -22,6 +22,7 @@ from app.observability.api_metrics import (
     normalize_business_code,
     normalize_method,
     normalize_status_class,
+    normalize_status_code,
 )
 from app.observability.http_server import MetricsHTTPServer
 from tests.observability.helpers import reload_settings
@@ -67,6 +68,12 @@ def test_label_values_are_normalized_and_bounded():
     assert normalize_status_class(200) == "2xx"
     assert normalize_status_class(599) == "5xx"
     assert normalize_status_class(0) == "other"
+    assert normalize_status_code(200) == "200"
+    assert normalize_status_code(302) == "302"
+    assert normalize_status_code(599) == "599"
+    assert normalize_status_code(0) == "other"
+    assert normalize_status_code(600) == "other"
+    assert normalize_status_code(None) == "none"
     assert normalize_business_code(422) == "422"
     assert normalize_business_code("40058") == "40058"
     assert normalize_business_code(100000) == "other"
@@ -141,10 +148,17 @@ def test_4xx_5xx_and_business_errors_are_separate(monkeypatch):
         and sample.labels["status_class"] == "4xx"
         for sample in requests
     )
+    # 未返回响应的异常不伪造 500；由 exceptions 指标单独记录。
     assert any(
         sample.labels["route"] == "/api/test/boom"
-        and sample.labels["status_class"] == "5xx"
+        and sample.labels["status_class"] == "other"
+        and sample.labels["status_code"] == "none"
         for sample in requests
+    )
+    assert any(
+        sample.labels["route"] == "/api/test/boom"
+        and sample.labels["reason"] == "unhandled"
+        for sample in _samples(text, "geo_api_request_exceptions_total")
     )
     business_errors = list(_samples(text, "geo_api_business_errors_total"))
     assert any(
@@ -160,6 +174,118 @@ def test_4xx_5xx_and_business_errors_are_separate(monkeypatch):
     assert not any(
         sample.labels["route"] == "/api/test/not-found"
         for sample in business_errors
+    )
+
+
+def test_exact_status_code_label_is_recorded_for_all_response_codes(monkeypatch):
+    app = _metrics_app(monkeypatch)
+
+    @app.get("/api/test/c201")
+    def c201():
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse({"ok": True}, status_code=201)
+
+    @app.get("/api/test/c204")
+    def c204():
+        from fastapi import Response
+
+        return Response(status_code=204)
+
+    @app.get("/api/test/c302")
+    def c302():
+        from fastapi.responses import RedirectResponse
+
+        return RedirectResponse("/api/test/c201", status_code=302)
+
+    @app.get("/api/test/c401")
+    def c401():
+        raise HTTPException(status_code=401)
+
+    @app.get("/api/test/c403")
+    def c403():
+        raise HTTPException(status_code=403)
+
+    @app.get("/api/test/c404")
+    def c404():
+        raise HTTPException(status_code=404)
+
+    @app.get("/api/test/c500")
+    def c500():
+        raise HTTPException(status_code=500)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for path in (
+            "/api/test/c201",
+            "/api/test/c204",
+            "/api/test/c302",
+            "/api/test/c401",
+            "/api/test/c403",
+            "/api/test/c404",
+            "/api/test/c500",
+        ):
+            client.get(path, follow_redirects=False)
+        text = _metric_text(client)
+
+    codes = {
+        (sample.labels["route"], sample.labels["status_code"])
+        for sample in _samples(text, "geo_api_requests_total")
+    }
+    assert ("/api/test/c201", "201") in codes
+    assert ("/api/test/c204", "204") in codes
+    assert ("/api/test/c302", "302") in codes
+    assert ("/api/test/c401", "401") in codes
+    assert ("/api/test/c403", "403") in codes
+    assert ("/api/test/c404", "404") in codes
+    assert ("/api/test/c500", "500") in codes
+    assert all(
+        code in {
+            "200",
+            "201",
+            "204",
+            "302",
+            "401",
+            "403",
+            "404",
+            "500",
+            "none",
+            "other",
+        }
+        for _, code in codes
+    )
+
+
+def test_client_disconnect_does_not_fake_an_http_status():
+    async def app(scope, receive, send):
+        await receive()
+
+    metrics = ApiMetrics()
+    middleware = ApiMetricsMiddleware(app, metrics, excluded_paths=())
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/test/disconnect-status",
+        "headers": [],
+    }
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    asyncio.run(middleware(scope, receive, send))
+
+    text = metrics.render().decode("utf-8")
+    records = list(_samples(text, "geo_api_requests_total"))
+    assert any(
+        sample.labels["route"] == "unmatched"
+        and sample.labels["status_code"] == "none"
+        and sample.labels["status_class"] == "other"
+        for sample in records
+    )
+    assert not any(
+        sample.labels.get("status_code") in {"200", "500"} for sample in records
     )
 
 
@@ -179,6 +305,11 @@ def test_streaming_response_is_not_buffered(monkeypatch):
         assert response.content == b"firstsecond"
         text = _metric_text(client)
 
+    assert any(
+        sample.labels["route"] == "/api/test/stream"
+        and sample.labels.get("status_code") == "200"
+        for sample in _samples(text, "geo_api_requests_total")
+    )
     assert any(
         sample.labels["route"] == "/api/test/stream"
         for sample in _samples(text, "geo_api_request_duration_seconds_count")
@@ -201,7 +332,8 @@ def test_unhandled_exception_is_reraised_after_recording():
     text = metrics.render().decode("utf-8")
     assert any(
         sample.labels["route"] == "/api/test/explode"
-        and sample.labels["status_class"] == "5xx"
+        and sample.labels["status_class"] == "other"
+        and sample.labels["status_code"] == "none"
         for sample in _samples(text, "geo_api_requests_total")
     )
     assert any(
@@ -382,6 +514,11 @@ async def test_cancelled_request_is_recorded_and_reraised():
         sample.labels["reason"] == "cancelled"
         for sample in _samples(text, "geo_api_request_exceptions_total")
     )
+    assert any(
+        sample.labels["route"] == "unmatched"
+        and sample.labels["status_code"] == "none"
+        for sample in _samples(text, "geo_api_requests_total")
+    )
 
 
 def test_api_metrics_rejects_unsupported_process_modes(monkeypatch):
@@ -397,7 +534,7 @@ def test_api_metrics_rejects_unsupported_process_modes(monkeypatch):
 
 def test_dedicated_metrics_server_bearer_auth():
     metrics = ApiMetrics()
-    metrics.requests.labels("GET", "/api/test", "2xx").inc()
+    metrics.requests.labels("GET", "/api/test", "2xx", "200").inc()
     server = MetricsHTTPServer(
         "127.0.0.1",
         0,

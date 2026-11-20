@@ -23,7 +23,9 @@ def handle_optimization_analysis(
     context: ScheduleTaskContext, *, session_factory
 ) -> ScheduleExecutionResult:
     """优化分析周批次：向 ``optimization_analysis`` 队列投递批次 Actor。"""
-    dispatch_actor_message(run_optimization_analysis_batch)
+    dispatch_actor_message(
+        run_optimization_analysis_batch, context.execution_log_id
+    )
     return ScheduleExecutionResult(
         status="success",
         details=MappingProxyType(
@@ -38,7 +40,9 @@ def handle_skeleton_analysis(
     """骨架分析周批次：向 ``skeleton_analysis`` 队列投递批次 Actor。"""
     # 传计划触发时刻，避免 Worker 排队跨午夜后丢失“周日自动触发”语义
     dispatch_actor_message(
-        run_skeleton_analysis_batch, context.planned_fire_time.isoformat()
+        run_skeleton_analysis_batch,
+        context.planned_fire_time.isoformat(),
+        context.execution_log_id,
     )
     return ScheduleExecutionResult(
         status="success",
@@ -52,7 +56,7 @@ def handle_skeleton_reconciliation(
     context: ScheduleTaskContext, *, session_factory
 ) -> ScheduleExecutionResult:
     """骨架调和周期任务：投递 reconcile Actor（队列同为 ``skeleton_analysis``）。"""
-    dispatch_actor_message(reconcile_skeleton_tasks)
+    dispatch_actor_message(reconcile_skeleton_tasks, context.execution_log_id)
     return ScheduleExecutionResult(
         status="success",
         details=MappingProxyType(

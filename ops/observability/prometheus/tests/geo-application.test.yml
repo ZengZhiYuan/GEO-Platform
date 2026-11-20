@@ -3,50 +3,61 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  # API 健康/就绪探针失败 -> 触发；与指标抓取失败共用一条告警。
   - interval: 1m
     input_series:
-      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="5xx"}'
+      - series: 'probe_success{job="geo-production-health"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GeoApiScrapeOrProbeDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: api
+              job: geo-production-health
+            exp_annotations:
+              summary: "GEO API 指标抓取失败或健康/就绪探针失败"
+              description: "up=0 或 probe_success=0 持续 2 分钟；检查 19190 隧道、API 专用指标端口、Bearer 配置、health/ready 探针和依赖状态。"
+
+  # 非 200：200 不计入；500 与 204 计入。
+  - interval: 1m
+    input_series:
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="5xx",status_code="500"}'
         values: '0+6x20'
-      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="2xx"}'
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="2xx",status_code="200"}'
         values: '0+54x20'
     alert_rule_test:
       - eval_time: 10m
-        alertname: GeoApiHigh5xxRate
+        alertname: GeoApiHighNon200Rate
         exp_alerts:
           - exp_labels:
               severity: warning
               component: api
             exp_annotations:
-              summary: "GEO API 5xx 比例超过 5%"
-              description: "低流量条件已排除（总 QPS > 0.05）。检查 API 日志和依赖可用性。"
+              summary: "GEO API 非 200 HTTP 响应比例超过 5%"
+              description: "200 不算失败；201/204/3xx/4xx/5xx 均计入。按 route/status_code 定位。客户端取消、断开或未返回响应记为 status_code=none，不计入本告警。"
 
+  # 旧序列没有 status_code：不得被 status_code!="200" 误选为非 200。
   - interval: 1m
     input_series:
-      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="5xx"}'
-        values: '0+0x20'
-      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="2xx"}'
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/legacy",status_class="5xx"}'
+        values: '0+60x20'
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/legacy",status_class="2xx"}'
         values: '0+60x20'
     alert_rule_test:
       - eval_time: 10m
-        alertname: GeoApiHigh5xxRate
+        alertname: GeoApiHighNon200Rate
         exp_alerts: []
 
   - interval: 1m
     input_series:
-      - series: 'dramatiq_messages_total{job="geo-application-metrics",component="worker",service="worker-collection",queue_name="collection",actor_name="collect_observation"}'
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="2xx",status_code="200"}'
         values: '0+60x20'
-      - series: 'dramatiq_message_errors_total{job="geo-application-metrics",component="worker",service="worker-collection",queue_name="collection",actor_name="collect_observation"}'
-        values: '0+12x20'
     alert_rule_test:
       - eval_time: 10m
-        alertname: GeoWorkerErrorRatioHigh
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              component: worker
-            exp_annotations:
-              summary: "GEO Worker 执行异常比例超过 10%"
-              description: "执行异常包含将被重试的尝试；最终失败看 dramatiq_message_rejects_total。"
+        alertname: GeoApiHighNon200Rate
+        exp_alerts: []
 
   - interval: 1m
     input_series:
@@ -54,15 +65,15 @@ tests:
         values: '0+0x10'
     alert_rule_test:
       - eval_time: 5m
-        alertname: GeoStateExporterScrapeDown
+        alertname: GeoInternalMetricsScrapeDown
         exp_alerts:
           - exp_labels:
               severity: critical
-              component: state-exporter
+              component: internal
               job: geo-application-metrics
             exp_annotations:
-              summary: "GEO state exporter 指标抓取失败"
-              description: "检查 state-exporter 服务、19201 回环端口与 SSH 隧道；此时业务/队列指标不会更新。"
+              summary: "GEO 内部指标抓取失败"
+              description: "按 component/service 定位 Worker、Scheduler 或 state exporter；检查对应回环端口与 SSH 隧道。"
 
   - interval: 1m
     input_series:
@@ -80,6 +91,179 @@ tests:
               summary: "GEO 队列积压采集失败"
               description: "Redis 不可用或队列采集异常；此时队列指标不会输出为零，不能视为健康。"
 
+  # 每日 Run：missed 且快照健康 -> 触发。
+  - interval: 1m
+    input_series:
+      - series: 'geo_daily_run_not_completed{job="geo-application-metrics",component="state-exporter",window="today",reason="missed"}'
+        values: '1x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoDailyRunNotCompleted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: business-results
+              window: today
+              reason: missed
+            exp_annotations:
+              summary: "GEO 每日 Run 出现未完成/超时/漏执行"
+              description: "window=today reason=missed。partial_success、failed、cancelled、skipped、分析未完成分别保留；in_progress 与 not_yet_due 不触发本告警。"
+
+  # 每日 Run：仅处理中/未到期 -> 不触发。
+  - interval: 1m
+    input_series:
+      - series: 'geo_daily_run_not_completed{job="geo-application-metrics",component="state-exporter",window="today",reason="in_progress"}'
+        values: '2x20'
+      - series: 'geo_daily_run_not_completed{job="geo-application-metrics",component="state-exporter",window="today",reason="not_yet_due"}'
+        values: '1x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoDailyRunNotCompleted
+        exp_alerts: []
+
+  # 快照未知 -> 每日 Run 告警显式触发，而不是显示绿色零值。
+  - interval: 1m
+    input_series:
+      - series: 'geo_daily_run_evidence_complete{job="geo-application-metrics",component="state-exporter",window="today"}'
+        values: '0x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoDailyRunNotCompleted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: business-results
+              window: today
+            exp_annotations:
+              summary: "GEO 每日 Run 出现未完成/超时/漏执行"
+              description: "window=today reason=。partial_success、failed、cancelled、skipped、分析未完成分别保留；in_progress 与 not_yet_due 不触发本告警。"
+
+  # 每周报告：missing 且快照健康 -> 触发。
+  - interval: 1m
+    input_series:
+      - series: 'geo_weekly_report_not_completed{job="geo-application-metrics",component="state-exporter",generation_week="last_week",reason="missing"}'
+        values: '1x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoWeeklyReportNotCompleted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: business-results
+              generation_week: last_week
+              reason: missing
+            exp_annotations:
+              summary: "GEO 每周报告出现未完成/失败/漏生成"
+              description: "generation_week=last_week reason=missing。调度 success、消息入队、Worker 开始执行均不作为报告 completed；pending/generating 与未到期不触发本告警。"
+
+  # 每周报告：证据不完整 -> 显式触发，不把未知当完成。
+  - interval: 1m
+    input_series:
+      - series: 'geo_weekly_report_evidence_complete{job="geo-application-metrics",component="state-exporter",generation_week="last_week"}'
+        values: '0x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoWeeklyReportNotCompleted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: business-results
+              generation_week: last_week
+            exp_annotations:
+              summary: "GEO 每周报告出现未完成/失败/漏生成"
+              description: "generation_week=last_week reason=。调度 success、消息入队、Worker 开始执行均不作为报告 completed；pending/generating 与未到期不触发本告警。"
+
+  # 定时任务：未完成任务数与配置错误 -> 触发。
+  - interval: 1m
+    input_series:
+      - series: 'geo_schedule_task_unfinished_executions{job="geo-application-metrics",component="state-exporter",task_type="monitor_run",schedule_id="7",reason="failed"}'
+        values: '2x20'
+      - series: 'geo_schedule_task_evidence_complete{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_scheduler_config_errors{job="geo-application-metrics",component="scheduler"}'
+        values: '0x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoScheduleUnfinishedTasks
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: scheduler
+              task_type: monitor_run
+              schedule_id: "7"
+              reason: failed
+            exp_annotations:
+              summary: "GEO 定时任务存在未正常完成或未知结果"
+              description: "task_type=monitor_run schedule_id=7 reason=failed；名称用 geo_schedule_task_info 关联。已 failed、超时、漏执行、partial_success、cancelled、unknown 或配置错误触发；处理中、未到期、skipped 不触发。"
+
+  # 定时任务：任务证据不完整/未知 -> 触发。
+  - interval: 1m
+    input_series:
+      - series: 'geo_schedule_unfinished_tasks{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+      - series: 'geo_schedule_task_evidence_complete{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+      - series: 'geo_scheduler_config_errors{job="geo-application-metrics",component="scheduler"}'
+        values: '0x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoScheduleUnfinishedTasks
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: scheduler
+            exp_annotations:
+              summary: "GEO 定时任务存在未正常完成或未知结果"
+              description: "task_type= schedule_id= reason=；名称用 geo_schedule_task_info 关联。已 failed、超时、漏执行、partial_success、cancelled、unknown 或配置错误触发；处理中、未到期、skipped 不触发。"
+
+  # 定时任务：只有处理中/未到期 -> 不触发。
+  - interval: 1m
+    input_series:
+      - series: 'geo_schedule_unfinished_tasks{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+      - series: 'geo_schedule_task_evidence_complete{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_schedule_in_progress_executions{job="geo-application-metrics",component="state-exporter"}'
+        values: '3x20'
+      - series: 'geo_scheduler_config_errors{job="geo-application-metrics",component="scheduler"}'
+        values: '0x20'
+      - series: 'geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '1x20'
+      - series: 'geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GeoScheduleUnfinishedTasks
+        exp_alerts: []
+
   - interval: 1m
     input_series:
       - series: 'geo_scheduler_tick_success_timestamp_seconds{job="geo-application-metrics",component="scheduler"}'
@@ -95,14 +279,3 @@ tests:
             exp_annotations:
               summary: "GEO Scheduler bootstrap tick 超过 3 分钟未成功"
               description: "真实调度循环未推进；不是独立定时器心跳。检查 scheduler 日志和数据库。"
-
-  - interval: 1m
-    input_series:
-      - series: 'dramatiq_messages_total{job="geo-application-metrics",component="worker",service="worker-report",queue_name="report",actor_name="generate_report"}'
-        values: '0+60x20'
-      - series: 'dramatiq_message_errors_total{job="geo-application-metrics",component="worker",service="worker-report",queue_name="report",actor_name="generate_report"}'
-        values: '0+0x20'
-    alert_rule_test:
-      - eval_time: 10m
-        alertname: GeoWorkerErrorRatioHigh
-        exp_alerts: []

@@ -32,9 +32,122 @@ class _Settings:
         return ("collection", "analysis")
 
 
+def _core_results_snapshot() -> dict:
+    return {
+        "daily_runs": {
+            "today": {
+                "expected": 3,
+                "created": 2,
+                "scheduled_created": 2,
+                "collection_completed": 1,
+                "analysis_completed": 1,
+                "completed": 1,
+                "status_counts": {"completed": 1, "failed": 1},
+                "collection_status_counts": {"completed": 1, "failed": 1},
+                "analysis_status_counts": {"completed": 1, "skipped": 1},
+                "not_completed": {
+                    "not_yet_due": 1,
+                    "in_progress": 0,
+                    "timed_out": 0,
+                    "missed": 0,
+                    "terminal_non_completed": 1,
+                    "analysis_non_completed": 0,
+                    "unknown": 0,
+                },
+                "unknown": {},
+                "evidence_complete": 1,
+                "outcome": "anomaly",
+                "window_start": 1000.0,
+                "window_end": 2000.0,
+            },
+            "yesterday": {
+                "expected": 0,
+                "created": 0,
+                "scheduled_created": 0,
+                "collection_completed": 0,
+                "analysis_completed": 0,
+                "completed": 0,
+                "status_counts": {},
+                "collection_status_counts": {},
+                "analysis_status_counts": {},
+                "not_completed": {},
+                "unknown": {},
+                "evidence_complete": 1,
+                "outcome": "empty",
+                "window_start": 0.0,
+                "window_end": 1000.0,
+            },
+        },
+        "weekly_reports": {
+            "this_week": {
+                "schedule_expected": 0,
+                "schedule_created": 0,
+                "expected": 0,
+                "created": 0,
+                "completed": 0,
+                "status_counts": {},
+                "not_completed": {},
+                "skipped": {},
+                "unknown": {},
+                "evidence_complete": 1,
+                "outcome": "not_yet_due",
+                "generation_start": 1000.0,
+                "generation_end": 2000.0,
+                "content_start": 0.0,
+                "content_end": 1000.0,
+            },
+            "last_week": {
+                "schedule_expected": 1,
+                "schedule_created": 1,
+                "expected": 2,
+                "created": 2,
+                "completed": 1,
+                "status_counts": {"completed": 1, "generating": 1},
+                "not_completed": {"generating": 1},
+                "skipped": {"no_data": 1},
+                "unknown": {},
+                "evidence_complete": 1,
+                "outcome": "in_progress",
+                "generation_start": 0.0,
+                "generation_end": 1000.0,
+                "content_start": -1000.0,
+                "content_end": 0.0,
+            },
+        },
+        "schedule_tasks": {
+            "tasks": [
+                {
+                    "task_type": "monitor_run",
+                    "schedule_id": 7,
+                    "schedule_name": "项目 A 每日采集",
+                    "task_class": "business",
+                    "expected": 2,
+                    "latest_expected": 900.0,
+                    "next_expected": 1800.0,
+                    "state": "failed",
+                    "unfinished": 1,
+                    "unfinished_executions": {"failed": 2},
+                    "skipped_executions": {},
+                    "unknown": {},
+                }
+            ],
+            "summary": {
+                "unfinished_tasks": 1,
+                "unfinished_executions": 2,
+                "in_progress_executions": 0,
+                "not_yet_due_tasks": 0,
+                "skipped_executions": 0,
+                "unknown_tasks": 0,
+                "evidence_complete": 1,
+            },
+        },
+    }
+
+
 def _business_snapshot(failed: int = 1) -> dict:
     return {
         "collected_at": 1000.0,
+        "core_results": _core_results_snapshot(),
         "status_counts": {
             "run_status": {"pending": 2, "failed": failed},
             "report_status": {"pending": 1},
@@ -131,6 +244,68 @@ def test_successful_refresh_exports_queue_business_and_health():
         for sample in family.samples
         if sample.name.startswith("geo_business_")
     )
+
+    assert any(
+        sample.labels == {"window": "today"} and sample.value == 3.0
+        for sample in _samples(text, "geo_daily_run_expected")
+    )
+    assert any(
+        sample.labels == {"window": "today", "outcome": "anomaly"}
+        and sample.value == 1.0
+        for sample in _samples(text, "geo_daily_run_outcome")
+    )
+    assert any(
+        sample.labels == {"window": "today", "reason": "terminal_non_completed"}
+        and sample.value == 1.0
+        for sample in _samples(text, "geo_daily_run_not_completed")
+    )
+    assert any(
+        sample.labels == {"generation_week": "last_week", "reason": "generating"}
+        and sample.value == 1.0
+        for sample in _samples(text, "geo_weekly_report_not_completed")
+    )
+    assert any(
+        sample.labels == {
+            "task_type": "monitor_run",
+            "schedule_id": "7",
+            "schedule_name": "项目 A 每日采集",
+            "task_class": "business",
+        }
+        and sample.value == 1.0
+        for sample in _samples(text, "geo_schedule_task_info")
+    )
+    assert any(
+        sample.labels == {
+            "task_type": "monitor_run",
+            "schedule_id": "7",
+            "reason": "failed",
+        }
+        and sample.value == 2.0
+        for sample in _samples(text, "geo_schedule_task_unfinished_executions")
+    )
+    assert any(
+        sample.value == 1.0
+        for sample in _samples(text, "geo_schedule_unfinished_tasks")
+    )
+
+
+def test_first_db_failure_does_not_emit_core_result_zeros():
+    clock = [1000.0]
+
+    def business():
+        raise RuntimeError("db down")
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=clock)
+    exporter.refresh_once()
+    text = generate_latest(exporter.registry).decode("utf-8")
+
+    assert any(
+        sample.value == 0.0
+        for sample in _samples(text, "geo_observability_db_collect_success")
+    )
+    assert list(_samples(text, "geo_daily_run_expected")) == []
+    assert list(_samples(text, "geo_weekly_report_expected")) == []
+    assert list(_samples(text, "geo_schedule_unfinished_tasks")) == []
 
 
 def test_db_failure_keeps_old_snapshot_and_marks_stale():

@@ -1,29 +1,53 @@
 # GEO 应用可观测性运维材料
 
-本目录只包含可审阅的 Prometheus / Grafana / 告警材料，**不包含真实 token、私钥或生产地址配置**。完整接入、重启矩阵、验收和回滚步骤见 [docs/geo-monitor/observability/接入与部署说明.md](../../docs/geo-monitor/observability/接入与部署说明.md)，指标口径见 [设计说明](../../docs/geo-monitor/observability/应用内部可观测性设计.md)。
+本目录只包含可审阅的 Prometheus / Grafana / 告警材料，**不包含真实 token、私钥或生产地址配置**。完整接入、重启矩阵、验收和回滚步骤见 [docs/geo-monitor/observability/接入与部署说明.md](../../docs/geo-monitor/observability/接入与部署说明.md)，指标口径见 [设计说明](../../docs/geo-monitor/observability/应用内部可观测性设计.md) 与 [核心业务结果监控规格](../../docs/geo-monitor/observability/核心业务结果监控规格与实施计划.md)。
 
 ## 文件
 
 | 文件 | 用途 |
 | --- | --- |
-| `prometheus/scrape.example.yml` | 追加到监控机 `prometheus.yml` 的 `geo-application-metrics` job（30s、Bearer、file_sd） |
+| `prometheus/scrape.example.yml` | 追加到监控机 `prometheus.yml` 的 `geo-application-metrics` job（30s、Bearer、file_sd、核心指标 `metric_relabel_configs`） |
 | `prometheus/targets/geo-application.json` | 11 个主机回环目标与 `component/service` 标签；不含 token |
-| `prometheus/alerts.yml` | API / Worker / 队列 / 业务 / 调度告警规则 |
+| `prometheus/alerts.yml` | API / 队列 / 业务结果 / 调度共 11 条核心告警 |
 | `prometheus/tests/geo-application.test.yml` | promtool 触发/不触发案例 |
-| `grafana/dashboards/geo-api-request-performance.json` | GEO API 请求性能 |
-| `grafana/dashboards/geo-worker-queue.json` | GEO Worker 与队列 |
-| `grafana/dashboards/geo-business-scheduler.json` | GEO 业务流程与调度 |
+| `grafana/dashboards/geo-test-core-monitoring.json` | 唯一应用核心仪表盘，UID `geo-test-core-monitoring`，8 个面板 |
+
+旧的三张宽表应用仪表盘（API 性能、Worker/队列、业务流程/调度）已移除；不要把它们重新作为默认部署结果。主机、容器和基础健康仪表盘仍由 `docs/geo-monitor/Prometheus与Grafana生产基础监控部署手册.md` 维护。
+
+## 8 个核心面板与指标
+
+| 面板 | 主要指标 |
+| --- | --- |
+| 1. 项目服务容器在线状态 | cAdvisor `container_last_seen`（`production-containers`） |
+| 2. API 健康与依赖就绪 | blackbox `probe_success` |
+| 3. 队列待处理消息 | `geo_queue_ready_messages`（按 queue 的当前 ready 数）、`geo_queue_collect_success` |
+| 4. API 请求平均耗时 | `geo_api_request_duration_seconds_sum/count` |
+| 5. API 精确非 200 请求 | `geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}`、`geo_api_request_exceptions_total` |
+| 6. 每日采集/分析 Run 完成情况 | `geo_daily_run_*` |
+| 7. 每周报告完成情况 | `geo_weekly_report_*` |
+| 8. 未正常完成定时任务的名称及数量 | `geo_schedule_task_*`、`geo_schedule_unfinished_*`、`geo_scheduler_config_errors` |
+
+业务结果面板必须同时满足 `geo_observability_db_collect_success == 1` 与 `geo_observability_snapshot_stale == 0`；无数据时显示“未知”，不显示绿色零值。
 
 ## 本机校验
 
 ```bash
 # YAML / JSON 语法
 python -m json.tool ops/observability/prometheus/targets/geo-application.json > /dev/null
-python -m json.tool ops/observability/grafana/dashboards/geo-api-request-performance.json > /dev/null
-python -m json.tool ops/observability/grafana/dashboards/geo-worker-queue.json > /dev/null
-python -m json.tool ops/observability/grafana/dashboards/geo-business-scheduler.json > /dev/null
+python -m json.tool ops/observability/grafana/dashboards/geo-test-core-monitoring.json > /dev/null
+python - <<'PY'
+import yaml
+for p in [
+    'ops/observability/prometheus/alerts.yml',
+    'ops/observability/prometheus/scrape.example.yml',
+    'ops/observability/prometheus/tests/geo-application.test.yml',
+]:
+    yaml.safe_load(open(p, encoding='utf-8'))
+    print('YAML OK', p)
+PY
 
-# 若已安装 promtool
+# promtool
+promtool check config <合并后的 prometheus.yml>
 promtool check rules ops/observability/prometheus/alerts.yml
 promtool test rules ops/observability/prometheus/tests/geo-application.test.yml
 ```
@@ -37,21 +61,16 @@ promtool test rules ops/observability/prometheus/tests/geo-application.test.yml
 - 不部署 Alertmanager，不发送外部通知；不新增 Loki/Tempo/OpenTelemetry/Kubernetes。
 - 监控异常不改变采集、分析、报告、重试、取消、回调或调度语义。
 
-## 本轮本地校验记录（2026-11-14）
+## 部署增量
 
-- `promtool 3.16.0 check rules ops/observability/prometheus/alerts.yml`：SUCCESS，27 条规则。
-- `promtool 3.16.0 test rules ops/observability/prometheus/tests/geo-application.test.yml`：SUCCESS（含触发与不触发案例）。
-- YAML/JSON 以 UTF-8 解析通过；三个仪表盘 JSON 均通过 `json.loads`。
-- `docker compose config` 使用临时 `.env` 验证通过；随后删除临时 `.env`。
-- 使用真实 Dramatiq 2.2.0 CLI + StubBroker + Prometheus 中间件 + 独立临时 multiprocess 目录启动 `--processes 1`，实际抓取 `http://127.0.0.1:19992/metrics`，得到 `dramatiq_messages_total{actor_name="ping",queue_name="default"} 1.0` 与 Histogram buckets；验证了 CLI fork/exposition 路径。本机 Docker daemon 未运行，因此未做真实 Redis 集成。
-- 后端可观测性 + scheduler 专项：323 passed。
-- 后端完整回归：5608 passed、15 failed、41 skipped。15 个失败均为与本改动无关的既有问题：12 个 `geo_generate` skeleton/article-type/prompt 用例、1 个 `.env.example` skeleton combo 值期望（测试期望 2400/2700，仓库为 1800/2100）、2 个 migration baseline 用例（测试期望 `geo_monitoring_0066`，分支为 `0067`）。
-- 配置/部署契约测试：除上述既有 skeleton 值用例外均通过。
-- 未在真实 Prometheus/Grafana 实例加载；未验证 Grafana 面板渲染效果。
+1. 先备份数据库与报告目录，执行 `alembic upgrade head`（`geo_monitoring_0069`）。
+2. 重建 `api`、全部 Worker、`scheduler`、`state-exporter` 镜像/容器。
+3. 在现有 `prometheus.yml` 中**追加** `geo-application-metrics` job 与 `metric_relabel_configs` 名单；不要整份覆盖，不删除 TSDB 历史。
+4. 复制 `alerts.yml` 为规则文件并 reload；复制唯一核心 dashboard JSON。
+5. 用 `promtool check config`、`check rules`、`test rules` 和接入文档验收 PromQL 完成验证。
 
-## 本次未执行
+## 历史限制
 
-- 未连接或修改生产机 `121.40.156.97`、监控机 `193.1.2.20`。
-- 未重启远程 API / Worker / Scheduler / Docker。
-- 未调用真实采集平台或 LLM。
-- 未在 Grafana / Prometheus 实例中实际加载仪表盘或规则。
+- `geo_api_requests_total` 在本次之前没有 `status_code`；旧 TSDB 序列不能反推精确 HTTP 状态码。非 200 查询必须使用正向匹配，避免负匹配命中缺失标签。
+- 核心业务结果依赖本次新增的 nullable 关联/证据列。旧执行日志/报告/分析行没有证据时输出 unknown，不反推 completed。
+- 本地未连接生产机或监控机，未重启远程容器，未调用真实采集平台/LLM。

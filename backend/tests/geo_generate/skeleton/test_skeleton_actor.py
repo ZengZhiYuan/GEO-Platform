@@ -155,9 +155,12 @@ def test_batch_actor_calls_enqueue_and_dispatches_prepare(monkeypatch, session_f
     sent: list[int] = []
     captured: dict = {}
 
-    def fake_enqueue(db, *, dispatch, now=None, settings=None):
+    def fake_enqueue(
+        db, *, dispatch, now=None, settings=None, schedule_execution_log_id=None
+    ):
         captured["dispatch"] = dispatch
         captured["now"] = now
+        captured["schedule_execution_log_id"] = schedule_execution_log_id
         dispatch(42)
         return SkeletonBatchEnqueueResult(enqueued=1, skipped_in_progress=0, failed=0)
 
@@ -237,7 +240,7 @@ def test_skeleton_analysis_handler_dispatches_batch_actor(
     )
     assert result.status == "success"
     assert result.details == {"dispatched": True, "queue": "skeleton_analysis"}
-    assert sent == [(("2026-10-18T14:00:00+00:00",), {})]
+    assert sent == [(("2026-10-18T14:00:00+00:00", 1), {})]
 
 
 def test_skeleton_reconcile_handler_dispatches_actor(monkeypatch, session_factory):
@@ -256,7 +259,7 @@ def test_skeleton_reconcile_handler_dispatches_actor(monkeypatch, session_factor
     )
     assert result.status == "success"
     assert result.details == {"dispatched": True, "queue": "skeleton_analysis"}
-    assert sent == [((), {})]
+    assert sent == [((1,), {})]
 
 
 def test_classify_time_limit_exceeded_logs_failed(monkeypatch, session_factory, caplog):

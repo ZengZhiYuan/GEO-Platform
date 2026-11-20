@@ -12,7 +12,9 @@ import dramatiq
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
+from app.core.timezone import now_store
 from app.geo_monitoring.reports.storage import ReportStorage
+from app.scheduler.execution_store import record_business_outcome
 from app.worker import broker as _broker  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -95,7 +97,10 @@ def _dispatch_report(report_id: int) -> None:
 # 复用既有幂等触发服务；不等待或触发 LLM；优化投影未就绪时由 context 生成 partial 报告。
 @dramatiq.actor(queue_name="report", max_retries=0)
 def run_competitive_subscription_batch(
-    report_type: str, period_start_iso: str, period_end_iso: str
+    report_type: str,
+    period_start_iso: str,
+    period_end_iso: str,
+    execution_log_id: int | None = None,
 ) -> dict:
     from datetime import datetime
 
@@ -163,6 +168,15 @@ def run_competitive_subscription_batch(
             )
             if item.action == "created":
                 counts["created"] += 1
+                # 仅本次新建的报告归属当前计划触发；reused/completed 可能是
+                # 上一次触发或手动生成的既有报告，不重复计入本批次预期。
+                if (
+                    execution_log_id is not None
+                    and item.report is not None
+                    and item.report.schedule_execution_log_id is None
+                ):
+                    item.report.schedule_execution_log_id = int(execution_log_id)
+                    db.add(item.report)
             elif item.action == "reused":
                 counts["reused"] += 1
             elif item.action == "completed":
@@ -173,11 +187,50 @@ def run_competitive_subscription_batch(
                 counts["deleted"] += 1
             if item.enqueue_failed:
                 counts["enqueue_failed"] += 1
+        db.commit()
         logger.info(
             "competitive subscription batch report_type=%s counts=%s",
             report_type,
             counts,
         )
+        if execution_log_id is not None:
+            try:
+                record_business_outcome(
+                    db,
+                    int(execution_log_id),
+                    status=(
+                        "completed" if counts["created"] == 0 else "dispatched"
+                    ),
+                    now=now_store(),
+                    expected_count=counts["created"],
+                    detail=counts,
+                )
+            except Exception:  # noqa: BLE001 - 观测证据失败不得改变批次结果
+                logger.exception(
+                    "competitive subscription outcome recording failed "
+                    "execution_log_id=%s",
+                    execution_log_id,
+                )
         return counts
+    except Exception as exc:
+        db.rollback()
+        if execution_log_id is not None:
+            try:
+                record_business_outcome(
+                    db,
+                    int(execution_log_id),
+                    status="failed",
+                    now=now_store(),
+                    expected_count=0,
+                    error_code=type(exc).__name__,
+                    detail={"failed_stage": "batch"},
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "competitive subscription failure evidence recording failed "
+                    "execution_log_id=%s",
+                    execution_log_id,
+                )
+        raise
     finally:
         db.close()

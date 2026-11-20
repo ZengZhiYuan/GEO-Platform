@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Mapping
 
-from sqlalchemy import delete, or_, select, tuple_, update
+from sqlalchemy import case, delete, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,14 @@ IDEMPOTENCY_KEY_CONSTRAINT = "uq_geo_schedule_execution_log_idempotency_key"
 
 #: 唯一键冲突重查分支的保险上限：连续冲突行不可见时放弃，绝不无限 spin。
 MAX_IDEMPOTENCY_CONFLICT_RETRIES = 3
+
+#: 业务结果证据状态（观测层统一判定的原始输入，不是调度日志 status）。
+BUSINESS_STATUSES = frozenset(
+    {"pending", "completed", "failed", "partial_success", "dispatched", "skipped"}
+)
+BUSINESS_TERMINAL_STATUSES = frozenset(
+    {"completed", "failed", "partial_success", "skipped"}
+)
 
 
 def is_idempotency_key_conflict(exc: IntegrityError) -> bool:
@@ -112,6 +120,7 @@ def acquire_execution(
             status="started",
             idempotency_key=key,
             attempt_count=1,
+            business_status="pending",
             lease_expires_at=now_utc + timedelta(seconds=lease_seconds),
             schedule_code=view.code,
             task_class=view.task_class,
@@ -203,6 +212,9 @@ def _branch_on_existing(
                 error_code="dispatch_outcome_unknown",
                 error_message=safe_error_message(UNKNOWN_OUTCOME_MESSAGE),
                 finished_at=now,
+                business_status="failed",
+                business_finished_at=now,
+                business_error_code="dispatch_outcome_unknown",
             )
             .execution_options(synchronize_session=False)
         )
@@ -317,6 +329,11 @@ def _transition_to_started(
             error_code=None,
             error_message=None,
             skip_reason=None,
+            business_status="pending",
+            business_finished_at=None,
+            business_expected_count=None,
+            business_error_code=None,
+            business_detail=None,
         )
     )
     if result.rowcount == 0:
@@ -430,6 +447,65 @@ def backfill_subject(
     return result.rowcount > 0
 
 
+def record_business_outcome(
+    db: Session,
+    execution_log_id: int,
+    *,
+    status: str,
+    now: datetime,
+    expected_count: int | None = None,
+    error_code: str | None = None,
+    detail: Mapping[str, object] | None = None,
+    commit: bool = True,
+) -> bool:
+    """写入异步业务结果证据；不修改调度日志 status。
+
+    - ``pending``/``dispatched`` 不是终态，不写 ``business_finished_at``；
+    - ``completed``/``failed``/``partial_success``/``skipped`` 写完成时间；
+    - ``expected_count`` 只表示本次计划批次期望的子业务对象数；
+    - 详细计数经既有 details 脱敏/限长，只保留标量，不写异常文本或密钥。
+
+    Actor 可能先于 Executor 终态写完成，因此本函数不校验 ``status`` 列；
+    只按执行日志 ID 更新，不影响 subject/blocking 列。
+    """
+    if status not in BUSINESS_STATUSES:
+        raise ValueError(f"invalid business status: {status!r}")
+    if expected_count is not None and expected_count < 0:
+        raise ValueError("business expected_count must be non-negative")
+    values: dict[str, object] = {
+        "business_status": status,
+        "business_finished_at": (
+            as_utc(now) if status in BUSINESS_TERMINAL_STATUSES else None
+        ),
+        "business_error_code": error_code,
+    }
+    if expected_count is not None:
+        # 幂等重试/重复投递可能看到 0 个新建子业务对象；预期数只能单调
+        # 递增，不能把首次批次记录的数量覆盖为 0，否则会把未完成报告误判完成。
+        expected_value = int(expected_count)
+        values["business_expected_count"] = case(
+            (
+                GeoScheduleExecutionLog.business_expected_count.is_(None),
+                expected_value,
+            ),
+            (
+                GeoScheduleExecutionLog.business_expected_count < expected_value,
+                expected_value,
+            ),
+            else_=GeoScheduleExecutionLog.business_expected_count,
+        )
+    if detail is not None:
+        values["business_detail"] = sanitize_schedule_details(detail)
+    result = db.execute(
+        update(GeoScheduleExecutionLog)
+        .where(GeoScheduleExecutionLog.id == execution_log_id)
+        .values(**values)
+    )
+    if commit:
+        db.commit()
+    return result.rowcount > 0
+
+
 def recover_stale_schedule_executions(
     db: Session, *, now: datetime, batch_size: int
 ) -> int:
@@ -483,6 +559,9 @@ def recover_stale_schedule_executions(
                 error_code="dispatch_outcome_unknown",
                 error_message=safe_error_message(UNKNOWN_OUTCOME_MESSAGE),
                 finished_at=now_utc,
+                business_status="failed",
+                business_finished_at=now_utc,
+                business_error_code="dispatch_outcome_unknown",
             )
             # synchronize_session=False：避免 evaluate 策略在 identity map 含
             # DB 加载实例时做 naive/aware datetime 比较（SQLite 测试库

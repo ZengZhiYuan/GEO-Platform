@@ -268,6 +268,8 @@ EXPECTED_MIGRATIONS = [
     "20261103_0070-geo_monitoring_0067_weekly_report_inputs.py",
     # 作品引用总引用与实际引用双指标（事件/日桶/成功快照元数据/匹配索引）
     "20261114_0071-geo_monitoring_0068_work_citation_total_actual_metrics.py",
+    # 核心业务结果监控：调度业务证据列、计划时刻索引与子业务关联列
+    "20261120_0072-geo_monitoring_0069_core_results_observability.py",
 ]
 
 def test_alembic_has_monitoring_migrations_in_order():
@@ -283,7 +285,7 @@ def test_alembic_has_monitoring_migrations_in_order():
 def test_alembic_migration_graph_has_one_unique_head():
     config = Config(str(VERSIONS_DIR.parent.parent / "alembic.ini"))
     script_directory = ScriptDirectory.from_config(config)
-    assert script_directory.get_heads() == ["geo_monitoring_0068"]
+    assert script_directory.get_heads() == ["geo_monitoring_0069"]
 
 
 def test_periodic_html_migration_extends_current_head():
@@ -509,6 +511,8 @@ def test_only_utc_migration_creates_timestamptz_columns():
             # 0068 作品引用总/实际双指标：日桶实际时间与成功快照覆盖上界
             # 与既有投影表 TIMESTAMPTZ 约定一致
             "20261114_0071-geo_monitoring_0068_work_citation_total_actual_metrics.py",
+            # 0069 核心结果监控：business_finished_at 采用 TIMESTAMPTZ
+            "20261120_0072-geo_monitoring_0069_core_results_observability.py",
         }:
             continue
         migration = (VERSIONS_DIR / migration_name).read_text(encoding="utf-8")
