@@ -727,6 +727,9 @@ docker compose down
 | `SCHEDULE_EXECUTION_LEASE_SECONDS` | 调度执行日志租约（默认 60）：started 日志写入 `lease_expires_at = now + 该值`，到期后仅由恢复器收敛为 `dispatch_outcome_unknown`，迟到回调不得覆盖终态 |
 | `SCHEDULE_EXECUTION_LOG_RETENTION_DAYS` | 调度执行日志物理保留天数（默认 90）：终态日志超过保留期后由 maintenance Worker 分批清理 |
 | `SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE` | 清理 Worker 单批物理删除的执行日志行数上限（默认 1000） |
+| `METRICS_ENABLED` / `METRICS_TOKEN` / `METRICS_EXCLUDED_PATHS` / `API_METRICS_PORT` | API 内部指标开关、独立 Bearer Token（启用时至少 32 字符）、排除路径与专用回环端口；`/metrics` 关闭时 404，缺少/错误 token 时 401。默认关闭 |
+| `WORKER_METRICS_*` / `SCHEDULER_METRICS_*` / `STATE_EXPORTER_*` | Worker、Scheduler、state exporter 指标端口与刷新参数；Compose 已为 Worker 注入独立 multiprocess 目录和宿主回环端口。修改后需重启对应进程/服务 |
+| `OBSERVABILITY_QUEUES` / `OBSERVABILITY_STALL_*` | state exporter 观测的队列清单与各阶段停滞阈值；阈值默认值需按实际负载标定 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
 | `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量、LLM 域名分类（`WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED`，默认开启，新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 分类并写回 `geo_domain_source_type`）和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。首次检查恢复由 60 秒表控任务（`geo_schedule` 平台行 `work_citation.projection_recovery`）执行，每轮按 `WORK_TRACKING_LINK_CHECK_BATCH_SIZE`（默认 100）补派从未完成首次检查的作品，`WORK_TRACKING_LINK_CHECK_SCAN_SECONDS` 已无运行时消费方、不再控制该链路；新增/导入作品在首次检查完成前保持 `link_status=checking`（待检查），检查成功后才写 `normal`；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发，但只覆盖维护边界前滚动 `WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS`（默认 30，允许 1～365）天内创建的到期作品，首次直接检查与恢复扫描不受该窗口限制 |
@@ -762,6 +765,15 @@ docker compose down
 - `GET /api/geo-monitoring/ready` 会返回数据库、Redis、`platform_runtime` 和可选 Nacos 诊断；`platform_runtime` 用于脱敏展示 DB 启用平台、adapter 注册、凭证数量与 `ready_for_collection` 状态，不输出 token 明文。
 
 真实账号、密码、API Key 只写入 `.env`、Nacos 或服务器密钥管理系统，不写入仓库。
+
+### 应用内部可观测性（Prometheus）
+
+- API：`GET /metrics`（裸 Prometheus exposition，不套业务 JSON）默认关闭；启用时必须配置至少 32 字符的 `METRICS_TOKEN`，只接受 `Authorization: Bearer <token>`，不接受查询参数 token。主业务端口上的 `/metrics` 与专用回环端口 `9194`（宿主 `127.0.0.1:19190`）使用同一认证。
+- Worker：接入 Dramatiq 2.2.0 原生 Prometheus 中间件；每个 Worker 服务使用独立的 `dramatiq_prom_db` multiprocess 目录，Compose 在进程启动前由 `app.observability.worker_metrics_bootstrap` 清理一次本实例目录。指标单位为原生毫秒。
+- Scheduler：复用 `ScheduleTelemetry`，在 scheduler 进程内导出 `geo_scheduler_*`；包含真实 bootstrap tick 心跳、misfire、容量拒绝、终态执行、租约恢复和交接延迟摘要。
+- 队列/业务：单一 `state-exporter` 服务周期刷新 Redis `LLEN/ZCARD` 与有界聚合 SQL，scrape 只读缓存；包含监测采集→分析→报告、ProviderBatch、作品引用投影和到期链接检查积压。`worker-work-link-check` 位于隔离网络，不新增宿主机端口，其队列由 state exporter 覆盖。
+- 指标字典、抓取拓扑、Grafana/告警材料、部署与回滚步骤见 [应用内部可观测性设计](./docs/geo-monitor/observability/应用内部可观测性设计.md) 与 [接入与部署说明](./docs/geo-monitor/observability/接入与部署说明.md)。
+- 监控异常不改变业务结果；本次不部署 Alertmanager，不配置外部通知。
 
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
@@ -893,6 +905,7 @@ npm run build
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
 - 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[生产环境实施说明](./docs/geo-monitor/作品引用追踪生产环境实施说明.md)、[总/实际双口径上线检查清单](./docs/geo-monitor/作品引用追踪总实际双口径上线检查清单.md)、[总/实际双口径变更记录](./docs/change-notes/work-citation-total-and-actual-metrics.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[投影并发优化变更记录](./docs/change-notes/work-citation-projection-concurrency-optimization.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
 - 链接验活受控代理：[测试环境部署手册](./docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md)、[生产环境部署手册](./docs/geo-monitor/作品引用链接验活受控代理生产环境部署手册.md)、[开发设计](./docs/geo-monitor/作品引用链接验活受控代理开发设计.md)
+- 应用内部可观测性：[设计说明](./docs/geo-monitor/observability/应用内部可观测性设计.md)、[接入与部署说明](./docs/geo-monitor/observability/接入与部署说明.md)、[Prometheus/Grafana 材料](./ops/observability/README.md)
 
 GEO 生成与分析：
 

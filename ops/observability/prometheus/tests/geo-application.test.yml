@@ -1,0 +1,108 @@
+rule_files:
+  - ../alerts.yml
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="5xx"}'
+        values: '0+6x20'
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="2xx"}'
+        values: '0+54x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GeoApiHigh5xxRate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: api
+            exp_annotations:
+              summary: "GEO API 5xx 比例超过 5%"
+              description: "低流量条件已排除（总 QPS > 0.05）。检查 API 日志和依赖可用性。"
+
+  - interval: 1m
+    input_series:
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="5xx"}'
+        values: '0+0x20'
+      - series: 'geo_api_requests_total{job="geo-application-metrics",component="api",method="GET",route="/api/x",status_class="2xx"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GeoApiHigh5xxRate
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'dramatiq_messages_total{job="geo-application-metrics",component="worker",service="worker-collection",queue_name="collection",actor_name="collect_observation"}'
+        values: '0+60x20'
+      - series: 'dramatiq_message_errors_total{job="geo-application-metrics",component="worker",service="worker-collection",queue_name="collection",actor_name="collect_observation"}'
+        values: '0+12x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GeoWorkerErrorRatioHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: worker
+            exp_annotations:
+              summary: "GEO Worker 执行异常比例超过 10%"
+              description: "执行异常包含将被重试的尝试；最终失败看 dramatiq_message_rejects_total。"
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="geo-application-metrics",component="state-exporter"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GeoStateExporterScrapeDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: state-exporter
+              job: geo-application-metrics
+            exp_annotations:
+              summary: "GEO state exporter 指标抓取失败"
+              description: "检查 state-exporter 服务、19201 回环端口与 SSH 隧道；此时业务/队列指标不会更新。"
+
+  - interval: 1m
+    input_series:
+      - series: 'geo_queue_collect_success{job="geo-application-metrics",component="state-exporter"}'
+        values: '0+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GeoQueueCollectFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: queue
+              job: geo-application-metrics
+            exp_annotations:
+              summary: "GEO 队列积压采集失败"
+              description: "Redis 不可用或队列采集异常；此时队列指标不会输出为零，不能视为健康。"
+
+  - interval: 1m
+    input_series:
+      - series: 'geo_scheduler_tick_success_timestamp_seconds{job="geo-application-metrics",component="scheduler"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GeoSchedulerTickStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: scheduler
+              job: geo-application-metrics
+            exp_annotations:
+              summary: "GEO Scheduler bootstrap tick 超过 3 分钟未成功"
+              description: "真实调度循环未推进；不是独立定时器心跳。检查 scheduler 日志和数据库。"
+
+  - interval: 1m
+    input_series:
+      - series: 'dramatiq_messages_total{job="geo-application-metrics",component="worker",service="worker-report",queue_name="report",actor_name="generate_report"}'
+        values: '0+60x20'
+      - series: 'dramatiq_message_errors_total{job="geo-application-metrics",component="worker",service="worker-report",queue_name="report",actor_name="generate_report"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GeoWorkerErrorRatioHigh
+        exp_alerts: []

@@ -1,0 +1,18 @@
+# 追加到 /opt/geo-observability/prometheus/prometheus.yml 的 scrape_configs。
+# 现有 production-host / production-containers / geo-production-health /
+# geo-production-ready 保持不变。
+scrape_configs:
+  - job_name: geo-application-metrics
+    metrics_path: /metrics
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    honor_labels: false
+    # API 专用回环口需要 Bearer Token；Worker/Scheduler/state exporter 端口不校验
+    # 该头。凭证文件由监控机 root 只读挂载，禁止写入仓库或聊天记录。
+    authorization:
+      type: Bearer
+      credentials_file: /opt/geo-observability/secrets/geo-api-metrics-token
+    file_sd_configs:
+      - files:
+          - targets/geo-application.json
+        refresh_interval: 30s

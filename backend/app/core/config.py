@@ -525,6 +525,58 @@ class Settings(BaseSettings):
     # 清理 Worker 单批物理删除的执行日志行数上限。
     SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE: int = Field(default=1000, ge=1, le=10000)
 
+    # 应用可观测性（Prometheus）。默认关闭；启用 API 指标时必须提供独立
+    # Bearer Token，禁止默认弱 token。Worker/Scheduler 指标端口只监听回环，
+    # 生产通过受限 SSH 隧道抓取。
+    METRICS_ENABLED: bool = False
+    METRICS_TOKEN: SecretStr | None = None
+    METRICS_EXCLUDED_PATHS: str = (
+        "/metrics,/api/health,/api/ready,"
+        "/api/geo-monitoring/health,/api/geo-monitoring/ready,"
+        "/api/v1/geo-monitoring/health,/api/v1/geo-monitoring/ready,"
+        "/docs,/redoc,/openapi.json,/favicon.ico"
+    )
+    # API 专用指标端口：0 表示关闭；生产容器内监听 0.0.0.0:9194，
+    # 宿主机只映射 127.0.0.1:19190。主业务端口的 /metrics 仍受 Bearer 保护。
+    API_METRICS_HOST: str = "127.0.0.1"
+    API_METRICS_PORT: int = Field(default=0, ge=0, le=65535)
+
+    # Dramatiq Worker 原生 Prometheus 中间件。WORKER_METRICS_DB_DIR 必须每个
+    # Worker 服务/副本独立；生产 Compose 显式指定。
+    WORKER_METRICS_ENABLED: bool = False
+    WORKER_METRICS_HOST: str = "127.0.0.1"
+    WORKER_METRICS_PORT: int = Field(default=9191, ge=1, le=65535)
+    WORKER_METRICS_DB_DIR: str = ""
+
+    # Scheduler 进程内 ScheduleTelemetry 导出端口。
+    SCHEDULER_METRICS_ENABLED: bool = False
+    SCHEDULER_METRICS_HOST: str = "127.0.0.1"
+    SCHEDULER_METRICS_PORT: int = Field(default=9192, ge=1, le=65535)
+
+    # 业务状态/队列 state exporter。单一实例运行，scrape 只读缓存快照。
+    STATE_EXPORTER_HOST: str = "127.0.0.1"
+    STATE_EXPORTER_PORT: int = Field(default=9193, ge=1, le=65535)
+    STATE_EXPORTER_REFRESH_SECONDS: int = Field(default=30, ge=5, le=3600)
+    STATE_EXPORTER_QUERY_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=120)
+    STATE_EXPORTER_STALE_AFTER_SECONDS: int = Field(default=90, ge=10, le=3600)
+    OBSERVABILITY_BUSINESS_LOOKBACK_DAYS: int = Field(default=30, ge=1, le=3650)
+    OBSERVABILITY_DRAMATIQ_NAMESPACE: str = "dramatiq"
+    OBSERVABILITY_QUEUES: str = (
+        "collection,work_tracking,work_link_check,analysis,report,"
+        "analytics_cache,optimization_analysis,skeleton_analysis,"
+        "article_generation,skeleton_task,maintenance"
+    )
+    # 阶段停滞阈值（秒）。默认值只是初始建议，必须按实际负载标定。
+    OBSERVABILITY_STALL_RUN_PENDING_SECONDS: int = Field(default=600, ge=30)
+    OBSERVABILITY_STALL_COLLECTION_RUNNING_SECONDS: int = Field(default=7200, ge=60)
+    OBSERVABILITY_STALL_ANALYSIS_PENDING_SECONDS: int = Field(default=600, ge=30)
+    OBSERVABILITY_STALL_ANALYSIS_RUNNING_SECONDS: int = Field(default=7200, ge=60)
+    OBSERVABILITY_STALL_REPORT_PENDING_SECONDS: int = Field(default=600, ge=30)
+    OBSERVABILITY_STALL_REPORT_GENERATING_SECONDS: int = Field(default=1800, ge=60)
+    OBSERVABILITY_STALL_PROVIDER_BATCH_SECONDS: int = Field(default=7200, ge=60)
+    OBSERVABILITY_STALL_PROJECTION_PENDING_SECONDS: int = Field(default=1800, ge=60)
+    OBSERVABILITY_STALL_WORK_TRACKING_DUE_SECONDS: int = Field(default=3600, ge=60)
+
     # 报告
     REPORT_STORAGE_DIR: str = "./data/reports"
     REPORT_PUBLIC_BASE_URL: str = ""
@@ -957,9 +1009,40 @@ class Settings(BaseSettings):
             raise ValueError("ANALYTICS_CACHE_TTL_SECONDS must be 604800")
         return value
 
+    @field_validator("OBSERVABILITY_QUEUES")
+    @classmethod
+    def validate_observability_queues(cls, value: str) -> str:
+        """队列名只允许稳定小写标识，去重并保持声明顺序。"""
+        names: list[str] = []
+        for raw in (value or "").split(","):
+            name = raw.strip()
+            if not name:
+                continue
+            if not name.replace("_", "").isalnum() or not name.islower():
+                raise ValueError(
+                    "OBSERVABILITY_QUEUES entries must be lowercase "
+                    "letters/digits/underscore"
+                )
+            if name not in names:
+                names.append(name)
+        if not names:
+            raise ValueError("OBSERVABILITY_QUEUES must not be empty")
+        return ",".join(names)
+
     # 模型级联校验：Nacos 与已启用平台的必填项
     @model_validator(mode="after")
     def validate_runtime_contract(self) -> Settings:
+        if self.METRICS_ENABLED:
+            token = (
+                self.METRICS_TOKEN.get_secret_value().strip()
+                if self.METRICS_TOKEN is not None
+                else ""
+            )
+            if len(token) < 32:
+                raise ValueError(
+                    "METRICS_TOKEN must be at least 32 characters when "
+                    "METRICS_ENABLED=true"
+                )
         if self.NACOS_ENABLED and not self.NACOS_SERVER_ADDRESSES:
             raise ValueError("NACOS_SERVER_ADDRESSES is required when NACOS_ENABLED=true")
 
@@ -1303,6 +1386,16 @@ class Settings(BaseSettings):
                     self.SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE
                 ),
             },
+            "observability": {
+                "api_metrics_enabled": self.METRICS_ENABLED,
+                "api_metrics_port": self.API_METRICS_PORT,
+                "api_metrics_token_configured": bool(self.metrics_token_value()),
+                "worker_metrics_enabled": self.WORKER_METRICS_ENABLED,
+                "worker_metrics_port": self.WORKER_METRICS_PORT,
+                "scheduler_metrics_enabled": self.SCHEDULER_METRICS_ENABLED,
+                "state_exporter_port": self.STATE_EXPORTER_PORT,
+                "queue_count": len(self.observability_queue_names()),
+            },
             "report": {
                 "storage_dir": self.REPORT_STORAGE_DIR,
                 "public_base_url": self.REPORT_PUBLIC_BASE_URL or None,
@@ -1373,6 +1466,27 @@ class Settings(BaseSettings):
         if not enabled:
             return 0
         return len(self.parsed_api_keys(raw_keys))
+
+    def metrics_token_value(self) -> str | None:
+        """返回 API 指标 Bearer Token 明文（仅用于常量时间比较，不写日志）。"""
+        if self.METRICS_TOKEN is None:
+            return None
+        value = self.METRICS_TOKEN.get_secret_value().strip()
+        return value or None
+
+    def observability_queue_names(self) -> tuple[str, ...]:
+        return tuple(
+            name.strip()
+            for name in self.OBSERVABILITY_QUEUES.split(",")
+            if name.strip()
+        )
+
+    def metrics_excluded_paths(self) -> frozenset[str]:
+        return frozenset(
+            path.strip()
+            for path in self.METRICS_EXCLUDED_PATHS.split(",")
+            if path.strip()
+        )
 
 
 # 可注入的 Nacos 配置提供者；默认指向真实实现，测试可替换为 stub。

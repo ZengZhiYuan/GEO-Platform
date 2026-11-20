@@ -144,6 +144,12 @@ class ScheduleTelemetry:
                 raise InvalidTelemetryLabels(f"label value contains sensitive content: {label}")
             if not text.isprintable() or len(text) > MAX_LABEL_VALUE_LENGTH:
                 raise InvalidTelemetryLabels(f"label value invalid or too long: {label}")
+            # snapshot key 使用 | 与 ; 分隔、= 连接键值；控制字符词汇表不得
+            # 包含这些字符，否则 Prometheus 导出解析会歧义。
+            if any(char in text for char in "|;="):
+                raise InvalidTelemetryLabels(
+                    f"label value contains reserved separator: {label}"
+                )
             if self._label_value_validator is not None:
                 self._label_value_validator(label, text)
             validated[label] = text

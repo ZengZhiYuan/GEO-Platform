@@ -453,7 +453,12 @@ def _write_terminal(
         error_message=error_message,
         details=details,
     ):
-        telemetry.increment("execution_lease_lost_total", task_type=view.task_type)
+        try:
+            telemetry.increment(
+                "execution_lease_lost_total", task_type=view.task_type
+            )
+        except Exception:  # noqa: BLE001 - 指标失败不得改变终态收敛
+            logger.exception("schedule lease-lost metric emission failed")
         record_process_error(
             "execution_lease_lost",
             schedule_id=view.id,
@@ -557,16 +562,19 @@ def _emit_terminal_metric(
     """终态指标（§18）：发射前经稳定词汇表校验，避免词汇外值进入观测层。"""
     skip = skip_reason or ""
     error = error_code or ""
-    validate_telemetry_label("status", status)
-    validate_telemetry_label("skip_reason", skip)
-    validate_telemetry_label("error_code", error)
-    telemetry.increment(
-        "schedule_execution_total",
-        task_type=task_type or "",
-        status=status,
-        skip_reason=skip,
-        error_code=error,
-    )
+    try:
+        validate_telemetry_label("status", status)
+        validate_telemetry_label("skip_reason", skip)
+        validate_telemetry_label("error_code", error)
+        telemetry.increment(
+            "schedule_execution_total",
+            task_type=task_type or "",
+            status=status,
+            skip_reason=skip,
+            error_code=error,
+        )
+    except Exception:  # noqa: BLE001 - 终态已提交，指标失败不得外溢
+        logger.exception("schedule terminal metric emission failed")
 
 
 def _log_execution(

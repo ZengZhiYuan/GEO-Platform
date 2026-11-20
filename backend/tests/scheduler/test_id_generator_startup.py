@@ -62,7 +62,7 @@ def test_scheduler_initializes_generator_before_registering_jobs(monkeypatch):
         def shutdown(self, wait=False):
             calls.append("shutdown")
 
-    def fake_create_scheduler(session_factory=None):
+    def fake_create_scheduler(session_factory=None, **kwargs):
         calls.append("create")
         assert id_generator_health()["status"] == "ready"
         return FakeScheduler()

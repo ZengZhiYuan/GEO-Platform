@@ -1,0 +1,327 @@
+groups:
+  - name: geo-api-internal
+    rules:
+      - alert: GeoApiMetricsScrapeDown
+        expr: up{job="geo-application-metrics",component="api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "GEO API 指标抓取失败"
+          description: "up=0 持续 2 分钟；检查 19190 隧道、API 专用指标端口和 Bearer 配置。"
+
+      - alert: GeoApiHigh5xxRate
+        expr: |
+          (
+            sum(rate(geo_api_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(geo_api_requests_total[5m])), 0.001)
+            > 0.05
+          )
+          and
+          sum(rate(geo_api_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "GEO API 5xx 比例超过 5%"
+          description: "低流量条件已排除（总 QPS > 0.05）。检查 API 日志和依赖可用性。"
+
+      - alert: GeoApiHighBusinessErrorRate
+        expr: |
+          (
+            sum(rate(geo_api_business_errors_total[5m]))
+            /
+            clamp_min(sum(rate(geo_api_requests_total[5m])), 0.001)
+            > 0.05
+          )
+          and
+          sum(rate(geo_api_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "GEO API 业务错误比例超过 5%"
+          description: "仅统计 HTTP 200 且统一响应 code != 0；按 code 标签定位具体错误。"
+
+      - alert: GeoApiP95LatencyHigh
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(geo_api_request_duration_seconds_bucket[5m]))
+          ) > 2
+          and
+          sum(rate(geo_api_requests_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "GEO API P95 延迟超过 2 秒"
+          description: "低流量条件已排除。按 route 查看 P95/P99，并检查数据库/外部依赖。"
+
+  - name: geo-worker-queue
+    rules:
+      - alert: GeoApplicationMetricsTargetCountLow
+        expr: count(up{job="geo-application-metrics"}) < 11
+        for: 5m
+        labels:
+          severity: warning
+          component: observability
+        annotations:
+          summary: "GEO 应用指标目标少于 11 个"
+          description: "API/8 个 Worker/Scheduler/state exporter 应各有 1 个抓取目标；目标缺失时 up 不会出现，本告警覆盖 No data。若 API 指标按设计关闭，请按实际启用目标数调整 11。"
+
+      - alert: GeoWorkerScrapeDown
+        expr: up{job="geo-application-metrics",component="worker"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: "GEO Worker 指标抓取失败"
+          description: "按 instance/service 定位；检查对应宿主机回环端口与 SSH 隧道。"
+
+      - alert: GeoWorkerErrorRatioHigh
+        expr: |
+          (
+            sum(rate(dramatiq_message_errors_total[5m]))
+            /
+            clamp_min(sum(rate(dramatiq_messages_total[5m])), 0.001)
+            > 0.1
+          )
+          and
+          sum(rate(dramatiq_messages_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "GEO Worker 执行异常比例超过 10%"
+          description: "执行异常包含将被重试的尝试；最终失败看 dramatiq_message_rejects_total。"
+
+      - alert: GeoWorkerExecutionDurationP95High
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(dramatiq_message_duration_milliseconds_bucket[5m]))
+          ) / 1000 > 60
+          and
+          sum(rate(dramatiq_messages_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "GEO Worker P95 执行耗时超过 60 秒"
+          description: "原生指标单位为毫秒，表达式已除以 1000。长时 LLM/报告任务需按实际负载标定。"
+
+      - alert: GeoWorkerDeadLetters
+        expr: sum(increase(dramatiq_message_rejects_total[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: "GEO Worker 出现死信"
+          description: "重试耗尽或消息被拒绝；按 queue/actor 定位并检查业务日志。"
+
+      - alert: GeoWorkerNoThroughputWithBacklog
+        expr: |
+          sum(geo_queue_ready_messages) > 0
+          and
+          sum(rate(dramatiq_messages_total[10m])) == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: queue
+        annotations:
+          summary: "GEO 队列有积压但 Worker 无吞吐"
+          description: "检查对应 Worker 是否存活、是否卡在长任务或消费连接异常。"
+
+      - alert: GeoStateExporterScrapeDown
+        expr: up{job="geo-application-metrics",component="state-exporter"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: state-exporter
+        annotations:
+          summary: "GEO state exporter 指标抓取失败"
+          description: "检查 state-exporter 服务、19201 回环端口与 SSH 隧道；此时业务/队列指标不会更新。"
+
+      - alert: GeoQueueCollectFailed
+        expr: geo_queue_collect_success == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: queue
+        annotations:
+          summary: "GEO 队列积压采集失败"
+          description: "Redis 不可用或队列采集异常；此时队列指标不会输出为零，不能视为健康。"
+
+      - alert: GeoStateSnapshotStale
+        expr: geo_observability_snapshot_stale == 1
+        for: 5m
+        labels:
+          severity: warning
+          component: state-exporter
+        annotations:
+          summary: "GEO 业务/队列快照过期"
+          description: "检查 state-exporter 日志、数据库连接、Redis 连接和刷新耗时。"
+
+  - name: geo-business
+    rules:
+      - alert: GeoBusinessCollectionBacklog
+        expr: |
+          geo_business_oldest_pending_age_seconds{stage="run_collection_pending"} > 900
+        for: 10m
+        labels:
+          severity: warning
+          component: business
+        annotations:
+          summary: "GEO 采集 pending 最老等待超过 15 分钟"
+          description: "检查 collection Worker、Redis 队列和 Run 创建/调度链路。"
+
+      - alert: GeoBusinessTaskStalled
+        expr: sum by (stage) (geo_business_stalled_tasks) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: business
+        annotations:
+          summary: "GEO 业务阶段出现超阈值停滞任务"
+          description: "stage={{ $labels.stage }}；阈值按阶段配置，需按实际负载标定。"
+
+      - alert: GeoProviderBatchStalled
+        expr: geo_business_stalled_tasks{stage="provider_batch"} > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: provider-batch
+        annotations:
+          summary: "GEO ProviderBatch 等待/处理超过阈值"
+          description: "检查模力指数轮询、回调和 ProviderBatch 状态。"
+
+      - alert: GeoProjectionPendingOld
+        expr: |
+          geo_business_oldest_pending_age_seconds{stage=~"projection_.*_pending"} > 1800
+        for: 10m
+        labels:
+          severity: warning
+          component: work-citation
+        annotations:
+          summary: "GEO 作品引用投影 pending 超过 30 分钟"
+          description: "检查 work_tracking 投影 Worker、容量槽和 barrier。"
+
+      - alert: GeoWorkTrackingBacklog
+        expr: |
+          geo_business_work_tracking_due > 0
+          and
+          geo_business_work_tracking_oldest_due_age_seconds > 3600
+        for: 15m
+        labels:
+          severity: warning
+          component: work-tracking
+        annotations:
+          summary: "GEO 到期链接检查积压超过 1 小时"
+          description: "检查 work_link_check 队列、受控代理和专用 Worker；该 Worker 不在本监控端口覆盖内。"
+
+      - alert: GeoBusinessNoCollectionSuccess7d
+        expr: |
+          geo_business_has_success{stage="run_collection"} == 1
+          and
+          (time() - geo_business_last_success_timestamp_seconds{stage="run_collection"}) > 604800
+        for: 1h
+        labels:
+          severity: warning
+          component: business
+        annotations:
+          summary: "GEO 采集 7 天没有成功完成"
+          description: "周期较长的调度需按实际计划标定；检查采集、调度和数据库状态。"
+
+  - name: geo-scheduler
+    rules:
+      - alert: GeoSchedulerScrapeDown
+        expr: up{job="geo-application-metrics",component="scheduler"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler 指标抓取失败"
+          description: "检查 scheduler 进程和 19200 回环端口/SSH 隧道。"
+
+      - alert: GeoSchedulerTickStale
+        expr: (time() - geo_scheduler_tick_success_timestamp_seconds) > 180
+        for: 5m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler bootstrap tick 超过 3 分钟未成功"
+          description: "真实调度循环未推进；不是独立定时器心跳。检查 scheduler 日志和数据库。"
+
+      - alert: GeoSchedulerTickMissing
+        expr: |
+          absent(geo_scheduler_tick_success_timestamp_seconds)
+          and on() up{job="geo-application-metrics",component="scheduler"} == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler 已启动但从未成功 tick"
+          description: "检查 bootstrap 是否卡死或启动前同步失败。"
+
+      - alert: GeoSchedulerMisfire
+        expr: increase(geo_scheduler_misfire_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler 出现 misfire"
+          description: "检查进程停顿、调度线程阻塞或 misfire_grace_time。"
+
+      - alert: GeoSchedulerExecutionFailures
+        expr: sum(increase(geo_scheduler_execution_total{status="failed"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler 终态执行失败"
+          description: "按 task_type/error_code 定位；投递失败、Handler 异常和配置非法均在此口径内。"
+
+      - alert: GeoSchedulerMaxInstances
+        expr: increase(geo_scheduler_max_instances_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler 容量拒绝"
+          description: "max_instances 拒绝通常意味着慢/卡回调；按 task_type 定位。"
+
+      - alert: GeoSchedulerConfigErrors
+        expr: geo_scheduler_config_errors > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "GEO 调度配置错误"
+          description: "检查 geo_schedule.sync_error_code 对应行。"
+
+      - alert: GeoSchedulerRequiredPlatformMissing
+        expr: geo_scheduler_required_platform_missing > 0
+        for: 10m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "GEO 必需平台调度缺失"
+          description: "十个稳定平台 code 至少缺失一个；检查 geo_schedule 表与迁移。"

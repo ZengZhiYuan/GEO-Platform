@@ -19,6 +19,27 @@ from app.core.response import fail
 logger = logging.getLogger("app")
 
 
+def _route_template(request: Request) -> str:
+    route = request.scope.get("route")
+    path = getattr(route, "path", None) if route is not None else None
+    return path if isinstance(path, str) and path else "unmatched"
+
+
+def _record_business_error(request: Request, code: int) -> None:
+    """仅 HTTP 200 + 非零业务 code 计入业务错误；失败不影响异常处理。"""
+    try:
+        metrics = getattr(request.app.state, "api_metrics", None)
+        if metrics is None:
+            return
+        metrics.record_business_error(
+            method=request.method,
+            route=_route_template(request),
+            code=code,
+        )
+    except Exception:  # noqa: BLE001 - 指标失败不得改变业务响应
+        logger.exception("business error metric recording failed")
+
+
 class BusinessException(Exception):
     """业务异常。在 service / router 中主动抛出。"""
 
@@ -59,6 +80,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def business_exception_handler(
         request: Request, exc: BusinessException
     ) -> JSONResponse:
+        if exc.status_code == 200:
+            _record_business_error(request, exc.code)
         return JSONResponse(
             status_code=exc.status_code,
             content=fail(code=exc.code, message=exc.message, data=exc.data),
@@ -69,6 +92,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def validation_exception_handler(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        _record_business_error(request, 422)
         return JSONResponse(
             status_code=200,
             content=fail(
@@ -83,6 +107,8 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def http_exception_handler(
         request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
+        if exc.status_code == 200:
+            _record_business_error(request, exc.status_code)
         return JSONResponse(
             status_code=exc.status_code,
             content=fail(code=exc.status_code, message=str(exc.detail)),

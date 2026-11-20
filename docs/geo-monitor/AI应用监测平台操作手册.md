@@ -1046,7 +1046,17 @@ git push origin test
 
 ---
 
-## 11. 相关文档
+## 11. 应用内部可观测性
+
+生产监控中心新增三个独立仪表盘：GEO API 请求性能、GEO Worker 与队列、GEO 业务流程与调度；既有服务器系统、容器和 API 健康检查仪表盘保持不变。指标口径、抓取拓扑、配置开关、告警阈值和回滚步骤见：
+
+- [应用内部可观测性设计](observability/应用内部可观测性设计.md)
+- [接入与部署说明](observability/接入与部署说明.md)
+- [Prometheus/Grafana 运维材料](../../ops/observability/README.md)
+
+注意：API `/metrics` 默认关闭；启用时只接受独立 Bearer Token，关闭时返回 404。Worker/Scheduler/state exporter 指标端口只绑定宿主回环地址并经受限 SSH 隧道抓取。当前未配置 Alertmanager 或外部通知渠道，告警不会自动发邮件或聊天消息。
+
+## 12. 相关文档
 
 | 文档 | 说明 |
 | --- | --- |

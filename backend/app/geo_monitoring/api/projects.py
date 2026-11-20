@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.response import fail, paginate, success
+from app.core.exceptions import BusinessException
+from app.core.response import paginate, success
 from app.geo_monitoring.schemas import (
     ProjectCreate,
     ProjectOrdersUpdate,
@@ -42,10 +43,11 @@ def list_projects(
 @router.post("/projects", summary="创建监测项目（迁移指引）")
 # 直接创建入口已封闭：新项目必须经一步创建接口提交 monitor_frequency
 def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> dict:
-    return fail(
+    raise BusinessException(
         code=40058,
         message="创建项目请使用 POST /projects:setup 并提供 monitor_setup.monitor_frequency",
         data={},
+        status_code=200,
     )
 
 
