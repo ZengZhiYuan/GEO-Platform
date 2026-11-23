@@ -663,7 +663,8 @@ class _StateCollector(Collector):
         if unknown_rows:
             yield _gauge(
                 "geo_schedule_task_unknown",
-                "Unknown task evidence count by reason.",
+                "Unknown evidence record count by reason; the same task may "
+                "accumulate multiple records. This is not the task count.",
                 ["task_type", "schedule_id", "reason"],
                 unknown_rows,
             )
@@ -697,7 +698,7 @@ class _StateCollector(Collector):
             (
                 "geo_schedule_unknown_tasks",
                 "unknown_tasks",
-                "Scheduled executions whose evidence is unknown.",
+                "Distinct active scheduled tasks with unknown evidence.",
             ),
         ):
             yield _gauge(
