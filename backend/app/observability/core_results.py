@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from app.core.timezone import as_utc, to_store
 from app.geo_generate.models import OptimizationAnalysis, SkeletonAnalysisRun
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.reports.period import compute_previous_period
 from app.models.schedule import GeoSchedule, GeoScheduleExecutionLog
 
@@ -443,8 +443,27 @@ def _latest_expected(
     return None, as_utc(next_fire) if next_fire else None, True
 
 
-def _load_schedules(db: Session, settings) -> tuple[list[ScheduleRow], bool]:
+def _load_schedules(
+    db: Session, settings, *, daily_runs_only: bool = False
+) -> tuple[list[ScheduleRow], bool]:
     limit = int(getattr(settings, "OBSERVABILITY_MAX_SCHEDULES", 2000))
+    conditions = [
+        GeoSchedule.enabled.is_(True),
+        GeoSchedule.is_deleted.is_(False),
+    ]
+    if daily_runs_only:
+        # 每日计划和实际 Run 使用同一项目范围，并在查询上限前排除暂停项目。
+        conditions.extend(
+            (
+                func.coalesce(GeoSchedule.task_type, "monitor_run") == "monitor_run",
+                GeoSchedule.scope_type == "project",
+                GeoSchedule.scope_id.in_(
+                    select(MonitorProject.id).where(
+                        MonitorProject.monitoring_paused.is_(False)
+                    )
+                ),
+            )
+        )
     rows = db.execute(
         select(
             GeoSchedule.id,
@@ -458,10 +477,7 @@ def _load_schedules(db: Session, settings) -> tuple[list[ScheduleRow], bool]:
             GeoSchedule.timezone,
             GeoSchedule.anchor_at,
         )
-        .where(
-            GeoSchedule.enabled.is_(True),
-            GeoSchedule.is_deleted.is_(False),
-        )
+        .where(*conditions)
         .order_by(GeoSchedule.id)
         .limit(limit + 1)
     ).all()
@@ -476,6 +492,7 @@ def _load_logs(
     settings,
     *,
     task_type: str | None = None,
+    daily_runs_only: bool = False,
 ) -> tuple[list[LogRow], bool]:
     limit = int(getattr(settings, "OBSERVABILITY_MAX_EXECUTION_LOGS", 50000))
     conditions = [
@@ -484,6 +501,23 @@ def _load_logs(
     ]
     if task_type is not None:
         conditions.append(GeoScheduleExecutionLog.task_type == task_type)
+    if daily_runs_only:
+        # 保留停用/软删调度的已有 Run 归属；不依赖旧日志可能缺失的 scope 快照。
+        conditions.extend(
+            (
+                GeoScheduleExecutionLog.subject_type == "monitor_run",
+                GeoScheduleExecutionLog.schedule_id.in_(
+                    select(GeoSchedule.id).where(
+                        GeoSchedule.scope_type == "project",
+                        GeoSchedule.scope_id.in_(
+                            select(MonitorProject.id).where(
+                                MonitorProject.monitoring_paused.is_(False)
+                            )
+                        ),
+                    )
+                ),
+            )
+        )
     rows = db.execute(
         select(
             GeoScheduleExecutionLog.id,
@@ -575,6 +609,11 @@ def _load_runs(
         )
         .where(
             MonitorRun.is_deleted.is_(False),
+            MonitorRun.project_id.in_(
+                select(MonitorProject.id).where(
+                    MonitorProject.monitoring_paused.is_(False)
+                )
+            ),
             MonitorRun.created_at >= as_utc(start),
             MonitorRun.created_at < as_utc(end),
         )
@@ -976,7 +1015,7 @@ def _daily_run_window(
     window_name: str,
     schedules: list[ScheduleRow],
     schedules_complete: bool,
-    logs_by_slot: dict[tuple[int, datetime], LogRow],
+    logs_complete: bool,
     planned_by_run_id: dict[int, datetime],
 ) -> dict[str, Any]:
     offset = 0 if window_name == "today" else -1
@@ -1038,7 +1077,9 @@ def _daily_run_window(
     analysis_counts = {status: 0 for status in ANALYSIS_STATUSES}
     not_completed = {reason: 0 for reason in DAILY_NOT_COMPLETED_REASONS}
     unknown = {reason: 0 for reason in UNKNOWN_REASONS}
-    evidence_complete = schedules_complete and runs_complete
+    evidence_complete = schedules_complete and runs_complete and logs_complete
+    if not logs_complete:
+        unknown["logs_truncated"] += 1
     if invalid_schedules:
         evidence_complete = False
         unknown["invalid_schedule_config"] += invalid_schedules
@@ -1557,6 +1598,9 @@ def collect_core_results_snapshot(
     """执行一次核心结果聚合，返回 daily_runs/weekly_reports/schedule_tasks。"""
     moment = as_utc(now)
     schedules, schedules_complete = _load_schedules(db, settings)
+    daily_schedules, daily_schedules_complete = _load_schedules(
+        db, settings, daily_runs_only=True
+    )
     latest_days = int(
         getattr(settings, "OBSERVABILITY_SCHEDULE_LATEST_LOOKBACK_DAYS", 35)
     )
@@ -1567,6 +1611,9 @@ def collect_core_results_snapshot(
         )
     )
     logs, logs_complete = _load_logs(db, window_log_start, moment, settings)
+    daily_logs, daily_logs_complete = _load_logs(
+        db, window_log_start, moment, settings, daily_runs_only=True
+    )
     latest_logs, latest_complete = _load_latest_logs(
         db, schedule_log_start, moment, settings
     )
@@ -1608,7 +1655,7 @@ def collect_core_results_snapshot(
     )
     planned_by_run_id = {
         run_id: as_utc(log.planned_fire_time)
-        for log in logs
+        for log in daily_logs
         if log.subject_type == "monitor_run"
         and log.subject_id is not None
         and str(log.subject_id).isdigit()
@@ -1661,9 +1708,9 @@ def collect_core_results_snapshot(
             moment,
             settings,
             window,
-            schedules,
-            schedules_complete,
-            logs_by_slot,
+            daily_schedules,
+            daily_schedules_complete,
+            daily_logs_complete,
             planned_by_run_id,
         )
         for window in DAILY_WINDOWS

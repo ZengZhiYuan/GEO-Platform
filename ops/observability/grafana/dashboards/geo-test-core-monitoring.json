@@ -406,7 +406,7 @@
       "id": 6,
       "type": "table",
       "title": "6. 每日采集/分析 Run 完成情况",
-      "description": "Asia/Shanghai 自然日 today/yesterday。expected=计划槽位，created=实际 Run，collection_completed/analysis_completed/run_completed 只统计 completed；partial_success、failed、cancelled、skipped、pending、running 及 missed/timed_out/analysis_non_completed 分开显示。面板只在 DB 采集成功且快照未过期时返回数据。",
+      "description": "Asia/Shanghai 自然日 today/yesterday，均仅统计项目当前 monitoring_paused=false 的计划槽位和实际 Run；暂停项目排除，恢复后重新纳入，不还原历史暂停时段。expected=计划槽位，created=实际 Run，collection_completed/analysis_completed/run_completed 只统计 completed；partial_success、failed、cancelled、skipped、pending、running 及 missed/timed_out/analysis_non_completed 分开显示。面板只在 DB 采集成功且快照未过期时返回数据。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
