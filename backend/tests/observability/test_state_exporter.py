@@ -138,6 +138,7 @@ def _core_results_snapshot() -> dict:
                 "not_yet_due_tasks": 0,
                 "skipped_executions": 0,
                 "unknown_tasks": 0,
+                "unknown_evidence_records": 0,
                 "evidence_complete": 1,
             },
         },
@@ -286,6 +287,80 @@ def test_successful_refresh_exports_queue_business_and_health():
     assert any(
         sample.value == 1.0
         for sample in _samples(text, "geo_schedule_unfinished_tasks")
+    )
+
+
+def test_unknown_task_gauge_counts_distinct_tasks_and_keeps_evidence_help():
+    clock = [1000.0]
+
+    def business():
+        snapshot = _business_snapshot()
+        snapshot["core_results"]["schedule_tasks"] = {
+            "tasks": [
+                {
+                    "task_type": "monitor_run",
+                    "schedule_id": 7,
+                    "schedule_name": "任务 A",
+                    "task_class": "business",
+                    "expected": 1,
+                    "latest_expected": 900.0,
+                    "next_expected": 1800.0,
+                    "state": "unknown",
+                    "unfinished": 1,
+                    "unfinished_executions": {},
+                    "skipped_executions": {},
+                    "unknown": {"historical_without_subject": 2},
+                },
+                {
+                    "task_type": "monitor_run",
+                    "schedule_id": 8,
+                    "schedule_name": "任务 B",
+                    "task_class": "business",
+                    "expected": 1,
+                    "latest_expected": 900.0,
+                    "next_expected": 1800.0,
+                    "state": "completed",
+                    "unfinished": 0,
+                    "unfinished_executions": {},
+                    "skipped_executions": {},
+                    "unknown": {"unknown_status": 1},
+                },
+            ],
+            "summary": {
+                "unfinished_tasks": 0,
+                "unfinished_executions": 0,
+                "in_progress_executions": 0,
+                "not_yet_due_tasks": 0,
+                "skipped_executions": 0,
+                "unknown_tasks": 2,
+                "unknown_evidence_records": 3,
+                "evidence_complete": 0,
+            },
+        }
+        return snapshot
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=clock)
+    exporter.refresh_once()
+    text = generate_latest(exporter.registry).decode("utf-8")
+
+    unknown_task_samples = list(_samples(text, "geo_schedule_unknown_tasks"))
+    assert [sample.value for sample in unknown_task_samples] == [2.0]
+
+    evidence_samples = list(_samples(text, "geo_schedule_task_unknown"))
+    assert sum(sample.value for sample in evidence_samples) == 3.0
+    assert {
+        (sample.labels["task_type"], sample.labels["schedule_id"])
+        for sample in evidence_samples
+        if sample.value > 0
+    } == {("monitor_run", "7"), ("monitor_run", "8")}
+
+    families = {
+        family.name: family for family in text_string_to_metric_families(text)
+    }
+    assert "distinct" in families["geo_schedule_unknown_tasks"].documentation.lower()
+    assert (
+        "evidence record"
+        in families["geo_schedule_task_unknown"].documentation.lower()
     )
 
 
