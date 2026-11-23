@@ -6,9 +6,11 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from app.core.timezone import as_utc
 from app.geo_generate.models import OptimizationAnalysis, SkeletonAnalysisRun
-from app.geo_monitoring.models import MonitorRun
+from app.geo_monitoring.models import MonitorProject, MonitorRun
 from app.geo_monitoring.reports.storage import GeoReport
 from app.models.schedule import GeoSchedule, GeoScheduleExecutionLog
 from app.observability.core_results import collect_core_results_snapshot
@@ -41,6 +43,21 @@ def utc(*args) -> datetime:
     return datetime(*args, tzinfo=UTC)
 
 
+def _project(
+    db, project_id: int = 1, *, monitoring_paused: bool = False
+) -> MonitorProject:
+    project = db.get(MonitorProject, project_id)
+    if project is None:
+        project = MonitorProject(
+            id=project_id,
+            project_name=f"project-{project_id}",
+            monitoring_paused=monitoring_paused,
+        )
+        db.add(project)
+        db.commit()
+    return project
+
+
 def _schedule(
     db,
     *,
@@ -54,14 +71,17 @@ def _schedule(
     enabled: bool = True,
     is_deleted: bool = False,
     name: str | None = None,
+    project_id: int = 1,
 ) -> GeoSchedule:
+    if task_type == "monitor_run":
+        _project(db, project_id)
     row = GeoSchedule(
         code=code or f"{task_type}.{uuid4().hex[:8]}",
         name=name or f"{task_type}-{uuid4().hex[:8]}",
         task_class="business" if task_type != "monitor_run" else "business",
         task_type=task_type,
         scope_type="global" if task_type != "monitor_run" else "project",
-        scope_id=None if task_type != "monitor_run" else 1,
+        scope_id=None if task_type != "monitor_run" else project_id,
         managed_by="platform",
         trigger_type=trigger_type,
         cron_expr=cron_expr if trigger_type == "cron" else None,
@@ -133,10 +153,12 @@ def _run(
     trigger_type: str = "manual",
     triggered_by: int | None = None,
     completed_at: datetime | None = None,
+    project_id: int = 1,
 ) -> MonitorRun:
+    _project(db, project_id)
     row = MonitorRun(
         run_no=f"RUN-{uuid4().hex[:12]}",
-        project_id=1,
+        project_id=project_id,
         prompt_set_id=1,
         prompt_set_version="v1",
         trigger_type=trigger_type,
@@ -221,6 +243,211 @@ def test_daily_run_all_completed_uses_planned_slot_and_stage_status(session_fact
     assert today["outcome"] == "all_completed"
     assert today["evidence_complete"] == 1
     assert today["not_completed"]["missed"] == 0
+
+
+@pytest.mark.parametrize("window,days_ago", [("today", 0), ("yesterday", 1)])
+@pytest.mark.parametrize("trigger_type", ["manual", "schedule"])
+def test_daily_run_excludes_paused_project_runs_and_slots(
+    session_factory, window, days_ago, trigger_type
+):
+    now = utc(2026, 11, 19, 16, 30)
+    planned = utc(2026, 11, 19, 16, 0) - timedelta(days=days_ago)
+    with session_factory() as db:
+        _project(db, 2, monitoring_paused=True)
+        for project_id in (1, 2):
+            schedule = (
+                _schedule(db, project_id=project_id)
+                if trigger_type == "schedule"
+                else None
+            )
+            run = _run(
+                db,
+                project_id=project_id,
+                created_at=planned,
+                completed_at=planned,
+                trigger_type=trigger_type,
+                triggered_by=schedule.id if schedule else None,
+            )
+            if schedule:
+                _log(
+                    db,
+                    schedule,
+                    planned=planned,
+                    subject_type="monitor_run",
+                    subject_id=str(run.id),
+                    business_status="completed",
+                )
+        daily = _snapshot(db, now)["daily_runs"][window]
+
+    assert daily["expected"] == (1 if trigger_type == "schedule" else 0)
+    assert daily["scheduled_created"] == (1 if trigger_type == "schedule" else 0)
+    for key in ("created", "collection_completed", "analysis_completed", "completed"):
+        assert daily[key] == 1
+    for key in ("status_counts", "collection_status_counts", "analysis_status_counts"):
+        assert daily[key]["completed"] == 1
+        assert sum(daily[key].values()) == 1
+    assert sum(daily["not_completed"].values()) == 0
+    assert daily["outcome"] == "all_completed"
+
+
+def test_daily_run_paused_project_skip_is_not_missed(session_factory):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        _project(db, monitoring_paused=True)
+        schedule = _schedule(db)
+        _log(
+            db,
+            schedule,
+            planned=utc(2026, 11, 19, 16, 0),
+            status="skipped",
+            skip_reason="project_paused",
+            business_status="skipped",
+        )
+        result = _snapshot(db, now)
+
+    daily = result["daily_runs"]["today"]
+    assert daily["expected"] == 0
+    assert daily["created"] == 0
+    assert sum(daily["not_completed"].values()) == 0
+    assert daily["outcome"] == "empty"
+    tasks = {item["schedule_id"]: item for item in result["schedule_tasks"]["tasks"]}
+    assert tasks[schedule.id]["state"] == "skipped"
+    assert tasks[schedule.id]["skipped_executions"]["project_paused"] == 1
+
+
+def test_daily_run_resumed_project_restores_existing_run_and_slot(session_factory):
+    now = utc(2026, 11, 19, 16, 30)
+    planned = utc(2026, 11, 19, 16, 0)
+    with session_factory() as db:
+        project = _project(db, monitoring_paused=True)
+        schedule = _schedule(db)
+        run = _run(
+            db,
+            created_at=planned,
+            completed_at=planned,
+            trigger_type="schedule",
+            triggered_by=schedule.id,
+        )
+        _log(
+            db,
+            schedule,
+            planned=planned,
+            subject_type="monitor_run",
+            subject_id=str(run.id),
+            business_status="completed",
+        )
+        paused = _snapshot(db, now)["daily_runs"]["today"]
+        project.monitoring_paused = False
+        db.commit()
+        resumed = _snapshot(db, now)["daily_runs"]["today"]
+
+    assert paused["expected"] == paused["created"] == 0
+    assert paused["outcome"] == "empty"
+    assert resumed["expected"] == resumed["created"] == resumed["completed"] == 1
+    assert resumed["outcome"] == "all_completed"
+
+
+def test_daily_run_paused_projects_do_not_consume_query_caps(session_factory):
+    now = utc(2026, 11, 19, 16, 30)
+    planned = utc(2026, 11, 19, 16, 0)
+    with session_factory() as db:
+        _project(db, 2, monitoring_paused=True)
+        for project_id in (2, 1):
+            schedule = _schedule(db, project_id=project_id)
+            run = _run(
+                db,
+                project_id=project_id,
+                created_at=planned,
+                completed_at=planned,
+                trigger_type="schedule",
+                triggered_by=schedule.id,
+            )
+            _log(
+                db,
+                schedule,
+                planned=planned,
+                subject_type="monitor_run",
+                subject_id=str(run.id),
+                business_status="completed",
+            )
+        result = collect_core_results_snapshot(
+            db,
+            now=now,
+            settings=SimpleNamespace(
+                OBSERVABILITY_MAX_RUNS=1,
+                OBSERVABILITY_MAX_SCHEDULES=1,
+                OBSERVABILITY_MAX_EXECUTION_LOGS=1,
+            ),
+        )
+
+    daily = result["daily_runs"]["today"]
+    assert daily["evidence_complete"] == 1
+    assert daily["expected"] == daily["created"] == daily["completed"] == 1
+    assert daily["outcome"] == "all_completed"
+
+
+def test_daily_run_truncated_active_logs_remain_unknown(session_factory):
+    now = utc(2026, 11, 19, 16, 30)
+    planned = utc(2026, 11, 19, 16, 0)
+    with session_factory() as db:
+        for _ in range(2):
+            schedule = _schedule(db)
+            run = _run(
+                db,
+                created_at=planned,
+                completed_at=planned,
+                trigger_type="schedule",
+                triggered_by=schedule.id,
+            )
+            _log(
+                db,
+                schedule,
+                planned=planned,
+                subject_type="monitor_run",
+                subject_id=str(run.id),
+                business_status="completed",
+            )
+        daily = collect_core_results_snapshot(
+            db, now=now, settings=SimpleNamespace(OBSERVABILITY_MAX_EXECUTION_LOGS=1)
+        )["daily_runs"]["today"]
+
+    assert daily["evidence_complete"] == 0
+    assert daily["unknown"]["logs_truncated"] == 1
+    assert daily["outcome"] == "unknown"
+
+
+@pytest.mark.parametrize("enabled,is_deleted", [(False, False), (True, True)])
+def test_daily_run_preserves_existing_run_attribution_for_inactive_schedule(
+    session_factory, enabled, is_deleted
+):
+    now = utc(2026, 11, 19, 16, 30)
+    planned = utc(2026, 11, 19, 15, 55)  # 上海 11-19 23:55，跨午夜创建。
+    with session_factory() as db:
+        schedule = _schedule(db, enabled=enabled, is_deleted=is_deleted)
+        run = _run(
+            db,
+            created_at=utc(2026, 11, 19, 16, 5),
+            completed_at=utc(2026, 11, 19, 16, 20),
+            trigger_type="schedule",
+            triggered_by=schedule.id,
+        )
+        log = _log(
+            db,
+            schedule,
+            planned=planned,
+            subject_type="monitor_run",
+            subject_id=str(run.id),
+            business_status="completed",
+        )
+        # 旧日志可能没有 scope 快照，计划归属仍应能沿 schedule_id 找回。
+        log.scope_type = log.scope_id = None
+        db.commit()
+        result = _snapshot(db, now)
+
+    assert result["daily_runs"]["today"]["created"] == 0
+    assert result["daily_runs"]["yesterday"]["created"] == 1
+    assert result["daily_runs"]["yesterday"]["completed"] == 1
+    assert result["daily_runs"]["yesterday"]["unknown"]["missing_planned_time"] == 0
 
 
 def test_daily_run_cross_midnight_attribution_by_planned_fire_time(session_factory):
