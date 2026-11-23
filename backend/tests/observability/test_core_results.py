@@ -828,3 +828,350 @@ def test_direct_worker_skipped_or_partial_is_not_completed(session_factory):
     assert tasks[skipped_schedule.id]["unfinished"] == 0
     assert tasks[partial_schedule.id]["state"] == "partial_success"
     assert tasks[partial_schedule.id]["unfinished"] == 1
+
+
+def test_daily_run_historical_missing_planned_gap_stays_on_its_created_day(
+    session_factory,
+):
+    """回看窗口只用于跨午夜计划 Run；历史缺口不得计入今天。"""
+    now = utc(2026, 11, 19, 16, 30)  # 2026-11-20 00:30 Asia/Shanghai
+    with session_factory() as db:
+        schedule = _schedule(db, cron_expr="0 0 * * *")
+        today_run = _run(
+            db,
+            created_at=utc(2026, 11, 19, 16, 5),
+            completed_at=utc(2026, 11, 19, 16, 20),
+            trigger_type="schedule",
+            triggered_by=schedule.id,
+        )
+        _log(
+            db,
+            schedule,
+            planned=utc(2026, 11, 19, 16, 0),
+            subject_type="monitor_run",
+            subject_id=str(today_run.id),
+        )
+        # 昨天创建的计划 Run 没有执行日志 subject 关联，缺口只属于昨天。
+        _run(
+            db,
+            created_at=utc(2026, 11, 18, 16, 5),
+            completed_at=utc(2026, 11, 18, 16, 20),
+            trigger_type="schedule",
+            triggered_by=schedule.id,
+        )
+        result = _snapshot(db, now)
+
+    today = result["daily_runs"]["today"]
+    yesterday = result["daily_runs"]["yesterday"]
+    assert today["unknown"]["missing_planned_time"] == 0
+    assert today["not_completed"]["unknown"] == 0
+    assert today["outcome"] == "all_completed"
+    assert yesterday["unknown"]["missing_planned_time"] == 1
+
+
+def test_daily_run_own_missing_planned_gap_keeps_unknown(session_factory):
+    """目标日自身的关联缺口仍为 unknown，不能为让面板变绿而清零。"""
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        schedule = _schedule(db, cron_expr="0 0 * * *")
+        _run(
+            db,
+            created_at=utc(2026, 11, 19, 16, 5),
+            completed_at=utc(2026, 11, 19, 16, 20),
+            trigger_type="schedule",
+            triggered_by=schedule.id,
+        )
+        result = _snapshot(db, now)
+
+    today = result["daily_runs"]["today"]
+    assert today["unknown"]["missing_planned_time"] == 1
+    assert today["not_completed"]["unknown"] == 1
+    assert today["evidence_complete"] == 1
+    assert today["outcome"] != "all_completed"
+
+
+def test_daily_run_cross_midnight_created_run_keeps_planned_day(session_factory):
+    now = utc(2026, 11, 20, 16, 30)  # 2026-11-21 00:30 Asia/Shanghai
+    with session_factory() as db:
+        schedule = _schedule(db, cron_expr="55 23 * * *")
+        run = _run(
+            db,
+            created_at=utc(2026, 11, 20, 16, 5),  # 2026-11-21 00:05 上海
+            completed_at=utc(2026, 11, 20, 16, 20),
+            trigger_type="schedule",
+            triggered_by=schedule.id,
+        )
+        _log(
+            db,
+            schedule,
+            planned=utc(2026, 11, 20, 15, 55),  # 2026-11-20 23:55 上海
+            subject_type="monitor_run",
+            subject_id=str(run.id),
+        )
+        result = _snapshot(db, now)
+
+    today = result["daily_runs"]["today"]
+    yesterday = result["daily_runs"]["yesterday"]
+    assert today["created"] == 0
+    assert today["unknown"]["missing_planned_time"] == 0
+    assert yesterday["created"] == 1
+    assert yesterday["scheduled_created"] == 1
+    assert yesterday["outcome"] == "all_completed"
+
+
+def test_daily_run_window_is_left_closed_right_open_across_utc_boundary(
+    session_factory,
+):
+    now = utc(2026, 11, 20, 4, 0)  # 2026-11-20 12:00 Asia/Shanghai
+    with session_factory() as db:
+        _run(db, created_at=utc(2026, 11, 19, 16, 0))  # 上海 11-20 00:00
+        _run(db, created_at=utc(2026, 11, 20, 16, 0))  # 上海 11-21 00:00
+        result = _snapshot(db, now)
+
+    assert result["daily_runs"]["today"]["created"] == 1
+    assert result["daily_runs"]["yesterday"]["created"] == 0
+
+
+def test_daily_run_scheduled_partial_and_analysis_skipped_keep_stage_counts(
+    session_factory,
+):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        completed_schedule = _schedule(db, cron_expr="0 0 * * *")
+        completed_run = _run(
+            db,
+            created_at=utc(2026, 11, 19, 16, 5),
+            completed_at=utc(2026, 11, 19, 16, 20),
+            trigger_type="schedule",
+            triggered_by=completed_schedule.id,
+        )
+        _log(
+            db,
+            completed_schedule,
+            planned=utc(2026, 11, 19, 16, 0),
+            subject_type="monitor_run",
+            subject_id=str(completed_run.id),
+        )
+        partial_schedule = _schedule(db, cron_expr="5 0 * * *")
+        partial_run = _run(
+            db,
+            created_at=utc(2026, 11, 19, 16, 6),
+            completed_at=utc(2026, 11, 19, 16, 20),
+            status="partial_success",
+            collection_status="partial_success",
+            analysis_status="completed",
+            trigger_type="schedule",
+            triggered_by=partial_schedule.id,
+        )
+        _log(
+            db,
+            partial_schedule,
+            planned=utc(2026, 11, 19, 16, 5),
+            subject_type="monitor_run",
+            subject_id=str(partial_run.id),
+        )
+        skipped_schedule = _schedule(db, cron_expr="10 0 * * *")
+        skipped_run = _run(
+            db,
+            created_at=utc(2026, 11, 19, 16, 11),
+            completed_at=utc(2026, 11, 19, 16, 20),
+            analysis_status="skipped",
+            trigger_type="schedule",
+            triggered_by=skipped_schedule.id,
+        )
+        _log(
+            db,
+            skipped_schedule,
+            planned=utc(2026, 11, 19, 16, 10),
+            subject_type="monitor_run",
+            subject_id=str(skipped_run.id),
+        )
+        result = _snapshot(db, now)
+
+    today = result["daily_runs"]["today"]
+    assert today["created"] == 3
+    assert today["completed"] == 2
+    assert today["collection_completed"] == 2
+    assert today["analysis_completed"] == 2
+    assert today["status_counts"]["partial_success"] == 1
+    assert today["analysis_status_counts"]["skipped"] == 1
+    assert today["not_completed"]["terminal_non_completed"] == 1
+    assert today["not_completed"]["analysis_non_completed"] == 1
+    assert today["outcome"] == "anomaly"
+
+
+def test_schedule_unknown_tasks_count_distinct_tasks_not_evidence_records(
+    session_factory,
+):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        schedule = _schedule(db, cron_expr="0 0 * * *")
+        for planned in (utc(2026, 11, 18, 16, 0), utc(2026, 11, 19, 16, 0)):
+            _log(db, schedule, planned=planned, status="success")
+        result = _snapshot(db, now)
+
+    summary = result["schedule_tasks"]["summary"]
+    task = next(
+        item
+        for item in result["schedule_tasks"]["tasks"]
+        if item["schedule_id"] == schedule.id
+    )
+    assert summary["unknown_tasks"] == 1
+    assert summary["unknown_evidence_records"] == 2
+    assert task["unknown"]["historical_without_subject"] == 2
+
+
+def test_schedule_unknown_task_with_multiple_reasons_counts_once(session_factory):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        schedule = _schedule(
+            db, task_type="fact_integrity_audit", cron_expr="0 0 * * *"
+        )
+        _log(db, schedule, planned=utc(2026, 11, 18, 16, 0))
+        _log(
+            db,
+            schedule,
+            planned=utc(2026, 11, 19, 16, 0),
+            business_status="unexpected",
+        )
+        result = _snapshot(db, now)
+
+    summary = result["schedule_tasks"]["summary"]
+    task = next(
+        item
+        for item in result["schedule_tasks"]["tasks"]
+        if item["schedule_id"] == schedule.id
+    )
+    assert summary["unknown_tasks"] == 1
+    assert summary["unknown_evidence_records"] == 2
+    assert task["unknown"] == {
+        "historical_without_business_evidence": 1,
+        "unknown_status": 1,
+    }
+
+
+def test_schedule_unknown_tasks_only_counts_enabled_undeleted_tasks(
+    session_factory,
+):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        first = _schedule(db, cron_expr="0 0 * * *")
+        _log(db, first, planned=utc(2026, 11, 19, 16, 0))
+        second = _schedule(db, cron_expr="0 0 * * *")
+        _log(db, second, planned=utc(2026, 11, 19, 16, 0))
+        disabled = _schedule(db, cron_expr="0 0 * * *", enabled=False)
+        _log(db, disabled, planned=utc(2026, 11, 19, 16, 0))
+        deleted = _schedule(db, cron_expr="0 0 * * *", is_deleted=True)
+        _log(db, deleted, planned=utc(2026, 11, 19, 16, 0))
+        result = _snapshot(db, now)
+
+    tasks = {item["schedule_id"]: item for item in result["schedule_tasks"]["tasks"]}
+    summary = result["schedule_tasks"]["summary"]
+    assert disabled.id not in tasks
+    assert deleted.id not in tasks
+    assert len(tasks) == 2
+    assert summary["unknown_tasks"] == 2
+    assert summary["unknown_tasks"] <= len(tasks)
+    assert summary["unknown_evidence_records"] == 2
+
+
+def test_schedule_latest_completed_with_historical_unknown_still_counts_task(
+    session_factory,
+):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        schedule = _schedule(
+            db, task_type="fact_integrity_audit", cron_expr="0 0 * * *"
+        )
+        _log(db, schedule, planned=utc(2026, 11, 18, 16, 0))
+        _log(
+            db,
+            schedule,
+            planned=utc(2026, 11, 19, 16, 0),
+            business_status="completed",
+            business_expected_count=1,
+        )
+        result = _snapshot(db, now)
+
+    summary = result["schedule_tasks"]["summary"]
+    task = next(
+        item
+        for item in result["schedule_tasks"]["tasks"]
+        if item["schedule_id"] == schedule.id
+    )
+    assert task["state"] == "completed"
+    assert summary["unknown_tasks"] == 1
+    assert summary["unknown_evidence_records"] == 1
+
+
+def test_schedule_latest_unknown_without_reason_dict_still_counts_task(
+    session_factory,
+):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        # 2 月 31 日永不触发：有有效配置，但没有最近/下一个计划时刻。
+        schedule = _schedule(db, cron_expr="0 0 31 2 *")
+        result = _snapshot(db, now)
+
+    summary = result["schedule_tasks"]["summary"]
+    task = next(
+        item
+        for item in result["schedule_tasks"]["tasks"]
+        if item["schedule_id"] == schedule.id
+    )
+    assert task["state"] == "unknown"
+    assert task["unknown"] == {}
+    assert summary["unknown_tasks"] == 1
+    assert summary["unknown_evidence_records"] == 0
+
+
+def test_schedule_unknown_tasks_zero_when_all_evidence_completed(session_factory):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        schedule = _schedule(
+            db, task_type="fact_integrity_audit", cron_expr="0 0 * * *"
+        )
+        for planned in (utc(2026, 11, 18, 16, 0), utc(2026, 11, 19, 16, 0)):
+            _log(
+                db,
+                schedule,
+                planned=planned,
+                business_status="completed",
+                business_expected_count=1,
+            )
+        result = _snapshot(db, now)
+
+    summary = result["schedule_tasks"]["summary"]
+    assert summary["unknown_tasks"] == 0
+    assert summary["unknown_evidence_records"] == 0
+    assert summary["evidence_complete"] == 1
+
+
+def test_schedule_query_truncation_is_not_reported_as_all_tasks_unknown(
+    session_factory,
+):
+    now = utc(2026, 11, 19, 16, 30)
+    with session_factory() as db:
+        first = _schedule(
+            db, task_type="fact_integrity_audit", cron_expr="0 0 * * *"
+        )
+        _log(
+            db,
+            first,
+            planned=utc(2026, 11, 19, 16, 0),
+            business_status="completed",
+            business_expected_count=1,
+        )
+        _schedule(db, task_type="fact_integrity_audit", cron_expr="0 0 * * *")
+
+        class _TinySettings(_Settings):
+            OBSERVABILITY_MAX_SCHEDULES = 1
+
+        result = collect_core_results_snapshot(
+            db, now=now, settings=_TinySettings()
+        )
+
+    summary = result["schedule_tasks"]["summary"]
+    assert summary["evidence_complete"] == 0
+    assert summary["unknown_tasks"] == 0
+    assert summary["unknown_evidence_records"] == 0

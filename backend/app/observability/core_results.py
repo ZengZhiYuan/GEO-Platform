@@ -980,7 +980,7 @@ def _daily_run_window(
     planned_by_run_id: dict[int, datetime],
 ) -> dict[str, Any]:
     offset = 0 if window_name == "today" else -1
-    _, start, end = _beijing_day(now, offset)
+    target_date, start, end = _beijing_day(now, offset)
     lookback_hours = int(
         getattr(settings, "OBSERVABILITY_DAILY_RUN_LOOKBACK_HOURS", 72)
     )
@@ -1018,15 +1018,17 @@ def _daily_run_window(
             # 计划归属只使用执行日志 subject 关联，不读取 result_json 大字段；
             # 历史无关联的计划 Run 按创建日兜底并显式计入 unknown。
             planned = planned_by_run_id.get(run.id)
-            if planned is None:
-                missing_planned += 1
         bucket_date = (
             as_utc(planned).astimezone(BEIJING).date()
             if planned is not None
             else created_date
         )
-        if bucket_date != as_utc(start).astimezone(BEIJING).date():
+        if bucket_date != target_date:
             continue
+        # 回看窗口只用于发现跨午夜创建的计划 Run；只有归属目标日自身的
+        # 关联缺口才计入本窗口，不能把昨天或更早的缺口带到今天。
+        if run.trigger_type == "schedule" and planned is None:
+            missing_planned += 1
         daily_runs.append(run)
         if planned is not None and run.triggered_by is not None:
             runs_by_slot[(int(run.triggered_by), planned)].append(run)
@@ -1385,7 +1387,8 @@ def _schedule_task_summary(
     total_in_progress = 0
     total_not_yet_due = 0
     total_skipped = 0
-    total_unknown = 0
+    total_unknown_tasks = 0
+    total_unknown_evidence = 0
     evidence_complete = logs_complete and schedules_complete and related_complete
 
     logs_in_window: dict[int, list[LogRow]] = defaultdict(list)
@@ -1495,7 +1498,12 @@ def _schedule_task_summary(
             1 if latest_state == "not_yet_due" else 0
         )
         total_skipped += sum(skipped_counts.values())
-        total_unknown += sum(unknown_counts.values())
+        # 任务数与证据条次分开：同一任务多次未知执行/多个未知原因只算
+        # 一个未知任务；unknown_counts 保留按原因的未知证据条次。
+        unknown_evidence = sum(unknown_counts.values())
+        total_unknown_evidence += unknown_evidence
+        if unknown_evidence or latest_state == "unknown":
+            total_unknown_tasks += 1
         reason_counts = {
             state: state_counts[state]
             for state in UNFINISHED_REASONS
@@ -1519,9 +1527,10 @@ def _schedule_task_summary(
             }
         )
 
-    if total_unknown:
+    if total_unknown_tasks:
         # 任一任务无法证明结果时，整体证据不完整；面板必须显式展示 unknown，
-        # 不能把只读查询成功误当成业务结果全部已知。
+        # 不能把只读查询成功误当成业务结果全部已知。查询截断等全局不完整
+        # 标记单独保留，不把全部任务直接计为未知。
         evidence_complete = False
 
     return {
@@ -1532,7 +1541,8 @@ def _schedule_task_summary(
             "in_progress_executions": total_in_progress,
             "not_yet_due_tasks": total_not_yet_due,
             "skipped_executions": total_skipped,
-            "unknown_tasks": total_unknown,
+            "unknown_tasks": total_unknown_tasks,
+            "unknown_evidence_records": total_unknown_evidence,
             "evidence_complete": 1 if evidence_complete else 0,
         },
     }

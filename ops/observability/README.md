@@ -25,7 +25,9 @@
 | 5. API 精确非 200 请求 | `geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}`、`geo_api_request_exceptions_total` |
 | 6. 每日采集/分析 Run 完成情况 | `geo_daily_run_*` |
 | 7. 每周报告完成情况 | `geo_weekly_report_*` |
-| 8. 未正常完成定时任务的名称及数量 | `geo_schedule_task_*`、`geo_schedule_unfinished_*`、`geo_scheduler_config_errors` |
+| 8. 未正常完成定时任务的名称及数量 | `geo_schedule_task_*`、`geo_schedule_unfinished_*`、`geo_schedule_unknown_tasks`、`geo_scheduler_config_errors` |
+
+`geo_schedule_unknown_tasks` 是当前启用未删除任务的去重未知任务数；`geo_schedule_task_unknown` 是未知证据条次，同一任务可累计多条。面板 8 同时保留按 `schedule_id` 去重的备用查询用于一致性核对。
 
 业务结果面板必须同时满足 `geo_observability_db_collect_success == 1` 与 `geo_observability_snapshot_stale == 0`；无数据时显示“未知”，不显示绿色零值。
 
@@ -65,12 +67,14 @@ promtool test rules ops/observability/prometheus/tests/geo-application.test.yml
 
 1. 先备份数据库与报告目录，执行 `alembic upgrade head`（`geo_monitoring_0069`）。
 2. 重建 `api`、全部 Worker、`scheduler`、`state-exporter` 镜像/容器。
-3. 在现有 `prometheus.yml` 中**追加** `geo-application-metrics` job 与 `metric_relabel_configs` 名单；不要整份覆盖，不删除 TSDB 历史。
-4. 复制 `alerts.yml` 为规则文件并 reload；复制唯一核心 dashboard JSON。
+3. 在现有 `prometheus.yml` 中**追加** `geo-application-metrics` job 与 `metric_relabel_configs` 名单；不要整份覆盖，不删除 TSDB 历史。若现网曾临时移除 `geo_schedule_unknown_tasks`，升级 state exporter 后只把该名称增量加回。
+4. 复制 `alerts.yml` 为规则文件并 reload；复制唯一核心 dashboard JSON。只更新面板 8 查询时不要新增第 9 个面板。
 5. 用 `promtool check config`、`check rules`、`test rules` 和接入文档验收 PromQL 完成验证。
 
 ## 历史限制
 
 - `geo_api_requests_total` 在本次之前没有 `status_code`；旧 TSDB 序列不能反推精确 HTTP 状态码。非 200 查询必须使用正向匹配，避免负匹配命中缺失标签。
 - 核心业务结果依赖本次新增的 nullable 关联/证据列。旧执行日志/报告/分析行没有证据时输出 unknown，不反推 completed。
+- 历史计划 Run 缺少执行日志 subject 关联时按创建日保守归属，缺口只计入创建日，不跨日累计；历史日期已缺失的关联不会被补造。
+- `geo_schedule_unknown_tasks` 是去重任务数，`geo_schedule_task_unknown` 是未知证据条次；`evidence_complete=0` 表示查询/配置证据不完整，不表示全部任务未知。
 - 本地未连接生产机或监控机，未重启远程容器，未调用真实采集平台/LLM。
