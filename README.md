@@ -773,6 +773,7 @@ docker compose down
 - Scheduler：复用 `ScheduleTelemetry`，在 scheduler 进程内导出 `geo_scheduler_*`；包含真实 bootstrap tick 心跳、misfire、容量拒绝、终态执行、租约恢复和交接延迟摘要。
 - 队列/核心结果：单一 `state-exporter` 服务周期刷新 Redis `LLEN/ZCARD` 与有界聚合 SQL，scrape 只读缓存；除既有队列/积压外，新增每日 Run、每周报告和全部 11 种定时任务完成证据。核心结果按 Asia/Shanghai 自然日/周、计划时区与允许完成时限判定；只有最终业务 `completed` 算完成，历史无证据输出 unknown。`worker-work-link-check` 位于隔离网络，不新增宿主机端口，其队列由 state exporter 覆盖。
 - 每日 Run 指标：计划槽位、实际 Run、完成数和未完成原因均只纳入当前 `monitoring_paused=false` 的项目；今天、昨天都按当前标记筛选，完成仍严格要求对应状态为 `completed`。发布筛选修复需更新 `state-exporter` 镜像。
+- 每周报告第7面板：直接按最近两个已结束的上海内容周统计最新未删除版本，展示报告份数、四种状态和版本条数；历史缺调度关联仍能看到已有完成份数，批次应新建数与完整性另列未知。`geo_weekly_report_*`旧批次指标语义保留，新增 `geo_weekly_report_inventory_*` 与配置推导的计划时间；只需更新单副本state-exporter和监控配置，无迁移、不改变报告生成。具体上线前提与回滚见 [周报增量部署说明](./docs/geo-monitor/observability/每周报告监控增量部署与验收.md)。
 - Grafana/Prometheus：应用侧只维护一个核心仪表盘 `geo-test-core-monitoring`（最多 8 面板）和 11 条应用告警；`metric_relabel_configs` 只保留核心指标。旧三张宽表应用仪表盘已移除，不重新作为默认部署结果。
 - 指标字典、抓取拓扑、Grafana/告警材料、部署与回滚步骤见 [应用内部可观测性设计](./docs/geo-monitor/observability/应用内部可观测性设计.md)、[核心业务结果监控规格](./docs/geo-monitor/observability/核心业务结果监控规格与实施计划.md) 与 [接入与部署说明](./docs/geo-monitor/observability/接入与部署说明.md)。
 - 监控异常不改变业务结果；本次不部署 Alertmanager，不配置外部通知。

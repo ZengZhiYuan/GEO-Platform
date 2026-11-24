@@ -279,3 +279,1996 @@ tests:
             exp_annotations:
               summary: "GEO Scheduler bootstrap tick 超过 3 分钟未成功"
               description: "真实调度循环未推进；不是独立定时器心跳。检查 scheduler 日志和数据库。"
+
+  # Weekly report inventory / panel 7 regression cases
+  - name: 'weekly inventory full production table: 8 latest reports; 8/10 versions; 1 schedule; historical batch unknown'
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: "(label_replace((((((max by(content_week) (geo_weekly_report_inventory_period_start_timestamp_seconds{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"})) * 1000) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"内容周开始（上海）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_period_end_timestamp_seconds{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"})) * 1000) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"内容周结束（不含，上海）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (label_replace(geo_weekly_report_planned_generation_timestamp_seconds{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\"\
+        , \".*\") or label_replace(geo_weekly_report_planned_generation_timestamp_seconds{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\"\
+        , \"generation_week\", \".*\"))) * 1000) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"计划生成时间（上海）\", \"\", \"\")\n or \nlabel_replace((((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",status=\"failed\"})) > 0) * 0 + 3) or ((((max by(content_week) (geo_weekly_report_inventory_status{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",status=\"pending\"})) +\
+        \ (max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",status=\"generating\"}))) > 0) * 0 + 2) or (((max by(content_week) (geo_weekly_report_inventory_created{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"})) == 0) * 0) or ((((max\
+        \ by(content_week) (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\",status=\"completed\"})) == (max by(content_week) (geo_weekly_report_inventory_created{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}))) and on(content_week)\
+        \ ((max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"})) > 0)) * 0 + 1)) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"已有报告状态\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_created{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"已生成报告（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",status=\"completed\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"已完成（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",status=\"pending\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"待处理（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",status=\"generating\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"生成中（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_status{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",status=\"failed\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"失败（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_version_rows{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"全部版本记录（条）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_version_rows{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\"})) - on(content_week) (max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"额外版本记录（条）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_unlinked{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"未关联调度的最新报告（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (geo_weekly_report_inventory_unlinked{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\"})) == bool 0) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on(content_week)\
+        \ (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"批次关联证据\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (label_replace(geo_weekly_report_schedule_expected{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\",\
+        \ \".*\") or label_replace(geo_weekly_report_schedule_expected{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"\
+        generation_week\", \".*\")))) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"应执行调度次数（已到期，次）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (label_replace(geo_weekly_report_schedule_created{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\",\
+        \ \".*\") or label_replace(geo_weekly_report_schedule_created{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"\
+        generation_week\", \".*\")))) and on() ((min(up{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"实际调度次数（次）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week)\
+        \ (label_replace(geo_weekly_report_expected{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_expected{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\"\
+        }, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) and on(content_week) ((max by(content_week)\
+        \ (label_replace(geo_weekly_report_evidence_complete{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\",\
+        \ \".*\") or label_replace(geo_weekly_report_evidence_complete{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"\
+        generation_week\", \".*\"))) == 1) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"this_week\"\
+        }, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_schedule_created{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\"\
+        }, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) > 0)) and on() ((min(up{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"本批次应新建报告（份）\", \"\", \"\")\n or \nlabel_replace(((((((max by(content_week)\
+        \ (label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\",environment=\"production\",component=\"\
+        state-exporter\",generation_week=\"this_week\",outcome=\"empty\"}, \"content_week\", \"last_week\", \"generation_week\"\
+        , \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\",environment=\"production\"\
+        ,component=\"state-exporter\",generation_week=\"last_week\",outcome=\"empty\"}, \"content_week\", \"week_before_last\"\
+        , \"generation_week\", \".*\"))) == 1) * 0 + 0 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"this_week\"\
+        ,outcome=\"all_completed\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\"\
+        ,outcome=\"all_completed\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 1 or\
+        \ ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"in_progress\"}, \"content_week\",\
+        \ \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"in_progress\"}, \"\
+        content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 2 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"this_week\"\
+        ,outcome=\"anomaly\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\"\
+        ,outcome=\"anomaly\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 3 or ((max\
+        \ by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"unknown\"}, \"content_week\", \"last_week\"\
+        , \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"unknown\"}, \"content_week\"\
+        , \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 4 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"this_week\"\
+        ,outcome=\"skipped\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\"\
+        ,outcome=\"skipped\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 5 or ((max\
+        \ by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\",environment=\"\
+        production\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"not_yet_due\"}, \"content_week\",\
+        \ \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"not_yet_due\"}, \"\
+        content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 6) and on() ((min(up{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-production-application-metrics\"\
+        ,environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"\
+        geo-production-application-metrics\",environment=\"production\",component=\"state-exporter\"}) == 1)))) or on(content_week)\
+        \ (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\"\
+        , \"week_before_last\", \"\", \"\"))), \"item\", \"批次验收状态\", \"\", \"\")) unless on(item) label_replace(vector(1), \"\
+        item\", \"本批次应新建报告（份）\", \"\", \"\")"
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week",item="内容周开始（上海）"}'
+        value: 1000000
+      - labels: '{content_week="last_week",item="内容周结束（不含，上海）"}'
+        value: 2000000
+      - labels: '{content_week="last_week",item="计划生成时间（上海）"}'
+        value: 3000000
+      - labels: '{content_week="last_week",item="已有报告状态"}'
+        value: 1
+      - labels: '{content_week="last_week",item="已生成报告（份）"}'
+        value: 8
+      - labels: '{content_week="last_week",item="已完成（份）"}'
+        value: 8
+      - labels: '{content_week="last_week",item="待处理（份）"}'
+        value: 0
+      - labels: '{content_week="last_week",item="生成中（份）"}'
+        value: 0
+      - labels: '{content_week="last_week",item="失败（份）"}'
+        value: 0
+      - labels: '{content_week="last_week",item="全部版本记录（条）"}'
+        value: 8
+      - labels: '{content_week="last_week",item="额外版本记录（条）"}'
+        value: 0
+      - labels: '{content_week="last_week",item="未关联调度的最新报告（份）"}'
+        value: 8
+      - labels: '{content_week="last_week",item="批次关联证据"}'
+        value: 0
+      - labels: '{content_week="last_week",item="应执行调度次数（已到期，次）"}'
+        value: 1
+      - labels: '{content_week="last_week",item="实际调度次数（次）"}'
+        value: 1
+      - labels: '{content_week="last_week",item="批次验收状态"}'
+        value: 4
+      - labels: '{content_week="week_before_last",item="内容周开始（上海）"}'
+        value: 1000000
+      - labels: '{content_week="week_before_last",item="内容周结束（不含，上海）"}'
+        value: 2000000
+      - labels: '{content_week="week_before_last",item="计划生成时间（上海）"}'
+        value: 3000000
+      - labels: '{content_week="week_before_last",item="已有报告状态"}'
+        value: 1
+      - labels: '{content_week="week_before_last",item="已生成报告（份）"}'
+        value: 8
+      - labels: '{content_week="week_before_last",item="已完成（份）"}'
+        value: 8
+      - labels: '{content_week="week_before_last",item="待处理（份）"}'
+        value: 0
+      - labels: '{content_week="week_before_last",item="生成中（份）"}'
+        value: 0
+      - labels: '{content_week="week_before_last",item="失败（份）"}'
+        value: 0
+      - labels: '{content_week="week_before_last",item="全部版本记录（条）"}'
+        value: 10
+      - labels: '{content_week="week_before_last",item="额外版本记录（条）"}'
+        value: 2
+      - labels: '{content_week="week_before_last",item="未关联调度的最新报告（份）"}'
+        value: 8
+      - labels: '{content_week="week_before_last",item="批次关联证据"}'
+        value: 0
+      - labels: '{content_week="week_before_last",item="应执行调度次数（已到期，次）"}'
+        value: 1
+      - labels: '{content_week="week_before_last",item="实际调度次数（次）"}'
+        value: 1
+      - labels: '{content_week="week_before_last",item="批次验收状态"}'
+        value: 4
+  - name: weekly unavailable up
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly unavailable geo_observability_db_collect_success
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly unavailable geo_observability_snapshot_stale
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly unavailable geo_weekly_report_inventory_query_complete
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly missing geo_weekly_report_inventory_created
+    interval: 1m
+    input_series:
+    - &id001
+      series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - &id002
+      series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - &id003
+      series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - &id004
+      series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - &id005
+      series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - &id033
+      series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - &id006
+      series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - &id007
+      series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - &id008
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - &id009
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - &id010
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - &id011
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - &id012
+      series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - &id013
+      series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - &id035
+      series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - &id014
+      series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - &id015
+      series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - &id016
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - &id017
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - &id018
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - &id019
+      series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - &id020
+      series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - &id021
+      series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - &id022
+      series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - &id023
+      series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - &id024
+      series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - &id025
+      series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - &id026
+      series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - &id027
+      series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - &id028
+      series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - &id029
+      series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - &id030
+      series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - &id031
+      series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly missing geo_weekly_report_inventory_query_complete
+    interval: 1m
+    input_series:
+    - *id001
+    - *id002
+    - *id003
+    - &id032
+      series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - *id004
+    - *id005
+    - *id006
+    - *id007
+    - *id008
+    - *id009
+    - *id010
+    - *id011
+    - &id034
+      series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - *id012
+    - *id013
+    - *id014
+    - *id015
+    - *id016
+    - *id017
+    - *id018
+    - *id019
+    - *id020
+    - *id021
+    - *id022
+    - *id023
+    - *id024
+    - *id025
+    - *id026
+    - *id027
+    - *id028
+    - *id029
+    - *id030
+    - *id031
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly test data cannot enter production
+    interval: 1m
+    input_series:
+    - *id001
+    - *id002
+    - *id003
+    - *id032
+    - *id004
+    - *id005
+    - *id033
+    - *id006
+    - *id007
+    - *id008
+    - *id009
+    - *id010
+    - *id011
+    - *id034
+    - *id012
+    - *id013
+    - *id035
+    - *id014
+    - *id015
+    - *id016
+    - *id017
+    - *id018
+    - *id019
+    - *id020
+    - *id021
+    - *id022
+    - *id023
+    - *id024
+    - *id025
+    - *id026
+    - *id027
+    - *id028
+    - *id029
+    - *id030
+    - *id031
+    - &id036
+      series: up{job="geo-application-metrics",environment="test",component="state-exporter"}
+      values: 99x20
+    - &id037
+      series: geo_observability_db_collect_success{job="geo-application-metrics",environment="test",component="state-exporter"}
+      values: 99x20
+    - &id038
+      series: geo_observability_snapshot_stale{job="geo-application-metrics",environment="test",component="state-exporter"}
+      values: 99x20
+    - &id039
+      series: geo_weekly_report_inventory_created{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week"}
+      values: 99x20
+    - &id040
+      series: geo_weekly_report_inventory_version_rows{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week"}
+      values: 99x20
+    - &id041
+      series: geo_weekly_report_inventory_unlinked{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week"}
+      values: 99x20
+    - &id042
+      series: geo_weekly_report_inventory_query_complete{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week"}
+      values: 99x20
+    - &id043
+      series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week"}
+      values: 99x20
+    - &id044
+      series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week"}
+      values: 99x20
+    - &id045
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week",status="pending"}
+      values: 99x20
+    - &id046
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week",status="generating"}
+      values: 99x20
+    - &id047
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week",status="completed"}
+      values: 99x20
+    - &id048
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="last_week",status="failed"}
+      values: 99x20
+    - &id049
+      series: geo_weekly_report_inventory_created{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last"}
+      values: 99x20
+    - &id050
+      series: geo_weekly_report_inventory_version_rows{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last"}
+      values: 99x20
+    - &id051
+      series: geo_weekly_report_inventory_unlinked{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last"}
+      values: 99x20
+    - &id052
+      series: geo_weekly_report_inventory_query_complete{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last"}
+      values: 99x20
+    - &id053
+      series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last"}
+      values: 99x20
+    - &id054
+      series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last"}
+      values: 99x20
+    - &id055
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: 99x20
+    - &id056
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: 99x20
+    - &id057
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 99x20
+    - &id058
+      series: geo_weekly_report_inventory_status{job="geo-application-metrics",environment="test",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: 99x20
+    - &id059
+      series: geo_weekly_report_schedule_expected{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="this_week"}
+      values: 99x20
+    - &id060
+      series: geo_weekly_report_schedule_created{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="this_week"}
+      values: 99x20
+    - &id061
+      series: geo_weekly_report_expected{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="this_week"}
+      values: 99x20
+    - &id062
+      series: geo_weekly_report_evidence_complete{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="this_week"}
+      values: 99x20
+    - &id063
+      series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="this_week"}
+      values: 99x20
+    - &id064
+      series: geo_weekly_report_outcome{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 99x20
+    - &id065
+      series: geo_weekly_report_schedule_expected{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="last_week"}
+      values: 99x20
+    - &id066
+      series: geo_weekly_report_schedule_created{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="last_week"}
+      values: 99x20
+    - &id067
+      series: geo_weekly_report_expected{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="last_week"}
+      values: 99x20
+    - &id068
+      series: geo_weekly_report_evidence_complete{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="last_week"}
+      values: 99x20
+    - &id069
+      series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="last_week"}
+      values: 99x20
+    - &id070
+      series: geo_weekly_report_outcome{job="geo-application-metrics",environment="test",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 99x20
+    promql_expr_test:
+    - expr: ((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 8
+      - labels: '{content_week="week_before_last"}'
+        value: 8
+  - name: weekly test-only data leaves production unknown
+    interval: 1m
+    input_series:
+    - *id036
+    - *id037
+    - *id038
+    - *id039
+    - *id040
+    - *id041
+    - *id042
+    - *id043
+    - *id044
+    - *id045
+    - *id046
+    - *id047
+    - *id048
+    - *id049
+    - *id050
+    - *id051
+    - *id052
+    - *id053
+    - *id054
+    - *id055
+    - *id056
+    - *id057
+    - *id058
+    - *id059
+    - *id060
+    - *id061
+    - *id062
+    - *id063
+    - *id064
+    - *id065
+    - *id066
+    - *id067
+    - *id068
+    - *id069
+    - *id070
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly duplicate state exporters unknown
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter",instance="second"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly zero new batch does not hide latest generating
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 7x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 7x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="all_completed"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="all_completed"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="failed"}))
+        > 0) * 0 + 3) or ((((max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="pending"}))
+        + (max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="generating"})))
+        > 0) * 0 + 2) or (((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"}))
+        == 0) * 0) or ((((max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="completed"}))
+        == (max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"}))
+        > 0)) * 0 + 1)) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 2
+      - labels: '{content_week="week_before_last"}'
+        value: 2
+  - name: weekly zero new batch does not hide latest failed
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 7x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 7x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="all_completed"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="all_completed"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="failed"}))
+        > 0) * 0 + 3) or ((((max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="pending"}))
+        + (max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="generating"})))
+        > 0) * 0 + 2) or (((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"}))
+        == 0) * 0) or ((((max by(content_week) (geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",status="completed"}))
+        == (max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"}))
+        > 0)) * 0 + 1)) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 3
+      - labels: '{content_week="week_before_last"}'
+        value: 3
+  - interval: 1m
+    input_series:
+    - series: geo_weekly_report_evidence_complete{job="geo-application-metrics",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_observability_db_collect_success{job="geo-application-metrics",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-application-metrics",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-application-metrics",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-application-metrics",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    alert_rule_test:
+    - eval_time: 12m
+      alertname: GeoWeeklyReportNotCompleted
+      exp_alerts:
+      - exp_labels:
+          severity: warning
+          component: business-results
+          generation_week: last_week
+        exp_annotations:
+          summary: GEO 每周报告出现未完成/失败/漏生成
+          description: generation_week=last_week reason=。调度 success、消息入队、Worker 开始执行均不作为报告 completed；pending/generating 与未到期不触发本告警。
+    name: weekly historical batch unknown persists despite eight completed inventory reports
+  - name: weekly no batch log means new count unknown
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) == 1) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) > 0)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) == 1) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) > 0)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+  - name: weekly existing batch with confirmed zero keeps real zero
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) == 1) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) > 0)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) == 1) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*"))) > 0)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 0
+      - labels: '{content_week="week_before_last"}'
+        value: 0
+  - name: weekly truncated schedule_expected stays unknown while inventory remains readable
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (label_replace(geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*")))) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (label_replace(geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*")))) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+    - expr: (((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 8
+      - labels: '{content_week="week_before_last"}'
+        value: 8
+  - name: weekly truncated schedule_created stays unknown while inventory remains readable
+    interval: 1m
+    input_series:
+    - series: up{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: 1x20
+    - series: geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="last_week",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_version_rows{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 10x20
+    - series: geo_weekly_report_inventory_unlinked{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1x20
+    - series: geo_weekly_report_inventory_period_start_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 1000x20
+    - series: geo_weekly_report_inventory_period_end_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last"}
+      values: 2000x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="pending"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="generating"}
+      values: '0x20'
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="completed"}
+      values: 8x20
+    - series: geo_weekly_report_inventory_status{job="geo-production-application-metrics",environment="production",component="state-exporter",content_week="week_before_last",status="failed"}
+      values: '0x20'
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week",outcome="unknown"}
+      values: 1x20
+    - series: geo_weekly_report_schedule_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 1x20
+    - series: geo_weekly_report_expected{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_evidence_complete{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: '0x20'
+    - series: geo_weekly_report_planned_generation_timestamp_seconds{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"}
+      values: 3000x20
+    - series: geo_weekly_report_outcome{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week",outcome="unknown"}
+      values: 1x20
+    promql_expr_test:
+    - expr: (((((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*")))) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", ""))) != bool (((((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="this_week"},
+        "content_week", "last_week", "generation_week", ".*") or label_replace(geo_weekly_report_schedule_created{job="geo-production-application-metrics",environment="production",component="state-exporter",generation_week="last_week"},
+        "content_week", "week_before_last", "generation_week", ".*")))) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))) or on(content_week) (label_replace(vector(0/0), "content_week", "last_week", "", "") or label_replace(vector(0/0),
+        "content_week", "week_before_last", "", "")))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 1
+      - labels: '{content_week="week_before_last"}'
+        value: 1
+    - expr: (((max by(content_week) (geo_weekly_report_inventory_created{job="geo-production-application-metrics",environment="production",component="state-exporter"})))
+        and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)) and on() ((min(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(up{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (count(geo_observability_db_collect_success{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1) and on() (min(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 0) and on() (count(geo_observability_snapshot_stale{job="geo-production-application-metrics",environment="production",component="state-exporter"})
+        == 1)))
+      eval_time: 10m
+      exp_samples:
+      - labels: '{content_week="last_week"}'
+        value: 8
+      - labels: '{content_week="week_before_last"}'
+        value: 8
