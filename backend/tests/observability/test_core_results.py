@@ -210,6 +210,159 @@ def _snapshot(db, now: datetime) -> dict:
     return collect_core_results_snapshot(db, now=now, settings=SETTINGS)
 
 
+def _inventory_report(db, *, project_id=1, generation_no=1, status="completed", **changes):
+    _project(db, project_id)
+    values = dict(
+        project_id=project_id, report_type="weekly",
+        template_code="competitive_periodic_v2",
+        period_start=utc(2026, 11, 15, 16), period_end=utc(2026, 11, 22, 16),
+        generation_no=generation_no, status=status, format="html",
+        file_name=f"inventory-{uuid4().hex}.html",
+        created_at=utc(2026, 11, 29, 23),  # 下周重生成仍属原内容周
+    )
+    values.update(changes)
+    row = GeoReport(**values)
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_weekly_inventory_unlinked_eight_completed_keeps_batch_unknown(session_factory):
+    with session_factory() as db:
+        schedule = _schedule(db, task_type="competitive_subscription", cron_expr="0 7 * * mon")
+        _log(db, schedule, planned=utc(2026, 11, 22, 23))
+        for project_id in range(1, 9):
+            _inventory_report(db, project_id=project_id)
+        result = _snapshot(db, utc(2026, 11, 23, 1))
+    inventory = result["weekly_report_inventory"]["last_week"]
+    assert inventory["created"] == inventory["version_rows"] == 8
+    assert inventory["status_counts"] == dict(pending=0, generating=0, completed=8, failed=0)
+    assert inventory["unlinked_latest"] == 8
+    assert inventory["query_complete"] == 1
+    assert result["weekly_reports"]["this_week"]["schedule_created"] == 1
+    assert result["weekly_reports"]["this_week"]["evidence_complete"] == 0
+
+
+@pytest.mark.parametrize("latest_status", ["failed", "generating", "pending", "completed"])
+def test_weekly_inventory_ten_versions_eight_latest_across_formats(session_factory, latest_status):
+    with session_factory() as db:
+        for project_id in range(1, 9):
+            _inventory_report(db, project_id=project_id, format="pdf")
+        for project_id in (1, 2):
+            _inventory_report(db, project_id=project_id, generation_no=2, status=latest_status,
+                              schedule_execution_log_id=999)
+        result = _snapshot(db, utc(2026, 11, 23, 1))["weekly_report_inventory"]["last_week"]
+    assert result["created"] == 8
+    assert result["version_rows"] == 10
+    assert result["unlinked_latest"] == 6
+    assert result["status_counts"][latest_status] == (8 if latest_status == "completed" else 2)
+    assert result["status_counts"]["completed"] == (8 if latest_status == "completed" else 6)
+    assert sum(result["status_counts"].values()) == result["created"]
+
+
+@pytest.mark.parametrize("now", [utc(2026, 11, 22, 22, 59), utc(2026, 11, 22, 23), utc(2026, 11, 23, 1)])
+def test_weekly_inventory_exact_shanghai_periods_scope_and_deleted(session_factory, now):
+    with session_factory() as db:
+        _inventory_report(db)
+        _inventory_report(db, generation_no=2, status="failed", is_deleted=True)
+        _inventory_report(db, template_code="structured")
+        _inventory_report(db, report_type="monthly")
+        _inventory_report(db, project_id=2, period_start=utc(2026, 11, 15, 16, 0, 1))
+        _inventory_report(db, project_id=3, period_end=utc(2026, 11, 22, 15, 59, 59))
+        _inventory_report(db, project_id=4, period_start=utc(2026, 11, 8, 16), period_end=utc(2026, 11, 15, 16))
+        _inventory_report(db, project_id=5, period_start=utc(2026, 11, 22, 16), period_end=utc(2026, 11, 29, 16))
+        _project(db).monitoring_paused = True
+        db.commit()
+        result = _snapshot(db, now)["weekly_report_inventory"]
+    last = result["last_week"]
+    assert last["created"] == last["version_rows"] == last["status_counts"]["completed"] == 1
+    assert last["content_start"] == utc(2026, 11, 15, 16).timestamp()
+    assert last["content_end"] == utc(2026, 11, 22, 16).timestamp()
+    assert result["week_before_last"]["created"] == 1
+    assert result["week_before_last"]["content_start"] == utc(2026, 11, 8, 16).timestamp()
+
+
+def test_weekly_inventory_rollover_and_empty_period(session_factory):
+    with session_factory() as db:
+        _inventory_report(db)
+        before = _snapshot(db, utc(2026, 11, 22, 15, 59))["weekly_report_inventory"]
+        after = _snapshot(db, utc(2026, 11, 29, 16))["weekly_report_inventory"]
+    assert before["last_week"]["created"] == 0
+    assert after["last_week"]["created"] == 0
+    assert after["week_before_last"]["created"] == 1
+    assert after["last_week"]["query_complete"] == 1
+
+
+def test_weekly_inventory_quota_does_not_publish_partial_counts(session_factory):
+    with session_factory() as db:
+        _inventory_report(db)
+        _inventory_report(db, generation_no=2)
+        result = collect_core_results_snapshot(db, now=utc(2026, 11, 23, 1),
+            settings=SimpleNamespace(**{**vars(_Settings), "OBSERVABILITY_MAX_EXECUTION_LOGS": 2}))
+    inventory = result["weekly_report_inventory"]["last_week"]
+    assert inventory["query_complete"] == 0
+    assert inventory["created"] is None
+    assert inventory["version_rows"] is None
+    assert inventory["status_counts"] == {}
+
+
+@pytest.mark.parametrize("now,expected,outcome", [
+    (utc(2026, 11, 22, 22, 59), 0, "not_yet_due"),
+    (utc(2026, 11, 22, 23), 1, "in_progress"),
+    (utc(2026, 11, 22, 23, 4), 1, "in_progress"),
+    (utc(2026, 11, 22, 23, 6), 1, "anomaly"),
+])
+def test_weekly_due_exact_fire_and_dispatch_grace(session_factory, now, expected, outcome):
+    with session_factory() as db:
+        _schedule(db, task_type="competitive_subscription", cron_expr="0 7 * * mon")
+        result = _snapshot(db, now)["weekly_reports"]["this_week"]
+    assert result["schedule_expected"] == expected
+    assert result["outcome"] == outcome
+    assert result["planned_generation"] == utc(2026, 11, 22, 23).timestamp()
+
+
+def test_weekly_truncated_schedules_hide_due_count_but_keep_report_facts(session_factory):
+    class LimitedSettings(_Settings):
+        OBSERVABILITY_MAX_SCHEDULES = 1
+
+    with session_factory() as db:
+        _schedule(db)  # consumes the single configuration row allowance
+        _schedule(db, task_type="competitive_subscription", cron_expr="0 7 * * mon")
+        _inventory_report(db)
+        result = collect_core_results_snapshot(
+            db, now=utc(2026, 11, 22, 23, 6), settings=LimitedSettings()
+        )
+    weekly = result["weekly_reports"]["this_week"]
+    assert weekly["schedule_expected"] is None
+    assert weekly["schedule_created"] == 0
+    assert weekly["planned_generation"] is None
+    assert weekly["outcome"] == "unknown"
+    assert weekly["evidence_complete"] == 0
+    assert weekly["unknown"]["schedules_truncated"] == 1
+    assert result["weekly_report_inventory"]["last_week"]["created"] == 1
+    assert result["weekly_report_inventory"]["last_week"]["query_complete"] == 1
+
+
+def test_weekly_truncated_logs_hide_actual_count_but_keep_due_schedule(session_factory):
+    class LimitedSettings(_Settings):
+        OBSERVABILITY_MAX_EXECUTION_LOGS = 1
+
+    with session_factory() as db:
+        schedule = _schedule(db, task_type="competitive_subscription", cron_expr="0 7 * * mon")
+        _log(db, schedule, planned=utc(2026, 11, 15, 23), business_status="completed", business_expected_count=0)
+        _log(db, schedule, planned=utc(2026, 11, 22, 23), business_status="completed", business_expected_count=0)
+        result = collect_core_results_snapshot(
+            db, now=utc(2026, 11, 22, 23, 6), settings=LimitedSettings()
+        )
+    weekly = result["weekly_reports"]["this_week"]
+    assert weekly["schedule_expected"] == 1
+    assert weekly["schedule_created"] is None
+    assert weekly["outcome"] == "unknown"
+    assert weekly["evidence_complete"] == 0
+    assert weekly["unknown"]["logs_truncated"] == 1
+    assert result["weekly_report_inventory"]["last_week"]["query_complete"] == 1
+
+
 def test_daily_run_all_completed_uses_planned_slot_and_stage_status(session_factory):
     now = utc(2026, 11, 19, 16, 30)  # 2026-11-20 00:30 Asia/Shanghai
     planned = utc(2026, 11, 19, 16, 0)

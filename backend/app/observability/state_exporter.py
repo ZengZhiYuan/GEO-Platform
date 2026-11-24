@@ -233,10 +233,22 @@ class _StateCollector(Collector):
         # 一次 scrape 使用同一份快照引用，避免刷新线程在 families 之间替换状态。
         state = self._exporter.snapshot_state()
         stale = self._exporter.snapshot_stale()
-        yield from self._health_families(state, stale)
-        yield from self._queue_families(state)
-        yield from self._business_families(state)
-        yield from self._core_result_families(state)
+        # Natural-day/week and task loops may contribute different label sets to
+        # the same family. Emit its HELP/TYPE metadata once, retaining every
+        # sample unchanged (these single-replica gauges must never be summed).
+        merged: dict[str, Metric] = {}
+        for families in (
+            self._health_families(state, stale),
+            self._queue_families(state),
+            self._business_families(state),
+            self._core_result_families(state),
+        ):
+            for family in families:
+                if family.name in merged:
+                    merged[family.name].samples.extend(family.samples)
+                else:
+                    merged[family.name] = family
+        yield from merged.values()
 
     def _health_families(
         self, state: dict[str, Any], stale: bool
@@ -320,6 +332,38 @@ class _StateCollector(Collector):
         core = snapshot.get("core_results")
         if not core:
             return
+        inventory = core.get("weekly_report_inventory") or {}
+        for window in ("last_week", "week_before_last"):
+            data = inventory.get(window)
+            if data is None:
+                continue
+            labels = [window]
+            complete = data.get("query_complete") == 1
+            yield _gauge(
+                "geo_weekly_report_inventory_query_complete",
+                "Content-week report query complete; independent of batch linkage evidence.",
+                ["content_week"], [(labels, float(complete))],
+            )
+            if not complete:
+                continue
+            for suffix, key, help_text in (
+                ("created", "created", "Latest non-deleted weekly report identities, including unfinished reports."),
+                ("version_rows", "version_rows", "All non-deleted versions in the report content week."),
+                ("unlinked", "unlinked_latest", "Latest reports without an execution-log link; not proof of missing reports."),
+                ("period_start_timestamp_seconds", "content_start", "Report content week start in UTC epoch seconds."),
+                ("period_end_timestamp_seconds", "content_end", "Report content week exclusive end in UTC epoch seconds."),
+            ):
+                yield _gauge(
+                    f"geo_weekly_report_inventory_{suffix}", help_text,
+                    ["content_week"], [(labels, float(data[key]))],
+                )
+            yield _gauge(
+                "geo_weekly_report_inventory_status",
+                "Latest weekly report status by content week; select latest version before counting.",
+                ["content_week", "status"],
+                [([window, status], float(data["status_counts"][status]))
+                 for status in REPORT_STATUSES],
+            )
         daily = core.get("daily_runs") or {}
         for window in ("today", "yesterday"):
             data = daily.get(window)
@@ -447,18 +491,22 @@ class _StateCollector(Collector):
             if data is None:
                 continue
             labels = [window]
-            yield _gauge(
-                "geo_weekly_report_schedule_expected",
-                "Weekly report schedule fires expected in the generation week.",
-                ["generation_week"],
-                [(labels, float(data.get("schedule_expected", 0)))],
-            )
-            yield _gauge(
-                "geo_weekly_report_schedule_created",
-                "Weekly report schedule execution logs in the generation week.",
-                ["generation_week"],
-                [(labels, float(data.get("schedule_created", 0)))],
-            )
+            if data.get("planned_generation") is not None:
+                yield _gauge(
+                    "geo_weekly_report_planned_generation_timestamp_seconds",
+                    "First configured report schedule time in the generation week, UTC epoch seconds.",
+                    ["generation_week"], [(labels, float(data["planned_generation"]))],
+                )
+            for key, help_text in (
+                ("schedule_expected", "Weekly report schedule fires expected in the generation week."),
+                ("schedule_created", "Weekly report schedule execution logs in the generation week."),
+            ):
+                value = data.get(key)
+                if value is not None:
+                    yield _gauge(
+                        f"geo_weekly_report_{key}", help_text,
+                        ["generation_week"], [(labels, float(value))],
+                    )
             yield _gauge(
                 "geo_weekly_report_expected",
                 "Reports expected by the scheduled batch.",

@@ -1,5 +1,7 @@
 # GEO 应用可观测性运维材料
 
+> 2026-11-23周报份数增量：请按[每周报告监控增量部署与验收](../../docs/geo-monitor/observability/每周报告监控增量部署与验收.md)执行。本增量只更新单副本state-exporter、对应job保留名单与第7面板，不新增迁移，不重建API/Worker/Scheduler；本文原有“首次接入”全量发布流程不适用于本增量。生产操作须另行确认，不能先应用依赖新指标的面板。
+
 本目录只包含可审阅的 Prometheus / Grafana / 告警材料，**不包含真实 token、私钥或生产地址配置**。完整接入、重启矩阵、验收和回滚步骤见 [docs/geo-monitor/observability/接入与部署说明.md](../../docs/geo-monitor/observability/接入与部署说明.md)，指标口径见 [设计说明](../../docs/geo-monitor/observability/应用内部可观测性设计.md) 与 [核心业务结果监控规格](../../docs/geo-monitor/observability/核心业务结果监控规格与实施计划.md)。
 
 ## 文件
@@ -24,7 +26,7 @@
 | 4. API 请求平均耗时 | `geo_api_request_duration_seconds_sum/count` |
 | 5. API 精确非 200 请求 | `geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}`、`geo_api_request_exceptions_total` |
 | 6. 每日采集/分析 Run 完成情况 | `geo_daily_run_*` |
-| 7. 每周报告完成情况 | `geo_weekly_report_*` |
+| 7. 每周报告生成与完成情况（份） | `geo_weekly_report_inventory_*`为主，旧批次另列 |
 | 8. 未正常完成定时任务的名称及数量 | `geo_schedule_task_*`、`geo_schedule_unfinished_*`、`geo_schedule_unknown_tasks`、`geo_scheduler_config_errors` |
 
 `geo_schedule_unknown_tasks` 是当前启用未删除任务的去重未知任务数；`geo_schedule_task_unknown` 是未知证据条次，同一任务可累计多条。面板 8 同时保留按 `schedule_id` 去重的备用查询用于一致性核对。
@@ -74,7 +76,7 @@ promtool test rules ops/observability/prometheus/tests/geo-application.test.yml
 ## 历史限制
 
 - `geo_api_requests_total` 在本次之前没有 `status_code`；旧 TSDB 序列不能反推精确 HTTP 状态码。非 200 查询必须使用正向匹配，避免负匹配命中缺失标签。
-- 核心业务结果依赖本次新增的 nullable 关联/证据列。旧执行日志/报告/分析行没有证据时输出 unknown，不反推 completed。
+- 旧批次依赖nullable关联/证据列，缺证据仍unknown；周报已有份数和最新状态直接查询报告表，不再被历史关联缺失遮挡，也不证明历史应出齐全。
 - 历史计划 Run 缺少执行日志 subject 关联时按创建日保守归属，缺口只计入创建日，不跨日累计；历史日期已缺失的关联不会被补造。
 - `geo_schedule_unknown_tasks` 是去重任务数，`geo_schedule_task_unknown` 是未知证据条次；`evidence_complete=0` 表示查询/配置证据不完整，不表示全部任务未知。
 - 本地未连接生产机或监控机，未重启远程容器，未调用真实采集平台/LLM。
