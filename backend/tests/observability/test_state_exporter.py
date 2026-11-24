@@ -92,6 +92,7 @@ def _core_results_snapshot() -> dict:
                 "evidence_complete": 1,
                 "outcome": "not_yet_due",
                 "generation_start": 1000.0,
+                "planned_generation": 1100.0,
                 "generation_end": 2000.0,
                 "content_start": 0.0,
                 "content_end": 1000.0,
@@ -112,6 +113,17 @@ def _core_results_snapshot() -> dict:
                 "generation_end": 1000.0,
                 "content_start": -1000.0,
                 "content_end": 0.0,
+            },
+        },
+        "weekly_report_inventory": {
+            "last_week": {
+                "created": 8,
+                "status_counts": {"pending": 0, "generating": 0, "completed": 8, "failed": 0},
+                "version_rows": 10,
+                "unlinked_latest": 8,
+                "query_complete": 1,
+                "content_start": 1000.0,
+                "content_end": 2000.0,
             },
         },
         "schedule_tasks": {
@@ -364,6 +376,119 @@ def test_unknown_task_gauge_counts_distinct_tasks_and_keeps_evidence_help():
     )
 
 
+def test_inventory_exports_facts_when_batch_evidence_missing_without_scrape_queries():
+    calls = []
+
+    def business():
+        calls.append(1)
+        snapshot = _business_snapshot()
+        snapshot["core_results"]["weekly_reports"]["this_week"]["evidence_complete"] = 0
+        return snapshot
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=[1000.0])
+    exporter.refresh_once()
+    for _ in range(2):
+        text = generate_latest(exporter.registry).decode("utf-8")
+        for suffix, value in [("created", 8), ("version_rows", 10), ("unlinked", 8),
+                              ("query_complete", 1), ("period_start_timestamp_seconds", 1000),
+                              ("period_end_timestamp_seconds", 2000)]:
+            samples = list(_samples(text, f"geo_weekly_report_inventory_{suffix}"))
+            assert [(s.labels, s.value) for s in samples] == [({"content_week": "last_week"}, value)]
+        statuses = {s.labels["status"]: s.value for s in _samples(text, "geo_weekly_report_inventory_status")}
+        assert statuses == dict(pending=0, generating=0, completed=8, failed=0)
+        assert any(s.value == 0 for s in _samples(text, "geo_weekly_report_evidence_complete"))
+        assert [(s.labels, s.value) for s in _samples(text, "geo_weekly_report_planned_generation_timestamp_seconds")] == [
+            ({"generation_week": "this_week"}, 1100.0)]
+    assert len(calls) == 1
+
+
+def test_incomplete_inventory_emits_quality_only_and_missing_inventory_is_absent():
+    def business():
+        snapshot = _business_snapshot()
+        snapshot["core_results"]["weekly_report_inventory"]["last_week"] = {
+            "query_complete": 0, "created": None, "status_counts": {},
+            "version_rows": None, "unlinked_latest": None,
+        }
+        return snapshot
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=[1000.0])
+    exporter.refresh_once()
+    text = generate_latest(exporter.registry).decode("utf-8")
+    assert [s.value for s in _samples(text, "geo_weekly_report_inventory_query_complete")] == [0]
+    for suffix in ("created", "status", "version_rows", "unlinked"):
+        assert list(_samples(text, f"geo_weekly_report_inventory_{suffix}")) == []
+
+
+def test_inventory_failed_refresh_preserves_facts_with_failure_and_staleness():
+    clock = [1000.0]
+    fail = [False]
+
+    def business():
+        if fail[0]:
+            raise TimeoutError("query timeout")
+        return _business_snapshot()
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=clock)
+    exporter.refresh_once()
+    fail[0] = True
+    clock[0] += 200
+    exporter.refresh_once()
+    text = generate_latest(exporter.registry).decode("utf-8")
+    assert [s.value for s in _samples(text, "geo_weekly_report_inventory_created")] == [8]
+    assert [s.value for s in _samples(text, "geo_observability_db_collect_success")] == [0]
+    assert [s.value for s in _samples(text, "geo_observability_snapshot_stale")] == [1]
+
+
+def test_two_content_weeks_export_one_metadata_family_with_all_samples():
+    def business():
+        snapshot = _business_snapshot()
+        core = snapshot["core_results"]
+        core["weekly_report_inventory"]["week_before_last"] = {
+            **core["weekly_report_inventory"]["last_week"],
+            "version_rows": 12,
+            "content_start": 0.0,
+            "content_end": 1000.0,
+        }
+        core["weekly_reports"]["last_week"]["planned_generation"] = 100.0
+        return snapshot
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=[1000.0])
+    exporter.refresh_once()
+    text = generate_latest(exporter.registry).decode("utf-8")
+    # Exposition protocol requires one HELP/TYPE pair per family, regardless of
+    # the number of content weeks, generation weeks, days or task labels.
+    metadata_names = [line.split()[2] for line in text.splitlines() if line.startswith("# HELP ")]
+    assert len(metadata_names) == len(set(metadata_names))
+    for name in metadata_names:
+        assert text.count(f"# TYPE {name} ") == 1
+    assert [(s.labels, s.value) for s in _samples(text, "geo_weekly_report_inventory_version_rows")] == [
+        ({"content_week": "last_week"}, 10.0),
+        ({"content_week": "week_before_last"}, 12.0),
+    ]
+    assert [(s.labels, s.value) for s in _samples(text, "geo_weekly_report_planned_generation_timestamp_seconds")] == [
+        ({"generation_week": "this_week"}, 1100.0),
+        ({"generation_week": "last_week"}, 100.0),
+    ]
+
+
+@pytest.mark.parametrize("missing", ["schedule_expected", "schedule_created"])
+def test_incomplete_schedule_source_omits_only_its_count(missing):
+    def business():
+        snapshot = _business_snapshot()
+        snapshot["core_results"]["weekly_reports"]["this_week"][missing] = None
+        return snapshot
+
+    exporter = _exporter(business=business, queue=_queue_snapshot, clock=[1000.0])
+    exporter.refresh_once()
+    text = generate_latest(exporter.registry).decode("utf-8")
+    assert not any(s.labels == {"generation_week": "this_week"}
+                   for s in _samples(text, f"geo_weekly_report_{missing}"))
+    available = "schedule_created" if missing == "schedule_expected" else "schedule_expected"
+    assert any(s.labels == {"generation_week": "this_week"}
+               for s in _samples(text, f"geo_weekly_report_{available}"))
+    assert [s.value for s in _samples(text, "geo_weekly_report_inventory_created")] == [8]
+
+
 def test_first_db_failure_does_not_emit_core_result_zeros():
     clock = [1000.0]
 
@@ -380,6 +505,7 @@ def test_first_db_failure_does_not_emit_core_result_zeros():
     )
     assert list(_samples(text, "geo_daily_run_expected")) == []
     assert list(_samples(text, "geo_weekly_report_expected")) == []
+    assert list(_samples(text, "geo_weekly_report_inventory_created")) == []
     assert list(_samples(text, "geo_schedule_unfinished_tasks")) == []
 
 

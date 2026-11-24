@@ -33,6 +33,7 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    case,
     func,
     select,
 )
@@ -49,6 +50,12 @@ _REPORT_TABLE = Table(
     "geo_report",
     MetaData(),
     Column("id", BigInteger),
+    Column("project_id", BigInteger),
+    Column("report_type", String(20)),
+    Column("template_code", String(64)),
+    Column("period_start", DateTime(timezone=True)),
+    Column("period_end", DateTime(timezone=True)),
+    Column("generation_no", BigInteger),
     Column("schedule_execution_log_id", BigInteger),
     Column("status", String(20)),
     Column("created_at", DateTime(timezone=True)),
@@ -134,6 +141,7 @@ UNKNOWN_REASONS = (
     "expected_count_missing",
     "no_expected_in_horizon",
     "invalid_schedule_config",
+    "schedules_truncated",
     "logs_truncated",
     "runs_truncated",
     "children_truncated",
@@ -298,6 +306,66 @@ def _beijing_week(now: datetime, offset: int) -> tuple[date, datetime, datetime]
     start_local = datetime.combine(target, time.min, BEIJING)
     end_local = start_local + timedelta(days=7)
     return target, to_store(start_local), to_store(end_local)
+
+
+def _weekly_report_inventory(
+    db: Session, *, start: datetime, end: datetime, settings: Any
+) -> dict[str, Any]:
+    """按内容周统计已有报告；版本排序与报告中心的五列逻辑身份一致。
+
+    SQL 在完整候选集上排序、汇总，仅返回至多四行状态聚合，不读取大 JSON。
+    达到现有报告查询额度时拒绝发布数量；不能 LIMIT 后冒充全量。
+    statement timeout 由同一 state-exporter 刷新事务设置。
+    """
+    report = _REPORT_TABLE.c
+    identity = [report.project_id, report.report_type, report.period_start,
+                report.period_end, report.template_code]
+    ranked = select(
+        report.status,
+        report.schedule_execution_log_id,
+        func.row_number().over(
+            partition_by=identity,
+            order_by=(report.generation_no.desc(), report.id.desc()),
+        ).label("version_rank"),
+        func.count().over(partition_by=identity).label("version_rows"),
+    ).where(
+        report.report_type == "weekly",
+        report.template_code == "competitive_periodic_v2",
+        report.is_deleted.is_(False),
+        report.period_start == as_utc(start),
+        report.period_end == as_utc(end),
+    ).subquery()
+    rows = db.execute(
+        select(
+            ranked.c.status,
+            func.count().label("created"),
+            func.sum(ranked.c.version_rows).label("version_rows"),
+            func.sum(case((ranked.c.schedule_execution_log_id.is_(None), 1), else_=0))
+                .label("unlinked_latest"),
+        ).where(ranked.c.version_rank == 1).group_by(ranked.c.status)
+    ).all()
+    created = sum(int(row.created) for row in rows)
+    version_rows = sum(int(row.version_rows) for row in rows)
+    unlinked = sum(int(row.unlinked_latest) for row in rows)
+    counts = {status: 0 for status in REPORT_STATUSES}
+    for row in rows:
+        if row.status in counts:
+            counts[row.status] = int(row.created)
+    complete = (
+        version_rows < int(getattr(settings, "OBSERVABILITY_MAX_EXECUTION_LOGS", 50000))
+        and sum(counts.values()) == created
+        and version_rows >= created
+        and 0 <= unlinked <= created
+    )
+    return {
+        "created": created if complete else None,
+        "status_counts": counts if complete else {},
+        "version_rows": version_rows if complete else None,
+        "unlinked_latest": unlinked if complete else None,
+        "query_complete": int(complete),
+        "content_start": _epoch(start),
+        "content_end": _epoch(end),
+    }
 
 
 def _cron_trigger(schedule: ScheduleRow) -> CronTrigger | None:
@@ -1202,6 +1270,8 @@ def _weekly_report_window(
     weekly_logs: list[LogRow],
     reports_by_log: dict[int, list[ReportRow]],
     related_complete: bool = True,
+    schedules_complete: bool = True,
+    logs_complete: bool = True,
 ) -> dict[str, Any]:
     offset = 0 if window_name == "this_week" else -1
     _, start, end = _beijing_week(now, offset)
@@ -1214,33 +1284,46 @@ def _weekly_report_window(
         getattr(settings, "OBSERVABILITY_MAX_SLOTS_PER_SCHEDULE", 5000)
     )
     expected_fires: list[datetime] = []
+    expected_slots: list[tuple[int, datetime]] = []
     invalid = 0
     next_fire: datetime | None = None
     for schedule in schedules:
         if (schedule.task_type or "") != "competitive_subscription":
             continue
         occurrences, schedule_next, complete = _schedule_occurrences(
-            schedule, start, min(end, as_utc(now)), occurrence_cap
+            schedule, start, min(end, as_utc(now) + timedelta(microseconds=1)), occurrence_cap
         )
         if not complete:
             invalid += 1
             continue
         expected_fires.extend(occurrences)
+        expected_slots.extend((schedule.id, fire) for fire in occurrences)
         if schedule_next is not None and (
             next_fire is None or schedule_next < next_fire
         ):
             next_fire = schedule_next
     expected_fires.sort()
+    planned_generation = expected_fires[0] if expected_fires else (
+        next_fire if next_fire is not None and as_utc(next_fire) < as_utc(end) else None
+    )
+    if invalid or not schedules_complete:
+        planned_generation = None
 
     status_counts = {status: 0 for status in REPORT_STATUSES}
     not_completed = {reason: 0 for reason in WEEKLY_NOT_COMPLETED_REASONS}
     skipped = {reason: 0 for reason in WEEKLY_SKIPPED_REASONS}
     unknown = {reason: 0 for reason in UNKNOWN_REASONS}
-    evidence_complete = not invalid and related_complete
+    evidence_complete = (
+        not invalid and related_complete and schedules_complete and logs_complete
+    )
     if invalid:
         unknown["invalid_schedule_config"] += invalid
     if not related_complete:
         unknown["children_truncated"] += 1
+    if not schedules_complete:
+        unknown["schedules_truncated"] += 1
+    if not logs_complete:
+        unknown["logs_truncated"] += 1
 
     # 未到本周计划触发时间：输出 not_yet_due，不判失败。
     if window_name == "this_week" and not expected_fires and next_fire is not None:
@@ -1251,10 +1334,11 @@ def _weekly_report_window(
             "window": window_name,
             "generation_start": _epoch(start),
             "generation_end": _epoch(end),
+            "planned_generation": _epoch(planned_generation),
             "content_start": _epoch(content_start),
             "content_end": _epoch(content_end),
-            "schedule_expected": 0,
-            "schedule_created": len(window_logs),
+            "schedule_expected": 0 if schedules_complete and not invalid else None,
+            "schedule_created": len(window_logs) if logs_complete else None,
             "expected": 0,
             "created": 0,
             "completed": 0,
@@ -1263,7 +1347,7 @@ def _weekly_report_window(
             "skipped": skipped,
             "unknown": unknown,
             "evidence_complete": 1 if evidence_complete else 0,
-            "outcome": "unknown" if invalid else "not_yet_due",
+            "outcome": "not_yet_due" if evidence_complete else "unknown",
         }
 
     expected_count = 0
@@ -1317,7 +1401,14 @@ def _weekly_report_window(
             unknown[evaluation.unknown_reason or "unknown_status"] += 1
             evidence_complete = False
 
-    missing_executions = max(0, len(expected_fires) - len(window_logs))
+    grace = timedelta(seconds=int(
+        getattr(settings, "OBSERVABILITY_SCHEDULE_DISPATCH_GRACE_SECONDS", 300)
+    ))
+    logged_slots = {(log.schedule_id, as_utc(log.planned_fire_time)) for log in window_logs}
+    missing_executions = sum(
+        1 for schedule_id, fire in expected_slots
+        if (schedule_id, as_utc(fire)) not in logged_slots and as_utc(now) - fire > grace
+    )
     if missing_executions:
         not_completed["schedule_missed"] += missing_executions
     missing_reports = max(0, expected_count - created_count)
@@ -1362,6 +1453,8 @@ def _weekly_report_window(
         outcome = "anomaly"
     elif not_completed["pending"] or not_completed["generating"]:
         outcome = "in_progress"
+    elif expected_fires and not window_logs:
+        outcome = "in_progress"
     elif expected_count == 0 and created_count == 0 and not window_logs:
         outcome = "empty"
     elif expected_count > 0 and completed_count >= expected_count:
@@ -1382,10 +1475,11 @@ def _weekly_report_window(
         "window": window_name,
         "generation_start": _epoch(start),
         "generation_end": _epoch(end),
+        "planned_generation": _epoch(planned_generation),
         "content_start": _epoch(content_start),
         "content_end": _epoch(content_end),
-        "schedule_expected": len(expected_fires),
-        "schedule_created": len(window_logs),
+        "schedule_expected": len(expected_fires) if schedules_complete and not invalid else None,
+        "schedule_created": len(window_logs) if logs_complete else None,
         "expected": expected_count,
         "created": created_count,
         "completed": completed_count,
@@ -1725,6 +1819,8 @@ def collect_core_results_snapshot(
             weekly_logs,
             reports_by_log,
             related_complete,
+            schedules_complete,
+            weekly_logs_complete,
         )
         for window in WEEKLY_WINDOWS
     }
@@ -1743,5 +1839,12 @@ def collect_core_results_snapshot(
     return {
         "daily_runs": daily_runs,
         "weekly_reports": weekly_reports,
+        "weekly_report_inventory": {
+            window: _weekly_report_inventory(
+                db, start=start, end=end, settings=settings
+            )
+            for window, offset in (("last_week", -1), ("week_before_last", -2))
+            for _, start, end in [_beijing_week(moment, offset)]
+        },
         "schedule_tasks": schedule_tasks,
     }
