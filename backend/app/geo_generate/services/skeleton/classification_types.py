@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +20,9 @@ class TaskContext:
     params: dict
     unauthorized: bool
     run_missing: bool
+    # 正文来源窗口（db_citation 路线查询监测引用用）；默认 None 兼容旧构造点
+    window_start: datetime | None = None
+    window_end: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

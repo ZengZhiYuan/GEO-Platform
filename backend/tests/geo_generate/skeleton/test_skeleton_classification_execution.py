@@ -10,7 +10,8 @@ import hashlib
 from datetime import timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import select, update
 
 from app.core.llm_failure_log import LLMFailureSource
 from app.core.timezone import now_store
@@ -30,14 +31,17 @@ from app.geo_generate.services.skeleton.classification_execution import (
     _build_default_skeleton_classify_llm,
     _resolve_classify_llm,
     execute_classification_task,
+    persist_lease_exhausted_failure,
 )
 from app.geo_monitoring.models import MonitorProject
+from app.geo_monitoring.observation_models import ObservationCitation
 from tests.geo_generate.skeleton.conftest import (
     CODE_A,
     CODE_B,
     NOW,
     FakeLlm,
     _create_project,
+    _seed_quoted_citations,
     _seed_run,
     valid_response_for,
 )
@@ -1197,3 +1201,248 @@ def test_resolve_classify_llm_default_path_overlays_frozen_classify_model(monkey
     received = captured["settings"]
     assert llm.model == "frozen-classify"
     assert received.GEO_GENERATE_LLM_MODEL == "frozen-classify"
+
+
+# ---------------- Stage B 三路正文路由（db_citation / everyinfra_api / crawler） ----------------
+
+
+class _CountingEveryInfraClient:
+    """stub EveryInfra 客户端：记录批量调用并逐 URL 返回预置结果。"""
+
+    def __init__(self, outcomes: dict[str, FetchOutcome], default_error: str = "api_http_500"):
+        self._outcomes = outcomes
+        self._default_error = default_error
+        self.calls: list[list[str]] = []
+
+    async def fetch_batch(self, urls, *, max_chars=None):
+        self.calls.append(list(urls))
+        return {
+            url: self._outcomes.get(
+                url, FetchOutcome.failure(url=url, primary_error=self._default_error)
+            )
+            for url in urls
+        }
+
+
+def _forbidden_chromium_provider():
+    def _provider():
+        raise AssertionError("非爬虫路线不得初始化 Playwright")
+
+    return _provider
+
+
+def _forbidden_fetcher_factory(**_kwargs):
+    raise AssertionError("非爬虫路线不得使用 fetcher_factory")
+
+
+def _rows_by_url(db, run_id: int) -> dict[str, SkeletonUrlClassification]:
+    return {row.url: row for row in _classifications(db, run_id)}
+
+
+def test_xiaohongshu_fetch_uses_db_citation_then_cache(db, session_factory):
+    """小红书：缓存未命中走 db_citation（不启动 Playwright），二次运行命中缓存。"""
+    project = _create_project(db)
+    urls = [
+        "https://xiaohongshu.com/note/1",
+        "https://xiaohongshu.com/note/2",
+    ]
+    _seed_quoted_citations(
+        db,
+        project_id=project.id,
+        rows=[(urls[0], "小红书正文一"), (urls[1], "小红书正文二")],
+    )
+    run, task = _seed_classification_task(
+        db, urls, domain="xiaohongshu.com", project=project
+    )
+    fake_llm = FakeLlm(
+        [valid_response_for([CODE_A, CODE_FAQ], subtypes=[SUBTYPE_SINGLE_DAY, None])]
+    )
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        fetcher_factory=_forbidden_fetcher_factory,
+        chromium_provider=_forbidden_chromium_provider(),
+    )
+
+    assert outcome == "succeeded"
+    rows = _rows_by_url(db, run.id)
+    assert all(row.fetch_status == "succeeded" for row in rows.values())
+    assert all(row.fetch_method == "db_citation" for row in rows.values())
+    assert all(row.content_id is not None for row in rows.values())
+    assert rows[urls[0]].article_type_code == CODE_A
+    contents = _contents(db, project.id)
+    assert {row.fetch_method for row in contents.values()} == {"db_citation"}
+    assert len(_combos(db, run.id)) == 2
+
+    # 清空引用正文：二次运行若仍查库会失败，命中 7 天缓存则继续成功。
+    db.execute(update(ObservationCitation).values(quoted_text=None))
+    db.commit()
+    run2, task2 = _seed_classification_task(
+        db, urls, domain="xiaohongshu.com", project=project
+    )
+    fake_llm2 = FakeLlm([])
+
+    outcome2 = execute_classification_task(
+        session_factory,
+        task2.id,
+        classify_llm_factory=lambda *_: fake_llm2,
+        fetcher_factory=_forbidden_fetcher_factory,
+        chromium_provider=_forbidden_chromium_provider(),
+    )
+
+    assert outcome2 == "succeeded"
+    rows2 = _rows_by_url(db, run2.id)
+    assert all(row.fetch_method == "cache" for row in rows2.values())
+    assert all(row.content_id is not None for row in rows2.values())
+    assert fake_llm2.calls == []
+
+
+@pytest.mark.parametrize(
+    ("domain", "ok_url", "bad_url"),
+    [
+        (
+            "zhuanlan.zhihu.com",
+            "https://zhuanlan.zhihu.com/p/1",
+            "https://www.zhihu.com/question/2/answer/3",
+        ),
+        (
+            "iesdouyin.com",
+            "https://www.iesdouyin.com/share/video/2",
+            "https://www.douyin.com/note/4",
+        ),
+    ],
+)
+def test_everyinfra_route_never_falls_back_to_crawler(
+    db, session_factory, domain, ok_url, bad_url
+):
+    """知乎/抖音：单条失败保留 failed 且不回退爬虫；二次运行命中缓存不调 API。"""
+    project = _create_project(db)
+    client = _CountingEveryInfraClient(
+        {
+            ok_url: FetchOutcome.success(
+                url=ok_url, method="everyinfra_api", text="外部 API 正文"
+            ),
+            bad_url: FetchOutcome.failure(url=bad_url, primary_error="api_http_403"),
+        }
+    )
+    run, task = _seed_classification_task(
+        db, [ok_url, bad_url], domain=domain, project=project
+    )
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        fetcher_factory=_forbidden_fetcher_factory,
+        chromium_provider=_forbidden_chromium_provider(),
+        everyinfra_client_factory=lambda: client,
+    )
+
+    assert outcome == "succeeded"
+    assert client.calls == [[ok_url, bad_url]]
+    rows = _rows_by_url(db, run.id)
+    assert rows[ok_url].fetch_status == "succeeded"
+    assert rows[ok_url].fetch_method == "everyinfra_api"
+    assert rows[ok_url].article_type_code == CODE_A
+    assert rows[bad_url].fetch_status == "failed"
+    assert rows[bad_url].fetch_method is None
+    assert rows[bad_url].fetch_error == "api_http_403"
+    contents = _contents(db, project.id)
+    assert set(contents) == {_url_hash(ok_url)}
+    assert contents[_url_hash(ok_url)].fetch_method == "everyinfra_api"
+
+    run2, task2 = _seed_classification_task(
+        db, [ok_url, bad_url], domain=domain, project=project
+    )
+    fake_llm2 = FakeLlm([])
+
+    outcome2 = execute_classification_task(
+        session_factory,
+        task2.id,
+        classify_llm_factory=lambda *_: fake_llm2,
+        fetcher_factory=_forbidden_fetcher_factory,
+        chromium_provider=_forbidden_chromium_provider(),
+        everyinfra_client_factory=lambda: client,
+    )
+
+    assert outcome2 == "succeeded"
+    # 成功 URL 命中缓存不再调用；失败 URL 无缓存，仍需外部 API 再试一次。
+    assert client.calls == [[ok_url, bad_url], [bad_url]]
+    rows2 = _rows_by_url(db, run2.id)
+    assert rows2[ok_url].fetch_method == "cache"
+    assert rows2[ok_url].article_type_code == CODE_A
+    assert rows2[bad_url].fetch_status == "failed"
+
+
+def test_everyinfra_missing_api_key_fails_urls_without_crash(db, session_factory):
+    """未注入客户端工厂时按 settings.EVERYINFR_APIKEY 构造；缺密钥软降级。"""
+    url = "https://zhuanlan.zhihu.com/p/missing-key"
+    run, task = _seed_classification_task(
+        db, [url], domain="zhuanlan.zhihu.com"
+    )
+    fake_llm = FakeLlm([])
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        chromium_provider=_forbidden_chromium_provider(),
+        settings=SimpleNamespace(EVERYINFR_APIKEY=""),
+    )
+
+    assert outcome == "succeeded"
+    rows = _rows_by_url(db, run.id)
+    assert rows[url].fetch_status == "failed"
+    assert rows[url].fetch_error == "api_key_missing"
+    assert _refresh_task(db, task.id).status == "succeeded"
+
+
+def test_crawler_route_still_uses_fetcher_factory(db, session_factory):
+    """未登记域名（携程等）行为不变：仍走现有爬虫链路。"""
+    project = _create_project(db)
+    url = "https://tw.trip.com/moments/detail/hangzhou-14-1/"
+    run, task = _seed_classification_task(
+        db, [url], domain="tw.trip.com", project=project
+    )
+    fake_llm = FakeLlm([valid_response_for([CODE_A])])
+    fetchers, factory = _success_fetcher_factory()
+
+    outcome = execute_classification_task(
+        session_factory,
+        task.id,
+        classify_llm_factory=lambda *_: fake_llm,
+        fetcher_factory=factory,
+        chromium_provider=lambda: None,
+    )
+
+    assert outcome == "succeeded"
+    assert len(fetchers) == 1 and fetchers[0].calls == [url]
+    rows = _rows_by_url(db, run.id)
+    assert rows[url].fetch_method == "trafilatura"
+    assert rows[url].article_type_code == CODE_A
+
+
+def test_persist_lease_exhausted_failure_handles_window_fields(db, session_factory):
+    """_context_from_loaded_task 透传窗口字段后，lease 耗尽收敛不抛 TypeError。"""
+    url = "https://xiaohongshu.com/note/lease"
+    run, task = _seed_classification_task(
+        db, [url], domain="xiaohongshu.com"
+    )
+    db.expire_all()
+    row = db.get(SkeletonTask, task.id)
+    assert row is not None
+    row.status = "running"
+    row.attempt_count = 1
+    row.lease_expires_at = NOW - timedelta(hours=1)
+    db.commit()
+
+    assert (
+        persist_lease_exhausted_failure(session_factory, task.id, now=NOW) is True
+    )
+    assert _refresh_task(db, task.id).status == "failed"
+    rows = _rows_by_url(db, run.id)
+    assert rows[url].fetch_status == "failed"
+    assert rows[url].fetch_error is None

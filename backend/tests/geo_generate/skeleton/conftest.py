@@ -511,3 +511,92 @@ def _seed_citations(
                 )
             )
     db.commit()
+
+
+def _seed_quoted_citations(
+    db,
+    *,
+    project_id: int,
+    rows: list[tuple[str, str | None]],
+    contains_brand: bool = False,
+    prompt_code: str = "p-quote",
+    run_no: str = "MON-QUOTE",
+) -> None:
+    """窗口内写入一条观测及其引用；rows 为 (url, quoted_text)。
+
+    供 classification_fetch / classification_execution 的 db_citation 路线造数，
+    与 Stage A 引用口径（contains_brand 过滤）保持一致。
+    """
+    ensure_fact_tables(db)
+    prompt_set = PromptSet(
+        project_id=project_id,
+        set_name=f"skel-{run_no}",
+        version_no="v1",
+        status="active",
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code=prompt_code,
+        prompt_text="引用正文",
+    )
+    db.add(prompt)
+    db.flush()
+    completed_at = datetime(2026, 7, 20, 12, 0, 0)
+    monitor_run = MonitorRun(
+        run_no=run_no,
+        project_id=project_id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        collection_source="official",
+        platform_codes=["deepseek"],
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        completed_at=completed_at,
+        finished_at=completed_at,
+        total_tasks=1,
+        expected_query_count=1,
+        succeeded_tasks=1,
+        valid_answer_count=1,
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
+    )
+    db.add(monitor_run)
+    db.flush()
+    obs = Observation(
+        id=next_segment_id(),
+        project_id=project_id,
+        run_id=monitor_run.id,
+        prompt_id=prompt.id,
+        platform_code="deepseek",
+        status="success",
+        is_valid=True,
+        contains_brand=contains_brand,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        collected_at=completed_at,
+    )
+    db.add(obs)
+    db.flush()
+    for index, (url, text) in enumerate(rows, start=1):
+        domain = url.split("/")[2]
+        db.add(
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=obs.id,
+                citation_no=index,
+                title=f"t{index}",
+                url=url,
+                domain=domain,
+                normalized_url=url,
+                normalized_domain=domain,
+                site_name="站点",
+                quoted_text=text,
+                is_citation=True,
+                source_type="web",
+            )
+        )
+    db.commit()
