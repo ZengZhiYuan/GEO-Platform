@@ -417,7 +417,8 @@ def test_fetch_and_cache_db_citation_naive_utc_window_matches_stage_a(
 ):
     """naive UTC 窗口必须与 Stage A 同口径，不得按项目时区偏移 8 小时漏查。"""
     project = _create_project(db)
-    url = "https://xiaohongshu.com/note/boundary"
+    # 用未排除域名验证窗口口径；db_citation 取文本函数本身与域名无关。
+    url = "https://limit.example/note/boundary"
     # 引用 completed_at = 2026-07-20 12:00（UTC），窗口右边界仅在其后 2 小时。
     _seed_quoted_citations(db, project_id=project.id, rows=[(url, "边界窗口正文")])
     window_start = datetime(2026, 7, 20, 0, 0, 0)
@@ -428,7 +429,7 @@ def test_fetch_and_cache_db_citation_naive_utc_window_matches_stage_a(
         project_id=project.id,
         window_start=window_start,
         window_end=window_end,
-        source_domain_whitelist=["xiaohongshu.com"],
+        source_domain_whitelist=["limit.example"],
     )
     assert [cited.normalized_url for cited in groups[0].urls] == [url]
 
@@ -437,7 +438,7 @@ def test_fetch_and_cache_db_citation_naive_utc_window_matches_stage_a(
         project_id=project.id,
         run_id=1,
         items=[_cited(url)],
-        normalized_domain="xiaohongshu.com",
+        normalized_domain="limit.example",
         window_start=window_start,
         window_end=window_end,
         options=_FETCH_OPTIONS,
