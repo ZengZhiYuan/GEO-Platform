@@ -112,6 +112,10 @@ def test_skeleton_synthesize_system_prompt_limits_level_by_platform():
         ("m.toutiao.com", 5),
         ("iesdouyin.com", 4),
         ("zhuanlan.zhihu.com", 5),
+        ("xiaohongshu.com", 3),
+        ("zhihu.com", 5),
+        ("douyin.com", 4),
+        ("m.douyin.com", 4),
         ("m.dianping.com", 6),
         ("example.com", 6),
     ],
@@ -119,6 +123,15 @@ def test_skeleton_synthesize_system_prompt_limits_level_by_platform():
 def test_site_word_count_level_limit_by_domain(domain, expected):
     """平台建议正文最大值按档位表映射为最高档位；未登记平台按全局 6 档。"""
     assert max_word_count_level_for_domain(domain) == expected
+
+
+@pytest.mark.parametrize(
+    "domain",
+    ["www.xiaohongshu.com", "XiaoHongShu.com", "xiaohongshu.com."],
+)
+def test_site_word_count_level_normalizes_domain(domain):
+    """带 www./大写/尾点的域名同样命中文档表，不得静默回退 6 档。"""
+    assert max_word_count_level_for_domain(domain) == 3
 
 
 def test_user_prompt_injects_platform_word_count_level():
@@ -135,6 +148,24 @@ def test_user_prompt_injects_platform_word_count_level():
         combo=unknown, urls=unknown.urls, bodies={"https://example.com/a": "正文"}
     )
     assert "本平台最高字数档位：6" in unknown_prompt
+
+
+@pytest.mark.parametrize(
+    ("domain", "expected_rule"),
+    [
+        ("xiaohongshu.com", "3 档（小红书 建议正文不超过 600 字）"),
+        ("zhihu.com", "5 档（知乎 建议正文不超过 1400 字）"),
+        ("douyin.com", "4 档（抖音 建议正文不超过 800 字）"),
+        ("m.douyin.com", "4 档（抖音 建议正文不超过 800 字）"),
+    ],
+)
+def test_user_prompt_injects_new_site_word_count_rule(domain, expected_rule):
+    """新登记平台在 user prompt 渲染各自档位与建议字数上限。"""
+    combo = _combo_with_domain(domain)
+    prompt = build_skeleton_synthesize_markdown_user_prompt(
+        combo=combo, urls=combo.urls, bodies={"https://example.com/a": "正文"}
+    )
+    assert f"本平台最高字数档位：{expected_rule}" in prompt
 
 
 def test_user_prompt_requests_word_count_level():

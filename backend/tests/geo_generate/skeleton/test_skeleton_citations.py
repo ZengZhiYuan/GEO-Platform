@@ -9,7 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.id_generator_runtime import next_segment_id
-from app.geo_generate.services.skeleton.citations import load_top_source_groups
+from app.geo_generate.services.skeleton.citations import (
+    SOURCE_DOMAIN_URL_LIMITS,
+    load_top_source_groups,
+)
 from app.geo_monitoring.services.source_analysis import get_project_source_urls
 from app.geo_monitoring.models import MonitorProject, MonitorRun, Prompt, PromptSet
 from app.geo_monitoring.observation_models import (
@@ -870,3 +873,136 @@ def test_quoted_text_prefix_dedup_truncates_longest_to_300(db, citation_seed):
     )
     assert group.urls[0].quoted_texts == ["A" * 10 + "C" * 290]
     assert all(len(t) <= 300 for t in group.urls[0].quoted_texts)
+
+
+# ---------------- Stage A 单站 URL 上限（xiaohongshu.com → 200） ----------------
+
+
+def _add_domain_url_citations(
+    db,
+    citation_seed,
+    *,
+    domain: str,
+    url_count: int,
+    extra_counts: dict[int, int] | None = None,
+):
+    """窗口内同一观测写入 ``url_count`` 个 ``https://{domain}/uNNN`` 引用。
+
+    ``extra_counts`` 为 {URL 序号: 额外引用条数}，用于构造被引次数差异。
+    """
+    project_id = citation_seed["project_id"]
+    prompt_set = db.execute(
+        select(PromptSet).where(PromptSet.project_id == project_id)
+    ).scalar_one()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id,
+        prompt_code=f"p-limit-{domain}",
+        prompt_text="单站上限",
+    )
+    db.add(prompt)
+    db.flush()
+    run = db.execute(
+        select(MonitorRun).where(MonitorRun.run_no == "RUN-INSIDE")
+    ).scalar_one()
+    obs = _add_obs(
+        db,
+        project_id=project_id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen",
+    )
+    extras = extra_counts or {}
+    citation_no = 0
+    for index in range(url_count):
+        url = f"https://{domain}/u{index:03d}"
+        for _ in range(1 + extras.get(index, 0)):
+            citation_no += 1
+            _add_citation(
+                db,
+                observation_id=obs.id,
+                citation_no=citation_no,
+                url=url,
+                domain=domain,
+                normalized_domain=domain,
+                title=f"{domain}-{index}",
+            )
+    db.commit()
+    return obs
+
+
+def test_source_domain_url_limit_defaults_to_xiaohongshu_200():
+    assert SOURCE_DOMAIN_URL_LIMITS == {"xiaohongshu.com": 200}
+
+
+def test_xiaohongshu_truncated_to_top_200_by_citation_count(db, citation_seed):
+    """超限时按 (-citation_count, normalized_url) 排序后截取前 200 条。"""
+    _add_domain_url_citations(
+        db,
+        citation_seed,
+        domain="xiaohongshu.com",
+        url_count=205,
+        extra_counts={204: 10, 3: 5},
+    )
+    groups = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["xiaohongshu.com"],
+    )
+    group = groups[0]
+    assert len(group.urls) == 200
+    # 被引最多者排首位；同被引按 URL 升序。
+    assert group.urls[0].normalized_url == "https://xiaohongshu.com/u204"
+    assert group.urls[0].citation_count == 11
+    assert group.urls[1].normalized_url == "https://xiaohongshu.com/u003"
+    assert group.urls[1].citation_count == 6
+    assert group.urls[2].normalized_url == "https://xiaohongshu.com/u000"
+    # 截断只影响 URL 明细，信源引用总数仍反映整个窗口。
+    # 205 URL 中保留 2 条高被引 + 198 条首次被引（按 URL 升序），尾部 u199~u203 丢弃。
+    assert group.citation_count == 205 + 15
+    assert group.urls[-1].normalized_url == "https://xiaohongshu.com/u198"
+
+
+def test_explicit_empty_url_limit_mapping_disables_default_limit(db, citation_seed):
+    """显式传 {} 表示不限制，不得用 or 误回退默认上限。"""
+    _add_domain_url_citations(
+        db, citation_seed, domain="xiaohongshu.com", url_count=205
+    )
+    group = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["xiaohongshu.com"],
+        url_limit_by_domain={},
+    )[0]
+    assert len(group.urls) == 205
+
+
+def test_domain_without_configured_limit_is_not_truncated(db, citation_seed):
+    _add_domain_url_citations(db, citation_seed, domain="tw.trip.com", url_count=205)
+    group = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["tw.trip.com"],
+    )[0]
+    assert len(group.urls) == 205
+
+
+def test_url_limit_mapping_keys_are_normalized(db, citation_seed):
+    """调用方传入的映射 key 先 normalize_domain（www./大写）再匹配。"""
+    _add_domain_url_citations(
+        db, citation_seed, domain="xiaohongshu.com", url_count=10
+    )
+    group = load_top_source_groups(
+        db,
+        project_id=1,
+        window_start=START,
+        window_end=END,
+        source_domain_whitelist=["xiaohongshu.com"],
+        url_limit_by_domain={"WWW.XiaoHongShu.com": 3},
+    )[0]
+    assert len(group.urls) == 3
