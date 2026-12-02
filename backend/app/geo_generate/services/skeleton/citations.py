@@ -31,6 +31,9 @@ _QUOTED_TEXT_PREFIX_LEN = 10
 # 单站 URL 上限（按 (-citation_count, normalized_url) 排序后截断）：小红书单轮试点
 # 200 条，契合单批 200 条 / 256k token 的分类预算。
 SOURCE_DOMAIN_URL_LIMITS: dict[str, int] = {"xiaohongshu.com": 200}
+# 业务明确排除：这些域名不进入骨架分析（配置白名单、run 冻结快照均不再生效）。
+# 当前临时约定：小红书暂不生成骨架；恢复时从本集合移除即可，路由与上限实现保留。
+EXCLUDED_SOURCE_DOMAINS: frozenset[str] = frozenset({"xiaohongshu.com"})
 
 
 @dataclass(frozen=True)
@@ -54,12 +57,15 @@ class SourceGroup:
 def _normalize_whitelist(entries: Sequence[str] | None) -> list[str]:
     """白名单条目统一 normalize_domain（小写/去 www./去尾点）并按序去重。
 
-    归一化非法条目（无点、带路径等）返回 None，直接丢弃，不阻断流程。
+    归一化非法条目（无点、带路径等）返回 None，直接丢弃，不阻断流程；
+    ``EXCLUDED_SOURCE_DOMAINS`` 中的业务排除域名即使传入也不生效。
     """
     result: list[str] = []
     for entry in entries or []:
         domain = normalize_domain(str(entry))
-        if domain and domain not in result:
+        if not domain or domain in EXCLUDED_SOURCE_DOMAINS:
+            continue
+        if domain not in result:
             result.append(domain)
     return result
 

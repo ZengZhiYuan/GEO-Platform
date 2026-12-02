@@ -98,6 +98,8 @@ Stage C / 整体分析 / 周推送（完全不变，从缓存表读正文，聚�
 - 在 `_materialize_source_groups` 完成 `(-citation_count, normalized_url)` 排序后，若域名命中正整数上限 `limit`，仅保留 `urls[:limit]`。
 - `SourceGroup.citation_count` 保持该信源窗口内的总引用数；`preparation.py` 的 `url_total` 与任务快照中的 `urls` 自然按截断后数量统计，与 Stage B 待处理量完全一致。
 
+> **实施补充（2026-12-02）**：业务决定暂停小红书骨架生成。Stage A 通过 `EXCLUDED_SOURCE_DOMAINS` 强制排除 `xiaohongshu.com`，配置白名单与存量 run 快照均不生效；上述路由与单站上限实现保留，恢复时从排除集合移除即可。
+
 ### 5.3 数据库直供路线（`db_citation`）
 
 1. `TaskContext`（`classification_types.py`）补齐 `window_start: datetime | None = None` 与 `window_end: datetime | None = None`（带默认值保持向后兼容）。`classification_execution.py` 中的三处上下文构造（`_load_context`、`_recover_context_from_claimed`、`_context_from_loaded_task`）在 `run` 有效时统一通过 `store_to_utc` 归一为 UTC aware 透传，避免 `persist_lease_exhausted_failure` 等路径漏参。
