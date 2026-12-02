@@ -17,9 +17,11 @@ from app.core.timezone import now_store, to_store
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.skeleton.citations import EXCLUDED_SOURCE_DOMAINS
 from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
 )
+from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import MonitorProject
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,12 @@ def create_skeleton_run(
         "GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST",
         DEFAULT_SOURCE_DOMAIN_WHITELIST,
     )
+    # 业务排除域名不冻结进 run 快照（Stage A 还有一道最终过滤，兼容存量快照）
+    source_domain_whitelist = [
+        item
+        for item in source_domain_whitelist
+        if normalize_domain(item) not in EXCLUDED_SOURCE_DOMAINS
+    ]
     # run 数据窗口：取触发时刻往前 N 天的引用
     window_days = _settings_int(
         cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7

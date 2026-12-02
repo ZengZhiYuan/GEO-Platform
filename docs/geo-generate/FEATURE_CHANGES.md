@@ -1,5 +1,29 @@
 # GEO 生成与分析功能变更
 
+## 2026-12-02 暂停小红书（xiaohongshu.com）骨架生成
+
+### 变更摘要
+
+业务决定暂停小红书站点的骨架生成。Stage A 新增业务排除集合 `EXCLUDED_SOURCE_DOMAINS = {"xiaohongshu.com"}`：
+
+- 即使部署环境的 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 包含该域名，也不会被选中；
+- 新 run 的白名单快照不再写入该域名，`top_n` 按过滤后的候选数统计；
+- 存量 pending run 的白名单快照即使包含该域名，Stage A 最终聚合时同样过滤，不产生分类任务。
+
+`db_citation` 路由、单站 200 URL 上限与平台字数档位实现保留未删除，未来恢复时只需从 `EXCLUDED_SOURCE_DOMAINS` 移除该域名。
+
+### 影响范围
+
+- [citations.py](../../backend/app/geo_generate/services/skeleton/citations.py)：新增 `EXCLUDED_SOURCE_DOMAINS`，`_normalize_whitelist` 统一过滤配置与存量快照。
+- [pipeline.py](../../backend/app/geo_generate/services/skeleton/pipeline.py)：创建 run 时过滤排除域名，不写入 `params.source_domain_whitelist` 与 `top_n`。
+- 无数据库迁移、无 API 契约变化；已创建并已派发分类/组合 task 的 run 不会被回溯取消（如需清理由运维单独处理）。
+
+### 验证方式
+
+- 新增 `test_business_excluded_domain_never_selected`（白名单含小红书时不产生 SourceGroup）、`test_business_excluded_domains_constant_is_explicit`、`test_create_skeleton_run_filters_business_excluded_domain`（快照与 `top_n` 同步过滤）。
+- 原小红书 200 截断与 URL 上限映射测试改用通用域名，继续覆盖通用机制。
+- `pytest backend/tests/geo_generate/skeleton/test_skeleton_citations.py test_skeleton_pipeline.py test_skeleton_preparation.py`：45 passed。
+
 ## 2026-12-01 骨架正文按信源域名分流为三路获取（db_citation / everyinfra_api / crawler）
 
 ### 变更摘要
