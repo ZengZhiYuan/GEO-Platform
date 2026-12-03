@@ -280,7 +280,7 @@ def test_new_run_freezes_run_analysis_parameters(db):
 
     assert run.params["run_analysis_version"] == 1
     assert run.params["project_name"] == "宋城千古情"
-    assert run.params["run_analysis_max_prompt_chars"] == 30000
+    assert run.params["run_analysis_max_prompt_chars"] == 500000
 
     frozen_types = run.params["article_types"]
     assert [item["code"] for item in frozen_types] == [

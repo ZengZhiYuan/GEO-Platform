@@ -164,7 +164,7 @@ def create_skeleton_run(
         "project_name": project.project_name,
         "article_types": _freeze_article_types(),
         "run_analysis_max_prompt_chars": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 30_000
+            cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 500_000
         ),
         # 触发来源与周配置起点在创建时冻结，推送重试不再依赖完成或补推时刻
         "trigger_type": trigger_type,
