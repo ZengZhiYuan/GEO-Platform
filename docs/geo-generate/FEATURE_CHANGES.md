@@ -1,5 +1,24 @@
 # GEO 生成与分析功能变更
 
+## 2026-12-03 整体分析输入预算默认值上调至 500000 字符
+
+### 变更摘要
+
+`GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS` 默认 system+user 字符预算从 30000 上调为 500000，同步 Settings 默认值、run 创建快照回退、执行回退、探查脚本默认值与 `.env.example`。
+
+触发背景：多信源、多骨架的大 run（如 22 套成功骨架）在 30000 下无法装入「全部骨架 + 每组一篇证据」，`run_analysis` 任务以 `context_budget_exceeded` 失败，父 run 保持 succeeded 而 `analysis_reason` 为空，周配置因此不推送。
+
+### 影响范围
+
+- [config.py](../../backend/app/core/config.py)、[pipeline.py](../../backend/app/geo_generate/services/skeleton/pipeline.py)、[run_analysis_execution.py](../../backend/app/geo_generate/services/skeleton/run_analysis_execution.py)、[skeleton_run_analysis_probe.py](../../backend/scripts/geo_generate/skeleton_run_analysis_probe.py)、[.env.example](../../.env.example)：默认值与回退值统一为 500000。
+- 预算只是上限，不增加实际发送内容；仍未超限的 run 行为不变。
+- 已创建 run 的预算冻结在 `params.run_analysis_max_prompt_chars`，默认值调整不回溯；这类 run 需运维单独调整参数后重跑。
+- 无数据库迁移、无 API 契约变化。部署时应确认该值不超过实际模型窗口可容纳的输入长度。
+
+### 验证方式
+
+- 更新配置默认值断言，运行 `pytest backend/tests/geo_generate/skeleton/test_skeleton_config.py` 及 `run_analysis` 相关专项测试。
+
 ## 2026-12-02 暂停小红书（xiaohongshu.com）骨架生成
 
 ### 变更摘要

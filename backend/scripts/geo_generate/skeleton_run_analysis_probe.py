@@ -66,7 +66,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 LOGGER = logging.getLogger("skeleton_run_analysis_probe")
 
 OUT_ROOT = _BACKEND_ROOT.parent / ".tmp" / "run-analysis-probe"
-DEFAULT_MAX_PROMPT_CHARS = 30_000
+DEFAULT_MAX_PROMPT_CHARS = 500_000
 
 
 def _resolve_db_url(args: argparse.Namespace) -> str:
