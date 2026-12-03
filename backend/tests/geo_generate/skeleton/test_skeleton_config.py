@@ -40,7 +40,7 @@ def test_skeleton_settings_defaults():
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE == 200
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE == 50
     # run 级整体分析输入字符预算（run 创建时快照冻结）
-    assert settings.GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS == 30_000
+    assert settings.GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS == 500_000
 
 
 def test_skeleton_everyinfr_apikey_defaults_to_empty():

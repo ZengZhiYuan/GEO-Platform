@@ -622,7 +622,7 @@ class Settings(BaseSettings):
     # run 级整体分析理由的 system+user 输入字符上限（run 创建时快照冻结）；
     # 部署应匹配实际模型窗口并预留输出空间
     GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS: int = Field(
-        default=30_000, gt=0
+        default=500_000, gt=0
     )
 
     # 骨架周配置推送中台（文案生成系统）；加密登录复用 core.oss_login_crypto。
