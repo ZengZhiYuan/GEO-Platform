@@ -3380,3 +3380,126 @@ def test_periodic_html_migration_sqlite_downgrade_restores_legacy_constraints():
         generation_no=1,
         file_name="回滚后周报.html",
     )
+
+
+# ---------- geo_monitoring_0067 周报运营复盘输入表 ----------
+
+WEEKLY_OPERATIONS_NAME = (
+    "20261103_0070-geo_monitoring_0067_weekly_report_inputs.py"
+)
+
+
+def _weekly_operations_migration_module():
+    spec = importlib.util.spec_from_file_location(
+        "geo_monitoring_0067_weekly_report_inputs",
+        VERSIONS_DIR / WEEKLY_OPERATIONS_NAME,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_weekly_operations_migration(engine, operation: str) -> None:
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn)
+        with Operations.context(context):
+            with context.begin_transaction(_per_migration=True):
+                getattr(_weekly_operations_migration_module(), operation)()
+
+
+def test_weekly_operations_upgrade_sql_renders_table_and_report_columns():
+    sql = _run_alembic_sql(
+        "upgrade", "geo_monitoring_0066:geo_monitoring_0067"
+    )
+    for fragment in (
+        "CREATE TABLE geo_weekly_report_input",
+        "uq_geo_weekly_report_input_project_period_revision",
+        "uq_geo_weekly_report_input_project_period_submission",
+        "ck_geo_weekly_report_input_period_order",
+        "ck_geo_weekly_report_input_base_revision",
+        "ALTER TABLE geo_report ADD COLUMN report_weekly_operations_snapshot JSON",
+        "ALTER TABLE geo_report ADD COLUMN report_weekly_operations_hash VARCHAR(64)",
+    ):
+        assert fragment in sql
+
+
+def test_weekly_operations_sqlite_upgrade_preserves_old_reports_and_constraints():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE geo_monitor_project (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE geo_report (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO geo_monitor_project (id) VALUES (1)"))
+        conn.execute(text("INSERT INTO geo_report (id) VALUES (7)"))
+
+    _run_weekly_operations_migration(engine, "upgrade")
+
+    inspector = inspect(engine)
+    assert "geo_weekly_report_input" in inspector.get_table_names()
+    report_columns = {
+        column["name"] for column in inspector.get_columns("geo_report")
+    }
+    assert {
+        "report_weekly_operations_snapshot",
+        "report_weekly_operations_hash",
+    } <= report_columns
+    # 老报告升级后两列为 NULL，可直接读取
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT report_weekly_operations_snapshot, "
+                "report_weekly_operations_hash FROM geo_report WHERE id = 7"
+            )
+        ).one()
+    assert row == (None, None)
+
+    insert_sql = text(
+        """
+        INSERT INTO geo_weekly_report_input (
+            created_at, updated_at, is_deleted, project_id, period_start,
+            period_end, revision_no, base_revision, submission_key,
+            payload_hash, schema_version, payload, confirmed_at
+        ) VALUES (
+            :confirmed_at, :confirmed_at, 0, :project_id, :period_start,
+            :period_end, :revision_no, :base_revision, :submission_key,
+            :payload_hash, 1, '{}', :confirmed_at
+        )
+        """
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            insert_sql,
+            {
+                "project_id": 1,
+                "period_start": "2026-08-09 16:00:00",
+                "period_end": "2026-08-16 16:00:00",
+                "revision_no": 1,
+                "base_revision": 0,
+                "submission_key": "k1",
+                "payload_hash": "a" * 64,
+                "confirmed_at": "2026-08-17 01:00:00",
+            },
+        )
+    with pytest.raises(IntegrityError, match="UNIQUE"):
+        with engine.begin() as conn:
+            conn.execute(
+                insert_sql,
+                {
+                    "project_id": 1,
+                    "period_start": "2026-08-09 16:00:00",
+                    "period_end": "2026-08-16 16:00:00",
+                    "revision_no": 1,
+                    "base_revision": 0,
+                    "submission_key": "k2",
+                    "payload_hash": "b" * 64,
+                    "confirmed_at": "2026-08-17 01:00:00",
+                },
+            )
+
+    _run_weekly_operations_migration(engine, "downgrade")
+    inspector = inspect(engine)
+    assert "geo_weekly_report_input" not in inspector.get_table_names()
+    report_columns = {
+        column["name"] for column in inspector.get_columns("geo_report")
+    }
+    assert "report_weekly_operations_snapshot" not in report_columns
+    assert "report_weekly_operations_hash" not in report_columns

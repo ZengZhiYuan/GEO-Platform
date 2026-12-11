@@ -871,13 +871,39 @@ def persist_observation_success(
 
             citation_ids = next_segment_ids(len(answer.citations))
             used_nos: set[int] = set()
+            provider_numbering = (
+                run is not None and run.collection_source == "molizhishu"
+            )
             for index, (citation_id, citation) in enumerate(
                 zip(citation_ids, answer.citations, strict=True), start=1
             ):
-                citation_no = citation.get("citation_no") or index
+                # 避重前的原始编号：Provider 显式编号优先；缺失/非法时退化为
+                # 适配器位置编号（自动编号，不作为可信上游编号）。
+                raw_no = citation.get("citation_no")
+                explicit_no = (
+                    isinstance(raw_no, int)
+                    and not isinstance(raw_no, bool)
+                    and raw_no > 0
+                )
+                original_no = raw_no if explicit_no else index
+                citation_no_source = (
+                    "provider_index"
+                    if explicit_no and provider_numbering
+                    else "adapter_index"
+                    if explicit_no
+                    else "generated"
+                )
+                citation_no = original_no
                 while citation_no in used_nos:
                     citation_no += 1
+                    # 递增避重后的编号不是上游原始编号，禁止宣称可信。
+                    citation_no_source = "generated"
                 used_nos.add(citation_no)
+                provider_index = (
+                    original_no
+                    if explicit_no and provider_numbering
+                    else None
+                )
                 normalized_url = normalize_citation_url(citation.get("url"))
                 match_key = build_citation_url_match_key(normalized_url)
                 db.add(
@@ -885,6 +911,8 @@ def persist_observation_success(
                         id=citation_id,
                         observation_id=observation.id,
                         citation_no=citation_no,
+                        provider_index=provider_index,
+                        citation_no_source=citation_no_source,
                         title=citation.get("title"),
                         url=normalized_url,
                         domain=extract_domain(normalized_url),

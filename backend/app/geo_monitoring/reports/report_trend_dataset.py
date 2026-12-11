@@ -491,6 +491,11 @@ def _empty_point(day: date, period: str) -> dict[str, Any]:
     return {"date": day.isoformat(), "period": period, **_empty_metric_fields()}
 
 
+def report_metric_labels() -> dict[str, str]:
+    """报告可复用的指标中文名称；展示与趋势图保持同一来源。"""
+    return {code: meta[0] for code, meta in _METRIC_METADATA.items()}
+
+
 def _empty_metric_fields() -> dict[str, Any]:
     """无观测单元格的指标字段：一律 null / 0，绝不补 0 值。"""
     return {

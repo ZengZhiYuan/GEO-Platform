@@ -312,10 +312,18 @@ class OptimizationAnalysis(BaseModel):
         ),
         Index("ix_geo_optimization_analysis_status_created", "status", "created_at"),
         Index("ix_geo_optimization_analysis_tenant_project", "tenant_id", "project_id"),
+        Index(
+            "ix_geo_optimization_analysis_schedule_execution_log",
+            "schedule_execution_log_id",
+        ),
     )
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     target_brand_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 计划周批次创建关联（核心业务结果监控）；手动分析保持 NULL。
+    schedule_execution_log_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, default=None
+    )
     period_start: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
@@ -461,9 +469,17 @@ class SkeletonAnalysisRun(BaseModel):
         ),
         Index("ix_geo_skeleton_analysis_run_project_status", "project_id", "status"),
         Index("ix_geo_skeleton_analysis_run_project_created", "project_id", "created_at"),
+        Index(
+            "ix_geo_skeleton_analysis_run_schedule_execution_log",
+            "schedule_execution_log_id",
+        ),
     )
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 计划周批次创建关联（核心业务结果监控）；手动分析保持 NULL。
+    schedule_execution_log_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, default=None
+    )
     status: Mapped[str] = mapped_column(
         String(20), default="pending", server_default="pending", nullable=False
     )
@@ -656,7 +672,7 @@ class SkeletonArticleGuide(BaseModel):
     fetch_succeeded: Mapped[int | None] = mapped_column(Integer)
     fetch_method_counts: Mapped[dict | None] = mapped_column(JSON_VALUE)
     guide_markdown: Mapped[str | None] = mapped_column(Text)
-    # 结构化骨架（现行 schema_version=8：title 标题骨架 + sections 大纲文本 + buzzwords 网感词 +
+    # 结构化骨架（现行 schema_version=9：title 标题骨架 + sections 大纲文本 + buzzwords 网感词 +
     # maxDestinationCount / perspective / emotion / emoji / wordCountLevel 字数档位）；
     # 历史行为 v7/v6/v5/v4/v3 结构或 NULL，靠 schema_version 区分，不回填
     guide_json: Mapped[dict | None] = mapped_column(JSON_VALUE, nullable=True)

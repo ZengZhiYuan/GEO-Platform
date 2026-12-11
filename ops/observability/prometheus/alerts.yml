@@ -1,0 +1,184 @@
+# GEO 应用核心监控告警（11 条）。
+#
+# 业务结果告警只在 DB 快照成功且未过期时评估；数据未知由 unknown /
+# evidence_complete 告警分支覆盖，绝不把未知显示成绿色零值。
+# 非 200 查询必须使用正向状态码匹配：旧序列没有 status_code 标签，
+# 只写 status_code!="200" 会把缺失标签误选为非 200。
+groups:
+  - name: geo-api-internal
+    rules:
+      - alert: GeoApiScrapeOrProbeDown
+        expr: |
+          up{job="geo-application-metrics",component="api"} == 0
+          or
+          probe_success{job=~"geo-production-health|geo-production-ready"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "GEO API 指标抓取失败或健康/就绪探针失败"
+          description: "up=0 或 probe_success=0 持续 2 分钟；检查 19190 隧道、API 专用指标端口、Bearer 配置、health/ready 探针和依赖状态。"
+
+      - alert: GeoInternalMetricsScrapeDown
+        expr: up{job="geo-application-metrics",component=~"worker|scheduler|state-exporter"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: internal
+        annotations:
+          summary: "GEO 内部指标抓取失败"
+          description: "按 component/service 定位 Worker、Scheduler 或 state exporter；检查对应回环端口与 SSH 隧道。"
+
+      - alert: GeoApplicationMetricsTargetCountLow
+        expr: count(up{job="geo-application-metrics"}) < 11
+        for: 5m
+        labels:
+          severity: warning
+          component: observability
+        annotations:
+          summary: "GEO 应用指标目标少于 11 个"
+          description: "API/8 个 Worker/Scheduler/state exporter 应各有 1 个抓取目标；目标缺失时 up 不会出现，本告警覆盖 No data。按实际启用目标数调整 11。"
+
+      - alert: GeoApiHighNon200Rate
+        expr: |
+          (
+            sum(rate(geo_api_requests_total{status_code=~"[1-5][0-9]{2}",status_code!="200"}[5m]))
+            /
+            clamp_min(sum(rate(geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}[5m])), 0.001)
+            > 0.05
+          )
+          and
+          sum(rate(geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "GEO API 非 200 HTTP 响应比例超过 5%"
+          description: "200 不算失败；201/204/3xx/4xx/5xx 均计入。按 route/status_code 定位。客户端取消、断开或未返回响应记为 status_code=none，不计入本告警。"
+
+      - alert: GeoApiHighBusinessErrorRate
+        expr: |
+          (
+            sum(rate(geo_api_business_errors_total[5m]))
+            /
+            clamp_min(sum(rate(geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}[5m])), 0.001)
+            > 0.05
+          )
+          and
+          sum(rate(geo_api_requests_total{status_code=~"[1-5][0-9]{2}"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: "GEO API 业务错误比例超过 5%"
+          description: "仅统计 HTTP 200 且统一响应 code != 0；业务码错误不进入非 200 告警，按 code 标签定位。"
+
+  - name: geo-worker-queue
+    rules:
+      - alert: GeoQueueCollectFailed
+        expr: geo_queue_collect_success == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: queue
+        annotations:
+          summary: "GEO 队列积压采集失败"
+          description: "Redis 不可用或队列采集异常；此时队列指标不会输出为零，不能视为健康。"
+
+      - alert: GeoStateSnapshotStale
+        expr: geo_observability_snapshot_stale == 1
+        for: 5m
+        labels:
+          severity: warning
+          component: state-exporter
+        annotations:
+          summary: "GEO 业务/队列快照过期"
+          description: "检查 state-exporter 日志、数据库连接、Redis 连接和刷新耗时；过期快照不会被当成实时结果。"
+
+  - name: geo-business-results
+    rules:
+      - alert: GeoDailyRunNotCompleted
+        expr: |
+          (
+            sum by (window, reason) (
+              geo_daily_run_not_completed{
+                reason=~"missed|timed_out|terminal_non_completed|analysis_non_completed|unknown"
+              }
+            ) > 0
+            or
+            sum by (window) (geo_daily_run_evidence_complete) == 0
+          )
+          and on() (geo_observability_db_collect_success == 1)
+          and on() (geo_observability_snapshot_stale == 0)
+        for: 10m
+        labels:
+          severity: warning
+          component: business-results
+        annotations:
+          summary: "GEO 每日 Run 出现未完成/超时/漏执行"
+          description: "window={{ $labels.window }} reason={{ $labels.reason }}。partial_success、failed、cancelled、skipped、分析未完成分别保留；in_progress 与 not_yet_due 不触发本告警。"
+
+      - alert: GeoWeeklyReportNotCompleted
+        expr: |
+          (
+            sum by (generation_week, reason) (
+              geo_weekly_report_not_completed{
+                reason=~"failed|batch_failed|timed_out|missing|schedule_missed|partial_success|cancelled|unknown"
+              }
+            ) > 0
+            or
+            sum by (generation_week) (geo_weekly_report_evidence_complete) == 0
+          )
+          and on() (geo_observability_db_collect_success == 1)
+          and on() (geo_observability_snapshot_stale == 0)
+        for: 10m
+        labels:
+          severity: warning
+          component: business-results
+        annotations:
+          summary: "GEO 每周报告出现未完成/失败/漏生成"
+          description: "generation_week={{ $labels.generation_week }} reason={{ $labels.reason }}。调度 success、消息入队、Worker 开始执行均不作为报告 completed；pending/generating 与未到期不触发本告警。"
+
+      - alert: GeoScheduleUnfinishedTasks
+        expr: |
+          (
+            sum by (task_type, schedule_id, reason) (
+              geo_schedule_task_unfinished_executions{
+                reason=~"failed|timed_out|missed|partial_success|cancelled|unknown"
+              } > 0
+            )
+            or
+            sum by (task_type, schedule_id) (geo_schedule_task_unfinished > 0)
+            or
+            sum by (task_type, schedule_id, reason) (geo_schedule_task_unknown > 0)
+            or
+            max(geo_schedule_task_evidence_complete) == 0
+            or
+            geo_scheduler_config_errors > 0
+            or
+            geo_scheduler_required_platform_missing > 0
+          )
+          and on() (geo_observability_db_collect_success == 1)
+          and on() (geo_observability_snapshot_stale == 0)
+        for: 10m
+        labels:
+          severity: warning
+          component: scheduler
+        annotations:
+          summary: "GEO 定时任务存在未正常完成或未知结果"
+          description: "task_type={{ $labels.task_type }} schedule_id={{ $labels.schedule_id }} reason={{ $labels.reason }}；名称用 geo_schedule_task_info 关联。已 failed、超时、漏执行、partial_success、cancelled、unknown 或配置错误触发；处理中、未到期、skipped 不触发。"
+
+  - name: geo-scheduler
+    rules:
+      - alert: GeoSchedulerTickStale
+        expr: (time() - geo_scheduler_tick_success_timestamp_seconds) > 180
+        for: 5m
+        labels:
+          severity: critical
+          component: scheduler
+        annotations:
+          summary: "GEO Scheduler bootstrap tick 超过 3 分钟未成功"
+          description: "真实调度循环未推进；不是独立定时器心跳。检查 scheduler 日志和数据库。"

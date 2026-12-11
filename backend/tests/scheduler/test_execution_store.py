@@ -24,6 +24,7 @@ from app.scheduler.execution_store import (
     backfill_subject,
     finish_execution,
     purge_finished_schedule_execution_logs,
+    record_business_outcome,
     recover_stale_schedule_executions,
 )
 from app.scheduler.task_registry import (
@@ -928,3 +929,95 @@ def test_recover_with_db_loaded_instance_skips_evaluate_crash(
     )
     assert log.status == "failed"
     assert log.error_code == "dispatch_outcome_unknown"
+
+
+def test_acquire_writes_pending_business_evidence(db, project_schedule):
+    """新执行日志写 business_status=pending；旧日志 NULL 语义由迁移保留。"""
+    planned = utc(2026, 8, 26, 0, 0)
+    result = acquire_execution(
+        db,
+        project_schedule,
+        planned=planned,
+        definition=monitor_definition(),
+        now=utc(2026, 8, 26, 0, 0),
+        lease_seconds=60,
+    )
+    log = db.get(GeoScheduleExecutionLog, result.execution_log_id)
+    assert log.business_status == "pending"
+    assert log.business_finished_at is None
+
+
+def test_record_business_outcome_is_independent_of_execution_status(
+    db, project_schedule
+):
+    planned = utc(2026, 8, 26, 0, 0)
+    result = acquire_execution(
+        db,
+        project_schedule,
+        planned=planned,
+        definition=monitor_definition(),
+        now=utc(2026, 8, 26, 0, 0),
+        lease_seconds=60,
+    )
+    assert record_business_outcome(
+        db,
+        result.execution_log_id,
+        status="completed",
+        now=utc(2026, 8, 26, 0, 5),
+        expected_count=2,
+        detail={"created": 1, "failed": 1},
+    )
+    log = db.get(GeoScheduleExecutionLog, result.execution_log_id)
+    # 调度日志仍是 started；业务证据单独记录，不把 success 改称 completed。
+    assert log.status == "started"
+    assert log.business_status == "completed"
+    assert log.business_finished_at is not None
+    assert log.business_expected_count == 2
+    assert log.business_detail == {"created": 1, "failed": 1}
+
+
+def test_record_business_outcome_rejects_invalid_status(db, project_schedule):
+    planned = utc(2026, 8, 26, 0, 0)
+    result = acquire_execution(
+        db,
+        project_schedule,
+        planned=planned,
+        definition=monitor_definition(),
+        now=utc(2026, 8, 26, 0, 0),
+        lease_seconds=60,
+    )
+    with pytest.raises(ValueError):
+        record_business_outcome(
+            db, result.execution_log_id, status="success", now=utc(2026, 8, 26)
+        )
+
+
+def test_record_business_outcome_never_decreases_expected_count(
+    db, project_schedule
+):
+    planned = utc(2026, 8, 26, 0, 0)
+    result = acquire_execution(
+        db,
+        project_schedule,
+        planned=planned,
+        definition=monitor_definition(),
+        now=utc(2026, 8, 26, 0, 0),
+        lease_seconds=60,
+    )
+    record_business_outcome(
+        db,
+        result.execution_log_id,
+        status="dispatched",
+        now=utc(2026, 8, 26, 0, 1),
+        expected_count=3,
+    )
+    # 幂等重试看到 0 个新建对象时，不得覆盖首次预期数。
+    record_business_outcome(
+        db,
+        result.execution_log_id,
+        status="dispatched",
+        now=utc(2026, 8, 26, 0, 2),
+        expected_count=0,
+    )
+    log = db.get(GeoScheduleExecutionLog, result.execution_log_id)
+    assert log.business_expected_count == 3

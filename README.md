@@ -23,7 +23,7 @@ GEO-Platform 是一个后端优先的 AI 应用监测平台。系统围绕监测
 - 分析指标：品牌可见度、提及率、首位率、平均排名、平台表现、Prompt 竞争力、引用来源、竞品表现、趋势快照等确定性指标。
 - Agent 分析：运行分析阶段通过 LangGraph + OpenAI-compatible LLM 完成信源类型分类与品牌情感短语提取（失败可降级，不阻塞主 Run），并保留 Agent 执行审计；旧推荐/风险/平台洞察生成任务已下线。
 - 页面级聚合：数据大盘、AI 对话记录、竞品分析、信源引用分析、品牌情感等原型页面所需聚合接口。
-- 作品引用追踪：作品库存的导入 / 导出 / 批量状态查询与批量 URL 修改、作品引用明细与趋势、引用事件与日汇总投影、受控代理链接验活与周期复查；整组接口由 `WORK_CITATION_TRACKING_ENABLED` 控制，未启用时返回 `40400`。
+- 作品引用追踪：作品库存的导入 / 导出 / 批量状态查询与批量 URL 修改、作品引用明细与趋势、引用事件与日汇总投影、受控代理链接验活与周期复查；引用指标采用总引用（不限制 `is_citation`）+ 实际引用（`is_citation=true`，`actual_` 字段）双口径，整组接口由 `WORK_CITATION_TRACKING_ENABLED` 控制，未启用时返回 `40400`。
 - 导出与报告：AI 对话记录 CSV / XLSX、信源引用分析 CSV，以及 Markdown / 结构化 HTML / PDF 监测报告生成、HTML 预览、下载和删除；PDF 默认使用 Chromium，失败时可配置 ReportLab fallback。
 - 周期报告与报告中心：`competitive_periodic_v2` 竞争订阅周报告按项目周期数据幂等建档并走 OSS 上链，支持强制再生的版本链与项目报告中心分页、周期相交筛选。
 - 品牌知识库（`/api/geo-generate`）：目标品牌素材上传与解析（TXT / Markdown / DOCX）、素材与竞品向量化、五视角知识模板的知识项维护（Markdown 整文档 `PUT` 契约 + `ai` / `manual` 不可变版本切换）、AI 归纳、竞品同步与别名生成、图片 / 图片组 / 链接素材管理、品牌形象编辑，以及统一 KB 任务查询。
@@ -480,6 +480,18 @@ GET /api/geo-monitoring/runs/{run_id}/reports/preview
 > `REPORT_SOURCE_OPTIMIZATION_LLM_ENABLED=true`、超时/重试（默认 90s / 2 次）、
 > `geo_llm_call_log` 失败审计表与 `worker-report` 的网络可达性。
 
+> **周报自动复盘总结：** 新建二期周报在目录下方、原第 1 章之前展示「工作说明」「大模型变化情况」「下周工作重点」三组分点总结文字；不新增第 4～6 章或额外目录项，三组总结不使用表格，原第 1～3 章保持不变。无需人工提交材料或开启 `WEEKLY_OPERATIONS_CONFIRM_*`：系统从当前项目的监测事实、回答样例、追踪作品及引用数据自动取数，再调用既有 `AGENT_LLM_*` 配置的模型归纳。指标与百分点差由服务端确定性计算。作品按真实发布时间统计「本周已登记追踪作品」，不等同于完整发布量或自有投放量；缺发布时间的作品单独说明。报告受理时冻结自动来源和基准范围；排队期间新增或修改的数据通过强制再生（fresh）进入新版本。旧报告不自动回填；预览同源取数但无写入、不调用 LLM。归纳超时或校验失败时自动将事实和建议转为分点文字；旧版已冻结 sections 也能只读适配新布局。既有 `GET/POST /api/geo-monitoring/projects/{project_id}/reports/weekly-inputs` 保留兼容；已有材料仍可使用，POST 确认开关及白名单仅控制该兼容入口。
+
+> **工作说明结论与证据：** 围绕最多三个重点平台/意图，将业务判断、关键数据和简短解释放在同一段；每项保留一个关键指标的本期值及不同基准的变化，不逐项罗列全部指标。走势相反时明确表述分化，不可比或缺分母时不作方向判断。程序填入数值和方向，LLM 结合关联回答短摘解释场景与推荐的关系；不推断投放因果。发布登记、引用效果分别压缩为概况和关键计数，部分引用覆盖及水位继续保留。无模型或旧快照也使用精简事实摘要。
+
+> **Top3率与发布意义：** 工作说明正文的重点结论与指标数据只使用非品牌核心词，命中目标品牌名/别名的核心词及未归类事实不进入工作说明；模型选择品牌词事实键会被拒绝。工作说明末尾新增「Top3率（以上周数据为基准）」子模块，按非品牌核心词展示各平台 Top3 提及率的上期→本期变化；上周不可比时只展示本期值并标注。发布登记之后增加一至两句发布意义，说明本周文章旨在解决什么问题、补强哪些内容或希望改善哪些指标，只写目标，不写成已实现效果。
+
+> **大模型变化情况与下周工作重点：** 大模型变化情况不再逐平台/核心词展示提及率和 Top3 明细，改为「各平台引用来源占比变化」「核心词引用内容侧重变化」「发布内容补强方向」三个子模块；来源占比、方向与差值由服务端确定性渲染，引用内容侧重只依据去链接、去重后的引用标题/站点/来源类型归纳。下周工作重点按平台给出一至两条文章内容问题和对应的一至两条内容与营销策略，不再标注品牌方、优化团队、监测团队等责任方；模块降级时回退到确定性建议的交付物与复测指标。
+
+> **回答元素提示：** 工作说明会自动分析冻结范围内的完整回答文本及有效引用，重点提示百度地图来源引用、POI/地点信息或卡片相关表述，以及路线、距离、票务等线索，摘要最多合并展示两项重点提示。普通地图引用不等于实际展示 POI 卡片；只有紧邻上期可比且同问题覆盖满足时才称「本期新观察到」，否则仅说明本期可见或延续出现。提示限于本次监测范围，不推断平台上线、内部检索机制或因果；冻结事实与受限短摘按模块职责提供给 LLM 做解释，无需人工补充。
+
+> **三部分独立生成与领导版文案：** 工作说明、大模型变化情况、下周工作重点各使用独立 Prompt、输出结构和事实范围，并发发起三个 LLM 请求，互不读取其它部分的生成文字。单部分失败仅该部分降级，成功结果保留；同一版本的失败重试复用已有结果，fresh 再生才重新归纳。三部分的结构化模型输入时间和最终显示时间统一为上海时间；数据库及 API 继续使用既有 UTC 契约。可见文字使用提及率、平均排名等中文业务名称，不直接展示内部字段名。无需新增配置，仍使用 `AGENT_LLM_*` 的超时和有限重试策略。
+
 项目报告中心（分页、租户隔离、周期相交筛选）：
 
 ```http
@@ -709,11 +721,15 @@ docker compose down
 | `REPORT_CHROMIUM_EXECUTABLE_PATH` | Chromium 可执行文件路径；容器内默认 `/usr/bin/chromium`，留空用 Playwright 自带 |
 | `REPORT_PDF_RENDER_TIMEOUT_MS` | HTML 转 PDF 超时（默认 `30000`） |
 | `REPORT_PREVIEW_ENABLED` | run 级 HTML 预览接口开关（默认 `true`） |
+| `WEEKLY_OPERATIONS_CONFIRM_ENABLED` / `_ACTOR_IDS` | 兼容的人工材料 POST 确认入口开关（默认 `false`）与操作者白名单；鉴权启用时空名单拒绝确认。自动生成周报三节无需配置这两项 |
 | `SCHEDULER_ENABLED` | scheduler 进程开关；启用后以 `geo_schedule` 表控任务为准（静态领域 Job 已下线，统一调度 Release A 后平台任务全部表控） |
 | `SCHEDULER_POLL_SECONDS` | 系统级 bootstrap 节拍（默认 30，重启生效；不属于某个表控业务任务） |
 | `SCHEDULE_EXECUTION_LEASE_SECONDS` | 调度执行日志租约（默认 60）：started 日志写入 `lease_expires_at = now + 该值`，到期后仅由恢复器收敛为 `dispatch_outcome_unknown`，迟到回调不得覆盖终态 |
 | `SCHEDULE_EXECUTION_LOG_RETENTION_DAYS` | 调度执行日志物理保留天数（默认 90）：终态日志超过保留期后由 maintenance Worker 分批清理 |
 | `SCHEDULE_EXECUTION_LOG_PURGE_BATCH_SIZE` | 清理 Worker 单批物理删除的执行日志行数上限（默认 1000） |
+| `METRICS_ENABLED` / `METRICS_TOKEN` / `METRICS_EXCLUDED_PATHS` / `API_METRICS_PORT` | API 内部指标开关、独立 Bearer Token（启用时至少 32 字符）、排除路径与专用回环端口；`/metrics` 关闭时 404，缺少/错误 token 时 401。默认关闭 |
+| `WORKER_METRICS_*` / `SCHEDULER_METRICS_*` / `STATE_EXPORTER_*` | Worker、Scheduler、state exporter 指标端口与刷新参数；Compose 已为 Worker 注入独立 multiprocess 目录和宿主回环端口。修改后需重启对应进程/服务 |
+| `OBSERVABILITY_QUEUES` / `OBSERVABILITY_STALL_*` / `OBSERVABILITY_DAILY_RUN_*` / `OBSERVABILITY_RUN_*` / `OBSERVABILITY_WEEKLY_REPORT_TIMEOUT_SECONDS` / `OBSERVABILITY_SCHEDULE_*` / `OBSERVABILITY_MAX_*` / `OBSERVABILITY_TASK_*` | state exporter 观测的队列清单、阶段停滞阈值、每日 Run/每周报告/全部定时任务的统计窗口、查询边界与每任务完成时限；阈值默认值需按实际负载标定 |
 | `NACOS_ENABLED` / `NACOS_*` | 可选配置中心连接 |
 | `COLLECTION_*` | 采集超时、重试、并发、模力指数轮询上限、原始响应保存开关 |
 | `WORK_CITATION_TRACKING_ENABLED` / `WORK_TRACKING_*` | 作品引用追踪总开关、导入导出容量、LLM 域名分类（`WORK_TRACKING_LLM_SOURCE_CLASSIFY_ENABLED`，默认开启，新增/导入作品时对未命中官方域名/缓存/规则的域名请求内调用 LLM 分类并写回 `geo_domain_source_type`）和链接检查参数；链接检查必须使用声明具备 SSRF、DNS rebinding 与硬墙钟超时防护的受控代理，URL 检查由独立 `work_link_check` 队列消费。首次检查恢复由 60 秒表控任务（`geo_schedule` 平台行 `work_citation.projection_recovery`）执行，每轮按 `WORK_TRACKING_LINK_CHECK_BATCH_SIZE`（默认 100）补派从未完成首次检查的作品，`WORK_TRACKING_LINK_CHECK_SCAN_SECONDS` 已无运行时消费方、不再控制该链路；新增/导入作品在首次检查完成前保持 `link_status=checking`（待检查），检查成功后才写 `normal`；周期复查统一由每日 04:00 维护按 `WORK_TRACKING_LINK_CHECK_RECHECK_DAYS` 触发，但只覆盖维护边界前滚动 `WORK_TRACKING_LINK_CHECK_RECHECK_WINDOW_DAYS`（默认 30，允许 1～365）天内创建的到期作品，首次直接检查与恢复扫描不受该窗口限制 |
@@ -727,6 +743,7 @@ docker compose down
 | `AGENT_LLM_*` | Agent 语义分析使用的 OpenAI-compatible 或 DashScope LLM 配置；`APP_ENV=prod` 时三项必填 |
 | `ANALYSIS_LLM_MAX_CONCURRENCY` | 单 Run 分析链路内 Agent LLM 受控并发上限（默认 `4`，正整数；设为 `1` 严格串行，推荐发布先 `1` 再 `2` 稳定后 `4`） |
 | `MIN_SENTIMENT_PHRASE_CONFIDENCE` | 品牌情感短语本地校验的最低 LLM 置信度（默认 `0.40`，范围 `0..1`）；低于该值的短语不落库。可由 Nacos / 进程环境变量 / `.env` 配置：Nacos 下发变更热生效（无需重启），进程环境变量 / `.env` 变更需重启 API、worker 和 scheduler。 |
+| `SENTIMENT_SOURCE_ENABLED` | 第一期评价词引用溯源开关（默认 `false`）。关闭时新来源接口按 `40400` 隐藏，分析写路径不解析/不写关联，原下钻行为不变；开启后仅对新分析生效，历史数据需运行 `backend/scripts/backfill_sentiment_sources.py`（默认 dry-run，显式 `--apply` 才写入）。 |
 | `GEO_GENERATE_KB_BASE_URL` / `GEO_GENERATE_KB_API_KEY` / `GEO_GENERATE_KB_TIMEOUT_SECONDS` | 生成域知识库向量服务（素材/竞品向量化）；`APP_ENV=prod` 时 `GEO_GENERATE_KB_BASE_URL` 必填 |
 | `GEO_GENERATE_VECTORIZE_STALE_SECONDS` | `vectorizing` 超时回收阈值，默认 `300` |
 | `HTTP_REQUEST_LOG_ENABLED` / `HTTP_REQUEST_LOG_MAX_BODY_CHARS` / `HTTP_REQUEST_LOG_MAX_CAPTURE_BYTES` / `HTTP_REQUEST_LOG_SENSITIVE_FIELDS` | `/api` 下 GET/POST/PUT/PATCH/DELETE 请求的固定 10 字段调用入参日志（默认启用；正文上限 `20000`，超限时 body 保留脱敏前缀并追加 `...[TRUNCATED]`；分块传输（`Transfer-Encoding`）、`Content-Length` 非法或超过 `1048576` 字节时记录 `body_type=omitted` 且不读取正文；无长度头且无分块传输的请求按协议正文长度为 0，记录 `body_type=none`，均不影响下游路由收到完整请求）；内建敏感字段强制脱敏、不可关闭（字段名大小写及 camelCase / 缩写驼峰 / 全大写变体均命中），`HTTP_REQUEST_LOG_SENSITIVE_FIELDS` 可逗号分隔追加字段名；紧急止损可设 `HTTP_REQUEST_LOG_ENABLED=false` 并重启 API |
@@ -749,10 +766,23 @@ docker compose down
 
 真实账号、密码、API Key 只写入 `.env`、Nacos 或服务器密钥管理系统，不写入仓库。
 
+### 应用内部可观测性（Prometheus）
+
+- API：`GET /metrics`（裸 Prometheus exposition，不套业务 JSON）默认关闭；启用时必须配置至少 32 字符的 `METRICS_TOKEN`，只接受 `Authorization: Bearer <token>`，不接受查询参数 token。主业务端口上的 `/metrics` 与专用回环端口 `9194`（宿主 `127.0.0.1:19190`）使用同一认证。`geo_api_requests_total` 新增受控 `status_code` 标签；非 200 查询必须使用 `status_code=~"[1-5][0-9]{2}", status_code!="200"`，旧序列没有该标签。
+- Worker：接入 Dramatiq 2.2.0 原生 Prometheus 中间件；每个 Worker 服务使用独立的 `dramatiq_prom_db` multiprocess 目录，Compose 在进程启动前由 `app.observability.worker_metrics_bootstrap` 清理一次本实例目录。指标单位为原生毫秒。
+- Scheduler：复用 `ScheduleTelemetry`，在 scheduler 进程内导出 `geo_scheduler_*`；包含真实 bootstrap tick 心跳、misfire、容量拒绝、终态执行、租约恢复和交接延迟摘要。
+- 队列/核心结果：单一 `state-exporter` 服务周期刷新 Redis `LLEN/ZCARD` 与有界聚合 SQL，scrape 只读缓存；除既有队列/积压外，新增每日 Run、每周报告和全部 11 种定时任务完成证据。核心结果按 Asia/Shanghai 自然日/周、计划时区与允许完成时限判定；只有最终业务 `completed` 算完成，历史无证据输出 unknown。`worker-work-link-check` 位于隔离网络，不新增宿主机端口，其队列由 state exporter 覆盖。
+- 每日 Run 指标：计划槽位、实际 Run、完成数和未完成原因均只纳入当前 `monitoring_paused=false` 的项目；今天、昨天都按当前标记筛选，完成仍严格要求对应状态为 `completed`。发布筛选修复需更新 `state-exporter` 镜像。
+- 每周报告第7面板：直接按最近两个已结束的上海内容周统计最新未删除版本，展示报告份数、四种状态和版本条数；历史缺调度关联仍能看到已有完成份数，批次应新建数与完整性另列未知。`geo_weekly_report_*`旧批次指标语义保留，新增 `geo_weekly_report_inventory_*` 与配置推导的计划时间；只需更新单副本state-exporter和监控配置，无迁移、不改变报告生成。具体上线前提与回滚见 [周报增量部署说明](./docs/geo-monitor/observability/每周报告监控增量部署与验收.md)。
+- Grafana/Prometheus：应用侧只维护一个核心仪表盘 `geo-test-core-monitoring`（最多 8 面板）和 11 条应用告警；`metric_relabel_configs` 只保留核心指标。旧三张宽表应用仪表盘已移除，不重新作为默认部署结果。
+- 指标字典、抓取拓扑、Grafana/告警材料、部署与回滚步骤见 [应用内部可观测性设计](./docs/geo-monitor/observability/应用内部可观测性设计.md)、[核心业务结果监控规格](./docs/geo-monitor/observability/核心业务结果监控规格与实施计划.md) 与 [接入与部署说明](./docs/geo-monitor/observability/接入与部署说明.md)。
+- 监控异常不改变业务结果；本次不部署 Alertmanager，不配置外部通知。
+
 ### Observation 统一事实模型与 Contract 完成（2026-08-05 起）
 
-- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_generate_0007`（生成域骨架任务表）→ `geo_monitoring_0043`（全表时间戳统一 UTC，timestamp → timestamptz 对齐）→ `geo_monitoring_0044`（作品引用事件/日汇总/投影状态三张表，时间戳列均为 TIMESTAMPTZ）→ `geo_monitoring_0045`（作品/项目两级投影并发控制状态表，RunState 增加 `next_retry_at` 与 `dispatched` 状态）→ `geo_generate_0008`（骨架 `guide_json` 与 `llm_input_url_ids`）→ `geo_generate_0009`（骨架 task / guide 业务主键关联去重）→ `geo_generate_0010`（guide 冗余不可变 `run_id`）→ `geo_monitoring_0046`（作品标题转 TEXT）→ `geo_monitoring_0047`（作品作者列）→ `geo_monitoring_0048`（二期竞争周期报告模板元数据 / 投影 / 行动项 / 订阅）→ `geo_monitoring_0049`（周期报告 LLM 信源优化分析审计列）→ `geo_monitoring_0050`（删除无消费者的报告投影与历史行动项残留）→ `geo_monitoring_0051`（周期报告强制再生版本链 `generation_no` / `supersedes_report_id`）→ `geo_monitoring_0052` / `0053` / `0054` / `0055`（统一调度 Release A expand → contract → 物理改名 → cleanup）→ `geo_monitoring_0056`（竞品生命周期与指标作用域解耦，并物理删除 `geo_project_draft` 表与 draft PromptSet；收缩迁移、不可自动回退）→ `geo_monitoring_0057`（历史 Run 目标范围重基线，一次性数据迁移、不可自动回退）→ `geo_monitoring_0058`（刷新 active PromptSet 定义指纹，`description` 退出指纹，一次性数据迁移）→ `geo_monitoring_0059`（模力指数 `keywordEvaluations` 结构化列与可空情感置信度）→ `geo_monitoring_0060`（项目展示序号 `geo_monitor_project.sort_order` 与批量更新接口）→ `geo_monitoring_0061`（项目展示序号改为「从 1 起、降序展示」并重编存量数据）→ `geo_monitoring_0062`（周报 2.6 全部追踪文章历史引用的内部冻结快照列）→ `geo_monitoring_0063`（周期报告跨格式逻辑版本唯一键 + 周期报告允许 `html`）。0031 为破坏性迁移且 downgrade 不可用；0056 / 0057 为不可自动回退的数据迁移；当前唯一 head 为 **`geo_monitoring_0063`**。
+- **迁移顺序**：`geo_monitoring_0029`（Expand）→ `geo_monitoring_0030` / `geo_monitoring_0030_covering`（Cutover 与 covering indexes）→ `geo_monitoring_0031`（Contract）→ 后续增量迁移 → `geo_monitoring_0040`（LLM repair 诊断字段）→ `geo_generate_0006`（Worker 错误摘要 JSON 化）→ `geo_monitoring_0041`（作品库存、URL 别名与引用哈希字段）→ `geo_monitoring_0042`（可重试的并发匹配/复查索引）→ `geo_generate_0007`（生成域骨架任务表）→ `geo_monitoring_0043`（全表时间戳统一 UTC，timestamp → timestamptz 对齐）→ `geo_monitoring_0044`（作品引用事件/日汇总/投影状态三张表，时间戳列均为 TIMESTAMPTZ）→ `geo_monitoring_0045`（作品/项目两级投影并发控制状态表，RunState 增加 `next_retry_at` 与 `dispatched` 状态）→ `geo_generate_0008`（骨架 `guide_json` 与 `llm_input_url_ids`）→ `geo_generate_0009`（骨架 task / guide 业务主键关联去重）→ `geo_generate_0010`（guide 冗余不可变 `run_id`）→ `geo_monitoring_0046`（作品标题转 TEXT）→ `geo_monitoring_0047`（作品作者列）→ `geo_monitoring_0048`（二期竞争周期报告模板元数据 / 投影 / 行动项 / 订阅）→ `geo_monitoring_0049`（周期报告 LLM 信源优化分析审计列）→ `geo_monitoring_0050`（删除无消费者的报告投影与历史行动项残留）→ `geo_monitoring_0051`（周期报告强制再生版本链 `generation_no` / `supersedes_report_id`）→ `geo_monitoring_0052` / `0053` / `0054` / `0055`（统一调度 Release A expand → contract → 物理改名 → cleanup）→ `geo_monitoring_0056`（竞品生命周期与指标作用域解耦，并物理删除 `geo_project_draft` 表与 draft PromptSet；收缩迁移、不可自动回退）→ `geo_monitoring_0057`（历史 Run 目标范围重基线，一次性数据迁移、不可自动回退）→ `geo_monitoring_0058`（刷新 active PromptSet 定义指纹，`description` 退出指纹，一次性数据迁移）→ `geo_monitoring_0059`（模力指数 `keywordEvaluations` 结构化列与可空情感置信度）→ `geo_monitoring_0060`（项目展示序号 `geo_monitor_project.sort_order` 与批量更新接口）→ `geo_monitoring_0061`（项目展示序号改为「从 1 起、降序展示」并重编存量数据）→ `geo_monitoring_0062`（周报 2.6 全部追踪文章历史引用的内部冻结快照列）→ `geo_monitoring_0063`（周期报告跨格式逻辑版本唯一键 + 周期报告允许 `html`）→ `geo_monitoring_0064`（周期报告 HTML 格式）→ `geo_generate_0012` / `0013` / `0014`（骨架周配置推送、骨架 run 分析、周日 22:00 调度）→ `geo_monitoring_0065`（第一期评价词引用溯源：引用原始编号来源、评价词解析元数据与 `geo_brand_sentiment_phrase_citation`）→ `geo_monitoring_0066`（评价词引用关联支持空租户）→ `geo_monitoring_0067`（周报运营复盘输入表与报告扩展快照列）→ `geo_monitoring_0068`（作品引用总/实际双口径：事件/日桶 actual 列、成功快照版本与覆盖上界、来源匹配索引覆盖 false 来源）→ `geo_monitoring_0069`（核心业务结果监控：执行日志业务证据列与计划时刻索引、报告/优化分析/骨架 run 的 `schedule_execution_log_id` 关联列）。0031 为破坏性迁移且 downgrade 不可用；0056 / 0057 为不可自动回退的数据迁移；当前唯一 head 为 **`geo_monitoring_0069`**。
 - **事实模型**：Observation 为唯一事实来源（`Run × Prompt × Platform` 矩阵 + CollectionAttempt 尝试 + 完整性门禁）；`GEO_FACT_WRITE_ENABLED` 开关已删除（Cutover 已完成，不再存在旧路径）。
+- **评价词引用溯源（第一期）**：迁移 `geo_monitoring_0065` 新增 `geo_observation_citation.provider_index` / `citation_no_source`、`geo_brand_sentiment_phrase.citation_resolution_json` 和关联表 `geo_brand_sentiment_phrase_citation`。迁移 `geo_monitoring_0066` 支持空租户项目写入和回填；API 访问沿用项目鉴权规则。默认关闭 `SENTIMENT_SOURCE_ENABLED`；开启后确认证据内或原回答中紧邻唯一证据的完整 `[citation:N]`，按可信原始编号匹配直接引用。生产启用前先备份数据库，并在隔离环境完成 PostgreSQL 并发与历史回填 dry-run 验收；历史回填见 `backend/scripts/backfill_sentiment_sources.py`。
 - **备份与回滚**：生产升级前必须备份数据库与报告目录；应用回滚不默认 downgrade 数据库，也不默认删除投影表。
 - **作品引用追踪上线门禁**：测试环境先升级到 0042，再以 `backend\.venv\Scripts\python.exe backend\scripts\backfill_observation_citation_url_hash.py` 只读 dry-run；经审批后才允许追加 `--apply`，完成后再次 dry-run 并确认 `remaining=0`。在回填、对账和容量验收前保持 `WORK_CITATION_TRACKING_ENABLED=false`。这些命令会使用当前 `DATABASE_URL`，本次代码审核未执行它们。
 - **作品引用投影启用顺序**（固定顺序：迁移且开关关闭 → 审计/引导 → 排空旧 Worker → 一次切换统一锁协议 → 启动 2×4 投影与独立 link-check → 先 P0 后 P1 → 300 件验收 → 开启新读取 → P3 存量渐进）：
@@ -876,8 +906,9 @@ npm run build
 - 原型/API 映射：[docs/原型功能_API映射整合精简版.md](./docs/原型功能_API映射整合精简版.md)
 - ER 图：[docs/geo-monitor/ER图.md](./docs/geo-monitor/ER图.md)
 - 增量变更记录：[docs/change-notes/_integration-log.md](./docs/change-notes/_integration-log.md)
-- 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[生产环境实施说明](./docs/geo-monitor/作品引用追踪生产环境实施说明.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[投影并发优化变更记录](./docs/change-notes/work-citation-projection-concurrency-optimization.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
+- 作品引用追踪：[前端对接接口文档](./docs/geo-monitor/作品引用追踪前端对接接口文档.md)、[生产环境实施说明](./docs/geo-monitor/作品引用追踪生产环境实施说明.md)、[总/实际双口径上线检查清单](./docs/geo-monitor/作品引用追踪总实际双口径上线检查清单.md)、[总/实际双口径变更记录](./docs/change-notes/work-citation-total-and-actual-metrics.md)、[监测域变更记录](./docs/change-notes/work-citation-tracking-monitoring-domain.md)、[投影并发优化变更记录](./docs/change-notes/work-citation-projection-concurrency-optimization.md)、[迁移设计](./docs/superpowers/specs/2026-08-10-work-citation-tracking-monitoring-domain-migration-design.md)
 - 链接验活受控代理：[测试环境部署手册](./docs/geo-monitor/作品引用链接验活受控代理测试环境部署手册.md)、[生产环境部署手册](./docs/geo-monitor/作品引用链接验活受控代理生产环境部署手册.md)、[开发设计](./docs/geo-monitor/作品引用链接验活受控代理开发设计.md)
+- 应用内部可观测性：[设计说明](./docs/geo-monitor/observability/应用内部可观测性设计.md)、[接入与部署说明](./docs/geo-monitor/observability/接入与部署说明.md)、[Prometheus/Grafana 材料](./ops/observability/README.md)
 
 GEO 生成与分析：
 

@@ -1,0 +1,46 @@
+[
+  {
+    "targets": ["host.docker.internal:19190"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "api", "service": "api"}
+  },
+  {
+    "targets": ["host.docker.internal:19191"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-collection"}
+  },
+  {
+    "targets": ["host.docker.internal:19192"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-work-tracking"}
+  },
+  {
+    "targets": ["host.docker.internal:19194"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-analysis"}
+  },
+  {
+    "targets": ["host.docker.internal:19195"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-report"}
+  },
+  {
+    "targets": ["host.docker.internal:19196"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-analytics-cache"}
+  },
+  {
+    "targets": ["host.docker.internal:19197"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-geo-generate"}
+  },
+  {
+    "targets": ["host.docker.internal:19198"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-skeleton-task"}
+  },
+  {
+    "targets": ["host.docker.internal:19199"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "worker", "service": "worker-maintenance"}
+  },
+  {
+    "targets": ["host.docker.internal:19200"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "scheduler", "service": "scheduler"}
+  },
+  {
+    "targets": ["host.docker.internal:19201"],
+    "labels": {"environment": "production", "instance": "121.40.156.97", "component": "state-exporter", "service": "state-exporter"}
+  }
+]

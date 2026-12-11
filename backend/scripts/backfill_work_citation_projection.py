@@ -32,7 +32,7 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -47,6 +47,7 @@ from app.geo_monitoring.models import (  # noqa: E402
     WorkCitationDaily,
     WorkCitationEvent,
     WorkCitationProjectionState,
+    WorkCitationProjectProjectionState,
     WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import (  # noqa: E402
@@ -143,7 +144,7 @@ def _count_events(db, *, project_id, run_id, start_utc, end_utc) -> int:
 
 
 def _daily_matches_event(daily, ev) -> bool:
-    """日表行是否与事件桶聚合完全一致（含时间字段与投影版本）。"""
+    """日表行是否与事件桶总口径聚合完全一致（含时间字段与投影版本）。"""
     return (
         int(daily.citation_count) == int(ev.citation_count or 0)
         and int(daily.matched_citation_count) == int(ev.matched_citation_count or 0)
@@ -154,18 +155,35 @@ def _daily_matches_event(daily, ev) -> bool:
     )
 
 
+def _daily_actual_matches_event(daily, ev) -> bool:
+    """日表行的 actual 口径是否与事件桶聚合一致（计数与时间）。"""
+    return (
+        int(daily.actual_citation_count) == int(ev.actual_citation_count or 0)
+        and int(daily.actual_matched_citation_count)
+        == int(ev.actual_matched_citation_count or 0)
+        and int(daily.actual_daily_citing_prompt_count)
+        == int(ev.actual_prompt_count or 0)
+        and _aware(daily.actual_first_cited_at)
+        == _aware(ev.actual_first_cited_at)
+        and _aware(daily.actual_last_cited_at) == _aware(ev.actual_last_cited_at)
+    )
+
+
 def _reconcile_daily(
     db, *, project_id, run_id, start_utc, end_utc
-) -> tuple[int, int]:
-    """三层对账第三层：事件表聚合 vs 日表，双向逐桶核对。
+) -> tuple[int, int, int]:
+    """三层对账第三层：事件表聚合 vs 日表，双向逐桶核对总/actual 双口径。
 
     事件侧按 business_at 窗口聚合；日表侧只核对「完整落在窗口内」的自然日，
     避免任意小时边界把首尾不完整日错误计入。完整日边界按各桶所属项目的时区分别
-    计算，避免多项目不同时区误报/漏报。除数量指标外，还校验 first_cited_at、
-    last_cited_at 与投影版本；反向校验可发现无事件的残留/孤儿日桶。
-    返回 (已核对日桶数, 不一致桶数)。
+    计算，避免多项目不同时区误报/漏报。除数量指标外，还校验首末时间与投影版本；
+    反向校验可发现无事件的残留/孤儿日桶。actual 口径额外逐桶比较实际事件数、
+    实际来源条数、实际 Prompt 数与实际首末时间，能识别总计数相等但实际标记
+    分布错误的日桶。
+    返回 (已核对日桶数, 总口径不一致桶数, actual 口径不一致桶数)。
     """
     event_conditions = _event_time_conditions(project_id, run_id, start_utc, end_utc)
+    actual_event = WorkCitationEvent.actual_matched_citation_count > 0
     event_rows = db.execute(
         select(
             WorkCitationEvent.project_id,
@@ -180,6 +198,23 @@ def _reconcile_daily(
             func.min(WorkCitationEvent.business_at).label("first_cited_at"),
             func.max(WorkCitationEvent.business_at).label("last_cited_at"),
             func.max(WorkCitationEvent.projection_version).label("projection_version"),
+            func.sum(case((actual_event, 1), else_=0)).label(
+                "actual_citation_count"
+            ),
+            func.sum(WorkCitationEvent.actual_matched_citation_count).label(
+                "actual_matched_citation_count"
+            ),
+            func.count(
+                func.distinct(
+                    case((actual_event, WorkCitationEvent.prompt_id))
+                )
+            ).label("actual_prompt_count"),
+            func.min(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_first_cited_at"),
+            func.max(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_last_cited_at"),
         )
         .where(*event_conditions)
         .group_by(
@@ -227,6 +262,7 @@ def _reconcile_daily(
     }
 
     mismatch = 0
+    actual_mismatch = 0
     # 事件桶 → 日表：每个事件桶必须存在且字段一致（仅核对完整日，按项目时区）
     for key, ev in event_buckets.items():
         tz_name = tz_map.get(key[0]) or "Asia/Shanghai"
@@ -235,8 +271,12 @@ def _reconcile_daily(
         d = daily_buckets.get(key)
         if d is None:
             mismatch += 1
-        elif not _daily_matches_event(d, ev):
-            mismatch += 1
+            actual_mismatch += 1
+        else:
+            if not _daily_matches_event(d, ev):
+                mismatch += 1
+            if not _daily_actual_matches_event(d, ev):
+                actual_mismatch += 1
     # 日表 → 事件：完整日的日表桶若无事件即为孤儿/残留
     for key in daily_buckets:
         tz_name = tz_map.get(key[0]) or "Asia/Shanghai"
@@ -244,8 +284,9 @@ def _reconcile_daily(
             continue
         if key not in event_buckets:
             mismatch += 1
+            actual_mismatch += 1
 
-    return len(daily_buckets), mismatch
+    return len(daily_buckets), mismatch, actual_mismatch
 
 
 def _day_fully_in_window(stat_date, tz_name: str, start_utc, end_utc) -> bool:
@@ -279,7 +320,6 @@ def _raw_expected_event_count(
         Observation.status == "success",
         Observation.is_valid.is_(True),
         Observation.collected_at.is_not(None),
-        ObservationCitation.is_citation.is_(True),
         MonitorRun.is_deleted.is_(False),
         MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
         MonitorRun.analysis_status.in_(("completed", "partial_success")),
@@ -313,6 +353,184 @@ def _raw_expected_event_count(
         .subquery()
     )
     return int(db.scalar(select(func.count()).select_from(distinct_stmt)) or 0)
+
+
+def _expected_event_values(
+    db,
+    *,
+    project_id,
+    run_id,
+    start_at_store,
+    end_at_store,
+    actual_only: bool = False,
+):
+    """原始来源事实按 (work_id, observation_id) 的期望总/actual 值。
+
+    返回 SQL 子查询；``actual_only=True`` 时只保留实际来源计数列，用于识别
+    “总事件数相等但 true/false 分布对调”的错误。
+    """
+    from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
+    from app.geo_monitoring.observation_models import Observation, ObservationCitation
+    from app.geo_monitoring.services.work_citation_matching import (
+        build_citation_alias_match_condition,
+    )
+
+    conditions = [
+        TrackedWorkUrlAlias.project_id == TrackedWork.project_id,
+        TrackedWorkUrlAlias.is_deleted.is_(False),
+        TrackedWork.is_deleted.is_(False),
+        TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
+        Observation.project_id == TrackedWork.project_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.collected_at.is_not(None),
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        MonitorRun.fact_integrity_status == "passed",
+    ]
+    if project_id is not None:
+        conditions.append(TrackedWork.project_id == project_id)
+    if run_id is not None:
+        conditions.append(MonitorRun.id == run_id)
+    if start_at_store is not None:
+        conditions.append(MonitorRun.completed_at >= start_at_store)
+    if end_at_store is not None:
+        conditions.append(MonitorRun.completed_at < end_at_store)
+    actual_expr = func.count(
+        func.distinct(
+            case(
+                (ObservationCitation.is_citation.is_(True), ObservationCitation.id)
+            )
+        )
+    ).label("actual_matched_citation_count")
+    columns = [
+        TrackedWorkUrlAlias.work_id.label("work_id"),
+        Observation.id.label("observation_id"),
+    ]
+    if not actual_only:
+        columns.append(
+            func.count(func.distinct(ObservationCitation.id)).label(
+                "matched_citation_count"
+            )
+        )
+    columns.append(actual_expr)
+    return (
+        select(*columns)
+        .select_from(TrackedWorkUrlAlias)
+        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .join(
+            ObservationCitation,
+            build_citation_alias_match_condition(
+                TrackedWorkUrlAlias.url_match_version,
+                TrackedWorkUrlAlias.url_match_hash,
+                TrackedWorkUrlAlias.normalized_url,
+            ),
+        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .join(MonitorRun, MonitorRun.id == Observation.run_id)
+        .where(*conditions)
+        .group_by(TrackedWorkUrlAlias.work_id, Observation.id)
+    )
+
+
+def _stored_event_values(
+    db,
+    *,
+    project_id,
+    run_id,
+    start_utc,
+    end_utc,
+    actual_only: bool = False,
+):
+    """已落库作品引用事件按 (work_id, observation_id) 的当前值子查询。"""
+    conditions = _event_time_conditions(project_id, run_id, start_utc, end_utc)
+    columns = [
+        WorkCitationEvent.work_id.label("work_id"),
+        WorkCitationEvent.observation_id.label("observation_id"),
+    ]
+    if not actual_only:
+        columns.append(
+            WorkCitationEvent.matched_citation_count.label(
+                "matched_citation_count"
+            )
+        )
+    columns.append(
+        WorkCitationEvent.actual_matched_citation_count.label(
+            "actual_matched_citation_count"
+        )
+    )
+    return select(*columns).where(*conditions)
+
+
+def _event_value_mismatches(
+    db,
+    *,
+    project_id,
+    run_id,
+    start_at_store,
+    end_at_store,
+    actual_only: bool = False,
+) -> int:
+    """按事件键与数值双向比较期望/已存事件；返回不一致键数量。"""
+    start_utc = store_to_utc(start_at_store) if start_at_store is not None else None
+    end_utc = store_to_utc(end_at_store) if end_at_store is not None else None
+    expected = _expected_event_values(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_at_store=start_at_store,
+        end_at_store=end_at_store,
+        actual_only=actual_only,
+    )
+    stored = _stored_event_values(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        actual_only=actual_only,
+    )
+    # 两侧均按 (work_id, observation_id) 唯一，SQLite 与 PostgreSQL 均可用 EXCEPT
+    missing = expected.except_(stored).subquery()
+    extra = stored.except_(expected).subquery()
+    return int(
+        db.scalar(select(func.count()).select_from(missing)) or 0
+    ) + int(db.scalar(select(func.count()).select_from(extra)) or 0)
+
+
+def _count_actual_raw_events(
+    db, *, project_id, run_id, start_at_store, end_at_store
+) -> int:
+    expected = _expected_event_values(
+        db,
+        project_id=project_id,
+        run_id=run_id,
+        start_at_store=start_at_store,
+        end_at_store=end_at_store,
+        actual_only=True,
+    ).subquery()
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(expected)
+            .where(expected.c.actual_matched_citation_count > 0)
+        )
+        or 0
+    )
+
+
+def _count_actual_stored_events(
+    db, *, project_id, run_id, start_utc, end_utc
+) -> int:
+    conditions = _event_time_conditions(project_id, run_id, start_utc, end_utc)
+    conditions.append(WorkCitationEvent.actual_matched_citation_count > 0)
+    return int(
+        db.scalar(
+            select(func.count()).select_from(WorkCitationEvent).where(*conditions)
+        )
+        or 0
+    )
 
 
 def _count_remaining_runs(
@@ -424,14 +642,34 @@ def _audit_project_read_only(
         start_utc=start_utc,
         end_utc=end_utc,
     )
-    _daily_rows, daily_mismatches = _reconcile_daily(
+    event_mismatches = _event_value_mismatches(
+        db,
+        project_id=project_id,
+        run_id=None,
+        start_at_store=start_at_store,
+        end_at_store=end_at_store,
+    )
+    actual_event_mismatches = _event_value_mismatches(
+        db,
+        project_id=project_id,
+        run_id=None,
+        start_at_store=start_at_store,
+        end_at_store=end_at_store,
+        actual_only=True,
+    )
+    _daily_rows, daily_mismatches, actual_daily_mismatches = _reconcile_daily(
         db,
         project_id=project_id,
         run_id=None,
         start_utc=start_utc,
         end_utc=end_utc,
     )
-    event_daily_ok = raw_events == stored_events and daily_mismatches == 0
+    event_daily_ok = (
+        event_mismatches == 0
+        and actual_event_mismatches == 0
+        and daily_mismatches == 0
+        and actual_daily_mismatches == 0
+    )
 
     watermark_bad = 0
     if eligible_runs > 0:
@@ -461,8 +699,10 @@ def _audit_project_read_only(
         "passed": coverage_ok and event_daily_ok and watermark_ok,
         "eligible_runs": eligible_runs,
         "missing_current_run_states": missing_run_states,
-        "event_mismatches": abs(raw_events - stored_events),
+        "event_mismatches": event_mismatches,
+        "actual_event_mismatches": actual_event_mismatches,
         "daily_mismatches": daily_mismatches,
+        "actual_daily_mismatches": actual_daily_mismatches,
         "watermark_ok": watermark_ok,
     }
 
@@ -491,6 +731,8 @@ def _bootstrap_stale_state(db, work, *, requested_at) -> None:
             - timedelta(days=settings.WORK_CITATION_WORK_BACKFILL_DAYS),
             requested_at=requested_at,
             projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            # 引导沿用旧投影快照：成功版本记录为旧算法版本，不能冒充新口径完成。
+            completed_projection_version=1,
             dispatch_not_before=requested_at,
         )
     )
@@ -624,6 +866,127 @@ def _bootstrap_work_states(
     }
 
 
+def _freeze_finalize_inputs(db, *, project_id: int) -> dict:
+    """冻结覆盖发布前的项目来源代次、作品代次与别名指纹。
+
+    发布时逐项复核；运行期间出现新请求、URL/别名变化或项目来源代次变化时，
+    受控完成方法会拒绝覆盖，避免把未验证结果标成完成。
+    """
+    from app.geo_monitoring.services.work_citation_projection import (
+        _load_alias_fingerprint,
+    )
+
+    source_generation = db.scalar(
+        select(WorkCitationProjectProjectionState.source_generation).where(
+            WorkCitationProjectProjectionState.project_id == project_id
+        )
+    )
+    works = list(
+        db.execute(
+            select(TrackedWork).where(
+                TrackedWork.project_id == project_id,
+                TrackedWork.is_deleted.is_(False),
+            )
+        ).scalars()
+    )
+    work_ids = [work.id for work in works]
+    states = {
+        state.work_id: state
+        for state in db.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id.in_(work_ids or [-1])
+            )
+        ).scalars()
+    }
+    return {
+        "source_generation": int(source_generation or 0),
+        "works": {
+            work.id: {
+                "work": work,
+                "generation": (
+                    states[work.id].requested_generation
+                    if work.id in states
+                    else None
+                ),
+                "alias_fingerprint": _load_alias_fingerprint(
+                    db, project_id, work.id
+                ),
+            }
+            for work in works
+        },
+    }
+
+
+def _finalize_work_coverage(
+    *,
+    apply: bool,
+    frozen: dict,
+    start_utc: datetime,
+    coverage_through_at: datetime,
+) -> dict:
+    """在完成重建与双口径对账后逐作品受控发布成功版本与覆盖区间。
+
+    每件作品使用独立短事务：冲突只计入 conflicts，不覆盖新一代请求/有效租约；
+    异常只计入 failed 并回滚该作品，已发布作品保留。``apply=False`` 时执行
+    模拟写入后回滚，不持久化任何状态。
+    """
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        complete_work_projection_from_backfill,
+    )
+
+    finalized = 0
+    conflicts = 0
+    failed = 0
+    for work_id, snapshot in frozen["works"].items():
+        try:
+            with SessionLocal() as db:
+                work = db.get(TrackedWork, work_id)
+                if work is None:
+                    conflicts += 1
+                    continue
+                event_count = int(
+                    db.scalar(
+                        select(func.count())
+                        .select_from(WorkCitationEvent)
+                        .where(
+                            WorkCitationEvent.project_id == work.project_id,
+                            WorkCitationEvent.work_id == work_id,
+                            WorkCitationEvent.business_at >= start_utc,
+                            WorkCitationEvent.business_at < coverage_through_at,
+                        )
+                    )
+                    or 0
+                )
+                published = complete_work_projection_from_backfill(
+                    db,
+                    work,
+                    expected_generation=snapshot["generation"],
+                    expected_source_generation=frozen["source_generation"],
+                    expected_alias_fingerprint=snapshot["alias_fingerprint"],
+                    coverage_start_at=start_utc,
+                    coverage_through_at=coverage_through_at,
+                    event_count=event_count,
+                    projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                )
+                if published:
+                    if apply:
+                        db.commit()
+                        finalized += 1
+                    else:
+                        db.rollback()
+                        finalized += 1
+                else:
+                    db.rollback()
+                    conflicts += 1
+        except Exception:  # noqa: BLE001 - 单作品失败不阻断其余作品
+            failed += 1
+    return {
+        "work_coverage_finalized": finalized,
+        "work_coverage_conflicts": conflicts,
+        "work_coverage_failed": failed,
+    }
+
+
 def run(
     *,
     apply: bool,
@@ -635,10 +998,32 @@ def run(
     bootstrap_work_states: bool = False,
     resume_cursor: int | None = None,
     max_candidates: int | None = None,
+    finalize_work_coverage: bool = False,
 ) -> dict:
     # 默认范围：最近 WORK_CITATION_PROJECTION_BACKFILL_DAYS 天；显式 --start-at 可覆盖
     if start_at_store is None and run_id is None:
         start_at_store = _default_start_at_store()
+
+    if finalize_work_coverage:
+        if run_id is not None:
+            raise ValueError("--finalize-work-coverage 不能与 --run-id 组合")
+        if project_id is None or start_at_store is None or end_at_store is None:
+            raise ValueError(
+                "--finalize-work-coverage 需要 --project-id 与显式 --start-at/--end-at"
+            )
+        if start_at_store >= end_at_store:
+            raise ValueError("--start-at 必须早于 --end-at")
+
+    frozen_cutoff_at = now_utc()
+    frozen_finalize_inputs = None
+    if finalize_work_coverage:
+        with SessionLocal() as db:
+            frozen_finalize_inputs = _freeze_finalize_inputs(
+                db, project_id=project_id
+            )
+        coverage_through_at = min(
+            store_to_utc(end_at_store), frozen_cutoff_at
+        )
 
     with SessionLocal() as db:
         eligible_runs = int(
@@ -737,8 +1122,36 @@ def run(
             start_utc=start_utc,
             end_utc=end_utc,
         )
-        event_mismatches = abs(raw_events - stored_events)
-        daily_rows, daily_mismatches = _reconcile_daily(
+        actual_raw_events = _count_actual_raw_events(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+        )
+        actual_stored_events = _count_actual_stored_events(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+        )
+        event_mismatches = _event_value_mismatches(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+        )
+        actual_event_mismatches = _event_value_mismatches(
+            db,
+            project_id=project_id,
+            run_id=run_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            actual_only=True,
+        )
+        daily_rows, daily_mismatches, actual_daily_mismatches = _reconcile_daily(
             db,
             project_id=project_id,
             run_id=run_id,
@@ -760,11 +1173,62 @@ def run(
         "projected_runs": projected_runs,
         "raw_events": raw_events,
         "stored_events": stored_events,
+        "actual_raw_events": actual_raw_events,
+        "actual_stored_events": actual_stored_events,
         "daily_rows": daily_rows,
         "event_mismatches": event_mismatches,
+        "actual_event_mismatches": actual_event_mismatches,
         "daily_mismatches": daily_mismatches,
+        "actual_daily_mismatches": actual_daily_mismatches,
         "remaining_runs": remaining_runs,
     }
+    if finalize_work_coverage:
+        start_utc = store_to_utc(start_at_store)
+        coverage_clean = (
+            remaining_runs == 0
+            and event_mismatches == 0
+            and actual_event_mismatches == 0
+            and daily_mismatches == 0
+            and actual_daily_mismatches == 0
+        )
+        if not coverage_clean or start_utc >= coverage_through_at:
+            # 对账未全绿或覆盖窗口为空时整体不发布，避免把失败项目标为全量完成
+            result.update(
+                {
+                    "work_coverage_finalized": 0,
+                    "work_coverage_conflicts": 0,
+                    "work_coverage_failed": len(
+                        frozen_finalize_inputs["works"]
+                    ),
+                    "coverage_error_code": (
+                        "invalid_coverage_window"
+                        if start_utc >= coverage_through_at
+                        else "reconciliation_not_clean"
+                    ),
+                    "coverage_start_at": start_utc.isoformat(),
+                    "coverage_through_at": coverage_through_at.isoformat(),
+                }
+            )
+        else:
+            coverage = _finalize_work_coverage(
+                apply=apply,
+                frozen=frozen_finalize_inputs,
+                start_utc=start_utc,
+                coverage_through_at=coverage_through_at,
+            )
+            result.update(coverage)
+            result.update(
+                {
+                    "coverage_start_at": start_utc.isoformat(),
+                    "coverage_through_at": coverage_through_at.isoformat(),
+                }
+            )
+            if coverage["work_coverage_failed"]:
+                result["coverage_error_code"] = (
+                    "work_coverage_publication_failed"
+                )
+            elif coverage["work_coverage_conflicts"]:
+                result["coverage_error_code"] = "work_coverage_conflict"
     if bootstrap_work_states:
         if max_candidates is None:
             max_candidates = get_settings().WORK_CITATION_MAINTENANCE_MAX_CANDIDATES
@@ -790,9 +1254,13 @@ def _error_result(
         "projected_runs": projected_runs,
         "raw_events": None,
         "stored_events": None,
+        "actual_raw_events": None,
+        "actual_stored_events": None,
         "daily_rows": None,
         "event_mismatches": None,
+        "actual_event_mismatches": None,
         "daily_mismatches": None,
+        "actual_daily_mismatches": None,
         "remaining_runs": None,
     }
 
@@ -828,6 +1296,12 @@ def main() -> int:
         default=None,
         help="单轮引导候选上限，默认取配置 WORK_CITATION_MAINTENANCE_MAX_CANDIDATES",
     )
+    parser.add_argument(
+        "--finalize-work-coverage",
+        action="store_true",
+        help="完成重建与总/actual 对账后，在 --project-id 与显式时间范围内逐作品"
+        "受控发布成功版本与覆盖区间；--run-id 模式禁止",
+    )
     args = parser.parse_args()
     if args.batch_size < 1 or args.batch_size > 1000:
         parser.error("--batch-size 必须在 1..1000")
@@ -839,6 +1313,16 @@ def main() -> int:
         parser.error("--run-id 不能与 --project-id / 时间范围组合")
     if args.bootstrap_work_states and args.run_id is not None:
         parser.error("--bootstrap-work-states 不能与 --run-id 组合")
+    if args.finalize_work_coverage and args.run_id is not None:
+        parser.error("--finalize-work-coverage 不能与 --run-id 组合")
+    if args.finalize_work_coverage and (
+        args.project_id is None
+        or args.start_at is None
+        or args.end_at is None
+    ):
+        parser.error(
+            "--finalize-work-coverage 需要 --project-id 与显式 --start-at/--end-at"
+        )
     if (
         args.resume_cursor is not None or args.max_candidates is not None
     ) and not args.bootstrap_work_states:
@@ -866,9 +1350,22 @@ def main() -> int:
         bootstrap_work_states=args.bootstrap_work_states,
         resume_cursor=args.resume_cursor,
         max_candidates=args.max_candidates,
+        finalize_work_coverage=args.finalize_work_coverage,
     )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 0
+    failed = bool(result.get("error_code")) or any(
+        int(result.get(key) or 0) > 0
+        for key in (
+            "event_mismatches",
+            "actual_event_mismatches",
+            "daily_mismatches",
+            "actual_daily_mismatches",
+            "remaining_runs",
+            "work_coverage_failed",
+            "work_coverage_conflicts",
+        )
+    )
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

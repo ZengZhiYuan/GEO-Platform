@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from typing import Any
+from typing import Annotated, Any
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator, model_validator
 
 
 SCHEMA_VERSION = "1.0"
@@ -203,6 +203,161 @@ class ReportSourceOptimizationCheckpoint(BaseModel):
     )
 
 
+VALID_WEEKLY_OPERATIONS_OWNER_ROLES = frozenset(
+    {"brand_side", "optimization_team", "monitoring_team"}
+)
+VALID_WEEKLY_OPERATIONS_TAGS = frozenset(
+    {
+        "distance",
+        "route",
+        "age",
+        "budget",
+        "season",
+        "weather",
+        "activity",
+        "ticket",
+        "poi_card",
+        "other",
+    }
+)
+
+
+class WeeklyOperationsNarrativeItem(BaseModel):
+    """单条回答证据的受控标签；evidence_key 必须来自事实包。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_key: str = Field(min_length=1, max_length=64)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+
+
+class WeeklyOperationsNarrativeGroup(BaseModel):
+    """单个平台 × 核心词组的受控归纳。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    group_key: str = Field(min_length=1, max_length=128)
+    visible_change: str = Field(min_length=1, max_length=1000)
+    possible_explanation: str = Field(default="", max_length=1000)
+    verification_note: str = Field(default="", max_length=1000)
+    items: list[WeeklyOperationsNarrativeItem] = Field(
+        default_factory=list, max_length=24
+    )
+
+
+class WeeklyOperationsNarrativeSuggestion(BaseModel):
+    """自动建议：只允许受控角色，不得携带真实人员或承诺日期。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_key: str | None = Field(default=None, max_length=255)
+    owner_role: Literal["brand_side", "optimization_team", "monitoring_team"]
+    deliverable: str = Field(min_length=1, max_length=500)
+    retest_metric: str = Field(min_length=1, max_length=500)
+
+
+_WeeklySummaryPoint = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)
+]
+
+
+class WeeklyWorkInsight(BaseModel):
+    """重点结论的事实定位；数值与方向由服务端填入。"""
+
+    model_config = ConfigDict(extra="forbid")
+    fact_keys: list[Annotated[str, StringConstraints(min_length=1, max_length=255)]] = Field(
+        min_length=1, max_length=2,
+    )
+    metric: Literal["mention_rate", "top3_rate"]
+    explanation: str = Field(min_length=1, max_length=120)
+
+
+class WeeklyWorkNarrativeOutput(BaseModel):
+    """工作说明独立输出。"""
+    model_config = ConfigDict(extra="forbid")
+    chapter4_summary: str = Field(default="", max_length=2000)
+    chapter4_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
+    chapter4_insights: list[WeeklyWorkInsight] = Field(default_factory=list, max_length=3)
+    publication_significance: str = Field(default="", max_length=300)
+
+
+class WeeklyContentFocusChange(BaseModel):
+    """单个核心词的引用文章内容侧重变化；关键词必须来自事实包。"""
+
+    model_config = ConfigDict(extra="forbid")
+    core_keyword: str = Field(min_length=1, max_length=100)
+    focus_change: str = Field(min_length=1, max_length=500)
+
+
+class WeeklyChangesNarrativeOutput(BaseModel):
+    """大模型变化情况独立输出。"""
+    model_config = ConfigDict(extra="forbid")
+    chapter5_points: list[_WeeklySummaryPoint] = Field(default_factory=list, max_length=8)
+    groups: list[WeeklyOperationsNarrativeGroup] = Field(
+        default_factory=list, max_length=6
+    )
+    source_analysis: str = Field(default="", max_length=600)
+    content_focus_changes: list[WeeklyContentFocusChange] = Field(
+        default_factory=list, max_length=12
+    )
+    publication_reinforcement: str = Field(default="", max_length=400)
+
+
+class WeeklyPlatformAction(BaseModel):
+    """单个平台的文章内容问题与对应营销策略；不携带责任方。"""
+
+    model_config = ConfigDict(extra="forbid")
+    platform_code: str = Field(min_length=1, max_length=64)
+    problems: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    ] = Field(default_factory=list, max_length=3)
+    strategies: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    ] = Field(default_factory=list, max_length=3)
+
+
+class WeeklyActionsNarrativeOutput(BaseModel):
+    """下周工作重点独立输出。"""
+
+    model_config = ConfigDict(extra="forbid")
+    suggestions: list[WeeklyOperationsNarrativeSuggestion] = Field(
+        default_factory=list, max_length=10
+    )
+    platform_actions: list[WeeklyPlatformAction] = Field(
+        default_factory=list, max_length=12
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_platform_actions(cls, value: Any) -> Any:
+        """容忍模型把平台行动写成对象或夹带缺少 code 的项，避免整模块降级。"""
+        if not isinstance(value, dict):
+            return value
+        items = value.get("platform_actions")
+        if isinstance(items, dict):
+            items = [
+                {"platform_code": code, **payload}
+                for code, payload in items.items()
+                if isinstance(payload, dict)
+            ]
+        if isinstance(items, list):
+            value = {
+                **value,
+                "platform_actions": [
+                    item
+                    for item in items
+                    if isinstance(item, dict) and item.get("platform_code")
+                ],
+            }
+        return value
+
+
+class WeeklyOperationsNarrativeOutput(WeeklyWorkNarrativeOutput, WeeklyChangesNarrativeOutput, WeeklyActionsNarrativeOutput):
+    """合并三个已校验结果，旧字段及旧快照保持兼容。"""
+    _module_statuses: dict[str, str] = PrivateAttr(default_factory=dict)
+    _module_models: dict[str, str | None] = PrivateAttr(default_factory=dict)
+
+
 OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "generate_brand_words": AiBrandWordsLLMOutput,
     "generate_competitors": AiCompetitorsLLMOutput,
@@ -212,4 +367,8 @@ OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "extract_brand_sentiment_phrases": BrandSentimentPhrasesLLMOutput,
     "report_source_optimization_plan": ReportSourceOptimizationPlanOutput,
     "report_source_optimization_issue": ReportSourceOptimizationIssueOutput,
+    "weekly_operations_narrative": WeeklyOperationsNarrativeOutput,
+    "weekly_operations_work": WeeklyWorkNarrativeOutput,
+    "weekly_operations_changes": WeeklyChangesNarrativeOutput,
+    "weekly_operations_actions": WeeklyActionsNarrativeOutput,
 }

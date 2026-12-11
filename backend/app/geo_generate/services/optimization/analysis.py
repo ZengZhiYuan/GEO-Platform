@@ -1602,6 +1602,7 @@ def enqueue_weekly_batch(
     *,
     period_end: datetime,
     dispatch: Callable[[int], None],
+    schedule_execution_log_id: int | None = None,
 ) -> BatchEnqueueResult:
     """扫 active 项目：周幂等 / pre-filter → 建 pending → dispatch；单项目隔离。"""
     result = BatchEnqueueResult()
@@ -1659,6 +1660,7 @@ def enqueue_weekly_batch(
                 monitor_run_ids=[],
                 status="pending",
                 tenant_id=project.tenant_id,
+                schedule_execution_log_id=schedule_execution_log_id,
             )
             db.commit()
             analysis_id = int(analysis.id)

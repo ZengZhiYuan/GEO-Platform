@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
-from app.core.timezone import now_store
+from app.core.timezone import now_store, store_to_utc
 from app.geo_generate.article_types import (
     get_skeleton_article_subtype,
     get_skeleton_article_type,
@@ -39,11 +39,16 @@ from app.geo_generate.services.skeleton.classification_fetch import (
     DEFAULT_FETCH_MAX_BYTES as _DEFAULT_MAX_BYTES,
     DEFAULT_FETCH_MAX_CHARS as _DEFAULT_MAX_CHARS,
     DEFAULT_FETCH_TIMEOUT_SECONDS as _DEFAULT_FETCH_TIMEOUT,
+    SOURCE_ROUTE_DB_CITATION,
+    SOURCE_ROUTE_EVERYINFRA,
     FetchOptions,
     FetcherFactory,
     fetch_and_cache_contents,
+    fetch_and_cache_db_citation_contents,
+    fetch_and_cache_everyinfra_contents,
     lookup_fresh_contents as _lookup_fresh_contents,
     lookup_reuse as _lookup_reuse,
+    resolve_content_source_route,
     touch_contents as _touch_contents,
     url_hash as _url_hash,
 )
@@ -160,6 +165,8 @@ def _load_context(
         params: dict = {}
         project_id: int | None = None
         tenant_id = task.tenant_id
+        window_start: datetime | None = None
+        window_end: datetime | None = None
         if run_missing:
             unauthorized = True
         else:
@@ -167,6 +174,14 @@ def _load_context(
             # 与 MonitorProject 存在性无关；project 软删仅置 unauthorized。
             project_id = int(run.project_id)
             params = dict(run.params or {})
+            window_start = (
+                store_to_utc(run.window_start)
+                if run.window_start is not None
+                else None
+            )
+            window_end = (
+                store_to_utc(run.window_end) if run.window_end is not None else None
+            )
             if int(run.id) != int(claimed_run_id):
                 unauthorized = True
             if run.tenant_id is not None and task.tenant_id != run.tenant_id:
@@ -189,6 +204,8 @@ def _load_context(
             params=params,
             unauthorized=unauthorized,
             run_missing=run_missing,
+            window_start=window_start,
+            window_end=window_end,
         )
     finally:
         db.close()
@@ -206,15 +223,12 @@ def _recover_context_from_claimed(
             return None
         run = db.get(SkeletonAnalysisRun, int(task.run_id))
         run_missing = run is None or bool(run.is_deleted)
-        params = dict(run.params or {}) if run is not None and not run.is_deleted else {}
+        run_available = run is not None and not run.is_deleted
+        params = dict(run.params or {}) if run_available else {}
         return _TaskContext(
             task_id=int(task.id),
             run_id=int(task.run_id),
-            project_id=(
-                int(run.project_id)
-                if run is not None and not run.is_deleted
-                else None
-            ),
+            project_id=int(run.project_id) if run_available else None,
             tenant_id=task.tenant_id,
             normalized_domain=str(task.normalized_domain or ""),
             site_name=task.site_name,
@@ -224,6 +238,10 @@ def _recover_context_from_claimed(
             params=params,
             unauthorized=True,
             run_missing=run_missing,
+            window_start=(
+                store_to_utc(run.window_start) if run_available else None
+            ),
+            window_end=store_to_utc(run.window_end) if run_available else None,
         )
     finally:
         db.close()
@@ -614,13 +632,12 @@ def persist_lease_exhausted_failure(
 def _context_from_loaded_task(db: Session, task: SkeletonTask) -> _TaskContext:
     run = db.get(SkeletonAnalysisRun, int(task.run_id))
     run_missing = run is None or bool(run.is_deleted)
-    params = dict(run.params or {}) if run is not None and not run.is_deleted else {}
+    run_available = run is not None and not run.is_deleted
+    params = dict(run.params or {}) if run_available else {}
     return _TaskContext(
         task_id=int(task.id),
         run_id=int(task.run_id),
-        project_id=(
-            int(run.project_id) if run is not None and not run.is_deleted else None
-        ),
+        project_id=int(run.project_id) if run_available else None,
         tenant_id=task.tenant_id,
         normalized_domain=str(task.normalized_domain or ""),
         site_name=task.site_name,
@@ -630,6 +647,8 @@ def _context_from_loaded_task(db: Session, task: SkeletonTask) -> _TaskContext:
         params=params,
         unauthorized=False,
         run_missing=run_missing,
+        window_start=store_to_utc(run.window_start) if run_available else None,
+        window_end=store_to_utc(run.window_end) if run_available else None,
     )
 
 
@@ -697,6 +716,22 @@ def _resolve_classify_llm(
     )
 
 
+def _default_everyinfra_client_factory(
+    cfg: Any, *, max_chars: int
+) -> Callable[[], Any]:
+    """未注入工厂时按 settings.EVERYINFR_APIKEY 构造客户端（缺密钥运行期软降级）。"""
+
+    def _factory() -> Any:
+        from app.geo_generate.clients.everyinfra_client import EveryInfraClient
+
+        return EveryInfraClient(
+            api_key=str(getattr(cfg, "EVERYINFR_APIKEY", "") or ""),
+            max_chars=max_chars,
+        )
+
+    return _factory
+
+
 def _dispatch_combo_ids(
     dispatch_combos: Callable[[Sequence[int]], None] | None,
     combo_ids: Sequence[int],
@@ -720,6 +755,7 @@ def execute_classification_task(
     dispatch_combos: Callable[[Sequence[int]], None] | None = None,
     fetcher_factory: FetcherFactory | None = None,
     chromium_provider: Callable[[], Any] | None = None,
+    everyinfra_client_factory: Callable[[], Any] | None = None,
     settings: Any | None = None,
 ) -> Literal["succeeded", "failed", "skipped"]:
     cfg = _cfg(settings)
@@ -856,25 +892,55 @@ def execute_classification_task(
 
         # 抓取段（事务外；失败 URL 直接落 failed 结果，不进分类）
         if pending_fetch:
-            provider = chromium_provider or (
-                lambda: get_process_playwright_runtime(settings)
+            fetch_options = FetchOptions(
+                timeout_seconds=fetch_timeout,
+                max_bytes=max_bytes,
+                max_chars=max_chars,
+                concurrency=fetch_concurrency,
             )
-            runtime = provider()
-            fetched = fetch_and_cache_contents(
-                session_factory,
-                project_id=ctx.project_id,
-                run_id=ctx.run_id,
-                items=pending_fetch,
-                fetcher_factory=fetcher_factory,
-                runtime=runtime,
-                options=FetchOptions(
-                    timeout_seconds=fetch_timeout,
-                    max_bytes=max_bytes,
-                    max_chars=max_chars,
-                    concurrency=fetch_concurrency,
-                ),
-                now=now,
-            )
+            route = resolve_content_source_route(source.normalized_domain)
+            if route == SOURCE_ROUTE_DB_CITATION:
+                # 小红书：数据库直供，不初始化 Playwright、不消费 fetcher_factory。
+                fetched = fetch_and_cache_db_citation_contents(
+                    session_factory,
+                    project_id=ctx.project_id,
+                    run_id=ctx.run_id,
+                    items=pending_fetch,
+                    normalized_domain=source.normalized_domain,
+                    window_start=ctx.window_start,
+                    window_end=ctx.window_end,
+                    options=fetch_options,
+                    now=now,
+                )
+            elif route == SOURCE_ROUTE_EVERYINFRA:
+                # 知乎/抖音：外部 API 批量获取，失败直接标 failed、不回退爬虫。
+                client_factory = everyinfra_client_factory or (
+                    _default_everyinfra_client_factory(cfg, max_chars=max_chars)
+                )
+                fetched = fetch_and_cache_everyinfra_contents(
+                    session_factory,
+                    project_id=ctx.project_id,
+                    run_id=ctx.run_id,
+                    items=pending_fetch,
+                    client=client_factory(),
+                    options=fetch_options,
+                    now=now,
+                )
+            else:
+                provider = chromium_provider or (
+                    lambda: get_process_playwright_runtime(settings)
+                )
+                runtime = provider()
+                fetched = fetch_and_cache_contents(
+                    session_factory,
+                    project_id=ctx.project_id,
+                    run_id=ctx.run_id,
+                    items=pending_fetch,
+                    fetcher_factory=fetcher_factory,
+                    runtime=runtime,
+                    options=fetch_options,
+                    now=now,
+                )
             for cited in pending_fetch:
                 prepared = fetched.prepared_by_url.get(cited.url)
                 if prepared is not None:

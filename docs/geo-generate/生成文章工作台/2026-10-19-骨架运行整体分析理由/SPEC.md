@@ -122,7 +122,7 @@ URL + hash 长证据键、`normalized_url` 重复链接、正文 hash / 长度�
 
 ## 6. 上下文预算与可追溯性
 
-配置 `GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS` 默认 `30000`，必须为正整数。run 创建时冻结该值；已有 run 的显式预算快照继续有效。预算是最终 system + user 文本的字符上限，不承诺等于 token 上限；部署应匹配实际模型窗口并预留输出空间。
+配置 `GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS` 默认 `500000`，必须为正整数。run 创建时冻结该值；已有 run 的显式预算快照继续有效。预算是最终 system + user 文本的字符上限，不承诺等于 token 上限；部署应匹配实际模型窗口并预留输出空间。
 
 输入拟合顺序固定：
 

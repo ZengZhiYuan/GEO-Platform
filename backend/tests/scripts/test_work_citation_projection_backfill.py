@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +23,7 @@ from app.geo_monitoring.models import (
     WorkCitationDaily,
     WorkCitationEvent,
     WorkCitationProjectionState,
+    WorkCitationProjectProjectionState,
     WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.observation_models import (
@@ -141,6 +142,682 @@ def _seed(db) -> dict:
     )
     db.commit()
     return {"project_id": project.id, "run_id": run.id, "work_id": work.id}
+
+
+def _seed_two_observation_scenario(
+    db,
+    *,
+    completed_at: datetime = datetime(2026, 8, 10, 18, 30, 0),
+    citation_flags: tuple[bool, ...] = (True, False),
+    split_runs: bool = False,
+) -> dict:
+    """同一作品两个回答，每个回答一个来源；可配置 true/false 分布。
+
+    ``split_runs=True`` 时每个回答使用独立 Run，供批次提交/回滚测试。
+    """
+    project = MonitorProject(project_name="双口径回填项目", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id, set_name="集", version_no="v1", status="active"
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompts = [
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code=f"p{index}",
+            prompt_text=f"q{index}",
+        )
+        for index in range(1, len(citation_flags) + 1)
+    ]
+    db.add_all(prompts)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="qwen_web",
+            platform_name="通义千问",
+            adapter_type="openai_compatible",
+            enabled=True,
+            citation_supported=True,
+        )
+    )
+    run_count = len(citation_flags) if split_runs else 1
+    runs = []
+    for index in range(max(run_count, 1)):
+        run = MonitorRun(
+            run_no=f"RUN-DUAL-BACKFILL-{index}",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(run)
+        db.flush()
+        runs.append(run)
+    key = build_citation_url_match_key("https://example.com/dual-backfill")
+    assert key is not None
+    work = TrackedWork(
+        project_id=project.id,
+        title="双口径回填文章",
+        source_url=key.normalized_url,
+        normalized_url=key.normalized_url,
+        url_match_version=key.version,
+        url_match_hash=key.sha256,
+        normalized_domain="example.com",
+    )
+    db.add(work)
+    db.flush()
+    db.add(
+        TrackedWorkUrlAlias(
+            project_id=project.id,
+            work_id=work.id,
+            alias_type="submitted",
+            url=key.normalized_url,
+            normalized_url=key.normalized_url,
+            url_match_version=key.version,
+            url_match_hash=key.sha256,
+            discovered_at=datetime(2026, 8, 1),
+        )
+    )
+    db.flush()
+    for index, is_citation in enumerate(citation_flags):
+        run = runs[index] if split_runs else runs[0]
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompts[index].id,
+            platform_code="qwen_web",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            collected_at=completed_at - timedelta(hours=2),
+        )
+        db.add(observation)
+        db.flush()
+        db.add(
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                citation_no=1,
+                url=key.normalized_url,
+                normalized_url=key.normalized_url,
+                url_match_version=key.version,
+                url_match_hash=key.sha256,
+                is_citation=is_citation,
+            )
+        )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": runs[0].id,
+        "run_ids": [item.id for item in runs],
+        "work_id": work.id,
+        "completed_at": completed_at,
+    }
+
+
+def test_backfill_rebuilds_old_completed_with_reference_only(
+    db, session_factory, monkeypatch
+):
+    """旧 completed Run 也完整重算；false 来源保留为仅参考事件。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=(False,))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+
+    result = backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=None,
+        end_at_store=None,
+        batch_size=10,
+    )
+
+    assert result["projected_runs"] == 1
+    assert result["stored_events"] == 1
+    assert result["actual_stored_events"] == 0
+    assert result["event_mismatches"] == 0
+    assert result["actual_event_mismatches"] == 0
+    with session_factory() as db2:
+        event = db2.execute(select(WorkCitationEvent)).scalar_one()
+        assert event.matched_citation_count == 1
+        assert event.actual_matched_citation_count == 0
+        assert event.projection_version == CURRENT_WORK_CITATION_PROJECTION_VERSION
+        daily = db2.execute(select(WorkCitationDaily)).scalar_one()
+        assert daily.citation_count == 1
+        assert daily.actual_citation_count == 0
+        assert daily.actual_first_cited_at is None
+        state = db2.execute(select(WorkCitationProjectionState)).scalar_one()
+        assert state.status == "completed"
+        assert state.projection_version == CURRENT_WORK_CITATION_PROJECTION_VERSION
+
+
+def test_backfill_audits_actual_distribution_not_just_total(
+    db, session_factory, monkeypatch
+):
+    """总事件数与实际事件总数相等但 true/false 分布对调必须被识别。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=(True, False))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=None,
+        end_at_store=None,
+        batch_size=10,
+    )
+    with session_factory() as db2:
+        events = list(
+            db2.execute(
+                select(WorkCitationEvent).order_by(WorkCitationEvent.observation_id)
+            ).scalars()
+        )
+        flags = sorted(
+            event.actual_matched_citation_count for event in events
+        )
+        assert flags == [0, 1]
+        # 对调实际标记：总 matched 不变、actual 总数仍为 1
+        events[0].actual_matched_citation_count = 0
+        events[1].actual_matched_citation_count = 1
+        db2.commit()
+
+    result = backfill_script.run(
+        apply=False,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=None,
+        end_at_store=None,
+        batch_size=10,
+    )
+    assert result["raw_events"] == result["stored_events"] == 2
+    assert result["actual_raw_events"] == result["actual_stored_events"] == 1
+    assert result["event_mismatches"] >= 1
+    assert result["actual_event_mismatches"] >= 1
+
+
+def test_backfill_finalize_coverage_checks_generation(
+    db, session_factory, monkeypatch
+):
+    """发布前代次不一致（存在更新请求）时拒绝覆盖并计入冲突。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=(True,))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    with session_factory() as db2:
+        db2.add(
+            WorkCitationWorkProjectionState(
+                project_id=seeded["project_id"],
+                work_id=seeded["work_id"],
+                operation="rebuild",
+                request_reason="manual_retry",
+                priority=2,
+                status="pending",
+                requested_generation=2,
+                completed_generation=1,
+                window_start_at=datetime(2026, 8, 1, 0, 0, 0),
+                requested_at=datetime(2026, 8, 20, 0, 0, 0),
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+                completed_projection_version=1,
+                coverage_start_at=datetime(2026, 8, 1, 0, 0, 0),
+                coverage_through_at=datetime(2026, 8, 2, 0, 0, 0),
+            )
+        )
+        db2.commit()
+        work = db2.get(TrackedWork, seeded["work_id"])
+        frozen = {
+            "source_generation": 0,
+            "works": {
+                work.id: {
+                    "work": work,
+                    "generation": 1,
+                    "alias_fingerprint": (
+                        backfill_script._freeze_finalize_inputs(
+                            db2, project_id=seeded["project_id"]
+                        )["works"][work.id]["alias_fingerprint"]
+                    ),
+                }
+            },
+        }
+
+    outcome = backfill_script._finalize_work_coverage(
+        apply=True,
+        frozen=frozen,
+        start_utc=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        coverage_through_at=datetime(2026, 8, 31, tzinfo=timezone.utc),
+    )
+    assert outcome == {
+        "work_coverage_finalized": 0,
+        "work_coverage_conflicts": 1,
+        "work_coverage_failed": 0,
+    }
+    with session_factory() as db2:
+        state = db2.execute(
+            select(WorkCitationWorkProjectionState).where(
+                WorkCitationWorkProjectionState.work_id == seeded["work_id"]
+            )
+        ).scalar_one()
+        assert state.requested_generation == 2
+        assert state.completed_projection_version == 1
+        assert store_to_utc(state.coverage_through_at) == datetime(
+            2026, 8, 2, 0, 0, 0, tzinfo=timezone.utc
+        )
+
+
+def test_backfill_finalize_publishes_current_snapshot(
+    db, session_factory, monkeypatch
+):
+    """完成重建与双口径对账后发布成功版本、覆盖区间与事件数；重复 apply 幂等。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=(True, False))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    kwargs = dict(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2026, 8, 31),
+        batch_size=10,
+        finalize_work_coverage=True,
+    )
+
+    first = backfill_script.run(**kwargs)
+    second = backfill_script.run(**kwargs)
+
+    for result in (first, second):
+        assert result["work_coverage_finalized"] == 1
+        assert result["work_coverage_conflicts"] == 0
+        assert result["work_coverage_failed"] == 0
+        assert result["coverage_start_at"] == "2026-08-01T00:00:00+00:00"
+        assert result["coverage_through_at"] == "2026-08-31T00:00:00+00:00"
+    with session_factory() as db2:
+        states = db2.execute(
+            select(WorkCitationWorkProjectionState)
+        ).scalars().all()
+        assert len(states) == 1
+        state = states[0]
+        assert state.status == "completed"
+        assert state.requested_generation == 1
+        assert state.completed_generation == 1
+        assert (
+            state.completed_projection_version
+            == CURRENT_WORK_CITATION_PROJECTION_VERSION
+        )
+        assert state.projected_event_count == 2
+        assert store_to_utc(state.coverage_start_at) == datetime(
+            2026, 8, 1, tzinfo=timezone.utc
+        )
+        assert store_to_utc(state.coverage_through_at) == datetime(
+            2026, 8, 31, tzinfo=timezone.utc
+        )
+        events = db2.execute(select(WorkCitationEvent)).scalars().all()
+        assert sum(event.actual_matched_citation_count > 0 for event in events) == 1
+
+
+def test_backfill_finalize_dry_run_writes_nothing(db, session_factory, monkeypatch):
+    """不带 --apply 的 finalize 会模拟 DML 后回滚，不持久化事件或状态。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=(True,))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    # 先持久化已验证投影，dry-run 才能对账；finalize 本身仍然只模拟并回滚
+    backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2026, 8, 31),
+        batch_size=10,
+    )
+
+    result = backfill_script.run(
+        apply=False,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2026, 8, 31),
+        batch_size=10,
+        finalize_work_coverage=True,
+    )
+
+    assert result["work_coverage_finalized"] == 1
+    with session_factory() as db2:
+        assert (
+            db2.scalar(select(func.count()).select_from(WorkCitationEvent)) or 0
+        ) == 1
+        assert (
+            db2.scalar(
+                select(func.count()).select_from(WorkCitationWorkProjectionState)
+            )
+            or 0
+        ) == 0
+
+
+def test_backfill_finalize_zero_events_is_valid_snapshot(
+    db, session_factory, monkeypatch
+):
+    """零事件作品也可发布经过验证的完整空快照。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=())
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+
+    result = backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2026, 8, 31),
+        batch_size=10,
+        finalize_work_coverage=True,
+    )
+
+    assert result["work_coverage_finalized"] == 1
+    with session_factory() as db2:
+        state = db2.execute(
+            select(WorkCitationWorkProjectionState)
+        ).scalar_one()
+        assert state.status == "completed"
+        assert state.projected_event_count == 0
+        assert (
+            state.completed_projection_version
+            == CURRENT_WORK_CITATION_PROJECTION_VERSION
+        )
+
+
+def test_backfill_finalize_requires_explicit_project_and_range(
+    db, session_factory, monkeypatch
+):
+    seeded = _seed_two_observation_scenario(db, citation_flags=(True,))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    with pytest.raises(ValueError):
+        backfill_script.run(
+            apply=False,
+            project_id=None,
+            run_id=None,
+            start_at_store=datetime(2026, 8, 1),
+            end_at_store=datetime(2026, 8, 31),
+            batch_size=10,
+            finalize_work_coverage=True,
+        )
+    with pytest.raises(ValueError):
+        backfill_script.run(
+            apply=False,
+            project_id=seeded["project_id"],
+            run_id=None,
+            start_at_store=None,
+            end_at_store=None,
+            batch_size=10,
+            finalize_work_coverage=True,
+        )
+
+
+def test_backfill_partial_day_rebuilds_full_bucket_preserves_outside_events(
+    db, session_factory, monkeypatch
+):
+    """非整日范围只重建窗口内 Run，但日桶按完整受影响日聚合，保留窗口外事件。"""
+    project = MonitorProject(project_name="部分日回填", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id, set_name="集", version_no="v1", status="active"
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompts = [
+        Prompt(
+            prompt_set_id=prompt_set.id,
+            prompt_code=f"p{index}",
+            prompt_text=f"q{index}",
+        )
+        for index in (1, 2)
+    ]
+    db.add_all(prompts)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="qwen_web",
+            platform_name="通义千问",
+            adapter_type="openai_compatible",
+            enabled=True,
+            citation_supported=True,
+        )
+    )
+    key = build_citation_url_match_key("https://example.com/partial-day")
+    assert key is not None
+    work = TrackedWork(
+        project_id=project.id,
+        title="部分日文章",
+        source_url=key.normalized_url,
+        normalized_url=key.normalized_url,
+        url_match_version=key.version,
+        url_match_hash=key.sha256,
+        normalized_domain="example.com",
+    )
+    db.add(work)
+    db.flush()
+    db.add(
+        TrackedWorkUrlAlias(
+            project_id=project.id,
+            work_id=work.id,
+            alias_type="submitted",
+            url=key.normalized_url,
+            normalized_url=key.normalized_url,
+            url_match_version=key.version,
+            url_match_hash=key.sha256,
+            discovered_at=datetime(2026, 8, 1),
+        )
+    )
+    db.flush()
+    runs = []
+    for index, completed_at in enumerate(
+        (datetime(2026, 8, 10, 2, 0, 0), datetime(2026, 8, 10, 10, 0, 0))
+    ):
+        run = MonitorRun(
+            run_no=f"RUN-PARTIAL-{index}",
+            project_id=project.id,
+            prompt_set_id=prompt_set.id,
+            prompt_set_version="v1",
+            trigger_type="manual",
+            status="completed",
+            collection_status="completed",
+            analysis_status="completed",
+            report_status="skipped",
+            collection_source="official",
+            platform_codes=["qwen_web"],
+            fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+            normalization_version=CURRENT_NORMALIZATION_VERSION,
+            metric_version=CURRENT_METRIC_VERSION,
+            fact_integrity_status="passed",
+            completed_at=completed_at,
+            finished_at=completed_at,
+        )
+        db.add(run)
+        db.flush()
+        observation = Observation(
+            id=next_segment_id(),
+            project_id=project.id,
+            run_id=run.id,
+            prompt_id=prompts[index].id,
+            platform_code="qwen_web",
+            status="success",
+            is_valid=True,
+            contains_brand=True,
+            collected_at=completed_at - timedelta(hours=2),
+        )
+        db.add(observation)
+        db.flush()
+        db.add(
+            ObservationCitation(
+                id=next_segment_id(),
+                observation_id=observation.id,
+                citation_no=1,
+                url=key.normalized_url,
+                normalized_url=key.normalized_url,
+                url_match_version=key.version,
+                url_match_hash=key.sha256,
+                is_citation=True,
+            )
+        )
+        runs.append(run)
+    db.flush()
+    # 窗口外 Run 已有旧投影事件（模拟上一轮已生成）
+    db.add(
+        WorkCitationEvent(
+            project_id=project.id,
+            work_id=work.id,
+            observation_id=next_segment_id(),
+            run_id=runs[1].id,
+            prompt_id=prompts[1].id,
+            platform_code="qwen_web",
+            business_at=datetime(2026, 8, 10, 10, 0, 0),
+            stat_date=datetime(2026, 8, 10).date(),
+            matched_citation_count=1,
+            actual_matched_citation_count=1,
+            projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+
+    result = backfill_script.run(
+        apply=True,
+        project_id=project.id,
+        run_id=None,
+        start_at_store=datetime(2026, 8, 10, 0, 0, 0),
+        end_at_store=datetime(2026, 8, 10, 6, 0, 0),
+        batch_size=10,
+    )
+
+    assert result["projected_runs"] == 1
+    assert result["stored_events"] == 1  # 窗口内只统计被重建的 Run
+    with session_factory() as db2:
+        events = db2.execute(
+            select(WorkCitationEvent).order_by(WorkCitationEvent.business_at)
+        ).scalars().all()
+        assert len(events) == 2  # 窗口外事件保留
+        assert {event.run_id for event in events} == {runs[0].id, runs[1].id}
+        daily = db2.execute(select(WorkCitationDaily)).scalar_one()
+        assert daily.citation_count == 2
+        assert daily.actual_citation_count == 2
+
+
+def test_backfill_failed_batch_rolls_back_and_keeps_committed_batches(
+    db, session_factory, monkeypatch
+):
+    """批次失败只回滚当前批次；先前已提交批次保留。"""
+    seeded = _seed_two_observation_scenario(
+        db, citation_flags=(True, False), split_runs=True
+    )
+    original = backfill_script.replace_run_projection
+    calls = {"count": 0}
+
+    def flaky_replace(db2, run_id):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise RuntimeError("boom")
+        return original(db2, run_id)
+
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    monkeypatch.setattr(backfill_script, "replace_run_projection", flaky_replace)
+
+    result = backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=None,
+        end_at_store=None,
+        batch_size=1,
+    )
+
+    assert result["error_code"] == "projection_failed:RuntimeError"
+    assert result["projected_runs"] == 1
+    with session_factory() as db2:
+        events = db2.execute(select(WorkCitationEvent)).scalars().all()
+        assert len(events) == 1  # 第一个批次（单个 Run）已提交
+        assert events[0].run_id == seeded["run_ids"][0]
+        assert (
+            events[0].projection_version
+            == CURRENT_WORK_CITATION_PROJECTION_VERSION
+        )
+
+
+def test_backfill_finalize_truncates_future_end_to_frozen_cutoff(
+    db, session_factory, monkeypatch
+):
+    """未来 end 不能冒充已扫描上界：覆盖上界截断到冻结截止点。"""
+    seeded = _seed_two_observation_scenario(db, citation_flags=(True,))
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    before = now_utc()
+
+    result = backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2099, 1, 1),
+        batch_size=10,
+        finalize_work_coverage=True,
+    )
+
+    through = datetime.fromisoformat(result["coverage_through_at"])
+    assert through < datetime(2099, 1, 1, tzinfo=timezone.utc)
+    assert through >= before - timedelta(seconds=5)
+    with session_factory() as db2:
+        state = db2.execute(
+            select(WorkCitationWorkProjectionState)
+        ).scalar_one()
+        assert store_to_utc(state.coverage_through_at) == through
+
+
+def test_backfill_main_returns_nonzero_on_mismatch(monkeypatch):
+    """对账不一致或发布失败时 main 返回非零退出码。"""
+    import sys
+
+    monkeypatch.setattr(
+        backfill_script,
+        "run",
+        lambda **kwargs: {
+            "event_mismatches": 1,
+            "actual_event_mismatches": 0,
+            "daily_mismatches": 0,
+            "actual_daily_mismatches": 0,
+            "remaining_runs": 0,
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "backfill",
+            "--project-id",
+            "1",
+            "--start-at",
+            "2026-08-01T00:00:00+08:00",
+            "--end-at",
+            "2026-08-31T00:00:00+08:00",
+        ],
+    )
+    assert backfill_script.main() == 1
+
+    monkeypatch.setattr(
+        backfill_script,
+        "run",
+        lambda **kwargs: {
+            "event_mismatches": 0,
+            "actual_event_mismatches": 0,
+            "daily_mismatches": 0,
+            "actual_daily_mismatches": 0,
+            "remaining_runs": 0,
+        },
+    )
+    assert backfill_script.main() == 0
 
 
 def test_backfill_dry_run_writes_nothing(db, session_factory, monkeypatch):

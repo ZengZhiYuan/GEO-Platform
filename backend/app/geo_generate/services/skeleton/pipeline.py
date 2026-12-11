@@ -17,9 +17,11 @@ from app.core.timezone import now_store, to_store
 from app.geo_generate.models import SkeletonAnalysisRun
 from app.geo_generate.repositories import skeleton as skeleton_repo
 from app.geo_generate.services.error_summary import build_error_summary
+from app.geo_generate.services.skeleton.citations import EXCLUDED_SOURCE_DOMAINS
 from app.geo_generate.services.skeleton.classification import (
     CLASSIFICATION_PROMPT_VERSION,
 )
+from app.geo_monitoring.analysis.sources import normalize_domain
 from app.geo_monitoring.models import MonitorProject
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,10 @@ DEFAULT_SOURCE_DOMAIN_WHITELIST = (
 )
 
 _BUSINESS_ZONE = ZoneInfo("Asia/Shanghai")
+
+# 特殊排除：定时周批次固定跳过该项目（人工触发不受限）。临时业务约定；
+# 项目恢复正常分析时清空本集合即可。
+_EXCLUDED_SCHEDULED_PROJECT_IDS: frozenset[int] = frozenset({196})
 
 
 def _settings_csv_list(settings: Any, name: str, default: str) -> list[str]:
@@ -103,6 +109,7 @@ def create_skeleton_run(
     now: datetime | None = None,
     settings: Any | None = None,
     trigger_type: Literal["manual", "scheduled"] = "manual",
+    schedule_execution_log_id: int | None = None,
 ) -> SkeletonAnalysisRun:
     """创建 pending run 并快照参数；flush 不 commit。"""
     project = db.get(MonitorProject, project_id)
@@ -116,6 +123,12 @@ def create_skeleton_run(
         "GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST",
         DEFAULT_SOURCE_DOMAIN_WHITELIST,
     )
+    # 业务排除域名不冻结进 run 快照（Stage A 还有一道最终过滤，兼容存量快照）
+    source_domain_whitelist = [
+        item
+        for item in source_domain_whitelist
+        if normalize_domain(item) not in EXCLUDED_SOURCE_DOMAINS
+    ]
     # run 数据窗口：取触发时刻往前 N 天的引用
     window_days = _settings_int(
         cfg, "GEO_GENERATE_SKELETON_SCHEDULE_INTERVAL_DAYS", 7
@@ -151,7 +164,7 @@ def create_skeleton_run(
         "project_name": project.project_name,
         "article_types": _freeze_article_types(),
         "run_analysis_max_prompt_chars": _settings_int(
-            cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 30_000
+            cfg, "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS", 500_000
         ),
         # 触发来源与周配置起点在创建时冻结，推送重试不再依赖完成或补推时刻
         "trigger_type": trigger_type,
@@ -167,6 +180,7 @@ def create_skeleton_run(
         # top_n 列保留（无迁移），语义改为「本次候选信源数」= 白名单长度
         top_n=len(source_domain_whitelist),
         params=params,
+        schedule_execution_log_id=schedule_execution_log_id,
     )
 
 
@@ -255,12 +269,14 @@ def enqueue_skeleton_batch(
     dispatch: Callable[[int], None],
     now: datetime | None = None,
     settings: Any | None = None,
+    schedule_execution_log_id: int | None = None,
 ) -> SkeletonBatchEnqueueResult:
     """扫 active 项目逐个建 pending run 并 dispatch。
 
     去重只按在途状态：同项目已有 pending/running 时跳过，避免重复投递产生
     并行 run。已结束的 run（含 succeeded）不阻塞下一批次，使调度触发时刻
-    调整后无需等待固定间隔。单项目失败相互隔离。
+    调整后无需等待固定间隔。单项目失败相互隔离。特殊排除项目
+    （``_EXCLUDED_SCHEDULED_PROJECT_IDS``）不参与本文批次。
     """
     cfg = _resolve_settings(settings)
     moment = now or now_store()
@@ -271,6 +287,7 @@ def enqueue_skeleton_batch(
             select(MonitorProject).where(
                 MonitorProject.status == "active",
                 MonitorProject.is_deleted.is_(False),
+                MonitorProject.id.notin_(_EXCLUDED_SCHEDULED_PROJECT_IDS),
             )
         )
         .scalars()
@@ -292,6 +309,7 @@ def enqueue_skeleton_batch(
                 now=moment,
                 settings=cfg,
                 trigger_type="scheduled",
+                schedule_execution_log_id=schedule_execution_log_id,
             )
             db.commit()
             run_id = int(run.id)

@@ -959,10 +959,8 @@ def test_fresh_generation_does_not_inherit_parent_llm_result(
         assert gen2.report_llm_model is None
         assert gen2.report_llm_generated_at is None
 
-    # 无候选信源：不得创建报告 LLM 客户端（也不得复用父结果）
-    monkeypatch.setattr(
-        storage_module, "_resolve_report_llm_client", _forbid_report_llm_client
-    )
+    # 无候选信源：不得调用第 3 章模型；自动运营归纳仍独立执行。
+    _forbid_report_llm(monkeypatch)
     monkeypatch.setattr(
         storage_module, "render_competitive_periodic_pdf", _forbid_pdf_render
     )
@@ -1305,13 +1303,25 @@ def _insert_citation_after_frozen_window(session_factory, seed, work_id: int) ->
 
 
 def _forbid_report_llm(monkeypatch) -> None:
-    """无候选信源时不得创建报告 LLM 客户端（2.6 也不得触发 LLM）。"""
+    """只允许新增自动运营归纳，禁止 2.6/无候选信源触发第 3 章 LLM。"""
     import app.geo_monitoring.reports.storage as storage_module
+    from app.geo_monitoring.agents.llm import AgentLLMResult
 
-    def _forbid(*_args, **_kwargs):
-        raise AssertionError("2.6 与无候选场景不得创建报告 LLM 客户端")
+    class OperationsOnlyLLM:
+        async def aclose(self):
+            pass
 
-    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", _forbid)
+        async def generate_structured(self, request):
+            assert request.template_key in {"weekly_operations_work", "weekly_operations_changes", "weekly_operations_actions"}, (
+                "2.6 与无候选场景不得调用第 3 章 LLM"
+            )
+            return AgentLLMResult(
+                parsed=request.output_schema(), model="fake-operations-model",
+                prompt_version="1.0.0", input_metadata={},
+                prompt_tokens=None, completion_tokens=None, raw_text="",
+            )
+
+    monkeypatch.setattr(storage_module, "_resolve_report_llm_client", OperationsOnlyLLM)
 
 
 def _stub_report_llm(monkeypatch):
@@ -1364,7 +1374,7 @@ def test_work_citation_history_snapshot_frozen_on_first_render_and_reused_on_ret
         assert report.report_work_citation_history_hash == canonical_json_hash(
             first_snapshot
         )
-        assert first_snapshot["schema_version"] == "1.0"
+        assert first_snapshot["schema_version"] == "2.0"
         assert first_snapshot["project_id"] == seed["project_id"]
         assert first_snapshot["section"]["historically_cited_work_count"] == 2
         # 内部快照不进入对外 data_scope_snapshot，也不进入报告 LLM 事实包

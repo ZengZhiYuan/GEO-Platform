@@ -406,26 +406,25 @@ class ObservationCitation(SegmentIdBaseModel):
             "normalized_domain",
             "observation_id",
         ),
+        # 总引用口径不限制 is_citation：索引覆盖 true / false 全部来源事实。
         Index(
             "ix_geo_observation_citation_match_hash_observation",
             "url_match_version",
             "url_match_hash",
             "observation_id",
-            postgresql_where=text(
-                "is_citation = true AND url_match_hash IS NOT NULL"
-            ),
-            sqlite_where=text("is_citation = 1 AND url_match_hash IS NOT NULL"),
+            postgresql_where=text("url_match_hash IS NOT NULL"),
+            sqlite_where=text("url_match_hash IS NOT NULL"),
         ),
         Index(
             "ix_geo_observation_citation_legacy_url_observation",
             text("substr(normalized_url, 1, 256)"),
             "observation_id",
             postgresql_where=text(
-                "is_citation = true AND url_match_version IS NULL "
+                "url_match_version IS NULL "
                 "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
             ),
             sqlite_where=text(
-                "is_citation = 1 AND url_match_version IS NULL "
+                "url_match_version IS NULL "
                 "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
             ),
         ),
@@ -433,6 +432,13 @@ class ObservationCitation(SegmentIdBaseModel):
 
     observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     citation_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 去重前的原始正整数编号：模力指数保留 provider index；旧行为 NULL。
+    provider_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 落库 citation_no 的来源：provider_index / adapter_index / generated；
+    # 旧行为 NULL，表示编号来源未知，不得提升为可信编号。
+    citation_no_source: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
     url: Mapped[str | None] = mapped_column(Text, nullable=True)
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -499,6 +505,11 @@ class BrandSentimentPhrase(SegmentIdBaseModel):
         String(255), nullable=True
     )
     extraction_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 来源解析处理元数据；NULL 表示尚未处理。只保存状态、指纹、问题编号及原因，
+    # 不保存 URL 或关联 ID 列表（关联事实只在 phrase_citation 表）。
+    citation_resolution_json: Mapped[dict | None] = mapped_column(
+        JSON_VALUE, nullable=True
+    )
 
 
 class ObservationAnalysisState(SegmentIdBaseModel):

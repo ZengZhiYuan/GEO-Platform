@@ -312,7 +312,10 @@ def test_competitive_handler_uses_planned_time_for_previous_week(
     )
     handle_competitive_subscription(context, session_factory=session_factory)
     assert report_actor_spy.args == (
-        "weekly", "2026-08-24T00:00:00+08:00", "2026-08-31T00:00:00+08:00"
+        "weekly",
+        "2026-08-24T00:00:00+08:00",
+        "2026-08-31T00:00:00+08:00",
+        1,
     )
 
 
@@ -487,7 +490,7 @@ def test_fact_audit_handler_dispatches_when_candidate_exists(
     assert result.status == "success"
     assert result.details == {"dispatched": True, "queue": "analysis"}
     assert maintenance_actor_spies["fact_integrity_audit"].calls == 1
-    assert maintenance_actor_spies["fact_integrity_audit"].args == ()
+    assert maintenance_actor_spies["fact_integrity_audit"].args == (1,)
     assert sql_spy.has_unbounded_fact_scan is False
 
 
@@ -577,6 +580,7 @@ def test_projection_recovery_dispatches_with_daily_maintenance_row_timezone(
     assert result.status == "success"
     assert maintenance_actor_spies["work_citation_projection_recovery"].args == (
         "Asia/Tokyo",
+        1,
     )
     assert maintenance_actor_spies["work_citation_projection_recovery"].calls == 1
 
@@ -619,6 +623,7 @@ def test_daily_maintenance_handler_dispatches_planned_fire_and_timezone(
     assert maintenance_actor_spies["work_citation_daily_maintenance"].args == (
         PLANNED.astimezone(timezone.utc).isoformat(),
         "Asia/Shanghai",
+        1,
     )
     assert maintenance_actor_spies["work_citation_daily_maintenance"].calls == 1
 
@@ -670,6 +675,7 @@ def test_failed_collection_backfill_handler_dispatches_planned_time_and_timezone
     assert maintenance_actor_spies["failed_collection_backfill"].args == (
         PLANNED.astimezone(timezone.utc).isoformat(),
         "Asia/Shanghai",
+        1,
     )
 
 

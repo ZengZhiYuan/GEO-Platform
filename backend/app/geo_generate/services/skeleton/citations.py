@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Sequence
@@ -27,6 +28,12 @@ _QUOTED_TEXT_MAX_LEN = 300
 _QUOTED_TEXT_MAX_SAMPLES = 5
 # 前缀判重长度：去掉首尾空白后，前 N 字相同视为同一片段的截断版本（保留完整文本最长一份）
 _QUOTED_TEXT_PREFIX_LEN = 10
+# 单站 URL 上限（按 (-citation_count, normalized_url) 排序后截断）：小红书单轮试点
+# 200 条，契合单批 200 条 / 256k token 的分类预算。
+SOURCE_DOMAIN_URL_LIMITS: dict[str, int] = {"xiaohongshu.com": 200}
+# 业务明确排除：这些域名不进入骨架分析（配置白名单、run 冻结快照均不再生效）。
+# 当前临时约定：小红书暂不生成骨架；恢复时从本集合移除即可，路由与上限实现保留。
+EXCLUDED_SOURCE_DOMAINS: frozenset[str] = frozenset({"xiaohongshu.com"})
 
 
 @dataclass(frozen=True)
@@ -50,14 +57,33 @@ class SourceGroup:
 def _normalize_whitelist(entries: Sequence[str] | None) -> list[str]:
     """白名单条目统一 normalize_domain（小写/去 www./去尾点）并按序去重。
 
-    归一化非法条目（无点、带路径等）返回 None，直接丢弃，不阻断流程。
+    归一化非法条目（无点、带路径等）返回 None，直接丢弃，不阻断流程；
+    ``EXCLUDED_SOURCE_DOMAINS`` 中的业务排除域名即使传入也不生效。
     """
     result: list[str] = []
     for entry in entries or []:
         domain = normalize_domain(str(entry))
-        if domain and domain not in result:
+        if not domain or domain in EXCLUDED_SOURCE_DOMAINS:
+            continue
+        if domain not in result:
             result.append(domain)
     return result
+
+
+def _normalize_url_limits(limits: Mapping[str, int] | None) -> dict[str, int]:
+    """映射 key 统一 normalize_domain（小写/去 www./去尾点），仅保留正整数上限。"""
+    normalized: dict[str, int] = {}
+    for domain, limit in (limits or {}).items():
+        key = normalize_domain(str(domain))
+        if key is None:
+            continue
+        try:
+            value = int(limit)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            normalized[key] = value
+    return normalized
 
 
 def load_top_source_groups(
@@ -67,15 +93,23 @@ def load_top_source_groups(
     window_start: datetime,
     window_end: datetime,
     source_domain_whitelist: Sequence[str] | None,
+    url_limit_by_domain: Mapping[str, int] | None = None,
 ) -> list[SourceGroup]:
     """按 source-urls 同口径聚合窗口内非目标导向引用，取白名单信源全量。
 
     白名单为空（配置清空）= 本次 run 选不到信源，直接返回空列表；
     窗口内没有引用的白名单域名自然缺席，不产生空组。
+
+    ``url_limit_by_domain`` 为 None 时回退内置 ``SOURCE_DOMAIN_URL_LIMITS``；
+    显式传 {} 表示不限制。
     """
     whitelist = _normalize_whitelist(source_domain_whitelist)
     if not whitelist:
         return []
+
+    url_limits = _normalize_url_limits(
+        SOURCE_DOMAIN_URL_LIMITS if url_limit_by_domain is None else url_limit_by_domain
+    )
 
     # 窗口来自 SkeletonAnalysisRun 行（UTC 存储）；SQLite 等驱动读回后丢失 tzinfo，
     # 统一归为 UTC aware，避免下游 _normalize_bound 把 naive 当项目本地时间导致窗口偏移。
@@ -117,11 +151,16 @@ def load_top_source_groups(
         _facts(include_evidence=True),
         domain_counts=domain_counts,
         selected_domains=selected_domains,
+        url_limit_by_domain=url_limits,
     )
 
 
 def _materialize_source_groups(
-    facts, *, domain_counts: dict[str, int], selected_domains: list[str]
+    facts,
+    *,
+    domain_counts: dict[str, int],
+    selected_domains: list[str],
+    url_limit_by_domain: Mapping[str, int] | None = None,
 ) -> list[SourceGroup]:
     domain_site_name: dict[str, str | None] = {}
     # domain -> url_key -> accumulator
@@ -148,6 +187,9 @@ def _materialize_source_groups(
             (acc.to_cited_url() for acc in url_buckets[domain].values()),
             key=lambda u: (-u.citation_count, u.normalized_url),
         )
+        limit = (url_limit_by_domain or {}).get(domain)
+        if limit is not None:
+            urls = urls[:limit]
         groups.append(
             SourceGroup(
                 normalized_domain=domain,

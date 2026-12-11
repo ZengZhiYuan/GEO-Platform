@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.response import fail, success
+from app.core.exceptions import BusinessException
+from app.core.response import success
 from app.geo_monitoring.services import collection as collection_service
 
 logger = logging.getLogger(__name__)
@@ -54,12 +55,20 @@ def molizhishu_callback(
         result = collection_service.handle_molizhishu_callback(db, payload)
     except Exception:
         logger.exception("molizhishu callback handler failed")
-        return fail(code=50001, message="callback processing failed")
+        raise BusinessException(
+            code=50001, message="callback processing failed", status_code=200
+        ) from None
 
     if result.outcome == "invalid_payload":
-        return fail(code=42201, message=result.message or "invalid callback payload")
+        raise BusinessException(
+            code=42201,
+            message=result.message or "invalid callback payload",
+            status_code=200,
+        )
     if result.outcome == "task_not_found":
-        return fail(code=40401, message="query task not found")
+        raise BusinessException(
+            code=40401, message="query task not found", status_code=200
+        )
 
     return success(
         {

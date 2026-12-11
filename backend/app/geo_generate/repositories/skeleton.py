@@ -158,6 +158,7 @@ def create_run(
     window_end: datetime,
     top_n: int,
     params: dict | None,
+    schedule_execution_log_id: int | None = None,
 ) -> SkeletonAnalysisRun:
     row = SkeletonAnalysisRun(
         project_id=project_id,
@@ -166,6 +167,7 @@ def create_run(
         window_end=window_end,
         top_n=top_n,
         params=params,
+        schedule_execution_log_id=schedule_execution_log_id,
     )
     db.add(row)
     db.flush()
@@ -937,6 +939,6 @@ def get_current_succeeded_guide(
     guide, task = row
     if guide is None or not (guide.guide_markdown or "").strip():
         # 可用性只看 guide_markdown：Stage C 由服务端渲染保证其非空；
-        # guide_json（v8 契约）为附带产物，不参与可用性判定。
+        # guide_json（v9 契约）为附带产物，不参与可用性判定。
         return None
     return run, SkeletonGuideRecord(guide=guide, task=task)

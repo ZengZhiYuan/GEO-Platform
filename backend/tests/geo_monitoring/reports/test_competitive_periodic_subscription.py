@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.geo_monitoring.models import GeoReportTemplateSubscription
 from app.geo_monitoring.reports.storage import GeoReport
+from app.models.schedule import GeoSchedule, GeoScheduleExecutionLog
 from app.geo_monitoring.services.template_subscription import (
     get_template_subscription,
     upsert_template_subscription,
@@ -171,6 +172,108 @@ def test_subscription_batch_defaults_to_all_projects_and_disabled_skipped(
         assert count == []
 
 
+def test_subscription_batch_links_new_reports_to_execution_log(
+    db, session_factory, monkeypatch
+):
+    """计划批次新建报告写 schedule_execution_log_id，并记录预期数。"""
+    seed_competitive_periodic_project(session_factory, report_type="weekly")
+    schedule = GeoSchedule(
+        name="weekly subscription",
+        task_type="competitive_subscription",
+        scope_type="global",
+        managed_by="platform",
+        trigger_type="cron",
+        cron_expr="0 7 * * mon",
+        timezone="Asia/Shanghai",
+        enabled=True,
+        misfire_policy="fire_once",
+        task_payload={"report_type": "weekly"},
+    )
+    db.add(schedule)
+    db.commit()
+    log = GeoScheduleExecutionLog(
+        schedule_id=schedule.id,
+        planned_fire_time=WEEK_END,
+        actual_fire_time=WEEK_END,
+        status="success",
+        business_status="pending",
+        idempotency_key=f"schedule:{schedule.id}:{WEEK_END.isoformat()}",
+        attempt_count=1,
+    )
+    db.add(log)
+    db.commit()
+
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda _id: None)
+    result = report_actor.run_competitive_subscription_batch.fn(
+        "weekly", WEEK_START.isoformat(), WEEK_END.isoformat(), log.id
+    )
+
+    with session_factory() as sf:
+        reports = sf.execute(
+            select(GeoReport).where(
+                GeoReport.period_start == WEEK_START,
+                GeoReport.template_code == "competitive_periodic_v2",
+            )
+        ).scalars().all()
+        stored = sf.get(GeoScheduleExecutionLog, log.id)
+    assert result["created"] == 1
+    assert len(reports) == 1
+    assert reports[0].schedule_execution_log_id == log.id
+    assert stored.status == "success"
+    assert stored.business_status == "dispatched"
+    assert stored.business_expected_count == 1
+
+
+def test_subscription_batch_retry_does_not_clear_expected_count(
+    db, session_factory, monkeypatch
+):
+    """幂等重试看到 0 个新建报告时，不得把首次预期数覆盖为 0。"""
+    seed_competitive_periodic_project(session_factory, report_type="weekly")
+    schedule = GeoSchedule(
+        name="weekly subscription retry",
+        task_type="competitive_subscription",
+        scope_type="global",
+        managed_by="platform",
+        trigger_type="cron",
+        cron_expr="0 7 * * mon",
+        timezone="Asia/Shanghai",
+        enabled=True,
+        misfire_policy="fire_once",
+        task_payload={"report_type": "weekly"},
+    )
+    db.add(schedule)
+    db.commit()
+    log = GeoScheduleExecutionLog(
+        schedule_id=schedule.id,
+        planned_fire_time=WEEK_END,
+        actual_fire_time=WEEK_END,
+        status="success",
+        business_status="pending",
+        idempotency_key=f"schedule:{schedule.id}:{WEEK_END.isoformat()}",
+        attempt_count=1,
+    )
+    db.add(log)
+    db.commit()
+
+    monkeypatch.setattr(report_actor.generate_report_task, "send", lambda _id: None)
+    first = report_actor.run_competitive_subscription_batch.fn(
+        "weekly", WEEK_START.isoformat(), WEEK_END.isoformat(), log.id
+    )
+    second = report_actor.run_competitive_subscription_batch.fn(
+        "weekly", WEEK_START.isoformat(), WEEK_END.isoformat(), log.id
+    )
+
+    with session_factory() as sf:
+        stored = sf.get(GeoScheduleExecutionLog, log.id)
+        reports = sf.execute(
+            select(GeoReport).where(GeoReport.schedule_execution_log_id == log.id)
+        ).scalars().all()
+    assert first["created"] == 1
+    assert second["created"] == 0
+    assert len(reports) == 1
+    assert stored.business_expected_count == 1
+
+
 def test_subscription_prompt_ids_flow_into_report_snapshot(
     db, session_factory, monkeypatch
 ):
@@ -197,7 +300,7 @@ def test_subscription_prompt_ids_flow_into_report_snapshot(
         ).scalars().first()
     assert row is not None
     assert row.data_scope_snapshot["prompt_ids"] == [1, 2]
-    # 未配置 prompt_ids 的订阅 → 默认全量（快照无 prompt_ids）
+    # 未配置 prompt_ids 的订阅 → 默认全量（v4 快照 prompt_ids=null）
     plain = seed_competitive_periodic_project(session_factory, report_type="weekly")
     with session_factory() as sf:
         upsert_template_subscription(
@@ -215,7 +318,8 @@ def test_subscription_prompt_ids_flow_into_report_snapshot(
                 GeoReport.template_code == "competitive_periodic_v2",
             )
         ).scalars().first()
-    assert row2.data_scope_snapshot is None or "prompt_ids" not in (row2.data_scope_snapshot or {})
+    assert row2.data_scope_snapshot.get("prompt_ids") is None
+    assert row2.report_weekly_operations_snapshot is not None
 
 
 def test_subscription_batch_no_data_skipped(db, session_factory, monkeypatch):
@@ -256,7 +360,12 @@ def test_subscription_handler_dispatches_batch_with_planned_period(
     )
     handle_competitive_subscription(context, session_factory=session_factory)
     assert sent == [
-        ("weekly", "2026-08-24T00:00:00+08:00", "2026-08-31T00:00:00+08:00")
+        (
+            "weekly",
+            "2026-08-24T00:00:00+08:00",
+            "2026-08-31T00:00:00+08:00",
+            1,
+        )
     ]
 
 def test_p12_prompt_ids_precheck_skips_no_data(session_factory, monkeypatch):

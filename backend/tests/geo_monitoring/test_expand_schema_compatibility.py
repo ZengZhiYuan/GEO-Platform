@@ -384,6 +384,8 @@ def test_renamed_sentiment_table_keeps_columns_and_constraints():
         "extraction_model_provider",
         "extraction_model_name",
         "extraction_version",
+        # 0065 第一期评价词引用溯源：可重建的解析元数据（NULL=未处理）
+        "citation_resolution_json",
     }
     # 约束/索引名称保留旧前缀为设计 §3.2 接受的偏差
     check_names = {
@@ -407,5 +409,7 @@ def test_renamed_sentiment_table_keeps_columns_and_constraints():
         "ix_geo_observation_sentiment_phrase_brand_sentiment",
         "ix_geo_observation_sentiment_phrase_sentiment_norm",
     }
-    # 与 0029 创建的定义一致（设计 §6.3）
-    assert _migration_0029_sentiment_columns() == {c.name for c in table.columns}
+    # 与 0029 创建的定义一致（设计 §6.3），并允许后续增量迁移新增可空列
+    assert _migration_0029_sentiment_columns() | {
+        "citation_resolution_json"
+    } == {c.name for c in table.columns}

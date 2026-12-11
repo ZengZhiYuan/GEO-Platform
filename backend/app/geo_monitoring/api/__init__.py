@@ -38,6 +38,9 @@ from app.geo_monitoring.api.analysis_filter_options import (
 from app.geo_monitoring.api.template_subscription import (
     router as template_subscription_router,
 )
+from app.geo_monitoring.api.weekly_report_inputs import (
+    router as weekly_report_inputs_router,
+)
 from app.geo_monitoring.api.llm_call_logs import router as llm_call_logs_router
 
 _SUB_ROUTERS = (
@@ -64,6 +67,7 @@ _SUB_ROUTERS = (
     llm_call_logs_router,
     dashboard_router,
     reports_router,
+    weekly_report_inputs_router,
     template_subscription_router,
     provider_brand_analysis_router,
     work_citation_tracking_router,

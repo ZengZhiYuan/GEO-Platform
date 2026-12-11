@@ -16,13 +16,21 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import BusinessException
 from app.geo_monitoring.reports.competitive_periodic_scope import (
     build_fresh_periodic_scope_snapshot,
+    is_fresh_scope_snapshot,
 )
 from app.geo_monitoring.reports.period import (
     PERIODIC_REPORT_TIMEZONE,
     PERIODIC_REPORT_TYPES,
     is_natural_period,
 )
+from app.geo_monitoring.reports.report_source_optimization import canonical_json_hash
 from app.geo_monitoring.reports.storage import GeoReport, is_stale_generating_report
+from app.geo_monitoring.reports.weekly_operations_facts import (
+    freeze_weekly_operations_scope,
+)
+from app.geo_monitoring.services.weekly_report_inputs import (
+    get_latest_weekly_report_input,
+)
 from app.geo_monitoring.reports.template_registry import (
     COMPETITIVE_PERIODIC_V2,
     STRUCTURED,
@@ -826,6 +834,41 @@ def _fresh_scope_snapshot(
     return snapshot
 
 
+def _latest_weekly_input(db: Session, project_id: int, request):
+    """本周期最新已确认运营材料；仅二期周报启用。"""
+    if (
+        request.template_code != COMPETITIVE_PERIODIC_V2
+        or request.report_type != "weekly"
+    ):
+        return None
+    return get_latest_weekly_report_input(
+        db, project_id, request.period_start, request.period_end
+    )
+
+
+def _attach_weekly_operations_scope(
+    db: Session, project_id: int, request, report: GeoReport
+) -> None:
+    """受理阶段冻结自动来源或既有材料及基准范围（短事务内，不投递 Worker）。"""
+    if request.template_code != COMPETITIVE_PERIODIC_V2 or request.report_type != "weekly":
+        return
+    input_row = _latest_weekly_input(db, project_id, request)
+    if not is_fresh_scope_snapshot(report.data_scope_snapshot):
+        # 启用三节的报告必须携带受理时物化的 v4 范围；不回退选最近 Run
+        raise BusinessException(
+            message="周报运营复盘启用时缺少冻结数据范围", code=40060
+        )
+    db.flush()  # 生成报告 ID，供冻结快照记录 report_id
+    scope = freeze_weekly_operations_scope(db, report, input_row)
+    snapshot = {
+        "schema_version": 1,
+        "phase": "accepted",
+        "scope": scope.to_payload(),
+    }
+    report.report_weekly_operations_snapshot = snapshot
+    report.report_weekly_operations_hash = canonical_json_hash(snapshot)
+
+
 def _next_generation(source: GeoReport | None) -> int:
     """保留的一期派生路径版本号：无前驱为 1，否则为前驱 generation_no + 1。
 
@@ -918,6 +961,7 @@ def _trigger_fresh_force_regenerated(
             db, project_id, request, source, snapshot, generation_no=next_no
         )
         try:
+            _attach_weekly_operations_scope(db, project_id, request, report)
             db.commit()
         except IntegrityError as exc:
             db.rollback()
@@ -1033,47 +1077,58 @@ def _trigger_default_flow(
             error_message=error_message,
         )
 
-    scope = resolve_metric_scope(
-        db,
-        project_id,
-        run_id=None,
-        start_at=request.period_start,
-        end_at=request.period_end,
-        end_exclusive=True,
-    )
-    if not scope.run_ids or scope.anchor_run_id is None:
-        return PeriodicReportTriggerResult(project_id, "no_data", None)
-    # 预检与渲染同口径：勾选的 Prompt 范围内无有效观测 → no_data 跳过，不建档投递。
-    # scope 层 prompt_ids 只参与指纹、不裁剪 run 集合，必须按观测表额外校验。
-    if request.prompt_ids and not _has_valid_observations_for_prompts(
-        db, project_id, scope.run_ids, request.prompt_ids
-    ):
-        return PeriodicReportTriggerResult(project_id, "no_data", None)
-
-    report = GeoReport(
-        project_id=project_id,
-        run_id=None,
-        status="pending",
-        # 新建报告按模板首选格式（二期 html / 一期 pdf）；历史 PDF 行不受影响
-        format=preferred_periodic_format(request.template_code),
-        file_name=periodic_file_name(
-            request.report_type,
-            request.period_start,
-            request.period_end,
-            brand_name=_resolve_target_brand_name(db, project_id),
-            template_code=request.template_code,
-        ),
-        relative_storage_path=None,
-        report_type=request.report_type,
-        template_code=request.template_code,
-        period_start=request.period_start,
-        period_end=request.period_end,
-        # 建档时快照：勾选 Prompt 范围 + 订阅封面配置（排队/重试期间订阅变更不影响本报告）
-        data_scope_snapshot=_build_creation_snapshot(db, project_id, request),
-    )
-    stamp_tenant_fields(report)
-    db.add(report)
     try:
+        if request.template_code == COMPETITIVE_PERIODIC_V2 and request.report_type == "weekly":
+            # 二期周报默认启用三节：受理时冻结 v4 范围和已有数据库事实，
+            # 兼容既有材料；排队期间的新事实通过 fresh 进入下一代。
+            snapshot = _fresh_scope_snapshot(db, project_id, request)
+            if snapshot is None:
+                return PeriodicReportTriggerResult(project_id, "no_data", None)
+            report = _create_fresh_generation(
+                db, project_id, request, None, snapshot, generation_no=1
+            )
+            _attach_weekly_operations_scope(db, project_id, request, report)
+        else:
+            scope = resolve_metric_scope(
+                db,
+                project_id,
+                run_id=None,
+                start_at=request.period_start,
+                end_at=request.period_end,
+                end_exclusive=True,
+            )
+            if not scope.run_ids or scope.anchor_run_id is None:
+                return PeriodicReportTriggerResult(project_id, "no_data", None)
+            # 预检与渲染同口径：勾选的 Prompt 范围内无有效观测 → no_data 跳过，不建档投递。
+            # scope 层 prompt_ids 只参与指纹、不裁剪 run 集合，必须按观测表额外校验。
+            if request.prompt_ids and not _has_valid_observations_for_prompts(
+                db, project_id, scope.run_ids, request.prompt_ids
+            ):
+                return PeriodicReportTriggerResult(project_id, "no_data", None)
+
+            report = GeoReport(
+                project_id=project_id,
+                run_id=None,
+                status="pending",
+                # 新建报告按模板首选格式（二期 html / 一期 pdf）；历史 PDF 行不受影响
+                format=preferred_periodic_format(request.template_code),
+                file_name=periodic_file_name(
+                    request.report_type,
+                    request.period_start,
+                    request.period_end,
+                    brand_name=_resolve_target_brand_name(db, project_id),
+                    template_code=request.template_code,
+                ),
+                relative_storage_path=None,
+                report_type=request.report_type,
+                template_code=request.template_code,
+                period_start=request.period_start,
+                period_end=request.period_end,
+                # 建档时快照：勾选 Prompt 范围 + 订阅封面配置（排队/重试期间订阅变更不影响本报告）
+                data_scope_snapshot=_build_creation_snapshot(db, project_id, request),
+            )
+            stamp_tenant_fields(report)
+            db.add(report)
         db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()

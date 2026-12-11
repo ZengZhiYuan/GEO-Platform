@@ -305,6 +305,7 @@ bash scripts/build.sh
                         'worker-geo-generate',
                         'worker-skeleton-task',
                         'worker-maintenance',
+                        'state-exporter',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')

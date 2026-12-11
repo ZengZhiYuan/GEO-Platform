@@ -49,6 +49,8 @@ AnalysisStatesByKey = dict[tuple[str, int], Any]
 @dataclass(frozen=True)
 class ClassifiedCitation:
     citation_no: int
+    provider_index: int | None = None
+    citation_no_source: str | None = None
     title: str | None = None
     url: str | None = None
     domain: str | None = None
@@ -170,6 +172,8 @@ def build_citation_rows(
             id=fact_id,
             observation_id=observation_id,
             citation_no=item.citation_no,
+            provider_index=item.provider_index,
+            citation_no_source=item.citation_no_source,
             title=item.title,
             url=item.url,
             domain=item.domain,
@@ -604,6 +608,8 @@ def normalize_run_observation_facts(db: Session, run_id: int) -> None:
         citations_by_observation[citation.observation_id].append(
             {
                 "citation_no": citation.citation_no,
+                "provider_index": citation.provider_index,
+                "citation_no_source": citation.citation_no_source,
                 "title": citation.title,
                 "url": citation.url,
                 "domain": citation.domain,

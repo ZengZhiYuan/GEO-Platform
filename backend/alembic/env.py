@@ -10,6 +10,8 @@ from app.core.config import settings
 import app.geo_monitoring.models  # noqa: F401
 import app.geo_generate.models  # noqa: F401
 import app.geo_monitoring.observation_models  # noqa: F401
+import app.geo_monitoring.source_article_models  # noqa: F401
+import app.geo_monitoring.weekly_report_input_models  # noqa: F401
 import app.models.id_segment  # noqa: F401
 import app.models.llm_call_log  # noqa: F401
 # 统一定时调度公共模型（Release B 映射 geo_schedule* 最终物理表名）
