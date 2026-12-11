@@ -137,6 +137,15 @@ archive_sha256 `c79a7ee3…e57850`），由 `../scripts/import-upstream.ps1` 导
 
 ---
 
+## 测试稳定性修复（2026-12-11，连接成功率统计）
+
+- **背景**：升级后的 Jenkins 在 `TestConnSuccessRateTracker/fifty-percent-success` 读到初始统计（100%、0 条连接），与预期的 50%、2 条连接不符。原测试仅等待固定 1 秒，未同步每 500 毫秒执行的后台计算与后续两项 Gauge 写入；记录还会在 2 秒后过期，断言依赖调度时机。通过临时 Go overlay 将下一次计算延迟至 1.5 秒并先等待初始空报告，稳定复现相同的四项失败。
+- **修复范围**：仅修改 `pkg/smokescreen/conntrack/conn_tracker_test.go`。等待新计算时间、成功率、连接数及两项 Gauge 全部满足预期（最长 5 秒）；成功率、去重和域名归一化用例禁用记录过期，过期用例独立使用短窗口，并要求计算发生在过期之后。测试禁用 janitor 且检查已插入记录数，确保覆盖过期记录过滤，而非仅检查缓存清理后的空结果。全部原有成功率和指标断言保留。
+- **发布影响**：无生产代码、依赖、API、数据库或配置变更，不跳过测试、不降低安全门禁；测试文件与本文档参与 fork 指纹，会刷新构建身份。
+- **验证**：锁定 Go 1.27.5 Linux builder 下，相同的 1.5 秒延迟场景连续 3 次通过；`TestConnSuccessRateTracker` 在 `-race -count=50 -cpu=1,2,4` 下通过（150 轮、750 个子用例）。确定性全量 race、四项本地 cmd 安全测试和 `go vet ./...` 全部通过；gofmt、`git diff --check` 与 CodeGraph 同步检查通过。
+
+---
+
 ## 说明
 
 - 基线一致性：任何重新执行 `../scripts/import-upstream.ps1` 都会将 `fork/` 重置回上游基线（仅保留本 PATCHES.md）；实施补丁后重跑导入会丢失补丁，需先导出补丁再重放。
