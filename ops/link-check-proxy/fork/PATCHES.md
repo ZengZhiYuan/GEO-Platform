@@ -127,6 +127,16 @@ archive_sha256 `c79a7ee3…e57850`），由 `../scripts/import-upstream.ps1` 导
 
 ---
 
+## 依赖升级（2026-12-11，Go 12 月安全批）
+
+- **背景**：Jenkins govulncheck 门禁报 `59 affecting / 28 module-level`，涉及 `GO-2026-7037`、`7038`、`7039`、`7049`、`7051`、`7052`。原 builder Go 1.27.4 和 x/net v0.62.0 落在相关漏洞影响范围内。
+- **变更范围**：builder 升为 Go 1.27.5，锁定 Docker 官方 OCI image index `golang@sha256:136941523eae697a27517a6ecc060bdb3638096779dc6159a0760eb4f784a0cd`；通过注册表 manifest/config 的 SHA-256 校验及 linux/amd64 配置中的 `GOLANG_VERSION=1.27.5` 核对版本。x/net 升至 v0.64.0，Go 工具同步更新 x/mod v0.42.0、x/sync v0.25.0、x/sys v0.50.0、x/text v0.44.0、x/tools v0.52.0，以及 `go.sum` / `vendor/`；最低 Go 语言版本仍为 1.26.0。
+- **补丁保留**：vendor 重生成后恢复 goproxy 的 CONNECT 钩子和 versioninfo 的 `DirtyBuild=false` 定制；两个模块分别 17 / 7 个文件的清单及 SHA-256 与升级前逐文件一致。
+- **发布影响**：无 API、数据库、配置项或采集生命周期变更；runtime 和扫描工具锁引用保持原值。builder 锁引用及 fork 指纹变化将触发代理镜像重建；保留 govulncheck 0 affecting、Trivy 0 HIGH/CRITICAL 门禁。
+- **验证**：Go 1.27.5 下 `go mod verify` 与 Linux/amd64 `CGO_ENABLED=0 go build -mod=vendor -trimpath` 通过；锁定 Linux builder 下确定性 `go test -race -tags nointegration ./... -count=1`、四项本地 cmd 安全测试及 `go vet ./...` 均通过。govulncheck v1.7.0（Windows 主机运行、Linux/amd64 扫描目标，Go 1.27.5）使用 `2026-12-10T21:46:02Z` 更新的漏洞库，输出 256 条 JSON 记录、0 affecting、0 module-level。部署契约中 link-check 专项 6 项通过。全量部署契约在升级前已存在 1 项失败（生成域 `.env.example` 的 skeleton combo 配置默认值与测试期望不一致），另 44 项通过，本次不修改该无关项。尚未执行完整 Ubuntu `build.sh` 镜像 / SBOM / Trivy 链路，交由 Jenkins 继续验收；本地未生成可发布镜像 digest。
+
+---
+
 ## 说明
 
 - 基线一致性：任何重新执行 `../scripts/import-upstream.ps1` 都会将 `fork/` 重置回上游基线（仅保留本 PATCHES.md）；实施补丁后重跑导入会丢失补丁，需先导出补丁再重放。
