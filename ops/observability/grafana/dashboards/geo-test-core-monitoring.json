@@ -35,7 +35,7 @@
     "to": "now"
   },
   "timepicker": {},
-  "timezone": "browser",
+  "timezone": "Asia/Shanghai",
   "title": "GEO 核心业务结果监控",
   "uid": "geo-test-core-monitoring",
   "version": 1,
@@ -406,7 +406,7 @@
       "id": 6,
       "type": "table",
       "title": "6. 每日采集/分析 Run 完成情况",
-      "description": "Asia/Shanghai 自然日 today/yesterday。expected=计划槽位，created=实际 Run，collection_completed/analysis_completed/run_completed 只统计 completed；partial_success、failed、cancelled、skipped、pending、running 及 missed/timed_out/analysis_non_completed 分开显示。面板只在 DB 采集成功且快照未过期时返回数据。",
+      "description": "Asia/Shanghai 自然日 today/yesterday，均仅统计项目当前 monitoring_paused=false 的计划槽位和实际 Run；暂停项目排除，恢复后重新纳入，不还原历史暂停时段。expected=计划槽位，created=实际 Run，collection_completed/analysis_completed/run_completed 只统计 completed；partial_success、failed、cancelled、skipped、pending、running 及 missed/timed_out/analysis_non_completed 分开显示。面板只在 DB 采集成功且快照未过期时返回数据。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -478,8 +478,8 @@
     {
       "id": 7,
       "type": "table",
-      "title": "7. 每周报告完成情况",
-      "description": "generation_week=计划触发所在自然周；content period=报告内容覆盖的自然周。expected/created/completed 来自关联 geo_report 最终业务状态；调度 success、消息入队、Worker 开始执行都不算 completed。pending/generating 与未到期不判失败。",
+      "title": "每周报告生成与完成情况（份）",
+      "description": "按上海最近两个已结束自然周，精确匹配 period_start/period_end；已生成报告=最新未删除记录，包含pending/generating/failed，只有completed是完成。版本按generation_no DESC、id DESC选择，PDF/HTML不拆身份，重生成仍属原内容周。已有报告全部完成不证明历史应出齐全；批次应新建数不含重用报告，历史分母未知。报告数量只依赖本环境单副本exporter、DB刷新、新鲜度与事实查询完整性；历史批次关联不足单列。计划时间取调度配置、时间戳只乘1000转毫秒，按Asia/Shanghai显示；内容结束左闭右开。周一07:00前未到期，5分钟调度宽限内处理中；空周期不标全部完成。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -496,8 +496,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(\n  label_replace(geo_weekly_report_schedule_expected, \"metric\", \"schedule_expected\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_schedule_created, \"metric\", \"schedule_created\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_expected, \"metric\", \"expected\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_created, \"metric\", \"created\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_completed, \"metric\", \"completed\", \"__name__\", \".*\")\n  or (label_replace(geo_weekly_report_not_completed, \"metric\", \"not_completed\", \"__name__\", \".*\") > 0)\n  or (label_replace(geo_weekly_report_skipped, \"metric\", \"skipped\", \"__name__\", \".*\") > 0)\n  or (label_replace(geo_weekly_report_unknown, \"metric\", \"unknown\", \"__name__\", \".*\") > 0)\n  or (label_replace(geo_weekly_report_outcome, \"metric\", \"outcome\", \"__name__\", \".*\") > 0)\n  or label_replace(geo_weekly_report_content_period_start_timestamp_seconds, \"metric\", \"content_start\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_content_period_end_timestamp_seconds, \"metric\", \"content_end\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_generation_period_start_timestamp_seconds, \"metric\", \"generation_start\", \"__name__\", \".*\")\n  or label_replace(geo_weekly_report_generation_period_end_timestamp_seconds, \"metric\", \"generation_end\", \"__name__\", \".*\")\n)\nand on() (geo_observability_db_collect_success == 1)\nand on() (geo_observability_snapshot_stale == 0)",
-          "legendFormat": "{{generation_week}} {{metric}} {{reason}} {{outcome}}",
+          "expr": "label_replace((((((max by(content_week) (geo_weekly_report_inventory_period_start_timestamp_seconds{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"})) * 1000) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"内容周开始（上海）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_period_end_timestamp_seconds{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"})) * 1000) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"内容周结束（不含，上海）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (label_replace(geo_weekly_report_planned_generation_timestamp_seconds{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_planned_generation_timestamp_seconds{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) * 1000) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"计划生成时间（上海）\", \"\", \"\")\n or \nlabel_replace((((((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"failed\"})) > 0) * 0 + 3) or ((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"pending\"})) + (max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"generating\"}))) > 0) * 0 + 2) or (((max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"})) == 0) * 0) or ((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"completed\"})) == (max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"})) > 0)) * 0 + 1)) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"已有报告状态\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"已生成报告（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"completed\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"已完成（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"pending\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"待处理（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"generating\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"生成中（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_status{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",status=\"failed\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"失败（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_version_rows{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"全部版本记录（条）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_version_rows{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"})) - on(content_week) (max by(content_week) (geo_weekly_report_inventory_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"额外版本记录（条）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_unlinked{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}))) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"未关联调度的最新报告（份）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (geo_weekly_report_inventory_unlinked{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"})) == bool 0) and on(content_week) ((max by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on(content_week) (count by(content_week) (geo_weekly_report_inventory_query_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"批次关联证据\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (label_replace(geo_weekly_report_schedule_expected{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_schedule_expected{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\")))) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"应执行调度次数（已到期，次）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_schedule_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\")))) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"实际调度次数（次）\", \"\", \"\")\n or \nlabel_replace((((((max by(content_week) (label_replace(geo_weekly_report_expected{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_expected{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_evidence_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_evidence_complete{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) and on(content_week) ((max by(content_week) (label_replace(geo_weekly_report_schedule_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_schedule_created{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) > 0)) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"本批次应新建报告（份）\", \"\", \"\")\n or \nlabel_replace(((((((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"empty\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"empty\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 0 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"all_completed\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"all_completed\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 1 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"in_progress\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"in_progress\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 2 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"anomaly\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"anomaly\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 3 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"unknown\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"unknown\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 4 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"skipped\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"skipped\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 5 or ((max by(content_week) (label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"this_week\",outcome=\"not_yet_due\"}, \"content_week\", \"last_week\", \"generation_week\", \".*\") or label_replace(geo_weekly_report_outcome{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\",generation_week=\"last_week\",outcome=\"not_yet_due\"}, \"content_week\", \"week_before_last\", \"generation_week\", \".*\"))) == 1) * 0 + 6) and on() ((min(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(up{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (count(geo_observability_db_collect_success{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1) and on() (min(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 0) and on() (count(geo_observability_snapshot_stale{job=\"geo-application-metrics\",environment=\"test\",component=\"state-exporter\"}) == 1)))) or on(content_week) (label_replace(vector(0/0), \"content_week\", \"last_week\", \"\", \"\") or label_replace(vector(0/0), \"content_week\", \"week_before_last\", \"\", \"\"))), \"item\", \"批次验收状态\", \"\", \"\")",
+          "legendFormat": "",
           "refId": "A",
           "range": false,
           "instant": true,
@@ -507,15 +507,21 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "noValue": "未知",
-          "custom": {
-            "align": "auto",
-            "cellOptions": {
-              "type": "auto"
-            },
-            "inspect": false
-          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "未知 / 数据不可用",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "nan",
+                "result": {
+                  "text": "未知 / 数据不可用",
+                  "color": "orange"
+                }
+              }
+            }
+          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -529,13 +535,289 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byRegexp",
-              "options": ".*_(start|end)"
+              "id": "byName",
+              "options": "内容周开始（上海）"
             },
             "properties": [
               {
                 "id": "unit",
-                "value": "dateTimeAsIso"
+                "value": "dateTimeAsLocal"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "内容周开始（上海）"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 185
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "内容周结束（不含，上海）"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsLocal"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "内容周结束（不含，上海）"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 185
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "计划生成时间（上海）"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dateTimeAsLocal"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "计划生成时间（上海）"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 185
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "报告覆盖周"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "last_week": {
+                        "text": "上一自然周"
+                      },
+                      "week_before_last": {
+                        "text": "上上自然周"
+                      }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "未知 / 数据不可用",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "报告覆盖周"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 200
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "已有报告状态"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "无已生成报告",
+                        "color": "text"
+                      },
+                      "1": {
+                        "text": "已有报告全部完成",
+                        "color": "text"
+                      },
+                      "2": {
+                        "text": "报告处理中",
+                        "color": "blue"
+                      },
+                      "3": {
+                        "text": "最新报告有失败",
+                        "color": "red"
+                      }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "未知 / 数据不可用",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "已有报告状态"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 200
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "批次关联证据"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "关联不足，待核实",
+                        "color": "orange"
+                      },
+                      "1": {
+                        "text": "已有报告均有调度关联",
+                        "color": "text"
+                      }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "未知 / 数据不可用",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "批次关联证据"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 200
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "批次验收状态"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "无批次"
+                      },
+                      "1": {
+                        "text": "本批次新建完成",
+                        "color": "text"
+                      },
+                      "2": {
+                        "text": "批次处理中",
+                        "color": "blue"
+                      },
+                      "3": {
+                        "text": "漏调度或批次异常",
+                        "color": "red"
+                      },
+                      "4": {
+                        "text": "批次待核实（历史应出未知）",
+                        "color": "orange"
+                      },
+                      "5": {
+                        "text": "有意跳过"
+                      },
+                      "6": {
+                        "text": "未到生成时间",
+                        "color": "blue"
+                      }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "nan",
+                      "result": {
+                        "text": "未知 / 数据不可用",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "批次验收状态"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 200
               }
             ]
           }
@@ -543,8 +825,54 @@
       },
       "options": {
         "showHeader": true,
-        "cellHeight": "sm"
-      }
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "transformations": [
+        {
+          "id": "groupingToMatrix",
+          "options": {
+            "columnField": "item",
+            "rowField": "content_week",
+            "valueField": "Value",
+            "emptyValue": "null"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "content_week": "报告覆盖周",
+              "content_week\\item": "报告覆盖周",
+              "content_week / item": "报告覆盖周"
+            },
+            "indexByName": {
+              "content_week\\item": 0,
+              "content_week": 0,
+              "报告覆盖周": 0,
+              "内容周开始（上海）": 1,
+              "内容周结束（不含，上海）": 2,
+              "计划生成时间（上海）": 3,
+              "已有报告状态": 4,
+              "已生成报告（份）": 5,
+              "已完成（份）": 6,
+              "待处理（份）": 7,
+              "生成中（份）": 8,
+              "失败（份）": 9,
+              "全部版本记录（条）": 10,
+              "额外版本记录（条）": 11,
+              "未关联调度的最新报告（份）": 12,
+              "批次关联证据": 13,
+              "应执行调度次数（已到期，次）": 14,
+              "实际调度次数（次）": 15,
+              "本批次应新建报告（份）": 16,
+              "批次验收状态": 17
+            }
+          }
+        }
+      ]
     },
     {
       "id": 8,

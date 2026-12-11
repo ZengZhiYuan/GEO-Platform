@@ -1,5 +1,93 @@
 # GEO 生成与分析功能变更
 
+## 2026-12-03 整体分析输入预算默认值上调至 500000 字符
+
+### 变更摘要
+
+`GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS` 默认 system+user 字符预算从 30000 上调为 500000，同步 Settings 默认值、run 创建快照回退、执行回退、探查脚本默认值与 `.env.example`。
+
+触发背景：多信源、多骨架的大 run（如 22 套成功骨架）在 30000 下无法装入「全部骨架 + 每组一篇证据」，`run_analysis` 任务以 `context_budget_exceeded` 失败，父 run 保持 succeeded 而 `analysis_reason` 为空，周配置因此不推送。
+
+### 影响范围
+
+- [config.py](../../backend/app/core/config.py)、[pipeline.py](../../backend/app/geo_generate/services/skeleton/pipeline.py)、[run_analysis_execution.py](../../backend/app/geo_generate/services/skeleton/run_analysis_execution.py)、[skeleton_run_analysis_probe.py](../../backend/scripts/geo_generate/skeleton_run_analysis_probe.py)、[.env.example](../../.env.example)：默认值与回退值统一为 500000。
+- 预算只是上限，不增加实际发送内容；仍未超限的 run 行为不变。
+- 已创建 run 的预算冻结在 `params.run_analysis_max_prompt_chars`，默认值调整不回溯；这类 run 需运维单独调整参数后重跑。
+- 无数据库迁移、无 API 契约变化。部署时应确认该值不超过实际模型窗口可容纳的输入长度。
+
+### 验证方式
+
+- 更新配置默认值断言，运行 `pytest backend/tests/geo_generate/skeleton/test_skeleton_config.py` 及 `run_analysis` 相关专项测试。
+
+## 2026-12-02 暂停小红书（xiaohongshu.com）骨架生成
+
+### 变更摘要
+
+业务决定暂停小红书站点的骨架生成。Stage A 新增业务排除集合 `EXCLUDED_SOURCE_DOMAINS = {"xiaohongshu.com"}`：
+
+- 即使部署环境的 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 包含该域名，也不会被选中；
+- 新 run 的白名单快照不再写入该域名，`top_n` 按过滤后的候选数统计；
+- 存量 pending run 的白名单快照即使包含该域名，Stage A 最终聚合时同样过滤，不产生分类任务。
+
+`db_citation` 路由、单站 200 URL 上限与平台字数档位实现保留未删除，未来恢复时只需从 `EXCLUDED_SOURCE_DOMAINS` 移除该域名。
+
+### 影响范围
+
+- [citations.py](../../backend/app/geo_generate/services/skeleton/citations.py)：新增 `EXCLUDED_SOURCE_DOMAINS`，`_normalize_whitelist` 统一过滤配置与存量快照。
+- [pipeline.py](../../backend/app/geo_generate/services/skeleton/pipeline.py)：创建 run 时过滤排除域名，不写入 `params.source_domain_whitelist` 与 `top_n`。
+- 无数据库迁移、无 API 契约变化；已创建并已派发分类/组合 task 的 run 不会被回溯取消（如需清理由运维单独处理）。
+
+### 验证方式
+
+- 新增 `test_business_excluded_domain_never_selected`（白名单含小红书时不产生 SourceGroup）、`test_business_excluded_domains_constant_is_explicit`、`test_create_skeleton_run_filters_business_excluded_domain`（快照与 `top_n` 同步过滤）。
+- 原小红书 200 截断与 URL 上限映射测试改用通用域名，继续覆盖通用机制。
+- `pytest backend/tests/geo_generate/skeleton/test_skeleton_citations.py test_skeleton_pipeline.py test_skeleton_preparation.py`：45 passed。
+
+## 2026-12-01 骨架正文按信源域名分流为三路获取（db_citation / everyinfra_api / crawler）
+
+### 变更摘要
+
+骨架分析 Stage B 的正文获取从「HTTP 抽取 → Playwright 兜底」单一爬虫路径，收敛为按信源域名分流的三条路线，共用现有 7 天正文缓存与下游分类/合成链路：
+
+- 小红书 `xiaohongshu.com`：数据库直供（`db_citation`），复用监测引用表中窗口内非品牌导向引用的 `quoted_text`，取每个 URL 最长非空文本，不发网络请求、不启动 Playwright；无非空正文记 `failed / empty_content`。
+- 知乎 `zhuanlan.zhihu.com`、`zhihu.com` 与抖音 `iesdouyin.com`、`douyin.com`、`m.douyin.com`：走新建的 `EveryInfraClient` 调用 EveryInfra Social API（知乎 `content_detail`、抖音 `video`）；失败、超时、缺密钥或正文为空时直接标该 URL 失败，不回退爬虫。
+- 其他域名：保持现有爬虫路线（HTTP 抽取 → Playwright 兜底）。
+
+EveryInfra 客户端边界（评审后补强）：
+
+- `EVERYINFR_APIKEY` 在构造时去除首尾空白与换行，避免 `Authorization` 头非法；纯空白密钥等同未配置。
+- 抖音仅放行带非空作品 ID 的单作品链接（`/(share/)?(video|note)/<id>`、`/shipin/<id>`），搜索页、用户主页子路径与空 ID 一律 `url_excluded`，不消耗付费调用。
+- 知乎/抖音正文按每批 20 条分批调用并逐批写入 7 天缓存：任务超时或进程中断时，已付费拉回的正文不会全部丢失，重试可直接命中缓存。
+
+配套变更：
+
+- Stage A 新增内置单站 URL 上限 `SOURCE_DOMAIN_URL_LIMITS = {"xiaohongshu.com": 200}`，按 `(-citation_count, normalized_url)` 排序后截断；信源引用总数仍反映窗口全量。
+- 骨架提示词 `SITE_WORD_COUNT_LIMITS` 补齐小红书（600 字 / 3 档）、知乎主站（1400 字 / 5 档）、抖音 `douyin.com` 与 `m.douyin.com`（800 字 / 4 档）。
+- 新增配置 `EVERYINFR_APIKEY`（默认空字符串）；默认 `GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST` 不变。
+
+### 影响范围
+
+- 新增客户端 [everyinfra_client.py](../../backend/app/geo_generate/clients/everyinfra_client.py)：内置接口地址、45s 超时、并发 3、最多 1 次瞬态重试（429 / 可重试 503 / 超时与传输异常），退避上限 5s；不跟随重定向；不支持的知乎/抖音路径前置过滤为 `url_excluded`；日志与错误不包含密钥。
+- Stage A：[citations.py](../../backend/app/geo_generate/services/skeleton/citations.py) 新增 `SOURCE_DOMAIN_URL_LIMITS` 与 `load_top_source_groups(url_limit_by_domain=...)`；显式传 `{}` 表示不限制，未配置域名不截断。
+- Stage B：[classification_fetch.py](../../backend/app/geo_generate/services/skeleton/classification_fetch.py) 新增 `resolve_content_source_route`、`fetch_and_cache_db_citation_contents`、`fetch_and_cache_everyinfra_contents`、公开只读入口 `load_longest_quoted_texts` 与公共缓存写入 helper（按 `url_hash` 去重，但同 hash 的每个成功 URL 仍回填同一缓存行）；[classification_execution.py](../../backend/app/geo_generate/services/skeleton/classification_execution.py) 按信源域名分流，仅爬虫路线初始化 Playwright 并消费 `fetcher_factory`；`TaskContext` 透传 run 窗口（`store_to_utc` 归一）供数据库直供使用。
+- 数据库直供窗口口径：`load_longest_quoted_texts` 先经 `to_store` 归一窗口，与 Stage A 引用口径一致，避免 naive UTC 被当项目本地时间导致 8 小时偏移。
+- 提示词：[prompts.py](../../backend/app/geo_generate/services/skeleton/prompts.py) 的 `SITE_WORD_COUNT_LIMITS` 新增 4 个域名，查表统一经 `normalize_domain`（兼容 `www.`/大写/尾点写法）；`SKELETON_SYNTHESIZE_PROMPT_VERSION` 仍为 25，`SkeletonGuide` 仍为 v9。
+- 数据库：无表结构变更、无 Alembic 迁移；`fetch_method` 新增值 `db_citation` / `everyinfra_api`（列宽 20 已满足）。
+- 配置：[.env.example](../../.env.example) 新增 `EVERYINFR_APIKEY=`。默认白名单已含 `zhuanlan.zhihu.com` 与 `iesdouyin.com`，发布到已启用骨架分析的环境前须配置有效密钥；未配置时运行期按单 URL 软降级（`fetch_error="api_key_missing"`），不阻塞应用启动。
+- 不改动 Stage C、整体分析、周配置推送契约与前端代码；`fetch_contents` 签名保持不变。
+- 探查脚本 [skeleton_pipeline_probe.py](../../backend/scripts/geo_generate/skeleton_pipeline_probe.py) 同步三路分流：新增 `--allow-real-api`（知乎/抖音未授权时零请求，记 `real_api_not_authorized`），`classifications.csv` 新增 `fetch_route` 列，summary 输出路由与 `fetch_method_counts`；脚本仍只读，不写正文缓存。
+- 探查脚本 Stage A 补上 `contains_brand=False`，与生产 Stage A 事实口径一致（此前会把品牌导向引用计入探查样本，导致小红书等域名出现生产不会选中的 URL）。
+
+### 验证方式
+
+- 新增 `test_everyinfra_client.py`（72 项）：知乎/抖音路径归一化与动作映射、不支持路径零请求过滤（含抖音搜索页/用户子路径/空作品 ID）、非法 JSON/空正文、429 与可重试 503 有界重试、`Retry-After` 解析与 5s 封顶（含错误体无效时回退响应头）、3xx/4xx/retryable=false 不重试、超时与传输异常、缺密钥脱敏、密钥首尾空白/换行归一、空批次短路、单条异常隔离、批量并发与单条隔离。
+- 扩充 `test_skeleton_citations.py`（单站 200 截断、`{}` 关闭默认、未配置域名不截断、引用总数不变）、`test_skeleton_classification_fetch.py`（路由、数据库直供最长文本/截断/品牌过滤/窗口缺失/naive UTC 窗口与 Stage A 同口径、外部 API 缓存写入与仅透传 `max_chars`、分批落盘在后续批次异常时保留前序缓存、同 hash 重复 URL 不误标失败）、`test_skeleton_classification_execution.py`（小红书 db_citation 与缓存命中、知乎/抖音外部 API 且不回退、缺密钥软降级、爬虫路线不变、lease 耗尽窗口透传）、`test_skeleton_config.py` 与 `test_skeleton_synthesize_prompts.py`（新增域名归一命中档位用例）。
+- `pytest backend/tests/geo_generate/skeleton -q`：863 passed / 11 failed；11 个失败与改动前基线完全一致（`test_article_types` 4 个、`test_skeleton_classification_execution` 3 个、`test_skeleton_synthesize` 1 个、`test_skeleton_synthesize_prompts` 3 个），非本次改动引入。
+- `pytest backend/tests/geo_generate -q`：1574 passed / 12 failed；除上述 11 个 skeleton 基线失败外，另有 1 个既有基线失败 `test_article_generation_prompt.py::test_system_prompt_self_check_covers_contrast_and_itinerary_logic`（与本次改动无关）。
+- 全部自动化测试离线运行（`httpx.MockTransport` + SQLite），未发起真实 EveryInfra 调用，也未写入真实密钥。
+- probe 测试补充三路分流、未授权零请求、爬虫路线不变、`fetch_route` 列与小红书端到端 db_citation 用例；`test_skeleton_pipeline_probe.py` 23 passed。
+- 按用户授权对测试库项目 1（杭州宋城）跑真实 A→B→C：小红书 4 条全部 `empty_content`（非品牌引用无 `quoted_text`，链路未启动 Playwright）；抖音 1 条成功并合成 1 个 combo；知乎问答 7 条中 5 条成功、2 条 `/pin/` 前置 `url_excluded`，4 个 combo 全部成功；知乎专栏 81 条全部成功，6 个 combo 全部成功。全程未写业务表。
+
 ## 2026-11-06 骨架分析定时批次排除项目 196
 
 ### 变更摘要

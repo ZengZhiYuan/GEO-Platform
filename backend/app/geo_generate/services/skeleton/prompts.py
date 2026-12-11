@@ -15,6 +15,7 @@ from app.geo_generate.article_types import (
     get_skeleton_article_subtype,
 )
 from app.geo_generate.services.skeleton.combo_types import ComboInput, ComboUrlInput
+from app.geo_monitoring.analysis.sources import normalize_domain
 
 # ---------------------------------------------------------------------------
 # 骨架组合单阶段 synthesize（SPEC §8）
@@ -32,13 +33,22 @@ SITE_WORD_COUNT_LIMITS: dict[str, tuple[str, int, int]] = {
     "m.toutiao.com": ("今日头条", 1200, 5),
     "iesdouyin.com": ("抖音", 800, 4),
     "zhuanlan.zhihu.com": ("知乎", 1400, 5),
+    "xiaohongshu.com": ("小红书", 600, 3),
+    "zhihu.com": ("知乎", 1400, 5),
+    "douyin.com": ("抖音", 800, 4),
+    "m.douyin.com": ("抖音", 800, 4),
 }
 SITE_MAX_WORD_COUNT_LEVEL_DEFAULT = 6
 
 
+def _word_count_limit_entry(domain: str) -> tuple[str, int, int] | None:
+    """按归一化域名查平台字数档位（兼容 www./大写/尾点写法）。"""
+    return SITE_WORD_COUNT_LIMITS.get(normalize_domain(domain) or "")
+
+
 def max_word_count_level_for_domain(domain: str) -> int:
     """按归一化域名返回平台允许的最高字数档位；未登记平台按全局第 6 档。"""
-    entry = SITE_WORD_COUNT_LIMITS.get((domain or "").strip())
+    entry = _word_count_limit_entry(domain)
     if entry is None:
         return SITE_MAX_WORD_COUNT_LEVEL_DEFAULT
     return entry[2]
@@ -46,7 +56,7 @@ def max_word_count_level_for_domain(domain: str) -> int:
 
 def _site_word_count_rule(domain: str) -> str:
     """渲染 user prompt 的本平台字数档位约束行。"""
-    entry = SITE_WORD_COUNT_LIMITS.get((domain or "").strip())
+    entry = _word_count_limit_entry(domain)
     if entry is None:
         return "6 档（未登记平台，按全局上限）"
     name, limit, level = entry

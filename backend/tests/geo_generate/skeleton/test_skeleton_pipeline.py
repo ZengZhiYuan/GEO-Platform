@@ -202,6 +202,27 @@ def test_create_skeleton_run_snapshots_explicit_settings(db):
     ]
 
 
+def test_create_skeleton_run_filters_business_excluded_domain(db):
+    """业务排除域名不写入 run 快照，top_n 按过滤后的候选数统计。"""
+    run = create_skeleton_run(
+        db,
+        project_id=_project(db).id,
+        now=NOW,
+        settings=SimpleNamespace(
+            GEO_GENERATE_SKELETON_SOURCE_DOMAIN_WHITELIST=(
+                "alpha.example,xiaohongshu.com,beta.example"
+            ),
+            GEO_GENERATE_LLM_MODEL="",
+        ),
+    )
+
+    assert run.params["source_domain_whitelist"] == [
+        "alpha.example",
+        "beta.example",
+    ]
+    assert run.top_n == 2
+
+
 def test_create_skeleton_run_freezes_whitelist_snapshot(db):
     """params.source_domain_whitelist 是创建时快照：运行中改环境变量不影响已创建 run。"""
     project_id = _project(db).id
@@ -259,7 +280,7 @@ def test_new_run_freezes_run_analysis_parameters(db):
 
     assert run.params["run_analysis_version"] == 1
     assert run.params["project_name"] == "宋城千古情"
-    assert run.params["run_analysis_max_prompt_chars"] == 30000
+    assert run.params["run_analysis_max_prompt_chars"] == 500000
 
     frozen_types = run.params["article_types"]
     assert [item["code"] for item in frozen_types] == [

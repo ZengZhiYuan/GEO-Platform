@@ -732,6 +732,9 @@ class Settings(BaseSettings):
     GEO_GENERATE_SKELETON_CHROMIUM_EXECUTABLE_PATH: str = ""
     GEO_GENERATE_SKELETON_FETCH_MAX_BYTES: int = Field(default=2_000_000, gt=0)
     GEO_GENERATE_SKELETON_FETCH_MAX_CHARS: int = Field(default=20_000, gt=0)
+    # EveryInfra Social API 密钥（知乎/抖音正文获取）；缺省空值 = 运行期按单 URL
+    # 软降级（fetch_error='api_key_missing'），不阻塞应用启动
+    EVERYINFR_APIKEY: str = ""
     # 每个「信源 × 文章类型」combo 最多入选并尝试抓取的 URL 数
     GEO_GENERATE_SKELETON_SELECT_K: int = Field(default=30, ge=1, le=200)
     # 骨架分析每次 run 的数据窗口（天）：取近 N 天引用；不参与批次去重
@@ -755,7 +758,7 @@ class Settings(BaseSettings):
     # run 级整体分析理由的 system+user 输入字符上限（run 创建时快照冻结）；
     # 部署应匹配实际模型窗口并预留输出空间
     GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS: int = Field(
-        default=30_000, gt=0
+        default=500_000, gt=0
     )
 
     # 骨架周配置推送中台（文案生成系统）；加密登录复用 core.oss_login_crypto。
