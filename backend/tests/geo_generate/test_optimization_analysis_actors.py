@@ -218,7 +218,7 @@ def test_optimization_analysis_handler_dispatches_batch_actor(
     )
     assert result.status == "success"
     assert result.details == {"dispatched": True, "queue": "optimization_analysis"}
-    assert sent == [((), {})]
+    assert sent == [((1,), {})]
 
 
 def test_actor_does_not_log_succeeded_when_pipeline_records_business_failure(

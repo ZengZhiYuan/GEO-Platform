@@ -49,6 +49,13 @@
   nav.toc h3 { margin-bottom: 6px; }
   nav.toc ol { margin: 4px 0 0; font-size: 14px; }
   nav.toc a { color: var(--accent); text-decoration: none; }
+  .weekly-operations-summary { margin: 28px 0 32px; overflow-wrap: anywhere; }
+  .weekly-summary-title { font-size: 15px; font-weight: 700; margin: 24px 0 8px; color: var(--navy); }
+  .weekly-summary-subtitle { font-size: 14px; font-weight: 700; margin: 14px 0 4px; color: #1D4F86; }
+  .weekly-summary-points { margin: 0 0 20px; padding-left: 22px; line-height: 1.9; }
+  .weekly-summary-points li { padding-left: 2px; margin: 10px 0; }
+  .weekly-summary-subplain { margin: 0 0 18px; line-height: 1.9; }
+  .weekly-summary-subplain p { margin: 6px 0; }
 
   /* 模块标题：显眼（背景底 + 字号大于正文） */
   h2 { font-size: 20px; font-weight: 700; color: var(--accent); background: var(--accent-soft); border-left: 5px solid var(--accent); border-radius: 8px; padding: 10px 14px; margin: 36px 0 14px; }
@@ -122,7 +129,7 @@
     .paper { box-shadow: none; margin: 0; max-width: none; padding: 4mm 6mm; border-radius: 0; }
     h2.h2-first { break-before: auto; }
     /* 小节标题不孤悬：h3 紧随其内容，避免标题落在页底而内容在下一页 */
-    h3 { break-after: avoid; page-break-after: avoid; }
+    h3, .weekly-summary-title, .weekly-summary-subtitle { break-after: avoid; page-break-after: avoid; }
     object, .chart { break-inside: avoid; }
     /* 2.6 卡片尽量不跨页拆断（超长内容自然分页时由 Chromium 处理） */
     .history-citation-card { break-inside: avoid; page-break-inside: avoid; }
@@ -212,6 +219,39 @@
       <li><a href="#s3">指标分析（优化哪个信源）</a></li>
     </ol>
   </nav>
+
+  {% if weekly_operations_summary %}
+  <section class="weekly-operations-summary" aria-label="周报总结">
+    {% if weekly_operations_summary.is_preview %}<p class="src">实时预览：展示当前事实与建议；正式报告包含自动归纳的总结。</p>{% endif %}
+    {% if weekly_operations_summary.status in ['degraded', 'partial'] and not weekly_operations_summary.is_preview %}<p class="src">本次说明结合已验证的监测事实与工作建议。</p>{% endif %}
+    {% for item in weekly_operations_summary['items'] %}
+    <h4 class="weekly-summary-title">{{ item.title }}</h4>
+    {% if item.points %}
+    <ul class="weekly-summary-points">
+      {% for point in item.points %}
+      <li>{{ point }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% for sub in item['subsections'] or [] %}
+    <h5 class="weekly-summary-subtitle">{{ sub.title }}</h5>
+    {% if sub.plain %}
+    <div class="weekly-summary-subplain">
+      {% for point in sub.points %}
+      <p>{{ point }}</p>
+      {% endfor %}
+    </div>
+    {% else %}
+    <ul class="weekly-summary-points">
+      {% for point in sub.points %}
+      <li>{{ point }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% endfor %}
+    {% endfor %}
+  </section>
+  {% endif %}
 
   <!-- 1 数据概览 -->
   <h2 id="s1" class="h2-first">1. 数据概览</h2>
@@ -711,9 +751,12 @@
     <thead><tr><th style="width:40%">指标</th><th class="num">数值</th><th>说明</th></tr></thead>
     <tbody>
       <tr><td>追踪作品（本周期发布）</td><td class="num">{{ work_citation_tracking.overview.work_count }}</td><td>发布窗口内作品</td></tr>
-      <tr><td>被引用作品</td><td class="num">{{ work_citation_tracking.overview.cited_work_count }}</td><td>至少 1 次引用</td></tr>
-      <tr><td>作品引用次数</td><td class="num">{{ work_citation_tracking.overview.citation_count }}</td><td>引用事件总数</td></tr>
+      <tr><td>被引用作品</td><td class="num">{{ work_citation_tracking.overview.cited_work_count }}</td><td>至少 1 次总引用（含仅参考）</td></tr>
+      <tr><td>实际被引用作品</td><td class="num">{{ work_citation_tracking.overview.actual_cited_work_count }}</td><td>至少 1 次正文实际引用</td></tr>
+      <tr><td>作品引用次数</td><td class="num">{{ work_citation_tracking.overview.citation_count }}</td><td>总引用事件数（含仅参考）</td></tr>
+      <tr><td>实际引用次数</td><td class="num">{{ work_citation_tracking.overview.actual_citation_count }}</td><td>正文实际引用事件数</td></tr>
       <tr><td>引用率</td><td class="num">{{ work_citation_tracking.overview.citation_rate if work_citation_tracking.overview.citation_rate is not none else '—' }}</td><td>被引作品 / 追踪作品</td></tr>
+      <tr><td>实际引用率</td><td class="num">{{ work_citation_tracking.overview.actual_citation_rate if work_citation_tracking.overview.actual_citation_rate is not none else '—' }}</td><td>实际被引作品 / 追踪作品</td></tr>
       <tr><td>关联 Prompt</td><td class="num">{{ work_citation_tracking.overview.related_prompt_count if work_citation_tracking.overview.related_prompt_count is not none else '—' }}</td><td>由作品明细覆盖</td></tr>
     </tbody>
   </table>
@@ -724,10 +767,10 @@
   <h3>2.2 发布信源引用表现（上周新发）</h3>
   {% if work_citation_tracking.source_stats %}
   <table>
-    <thead><tr><th style="width:26%">发布来源</th><th class="num">作品数</th><th class="num">被引作品</th><th class="num">引用次数</th></tr></thead>
+    <thead><tr><th style="width:24%">发布来源</th><th class="num">作品数</th><th class="num">被引作品</th><th class="num">引用次数</th><th class="num">实际被引作品</th><th class="num">实际引用次数</th></tr></thead>
     <tbody>
       {% for row in work_citation_tracking.source_stats %}
-      <tr><td>{{ row.source_name or row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count if row.cited_work_count is not none else '—' }}</td><td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td></tr>
+      <tr><td>{{ row.source_name or row.source }}</td><td class="num">{{ row.work_count }}</td><td class="num">{{ row.cited_work_count if row.cited_work_count is not none else '—' }}</td><td class="num">{{ row.citation_count if row.citation_count is not none else '—' }}</td><td class="num">{{ row.actual_cited_work_count if row.actual_cited_work_count is not none else '—' }}</td><td class="num">{{ row.actual_citation_count if row.actual_citation_count is not none else '—' }}</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -739,10 +782,10 @@
   {% if work_citation_tracking.works %}
   {% if work_citation_tracking.works|length > 5 %}<p class="sec-note">按引用次数展示前 5 篇作品。</p>{% endif %}
   <table>
-    <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th class="num">引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
+    <thead><tr><th style="width:22%">作品</th><th style="width:12%">发布来源</th><th style="width:14%">发布时间</th><th class="num">引用次数</th><th class="num">实际引用次数</th><th>覆盖平台</th><th>关联 Prompt</th></tr></thead>
     <tbody>
       {% for w in work_citation_tracking.works[:5] %}
-      <tr><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
+      <tr><td>{{ w.title }}</td><td>{{ w.source or '—' }}</td><td>{{ w.published_at or '—' }}</td><td class="num">{{ w.citation_count if w.citation_count is not none else '—' }}</td><td class="num">{{ w.actual_citation_count if w.actual_citation_count is not none else '—' }}</td><td>{{ w.platforms or '—' }}</td><td>{{ w.prompts or '—' }}</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -756,7 +799,7 @@
   <div class="card">
     <p><strong>{{ s.work_title }}</strong>{% if s.not_published_this_period %} <span class="tag tag-competitor">非上周新发</span>{% endif %}</p>
     <p>发布平台：{{ s.publish_platform }} ｜ 发布时间：{{ s.published_at }} ｜ 引用平台：{{ s.citing_platforms | join('、') if s.citing_platforms else '—' }}</p>
-    <p>文章链接：<span class="src">{{ s.url }}</span> ｜ 本周期引用 {{ s.citation_count }} 次，最近引用 {{ s.last_cited_at }}</p>
+    <p>文章链接：<span class="src">{{ s.url }}</span> ｜ 本周期引用 {{ s.citation_count }} 次（实际 {{ s.actual_citation_count }} 次），最近引用 {{ s.last_cited_at }}</p>
     <p>涉及问题（{{ s.question_count }} 个）：{{ s.questions | join('；') if s.questions else '—' }}</p>
   </div>
   {% endfor %}
@@ -779,12 +822,12 @@
   {% if work_citation_history.active_tracked_work_count == 0 %}
   <p class="sec-note">当前尚未登记可追踪文章。</p>
   {% elif work_citation_history.works %}
-  <p class="sec-note">统计当前未删除追踪文章自入库起至本报告周期结束前的全部引用；仅展示至少被引用 1 次的文章，共 {{ work_citation_history.historically_cited_work_count }} 篇。</p>
+  <p class="sec-note">统计当前未删除追踪文章自入库起至本报告周期结束前的全部引用；仅展示至少被引用 1 次的文章，共 {{ work_citation_history.historically_cited_work_count }} 篇{% if work_citation_history.actual_historically_cited_work_count is defined %}（其中正文实际引用 {{ work_citation_history.actual_historically_cited_work_count }} 篇）{% endif %}。</p>
   {% for work in work_citation_history.works %}
   <div class="card history-citation-card">
     <p><strong>{{ work.work_title }}</strong></p>
     <p>发布平台：{{ work.publish_platform or '—' }} ｜ 发布时间：{{ work.published_at or '—' }} ｜ 引用平台：{{ work.citing_platforms | join('、') if work.citing_platforms else '—' }}</p>
-    <p>文章链接：<span class="src">{{ work.url }}</span> ｜ 历史引用 {{ work.citation_count }} 次，最近引用 {{ work.last_cited_at }}</p>
+    <p>文章链接：<span class="src">{{ work.url }}</span> ｜ 历史引用 {{ work.citation_count }} 次{% if work.actual_citation_count is defined %}（实际 {{ work.actual_citation_count }} 次）{% endif %}，最近引用 {{ work.last_cited_at }}</p>
     <p>涉及问题（{{ work.question_count }} 个）：{{ work.questions | join('；') if work.questions else '—' }}</p>
   </div>
   {% endfor %}
@@ -849,7 +892,7 @@
     {{ report_meta.title }} — {{ report_meta.location_label or '' }}<br />
     数据概览窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}　·　对比窗口：{{ report_meta.previous_period_start }} ～ {{ report_meta.previous_period_end }}<br />
     作品发布窗口：{{ report_meta.period_start }} ～ {{ report_meta.period_end }}<br />
-    来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析
+    来源：监测数据大盘、作品引用追踪、报告 LLM 信源优化分析{% if weekly_operations_sections %}、周报自动复盘总结{% endif %}
   </footer>
 </article>
 </body>

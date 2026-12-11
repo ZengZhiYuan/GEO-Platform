@@ -1,0 +1,16 @@
+{
+  "jobs": {
+    "test": "geo-application-metrics",
+    "production": "geo-production-application-metrics"
+  },
+  "add_metric_names": [
+    "geo_weekly_report_inventory_created",
+    "geo_weekly_report_inventory_status",
+    "geo_weekly_report_inventory_version_rows",
+    "geo_weekly_report_inventory_unlinked",
+    "geo_weekly_report_inventory_query_complete",
+    "geo_weekly_report_inventory_period_start_timestamp_seconds",
+    "geo_weekly_report_inventory_period_end_timestamp_seconds",
+    "geo_weekly_report_planned_generation_timestamp_seconds"
+  ]
+}

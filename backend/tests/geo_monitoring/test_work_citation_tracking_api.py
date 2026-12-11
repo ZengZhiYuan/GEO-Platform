@@ -1308,6 +1308,477 @@ def _seed_citation_facts(
         db.commit()
 
 
+def _seed_total_actual_facts(
+    session_factory,
+    *,
+    project_id: int,
+    work_ids: dict[str, int],
+    projection: bool,
+) -> dict:
+    """设计第 3 节固定样本：项目总 5/实际 2，作品 A 总 4/实际 2，B 总 1/实际 0。
+
+    ``projection=True`` 时同时写入 Run/作品投影事件与成功状态，供投影读路径。
+    """
+    with session_factory() as db:
+        prompt_set = PromptSet(
+            project_id=project_id,
+            set_name="总实际双口径问题集",
+            version_no="v1",
+            status="active",
+            prompt_count=3,
+        )
+        db.add(prompt_set)
+        db.flush()
+        prompts = [
+            Prompt(
+                prompt_set_id=prompt_set.id,
+                prompt_code=f"total-actual-{index}",
+                prompt_text=f"双口径问题 {index}",
+                prompt_type="generic",
+                enabled=True,
+                sort_order=index,
+            )
+            for index in (1, 2, 3)
+        ]
+        db.add_all(prompts)
+        db.add_all(
+            [
+                AIPlatform(
+                    platform_code="qwen_web",
+                    platform_name="通义千问网页",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                    citation_supported=True,
+                    extra_config={
+                        "base_platform": "qwen",
+                        "base_platform_label": "通义千问",
+                    },
+                ),
+                AIPlatform(
+                    platform_code="doubao_app",
+                    platform_name="豆包手机",
+                    adapter_type="openai_compatible",
+                    enabled=True,
+                    citation_supported=True,
+                    extra_config={
+                        "base_platform": "doubao",
+                        "base_platform_label": "豆包",
+                    },
+                ),
+            ]
+        )
+        db.flush()
+        runs: list[MonitorRun] = []
+        for run_no, completed_at in (
+            ("TOTAL-ACTUAL-RUN-1", datetime(2026, 8, 16, 18, 30, 0)),
+            ("TOTAL-ACTUAL-RUN-2", datetime(2026, 8, 17, 18, 30, 0)),
+            ("TOTAL-ACTUAL-RUN-3", datetime(2026, 8, 18, 18, 30, 0)),
+        ):
+            run = MonitorRun(
+                run_no=run_no,
+                project_id=project_id,
+                prompt_set_id=prompt_set.id,
+                prompt_set_version="v1",
+                trigger_type="manual",
+                status="completed",
+                collection_status="completed",
+                analysis_status="completed",
+                report_status="skipped",
+                collection_source="official",
+                platform_codes=["qwen_web", "doubao_app"],
+                fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                metric_version=CURRENT_METRIC_VERSION,
+                fact_integrity_status="passed",
+                completed_at=completed_at,
+                finished_at=completed_at,
+            )
+            db.add(run)
+            db.flush()
+            runs.append(run)
+
+        observation_specs = (
+            ("o1", runs[0], prompts[0], "qwen_web", datetime(2026, 8, 16, 10, 0, 0)),
+            ("o2", runs[0], prompts[1], "doubao_app", datetime(2026, 8, 16, 11, 0, 0)),
+            ("o3", runs[1], prompts[0], "qwen_web", datetime(2026, 8, 17, 10, 0, 0)),
+            ("o4", runs[2], prompts[2], "doubao_app", datetime(2026, 8, 18, 10, 0, 0)),
+        )
+        observations: dict[str, Observation] = {}
+        for name, run, prompt, platform, collected_at in observation_specs:
+            observation = Observation(
+                id=next_segment_id(),
+                project_id=project_id,
+                run_id=run.id,
+                prompt_id=prompt.id,
+                platform_code=platform,
+                status="success",
+                is_valid=True,
+                contains_brand=True,
+                raw_text="测试回答",
+                normalized_text="测试回答",
+                normalization_version=CURRENT_NORMALIZATION_VERSION,
+                collected_at=collected_at,
+            )
+            db.add(observation)
+            db.flush()
+            observations[name] = observation
+
+        with db.no_autoflush:
+            work_a = db.get(TrackedWork, work_ids["a"])
+            work_b = db.get(TrackedWork, work_ids["b"])
+            assert work_a is not None and work_b is not None
+            key_a = build_citation_url_match_key(work_a.source_url)
+            key_b = build_citation_url_match_key(work_b.source_url)
+        assert key_a is not None and key_b is not None
+
+        def _add_citation(
+            observation: Observation,
+            key,
+            *,
+            is_citation: bool,
+            citation_no: int,
+        ) -> None:
+            db.add(
+                ObservationCitation(
+                    id=next_segment_id(),
+                    observation_id=observation.id,
+                    citation_no=citation_no,
+                    title="双口径来源",
+                    url=key.normalized_url,
+                    domain="example.com",
+                    normalized_url=key.normalized_url,
+                    normalized_domain="example.com",
+                    url_match_version=key.version,
+                    url_match_hash=key.sha256,
+                    source_type="enterprise_official",
+                    site_name="示例官网",
+                    quoted_text="引用证据",
+                    is_citation=is_citation,
+                )
+            )
+
+        _add_citation(observations["o1"], key_a, is_citation=True, citation_no=1)
+        _add_citation(observations["o2"], key_a, is_citation=False, citation_no=1)
+        _add_citation(observations["o3"], key_a, is_citation=True, citation_no=1)
+        _add_citation(observations["o3"], key_a, is_citation=False, citation_no=2)
+        _add_citation(observations["o4"], key_a, is_citation=False, citation_no=1)
+        _add_citation(observations["o4"], key_a, is_citation=False, citation_no=2)
+        _add_citation(observations["o2"], key_b, is_citation=False, citation_no=2)
+        for work in (work_a, work_b):
+            work.published_at = datetime(2026, 8, 1, 0, 0, 0)
+            work.published_at_source = "json_ld"
+            work.source_name = "示例官网"
+            work.source_type = "enterprise_official"
+            work.link_status = "normal"
+        db.commit()
+
+        if projection:
+            from app.geo_monitoring.services.work_citation_projection import (
+                replace_run_projection,
+            )
+
+            for run in runs:
+                replace_run_projection(db, run.id)
+            from app.geo_monitoring.models import (
+                WorkCitationProjectionState,
+                WorkCitationWorkProjectionState,
+            )
+            from app.geo_monitoring.services.work_citation_projection import (
+                CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            )
+
+            for run in runs:
+                db.add(
+                    WorkCitationProjectionState(
+                        project_id=project_id,
+                        run_id=run.id,
+                        status="completed",
+                        projection_version=(
+                            CURRENT_WORK_CITATION_PROJECTION_VERSION
+                        ),
+                        source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+                        project_timezone_snapshot="Asia/Shanghai",
+                        processed_at=datetime(2026, 8, 20, 0, 0, 0),
+                    )
+                )
+            for work_id in work_ids.values():
+                db.add(
+                    WorkCitationWorkProjectionState(
+                        project_id=project_id,
+                        work_id=work_id,
+                        operation="rebuild",
+                        request_reason="backfill",
+                        priority=3,
+                        status="completed",
+                        requested_generation=1,
+                        completed_generation=1,
+                        window_start_at=datetime(2026, 8, 1, 0, 0, 0),
+                        requested_at=datetime(2026, 8, 20, 0, 0, 0),
+                        projection_version=(
+                            CURRENT_WORK_CITATION_PROJECTION_VERSION
+                        ),
+                        completed_projection_version=(
+                            CURRENT_WORK_CITATION_PROJECTION_VERSION
+                        ),
+                        coverage_start_at=datetime(2026, 8, 1, 0, 0, 0),
+                        coverage_through_at=datetime(2026, 8, 20, 0, 0, 0),
+                        source_generation_snapshot=0,
+                        completed_at=datetime(2026, 8, 20, 0, 0, 0),
+                        processed_at=datetime(2026, 8, 20, 0, 0, 0),
+                    )
+                )
+            db.commit()
+    return {"work_ids": work_ids, "project_id": project_id}
+
+
+@pytest.mark.parametrize("projection_read", [False, True])
+def test_total_and_actual_metrics_across_five_json_interfaces(
+    client, session_factory, project_id, monkeypatch, projection_read
+) -> None:
+    """设计第 3 节固定样本在实时/投影两条读路径上的双口径契约。"""
+    created = {
+        key: _create_work(
+            client,
+            project_id,
+            url=f"https://example.com/total-actual/{key}",
+            title=f"作品 {key.upper()}",
+        )
+        for key in ("a", "b", "c")
+    }
+    work_ids = {key: item["id"] for key, item in created.items()}
+    _seed_total_actual_facts(
+        session_factory,
+        project_id=project_id,
+        work_ids=work_ids,
+        projection=projection_read,
+    )
+    _enable_work_projection(monkeypatch)
+    from app.core.config import get_settings
+
+    monkeypatch.setenv(
+        "WORK_CITATION_PROJECTION_READ_ENABLED",
+        "true" if projection_read else "false",
+    )
+    get_settings.cache_clear()
+    params = {
+        "start_at": "2026-08-16T00:00:00+08:00",
+        "end_at": "2026-08-20T00:00:00+08:00",
+    }
+    try:
+        summary = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=params,
+        ).json()
+        works = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params={**params, "page_size": 10},
+        ).json()
+        detail = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+            f"{work_ids['a']}",
+            params=params,
+        ).json()
+        detail_b = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+            f"{work_ids['b']}",
+            params=params,
+        ).json()
+        evidence = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+            f"{work_ids['a']}/citations",
+            params={**params, "page": 1, "page_size": 1},
+        ).json()
+        trend = None
+        if projection_read:
+            trend = client.get(
+                f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/"
+                f"{work_ids['a']}/trend",
+                params=params,
+            ).json()
+        export = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export",
+            params=params,
+        )
+    finally:
+        get_settings.cache_clear()
+
+    assert summary["code"] == 0, summary
+    overview = summary["data"]["overview"]
+    assert overview["tracked_work_count"] == 3
+    assert overview["cited_work_count"] == 2, overview
+    assert overview["actual_cited_work_count"] == 1
+    assert overview["citation_count"] == 5
+    assert overview["actual_citation_count"] == 2
+    assert overview["citing_prompt_count"] == 3
+    assert overview["actual_citing_prompt_count"] == 1
+    scope = summary["data"]["data_scope"]
+    assert scope["has_citation_data"] is True
+    assert scope["actual_has_citation_data"] is True
+    source = summary["data"]["source_performance"][0]
+    assert (
+        source["published_work_count"],
+        source["cited_work_count"],
+        source["actual_cited_work_count"],
+        source["citation_count"],
+        source["actual_citation_count"],
+    ) == (3, 2, 1, 5, 2)
+
+    assert works["code"] == 0, works
+    assert works["data"]["total"] == 3
+    assert "actual_total" not in works["data"]
+    by_id = {item["id"]: item for item in works["data"]["items"]}
+    summary_a = by_id[work_ids["a"]]["citation_summary"]
+    summary_b = by_id[work_ids["b"]]["citation_summary"]
+    summary_c = by_id[work_ids["c"]]["citation_summary"]
+    assert (
+        summary_a["citation_count"],
+        summary_a["actual_citation_count"],
+        summary_a["citing_prompt_count"],
+        summary_a["actual_citing_prompt_count"],
+    ) == (4, 2, 3, 1)
+    assert summary_a["remaining_prompt_count"] == 2
+    assert summary_a["actual_remaining_prompt_count"] == 0
+    platforms_a = {
+        platform["base_platform"]: (
+            platform["citation_count"],
+            platform["actual_citation_count"],
+        )
+        for platform in summary_a["platforms"]
+    }
+    assert platforms_a["qwen"] == (2, 2)
+    assert platforms_a["doubao"] == (2, 0)
+    assert (
+        summary_b["citation_count"],
+        summary_b["actual_citation_count"],
+        summary_b["citing_prompt_count"],
+        summary_b["actual_citing_prompt_count"],
+    ) == (1, 0, 1, 0)
+    assert summary_b["actual_first_cited_at"] is None
+    assert summary_b["actual_last_cited_at"] is None
+    assert summary_b["actual_citing_prompts_preview"] == []
+    assert summary_c is not None
+    assert (
+        summary_c["citation_count"],
+        summary_c["actual_citation_count"],
+    ) == (0, 0)
+    assert summary_c["actual_first_cited_at"] is None
+
+    assert detail["code"] == 0, detail
+    detail_summary = detail["data"]["citation_summary"]
+    assert "citation_count" not in detail_summary
+    assert "actual_citation_count" not in detail_summary
+    assert detail_summary["citation_days"] == 3
+    assert detail_summary["actual_citation_days"] == 2
+    assert detail_summary["actual_citing_prompt_count"] == 1
+    assert len(detail_summary["actual_citing_prompts_preview"]) == 1
+    detail_b_summary = detail_b["data"]["citation_summary"]
+    assert detail_b_summary["citation_days"] == 1
+    assert detail_b_summary["actual_citation_days"] == 0
+    assert detail_b_summary["actual_citing_prompt_count"] == 0
+    assert detail_b_summary["actual_first_cited_at"] is None
+    assert detail_b_summary["actual_citing_prompts_preview"] == []
+
+    assert evidence["code"] == 0, evidence
+    assert evidence["data"]["total"] == 4
+    assert evidence["data"]["actual_total"] == 2
+    first_page_item = evidence["data"]["items"][0]
+    assert len(first_page_item["matched_citations"]) == 2
+    assert all(
+        citation["is_citation"] is False
+        for citation in first_page_item["matched_citations"]
+    )
+
+    if trend is not None:
+        assert trend["code"] == 0, trend
+        trend_items = trend["data"]["items"]
+        assert sum(item["citation_count"] for item in trend_items) == 4
+        assert sum(item["actual_citation_count"] for item in trend_items) == 2
+        # 日粒度 Prompt 数只在单日内去重；跨日精确去重由概览/作品摘要承担
+        assert max(item["citing_prompt_count"] for item in trend_items) == 2
+        assert max(item["actual_citing_prompt_count"] for item in trend_items) == 1
+        assert sum(item["matched_citation_count"] for item in trend_items) == 6
+        assert sum(
+            item["actual_matched_citation_count"] for item in trend_items
+        ) == 2
+
+    assert export.status_code == 200, export.text
+    workbook = openpyxl.load_workbook(BytesIO(export.content), read_only=True)
+    summary_rows = list(workbook["作品汇总"].iter_rows(values_only=True))
+    detail_rows = list(workbook["引用明细"].iter_rows(values_only=True))
+    summary_headers = list(summary_rows[0])
+    detail_headers = list(detail_rows[0])
+    assert summary_headers[:14] == [
+        "作品标题",
+        "作品链接",
+        "作者",
+        "发布信源",
+        "链接状态",
+        "发布时间",
+        "发布时间来源",
+        "创建追踪时间",
+        "引用次数",
+        "引用问题数",
+        "首次引用时间",
+        "末次引用时间",
+        "引用平台",
+        "引用问题预览",
+    ]
+    assert summary_headers[14:] == [
+        "实际引用次数",
+        "实际引用问题数",
+        "首次实际引用时间",
+        "末次实际引用时间",
+        "实际引用平台",
+        "实际引用问题预览",
+    ]
+    assert detail_headers[:12] == [
+        "作品标题",
+        "作品链接",
+        "引用时间",
+        "数据到达时间",
+        "是否晚到",
+        "AI 平台",
+        "引用问题",
+        "回答ID",
+        "命中引用链接",
+        "引用标题",
+        "引用证据",
+        "提及品牌",
+    ]
+    assert detail_headers[12:] == [
+        "实际命中引用链接",
+        "实际引用标题",
+        "实际引用证据",
+        "是否实际引用",
+    ]
+    summary_by_title = {row[0]: row for row in summary_rows[1:]}
+    actual_header = {name: index for index, name in enumerate(summary_headers)}
+    row_a = summary_by_title["作品 A"]
+    row_b = summary_by_title["作品 B"]
+    assert row_a[actual_header["引用次数"]] == 4
+    assert row_a[actual_header["实际引用次数"]] == 2
+    assert row_a[actual_header["引用问题数"]] == 3
+    assert row_a[actual_header["实际引用问题数"]] == 1
+    assert row_a[actual_header["实际引用平台"]] == "通义千问"
+    assert row_a[actual_header["实际引用问题预览"]]
+    assert row_b[actual_header["引用次数"]] == 1
+    assert row_b[actual_header["实际引用次数"]] == 0
+    assert row_b[actual_header["实际引用平台"]] in ("", None)
+    detail_header = {name: index for index, name in enumerate(detail_headers)}
+    actual_flags = [row[detail_header["是否实际引用"]] for row in detail_rows[1:]]
+    assert actual_flags.count("是") == 2
+    assert actual_flags.count("否") == 3
+    actual_rows = [
+        row for row in detail_rows[1:] if row[detail_header["是否实际引用"]] == "是"
+    ]
+    assert all(
+        row[detail_header["实际命中引用链接"]] for row in actual_rows
+    )
+    assert all(
+        row[detail_header["实际引用证据"]] for row in actual_rows
+    )
+
+
 def _seed_works_citation_facts(
     session_factory,
     *,
@@ -1955,10 +2426,15 @@ def test_summary_list_detail_and_citations_use_observation_facts(
         "tracked_work_count": 1,
         "period_tracked_work_count": 0,
         "cited_work_count": 1,
+        "actual_cited_work_count": 1,
         "citation_count": 2,
+        "actual_citation_count": 2,
         "citing_prompt_count": 2,
+        "actual_citing_prompt_count": 2,
     }
     assert summary["data"]["source_performance"][0]["citation_count"] == 2
+    assert summary["data"]["source_performance"][0]["actual_citation_count"] == 2
+    assert summary["data"]["data_scope"]["actual_has_citation_data"] is True
 
     works = client.get(
         f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",

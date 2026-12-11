@@ -147,7 +147,7 @@ def _freeze_input_snapshot(
     budget = _settings_int(
         settings,
         "GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS",
-        int(ctx["params"].get("run_analysis_max_prompt_chars") or 30_000),
+        int(ctx["params"].get("run_analysis_max_prompt_chars") or 500_000),
     )
     # run.params 冻结预算优先：与创建时口径一致，仅当缺失时回退当前配置
     budget = int(ctx["params"].get("run_analysis_max_prompt_chars") or budget)

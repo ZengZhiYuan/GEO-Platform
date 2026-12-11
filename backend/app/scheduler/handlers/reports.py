@@ -31,6 +31,7 @@ def handle_competitive_subscription(
         context.payload.report_type,
         period_start.astimezone(_SHANGHAI).isoformat(),
         period_end.astimezone(_SHANGHAI).isoformat(),
+        context.execution_log_id,
     )
     return ScheduleExecutionResult(
         status="success",

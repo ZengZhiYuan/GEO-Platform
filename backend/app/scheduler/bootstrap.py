@@ -26,6 +26,7 @@ Settings/Nacos 的 ``SCHEDULER_POLL_SECONDS`` 控制，表内 Trigger 不覆盖�
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -423,45 +424,104 @@ def _refresh_sync_gauges(
         for job in scheduler.get_jobs()
         if job.id.startswith(GEO_SCHEDULE_JOB_ID_PREFIX)
     )
-    telemetry.set_gauge("schedule_enabled_total", float(enabled_total or 0))
-    telemetry.set_gauge("schedule_registered_total", float(registered_total))
-    telemetry.set_gauge("schedule_config_error_total", float(config_error_total or 0))
-    telemetry.set_gauge("schedule_execution_log_total", float(log_total or 0))
-    if oldest_terminal_finished_at is not None:
-        telemetry.set_gauge(
-            "schedule_oldest_terminal_finished_at",
-            as_utc(oldest_terminal_finished_at).timestamp(),
-        )
+    _safe_telemetry(
+        telemetry.set_gauge, "schedule_enabled_total", float(enabled_total or 0)
+    )
+    _safe_telemetry(
+        telemetry.set_gauge, "schedule_registered_total", float(registered_total)
+    )
+    _safe_telemetry(
+        telemetry.set_gauge,
+        "schedule_config_error_total",
+        float(config_error_total or 0),
+    )
+    _safe_telemetry(
+        telemetry.set_gauge, "schedule_execution_log_total", float(log_total or 0)
+    )
+    # 日志清理后最老终态可能消失：写 0 明确表示“不存在”，避免残留旧时间戳。
+    _safe_telemetry(
+        telemetry.set_gauge,
+        "schedule_oldest_terminal_finished_at",
+        (
+            as_utc(oldest_terminal_finished_at).timestamp()
+            if oldest_terminal_finished_at is not None
+            else 0.0
+        ),
+    )
 
     missing = REQUIRED_PLATFORM_SCHEDULE_CODES - present_codes
-    telemetry.set_gauge("schedule_required_platform_missing", float(len(missing)))
+    _safe_telemetry(
+        telemetry.set_gauge,
+        "schedule_required_platform_missing",
+        float(len(missing)),
+    )
     for code in sorted(missing):
         logger.warning(
             "schedule_required_platform_missing code=%s", code
         )
 
 
+def _safe_telemetry(call: Callable[..., object], *args, **kwargs) -> None:
+    """指标记录失败不得让调度 tick 失败或改变调度语义。"""
+    try:
+        call(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        logger.exception("schedule telemetry recording failed")
+
+
 def bootstrap_tick(scheduler, session_factory, dependencies) -> None:
-    """bootstrap 每轮 tick（§9）：同步 → 过期恢复 → 计数 → 仪表 → 快照。"""
-    summary = sync_geo_schedules(
-        scheduler,
-        session_factory,
-        task_registry=dependencies.task_registry,
-        executor_callback=dependencies.executor_callback,
-        now=now_utc(),
-        task_type_by_schedule_id=dependencies.task_type_by_schedule_id,
+    """bootstrap 每轮 tick（§9）：同步 → 过期恢复 → 计数 → 仪表 → 快照。
+
+    tick 心跳只随真实循环推进递增；异常时记录失败指标后原样抛出，沿用
+    APScheduler 既有错误处理，不吞掉调度错误。
+    """
+    telemetry = dependencies.telemetry
+    tick_started = time.perf_counter()
+    _safe_telemetry(
+        telemetry.set_gauge, "schedule_tick_started_at", now_utc().timestamp()
     )
-    with session_factory() as db:
-        recovered = recover_stale_schedule_executions(
-            db, now=now_utc(), batch_size=RECOVERY_BATCH_SIZE
+    try:
+        summary = sync_geo_schedules(
+            scheduler,
+            session_factory,
+            task_registry=dependencies.task_registry,
+            executor_callback=dependencies.executor_callback,
+            now=now_utc(),
+            task_type_by_schedule_id=dependencies.task_type_by_schedule_id,
         )
-        db.commit()
-    dependencies.telemetry.record_sync(summary)
-    dependencies.telemetry.increment(
-        "schedule_dispatch_outcome_unknown_recovery_total", amount=recovered
-    )
-    _refresh_sync_gauges(scheduler, session_factory, dependencies.telemetry)
-    logger.info("schedule telemetry snapshot=%s", dependencies.telemetry.snapshot())
+        with session_factory() as db:
+            recovered = recover_stale_schedule_executions(
+                db, now=now_utc(), batch_size=RECOVERY_BATCH_SIZE
+            )
+            db.commit()
+        _safe_telemetry(telemetry.record_sync, summary)
+        _safe_telemetry(
+            telemetry.increment,
+            "schedule_dispatch_outcome_unknown_recovery_total",
+            amount=recovered,
+        )
+        _refresh_sync_gauges(scheduler, session_factory, telemetry)
+    except BaseException:
+        _safe_telemetry(telemetry.increment, "schedule_tick_failure_total")
+        _safe_telemetry(
+            telemetry.set_gauge,
+            "schedule_tick_last_failure_at",
+            now_utc().timestamp(),
+        )
+        raise
+    else:
+        _safe_telemetry(telemetry.increment, "schedule_tick_total")
+        _safe_telemetry(
+            telemetry.set_gauge,
+            "schedule_tick_success_at",
+            now_utc().timestamp(),
+        )
+        _safe_telemetry(
+            telemetry.observe,
+            "schedule_tick_duration_seconds",
+            time.perf_counter() - tick_started,
+        )
+        logger.info("schedule telemetry snapshot=%s", telemetry.snapshot())
 
 
 def register_schedule_bootstrap_job(scheduler, session_factory, dependencies, poll_seconds):

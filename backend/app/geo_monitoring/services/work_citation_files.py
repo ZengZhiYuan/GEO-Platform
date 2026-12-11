@@ -445,6 +445,12 @@ def build_export_workbook(
             "末次引用时间",
             "引用平台",
             "引用问题预览",
+            "实际引用次数",
+            "实际引用问题数",
+            "首次实际引用时间",
+            "末次实际引用时间",
+            "实际引用平台",
+            "实际引用问题预览",
         ]
     )
     for item in list_result.items:
@@ -453,7 +459,10 @@ def build_export_workbook(
             # 投影读路径无快照或查询越界：作品级统计尚未计算，导出为空单元格而非零
             platform_labels = ""
             prompt_previews = ""
+            actual_platform_labels = ""
+            actual_prompt_previews = ""
             counts = ("", "", "", "")
+            actual_counts = ("", "", "", "")
         else:
             platform_labels = "、".join(
                 platform["base_platform_label"]
@@ -462,11 +471,26 @@ def build_export_workbook(
             prompt_previews = "\n".join(
                 prompt["prompt_text"] for prompt in citation["citing_prompts_preview"]
             )
+            actual_platform_labels = "、".join(
+                platform["base_platform_label"]
+                for platform in citation["platforms"]
+                if platform["actual_citation_count"] > 0
+            )
+            actual_prompt_previews = "\n".join(
+                prompt["prompt_text"]
+                for prompt in citation["actual_citing_prompts_preview"]
+            )
             counts = (
                 citation["citation_count"],
                 citation["citing_prompt_count"],
                 format_export_datetime(citation["first_cited_at"]),
                 format_export_datetime(citation["last_cited_at"]),
+            )
+            actual_counts = (
+                citation["actual_citation_count"],
+                citation["actual_citing_prompt_count"],
+                format_export_datetime(citation["actual_first_cited_at"]),
+                format_export_datetime(citation["actual_last_cited_at"]),
             )
         summary.append(
             [
@@ -483,11 +507,14 @@ def build_export_workbook(
                 *counts,
                 _safe_excel_text(platform_labels),
                 _safe_excel_text(prompt_previews),
+                *actual_counts,
+                _safe_excel_text(actual_platform_labels),
+                _safe_excel_text(actual_prompt_previews),
             ]
         )
     _style_export_sheet(
         summary,
-        [32, 55, 14, 28, 14, 24, 18, 24, 12, 14, 24, 24, 28, 48],
+        [32, 55, 14, 28, 14, 24, 18, 24, 12, 14, 24, 24, 28, 48, 14, 16, 24, 24, 28, 48],
     )
 
     details = workbook.create_sheet("引用明细")
@@ -505,6 +532,10 @@ def build_export_workbook(
             "引用标题",
             "引用证据",
             "提及品牌",
+            "实际命中引用链接",
+            "实际引用标题",
+            "实际引用证据",
+            "是否实际引用",
         ]
     )
     for event in citation_rows:
@@ -528,9 +559,16 @@ def build_export_workbook(
                 _safe_excel_text("\n".join(event["citation_titles"])),
                 _safe_excel_text("\n".join(event["quoted_texts"])),
                 _safe_excel_text("、".join(event["mentioned_brand_names"])),
+                _safe_excel_text("\n".join(event["actual_matched_urls"])),
+                _safe_excel_text("\n".join(event["actual_citation_titles"])),
+                _safe_excel_text("\n".join(event["actual_quoted_texts"])),
+                "是" if event["has_actual_citation"] else "否",
             ]
         )
-    _style_export_sheet(details, [32, 55, 24, 24, 10, 18, 48, 20, 55, 36, 55, 32])
+    _style_export_sheet(
+        details,
+        [32, 55, 24, 24, 10, 18, 48, 20, 55, 36, 55, 32, 55, 36, 55, 10],
+    )
     for row in details.iter_rows(min_row=2):
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)

@@ -1,0 +1,5 @@
+# 仅供获授权后的增量部署；先填审核过的不可变 digest，不修改共享 IMAGE_TAG。
+# 与生产实际使用的全部 Compose 文件一起 -f 加载，且仅 up --no-deps state-exporter。
+services:
+  state-exporter:
+    image: ${WEEKLY_REPORT_STATE_EXPORTER_IMAGE:?Set the reviewed backend image by sha256 digest}

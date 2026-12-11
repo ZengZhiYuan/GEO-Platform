@@ -276,6 +276,7 @@ sha256sum "$PROXY_PACKAGE_PATH" > "$PROXY_CHECKSUM_PATH"
                         'worker-geo-generate',
                         'worker-skeleton-task',
                         'worker-maintenance',
+                        'state-exporter',
                         'scheduler',
                     ]
                     env.RESTART_BACKGROUND_SERVICES = restartServices.join(' ')

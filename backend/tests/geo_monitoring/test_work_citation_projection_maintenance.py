@@ -30,6 +30,9 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
 from app.geo_monitoring.services import work_citation_projection_maintenance as maintenance
+from app.geo_monitoring.services.work_citation_projection import (
+    CURRENT_WORK_CITATION_PROJECTION_VERSION,
+)
 
 _PROJECT_ID_ZERO = 0
 
@@ -159,8 +162,13 @@ def _seed_completed_work_state(
         completed_generation=1,
         window_start_at=requested_at - timedelta(days=30),
         requested_at=requested_at,
-        projection_version=1,
+        projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
         projected_event_count=projected_event_count,
+        coverage_start_at=requested_at - timedelta(days=30),
+        coverage_through_at=requested_at,
+        completed_projection_version=(
+            CURRENT_WORK_CITATION_PROJECTION_VERSION
+        ),
         completed_at=requested_at,
     )
     db.add(state)
@@ -178,7 +186,7 @@ def _seed_completed_run_state(
         project_id=run.project_id,
         run_id=run.id,
         status="completed",
-        projection_version=1,
+        projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
         source_fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
         project_timezone_snapshot="Asia/Shanghai",
         projected_event_count=projected_event_count,
@@ -762,6 +770,124 @@ def test_reconcile_work_mismatch_requests_p3_without_inline_repair(
     assert all(row.matched_citation_count == 1 for row in event_rows)
 
 
+def test_maintenance_counts_only_snapshot_coverage(monkeypatch, db, session_factory):
+    """覆盖最近窗口的快照不得与全历史事件数混比。"""
+    _monkeypatch_settings(monkeypatch)
+    now = now_utc()
+    project, prompt_set, prompt = _seed_project(db)
+    work = _seed_work(db, project, "覆盖窗口作品")
+    state = _seed_completed_work_state(
+        db, project, work, projected_event_count=2, requested_at=now
+    )
+    state.coverage_start_at = now - timedelta(hours=2)
+    state.coverage_through_at = now
+    run = _seed_publishable_run(
+        db, project, prompt_set, "RUN-COVERAGE", now - timedelta(days=3)
+    )
+    _seed_events(
+        db,
+        project,
+        work,
+        run,
+        prompt,
+        2,
+        start_at=now - timedelta(minutes=90),
+    )
+    _seed_events(
+        db,
+        project,
+        work,
+        run,
+        prompt,
+        5,
+        start_at=now - timedelta(days=40),
+        offset=100,
+    )
+    db.commit()
+
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
+    assert result.reconcile_candidates == 1
+
+    db.expire_all()
+    stored = db.execute(
+        select(WorkCitationWorkProjectionState).where(
+            WorkCitationWorkProjectionState.work_id == work.id
+        )
+    ).scalar_one()
+    # 窗口内 2 个事件与 projected_event_count 一致：不得因窗口外 5 个历史事件误报
+    assert stored.request_reason == "backfill"
+    assert stored.status == "completed"
+    assert stored.requested_generation == 1
+
+
+def test_maintenance_audits_actual_count_distribution(monkeypatch, db, session_factory):
+    """总量相等但 actual 标记分布错误时仍必须转 reconcile。"""
+    _monkeypatch_settings(monkeypatch)
+    now = now_utc()
+    project, prompt_set, prompt = _seed_project(db)
+    project.timezone = "UTC"
+    work = _seed_work(db, project, "实际分布作品")
+    business_at = (now - timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    day_start = business_at.replace(hour=0)
+    state = _seed_completed_work_state(
+        db, project, work, projected_event_count=1, requested_at=now
+    )
+    state.coverage_start_at = day_start - timedelta(hours=1)
+    state.coverage_through_at = day_start + timedelta(days=1, hours=1)
+    run = _seed_publishable_run(
+        db, project, prompt_set, "RUN-ACTUAL", now - timedelta(days=3)
+    )
+    _seed_events(
+        db, project, work, run, prompt, 1, start_at=business_at
+    )
+    # 事件 actual=0，但日桶错误声明有实际引用：按 actual 分布应识别不一致
+    db.add(
+        WorkCitationDaily(
+            project_id=project.id,
+            work_id=work.id,
+            stat_date=business_at.date(),
+            platform_code="qwen_web",
+            citation_count=1,
+            matched_citation_count=1,
+            daily_citing_prompt_count=1,
+            first_cited_at=business_at,
+            last_cited_at=business_at,
+            actual_citation_count=1,
+            actual_matched_citation_count=1,
+            actual_daily_citing_prompt_count=1,
+            actual_first_cited_at=business_at,
+            actual_last_cited_at=business_at,
+            projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            rebuilt_at=now,
+        )
+    )
+    db.commit()
+
+    result = maintenance.run_work_citation_daily_maintenance(
+        session_factory,
+        planned_fire_time=now,
+        schedule_timezone="Asia/Shanghai",
+        now=now,
+    )
+    assert result.reconcile_candidates == 1
+
+    db.expire_all()
+    stored = db.execute(
+        select(WorkCitationWorkProjectionState).where(
+            WorkCitationWorkProjectionState.work_id == work.id
+        )
+    ).scalar_one()
+    assert stored.request_reason == "reconcile"
+    assert stored.requested_generation == 2
+
+
 def test_reconcile_run_mismatch_marks_stale(monkeypatch, db, session_factory):
     _monkeypatch_settings(monkeypatch)
     now = now_utc()
@@ -857,6 +983,9 @@ def test_reconcile_48h_rebuilt_daily_buckets_are_candidates(monkeypatch, db, ses
         db, project, recent_work, projected_event_count=0,
         requested_at=now - timedelta(days=10),
     )
+    # 快照覆盖到当前，48h 内重建的日桶落在覆盖区间内，才参与对账
+    old_state.coverage_start_at = now - timedelta(days=30)
+    old_state.coverage_through_at = now
     _seed_daily(db, project, recent_work, rebuilt_at=now - timedelta(hours=10))
 
     ancient_work = _seed_work(db, project, "百小时前重建作品")

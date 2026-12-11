@@ -23,7 +23,10 @@ from app.geo_monitoring.observation_models import (
     CURRENT_METRIC_VERSION,
     CURRENT_NORMALIZATION_VERSION,
 )
-from app.geo_monitoring.services.work_citation_projection import replace_run_projection
+from app.geo_monitoring.services.work_citation_projection import (
+    CURRENT_WORK_CITATION_PROJECTION_VERSION,
+    replace_run_projection,
+)
 from tests.geo_monitoring.test_work_citation_tracking_api import (
     _create_project,
     _create_work,
@@ -83,6 +86,7 @@ def _seed_completed_watermark(
     *,
     work_ids: list[int],
     processed_at: datetime = datetime(2026, 8, 7, 16, 0, 0),
+    pending_after: bool = False,
 ) -> None:
     """事件落库 + 项目连续 Run 水位（processed_at）+ 作品 completed 状态。"""
     with session_factory() as db:
@@ -98,6 +102,8 @@ def _seed_completed_watermark(
     )
     for work_id in work_ids:
         _seed_work_state(session_factory, project_id=project_id, work_id=work_id)
+    if pending_after:
+        _seed_second_run_with_state(session_factory, project_id, status="pending")
 
 
 def _seed_run_state(
@@ -121,7 +127,7 @@ def _seed_run_state(
                 project_id=project.id,
                 run_id=run_id,
                 status=status,
-                projection_version=1,
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 source_fact_schema_version=run.fact_schema_version,
                 project_timezone_snapshot=project.timezone,
                 processed_at=processed_at,
@@ -150,9 +156,16 @@ def _seed_work_state(
     processed_at: datetime | None = None,
     projected_event_count: int = 0,
     coverage_start_at: datetime | None = datetime(2026, 7, 17, 10, 0, 0),
+    coverage_through_at: datetime | None = datetime(2026, 8, 16, 10, 0, 0),
+    projection_version: int | None = None,
+    completed_projection_version: int | None = None,
     error_code: str | None = None,
     dispatch_token: str | None = None,
 ) -> None:
+    if projection_version is None:
+        projection_version = CURRENT_WORK_CITATION_PROJECTION_VERSION
+    if completed_projection_version is None:
+        completed_projection_version = CURRENT_WORK_CITATION_PROJECTION_VERSION
     """播种/改写作品投影状态行：已存在（如 create_works 已建行）则原地更新，否则插入。"""
     with session_factory() as db:
         existing = db.execute(
@@ -173,6 +186,9 @@ def _seed_work_state(
             existing.dispatch_token = dispatch_token
             existing.projected_event_count = projected_event_count
             existing.coverage_start_at = coverage_start_at
+            existing.coverage_through_at = coverage_through_at
+            existing.projection_version = projection_version
+            existing.completed_projection_version = completed_projection_version
             existing.processed_at = (
                 processed_at if processed_at is not None else completed_at
             )
@@ -191,11 +207,13 @@ def _seed_work_state(
                     completed_generation=completed_generation,
                     window_start_at=window_start_at,
                     requested_at=requested_at,
-                    projection_version=1,
+                    projection_version=projection_version,
                     dispatch_not_before=requested_at,
                     dispatch_token=dispatch_token,
                     projected_event_count=projected_event_count,
                     coverage_start_at=coverage_start_at,
+                    coverage_through_at=coverage_through_at,
+                    completed_projection_version=completed_projection_version,
                     processed_at=(
                         processed_at if processed_at is not None else completed_at
                     ),
@@ -335,6 +353,78 @@ def test_works_projection_status_mapping(
         assert item["citation_summary"]["citing_prompt_count"] == 0
 
 
+def test_version_upgrade_request_does_not_relabel_old_snapshot(
+    client, session_factory, project_id, monkeypatch
+):
+    """新请求只更新请求版本；旧成功快照必须保持 stale，不得宣称为新口径完成。"""
+    work = _create_work(client, project_id, url="https://example.com/old-snapshot")
+    _seed_work_state(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        status="pending",
+        requested_generation=2,
+        completed_generation=1,
+        projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
+        completed_projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION - 1,
+    )
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params=_common_params(),
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    projection = response["data"]["items"][0]["projection"]
+    assert projection["has_snapshot"] is True
+    assert projection["status"] == "stale"
+    assert projection["is_current"] is False
+    assert projection["is_complete"] is False
+    assert projection["error_code"] == "projection_range_incomplete"
+
+
+def test_coverage_uses_scanned_end_not_finished_time(
+    client, session_factory, project_id, monkeypatch
+):
+    """覆盖上界取成功扫描冻结上界，不能用 completed_at（处理完成时间）冒充。"""
+    work = _create_work(client, project_id, url="https://example.com/scanned-end")
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"],
+        url="https://example.com/scanned-end",
+    )
+    with session_factory() as db:
+        run_id = db.scalar(select(MonitorRun.id).where(MonitorRun.project_id == project_id))
+    _seed_run_state(session_factory, run_id=run_id, status="pending", processed_at=None)
+    _seed_work_state(
+        session_factory,
+        project_id=project_id,
+        work_id=work["id"],
+        coverage_through_at=datetime(2026, 8, 1, 0, 0, 0),
+        completed_at=datetime(2026, 8, 16, 10, 5, 0),
+    )
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params=_common_params(),
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    projection = response["data"]["items"][0]["projection"]
+    assert projection["coverage_through_at"] == "2026-08-01T00:00:00+00:00"
+    assert projection["is_complete"] is False
+    assert projection["error_code"] == "projection_range_incomplete"
+
+
 def _replace_run_projection(session_factory, run_id: int) -> None:
     """事件表落库（RED 阶段占位；GREEN 阶段直接调用 replace_run_projection）。"""
     with session_factory() as db:
@@ -401,7 +491,8 @@ def test_works_out_of_range_shared_partial_scope_reconciles_across_pages(
         url="https://example.com/coverage-out-of-range-0",
     )
     _seed_completed_watermark(
-        session_factory, project_id, work_ids=[work["id"] for work in works]
+        session_factory, project_id, work_ids=[work["id"] for work in works],
+        pending_after=True,
     )
     with session_factory() as db:
         for work in works:
@@ -440,7 +531,7 @@ def test_works_out_of_range_shared_partial_scope_reconciles_across_pages(
     )
     assert projection["coverage_start_at"] == "2026-07-17T10:00:00+00:00"
     assert projection["coverage_through_at"] == "2026-08-07T16:00:00+00:00"
-    assert projection["is_current"] is True
+    assert projection["is_current"] is False
     assert projection["is_complete"] is False
     assert projection["error_code"] == "projection_range_incomplete"
     assert summary_scope["status"] == "partial"
@@ -596,12 +687,17 @@ def test_shared_scope_complete_empty_when_no_qualified_run(
     assert scope["calculated_period"] == scope["requested_period"]
     assert works["data"]["query_scope"] == scope
     assert summary["data"]["overview"]["citation_count"] == 0
+    assert summary["data"]["overview"]["actual_citation_count"] == 0
     assert summary["data"]["overview"]["cited_work_count"] == 0
+    assert summary["data"]["overview"]["actual_cited_work_count"] == 0
     assert summary["data"]["overview"]["citing_prompt_count"] == 0
+    assert summary["data"]["overview"]["actual_citing_prompt_count"] == 0
     item = works["data"]["items"][0]
     assert item["citation_summary"] is not None
     assert item["citation_summary"]["citation_count"] == 0
+    assert item["citation_summary"]["actual_citation_count"] == 0
     assert item["citation_summary"]["citing_prompt_count"] == 0
+    assert item["citation_summary"]["actual_citing_prompt_count"] == 0
 
 
 def test_allow_partial_does_not_change_results_and_is_deprecated(
@@ -613,7 +709,9 @@ def test_allow_partial_does_not_change_results_and_is_deprecated(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     works_url = (
@@ -777,8 +875,8 @@ def test_works_zero_overlap_after_watermark_is_complete_empty_set(
     projection = item["projection"]
     assert projection["status"] == "completed"
     assert projection["has_snapshot"] is True
-    assert projection["is_complete"] is False
-    assert projection["error_code"] == "projection_range_incomplete"
+    assert projection["is_complete"] is True
+    assert projection["error_code"] is None
     assert data["query_scope"]["status"] == "complete"
     assert item["citation_summary"] is not None
     assert item["citation_summary"]["citation_count"] == 0
@@ -938,7 +1036,9 @@ def test_works_list_batch_reads_states_and_watermark_without_n_plus_1(
         and "geo_work_citation_work_projection_state" not in statement
         and statement.strip().upper().startswith("SELECT")
     ]
-    assert len(work_state_selects) == 1, work_state_selects
+    # 一次初始化起点聚合 + 一次当前页状态，数量不随作品数增长。
+    assert len(work_state_selects) == 2, work_state_selects
+    assert sum("min(" in statement.lower() for statement in work_state_selects) == 1
     assert len(run_state_selects) == 1, run_state_selects
 
 
@@ -1558,7 +1658,7 @@ def test_trend_zero_fill_and_prompt_dedup(
                 project_id=project_id,
                 run_id=run.id,
                 status="completed",
-                projection_version=1,
+                projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
                 source_fact_schema_version=run.fact_schema_version,
                 project_timezone_snapshot=project.timezone,
                 processed_at=datetime.now(),
@@ -1790,7 +1890,6 @@ def test_export_evidence_isolated_by_work_when_observation_hits_two_works(
     from app.core.id_generator_runtime import next_segment_id
     from app.geo_monitoring.observation_models import Observation, ObservationCitation
     from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
-    from app.geo_monitoring.models import TrackedWork, TrackedWorkUrlAlias
 
     url_a = "https://example.com/export-a"
     url_b = "https://example.com/export-b"
@@ -1799,7 +1898,7 @@ def test_export_evidence_isolated_by_work_when_observation_hits_two_works(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work_a["id"], url=url_a
     )
-    work_b = _create_work(client, project_id, url=url_b, title="作品B")
+    _create_work(client, project_id, url=url_b, title="作品B")
 
     with session_factory() as db:
         run = db.execute(
@@ -2150,7 +2249,9 @@ def test_scope_resolution_logs_structured_event_without_sensitive_fields(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     caplog.set_level(
         logging.INFO,
@@ -2179,7 +2280,7 @@ def test_scope_resolution_logs_structured_event_without_sensitive_fields(
         "calculated_start=",
         "calculated_end=",
         "status=partial",
-        "reason=projection_range_incomplete",
+        "reason=projection_pending",
         "calculated_through=",
         "duration_ms=",
         "watermark_lag_seconds=",
@@ -2208,7 +2309,9 @@ def test_detail_shares_partial_scope_with_summary_and_works(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2364,7 +2467,9 @@ def test_trend_shares_partial_scope_and_zero_fills_only_calculated_period(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2473,7 +2578,9 @@ def test_evidence_shares_partial_scope_and_clips_rows_to_calculated_period(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2513,7 +2620,9 @@ def test_evidence_platform_filter_keeps_scope_and_filters_rows(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2596,7 +2705,9 @@ def test_export_partial_range_details_only_actual_period(
     _seed_citation_facts(
         session_factory, project_id=project_id, work_id=work["id"], url=url
     )
-    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _seed_completed_watermark(
+        session_factory, project_id, work_ids=[work["id"]], pending_after=True
+    )
 
     _projection_settings(monkeypatch, read_enabled=True)
     try:
@@ -2666,3 +2777,47 @@ def test_export_unavailable_leaves_stats_cells_empty(
     header = {name: index for index, name in enumerate(summary[0])}
     assert summary[1][header["引用次数"]] in ("", None)
     assert len(list(workbook["引用明细"].iter_rows(values_only=True))) == 1
+
+
+def test_complete_zero_events_summary_actual_citation_count_is_zero_not_null(
+    client, session_factory, project_id, monkeypatch
+):
+    """complete 且区间内无任何事件：全部范围统计必须是真实 0，不得为 null。
+
+    回归：投影读路径概览用 ``SUM(CASE ...)`` 聚合，空结果集时 SQL 返回 NULL，
+    曾把 ``actual_citation_count`` 原样透出为 null，违反接口文档「仅 unavailable
+    时为 null」的契约；同响应的其他实际口径字段（count/distinct 聚合）都为 0。
+    """
+    _create_work(client, project_id, url="https://example.com/zero-events-summary")
+
+    _projection_settings(monkeypatch, read_enabled=True)
+    try:
+        summary = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert summary["code"] == 0, summary
+    scope = summary["data"]["query_scope"]
+    assert scope["status"] == "complete"
+    assert scope["is_complete"] is True
+
+    overview = summary["data"]["overview"]
+    # 两个口径都必须是数字 0；只有 unavailable 才允许 null
+    assert overview["citation_count"] == 0
+    assert overview["actual_citation_count"] == 0
+    assert isinstance(overview["actual_citation_count"], int)
+    assert overview["cited_work_count"] == 0
+    assert overview["actual_cited_work_count"] == 0
+    assert overview["citing_prompt_count"] == 0
+    assert overview["actual_citing_prompt_count"] == 0
+
+    # 信源排行里的同名实际口径字段也必须是数字（此前已正确）
+    source = summary["data"]["source_performance"][0]
+    assert source["citation_count"] == 0
+    assert source["actual_citation_count"] == 0
+    assert isinstance(source["actual_citation_count"], int)

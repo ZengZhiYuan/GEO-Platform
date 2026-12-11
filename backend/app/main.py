@@ -36,6 +36,12 @@ from app.core.request_logging import (
 from app.core.readiness import check_nacos_ready, check_platform_runtime_diagnostics, check_readiness
 from app.core.response import success
 from app.core.security import bind_request, reset_request_binding
+from app.observability.api_metrics import (
+    ApiMetrics,
+    ApiMetricsMiddleware,
+    build_metrics_route_handler,
+    start_api_metrics_server,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -69,9 +75,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.warning(
             "Nacos config watcher failed to start: %s", type(exc).__name__
         )
+    # API 专用指标端口：只绑定配置的地址；失败仅告警，不阻断 API。
+    metrics_server = None
+    api_metrics = getattr(_app.state, "api_metrics", None)
+    if api_metrics is not None:
+        metrics_server = start_api_metrics_server(api_metrics)
     try:
         yield
     finally:
+        if metrics_server is not None:
+            metrics_server.stop()
         nacos_watcher.stop()
         shutdown_id_generator()
 
@@ -169,9 +182,31 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(RequestContextMiddleware)
 
+    # 每个 app 实例使用独立 registry；重复 create_app 不会重复注册或串数据。
+    api_metrics = ApiMetrics()
+    app.state.api_metrics = api_metrics
+    app.add_middleware(
+        ApiMetricsMiddleware,
+        metrics=api_metrics,
+        excluded_paths=settings.metrics_excluded_paths(),
+    )
+    unsupported = ApiMetrics.unsupported_reason()
+    if settings.METRICS_ENABLED and unsupported:
+        logger.error(
+            "API metrics enabled but unsupported in this process mode: %s",
+            unsupported,
+        )
+
     register_exception_handlers(app)
     app.include_router(api_router, prefix=settings.API_PREFIX)
     _register_geo_monitoring_probes(app)
+    # /metrics 不在业务 API 前缀下，返回裸 Prometheus exposition，不套 JSON 包装。
+    app.add_api_route(
+        "/metrics",
+        build_metrics_route_handler(api_metrics),
+        methods=["GET"],
+        include_in_schema=False,
+    )
 
     return app
 

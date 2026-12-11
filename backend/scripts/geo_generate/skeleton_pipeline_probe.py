@@ -7,7 +7,12 @@
    ``platform_codes`` 固定传 ``None``，因此会纳入 project_id 下所有信源平台；
    ``--domain`` 是引用信源域名，不是 AI 平台 code。
 2. Stage B：读取正文缓存和当前 prompt version 的历史成功分类；缓存未命中时
-   复用生产抓取器抓正文，并调用分类 LLM。
+   按信源域名分流取正文，并调用分类 LLM：
+   - ``xiaohongshu.com``：数据库直供，只读查询监测引用最长非空 ``quoted_text``；
+   - ``zhuanlan.zhihu.com`` / ``zhihu.com`` / ``iesdouyin.com`` / ``douyin.com`` /
+     ``m.douyin.com``：调用 EveryInfra Social API，必须显式传 ``--allow-real-api``，
+     密钥只从 ``EVERYINFR_APIKEY`` 环境变量读；
+   - 其他域名：复用生产爬虫（HTTP 抽取 → Playwright 回退）。
 3. Stage C：按「一级类型 + 二级类型」分组，复用当前组合选择、上下文预算和
    Markdown 合成核心，把结果写入本地文件。不会创建 skeleton run/task，
    不写正文缓存、分类记录、抓取台账或 guide 表。
@@ -19,7 +24,14 @@
 ``from-stage-b`` 同级的 ``stage_c``。离线模式不连库、不抓取、不分类，
 但仍调用真实合成 LLM。
 
-真实抓取和 LLM 都可能产生外部费用或访问外部系统；由 --stage 明确选择。
+真实抓取、EveryInfra 与 LLM 都可能产生外部费用；分别由 ``--stage`` 与
+``--allow-real-api`` 显式选择。三个平台建议分三次跑，输出到不同 ``--out``：
+
+    DB_URL=... EVERYINFR_APIKEY=... backend/.venv/bin/python \
+      backend/scripts/geo_generate/skeleton_pipeline_probe.py \
+      --project-id 1 --domain xiaohongshu.com --stage ABC --out .tmp/probe/xhs
+
+知乎/抖音额外传 ``--allow-real-api``；小红书不需要。
 """
 
 from __future__ import annotations
@@ -38,6 +50,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -89,6 +102,9 @@ from app.geo_generate.article_types import (  # noqa: E402
     get_skeleton_article_subtype,
     get_skeleton_article_type,
 )
+from app.geo_generate.clients.everyinfra_client import (  # noqa: E402
+    EveryInfraClient,
+)
 from app.geo_generate.clients.chromium_process_runtime import (  # noqa: E402
     get_process_playwright_runtime,
     run_on_process_loop,
@@ -109,10 +125,14 @@ from app.geo_generate.services.skeleton.classification import (  # noqa: E402
     plan_classification_batches,
 )
 from app.geo_generate.services.skeleton.classification_fetch import (  # noqa: E402
+    SOURCE_ROUTE_DB_CITATION,
+    SOURCE_ROUTE_EVERYINFRA,
     FetchOptions,
+    load_longest_quoted_texts,
     fetch_contents,
     lookup_fresh_contents,
     lookup_reuse,
+    resolve_content_source_route,
     url_hash,
 )
 from app.geo_generate.services.skeleton.combo_execution import (  # noqa: E402
@@ -196,6 +216,7 @@ class _ProbeUrl:
     fetch_status: str = "not_attempted"
     fetch_method: str | None = None
     fetch_error: str | None = None
+    fetch_route: str = ""
     article_type_code: str | None = None
     article_subtype_code: str | None = None
     model_name: str | None = None
@@ -314,6 +335,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=(
             "执行阶段：A=聚合引用 URL，AB=追加抓取与分类，ABC=追加组合合成，"
             "C=从 --from-stage-b 离线重合成（默认 A）"
+        ),
+    )
+    parser.add_argument(
+        "--allow-real-api",
+        action="store_true",
+        help=(
+            "显式允许知乎/抖音调用 EveryInfra 外部 API（可能产生费用）；"
+            "不传时该路由全部 URL 记 real_api_not_authorized"
         ),
     )
     parser.add_argument(
@@ -493,7 +522,12 @@ def _stage_a(
     )
     facts = list(
         iter_source_citation_url_facts(
-            db, scope, requested_domains=[domain], include_evidence=True
+            db,
+            scope,
+            requested_domains=[domain],
+            include_evidence=True,
+            # 与生产 Stage A 同一事实口径：只统计非目标导向（自然问题）引用。
+            contains_brand=False,
         )
     )
     cited_urls = build_cited_urls(facts)
@@ -513,6 +547,7 @@ def _stage_a(
         "unique_url_count": len(cited_urls),
         "selected_url_count": len(selected_urls),
         "site_name": group.site_name,
+        "fetch_route": resolve_content_source_route(domain),
         "platform_selection": "all_project_platforms",
         "resolved_platform_codes": list(scope.platform_codes)
         if scope.platform_codes is not None
@@ -558,8 +593,9 @@ def _lookup_cached_stage_b(
     results: list[_ProbeUrl] = []
     pending_fetch: list[CitedUrl] = []
     pending_classify: list[CitedUrl] = []
+    route = resolve_content_source_route(group.normalized_domain)
     for cited in group.urls:
-        item = _ProbeUrl(cited=cited)
+        item = _ProbeUrl(cited=cited, fetch_route=route)
         item_hash = url_hash(cited.normalized_url)
         reuse = reuse_by_hash.get(item_hash)
         cached = fresh_by_hash.get(item_hash)
@@ -593,15 +629,40 @@ def _lookup_cached_stage_b(
     )
 
 
-def _fetch_pending(
+def _domain_from_url(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+
+
+def _route_for_url(url: str) -> str:
+    return resolve_content_source_route(_domain_from_url(url))
+
+
+def _mark_fetch_failure(item: _ProbeUrl, error: str) -> None:
+    item.fetch_status = "failed"
+    item.fetch_error = error[:64]
+
+
+def _outcome_error(outcome: object | None) -> str:
+    if outcome is None:
+        return "fetch_failed"
+    return (
+        getattr(outcome, "fallback_error", None)
+        or getattr(outcome, "primary_error", None)
+        or "fetch_failed"
+    )
+
+
+def _fetch_crawler_pending(
     results: list[_ProbeUrl],
     pending_fetch: list[CitedUrl],
     *,
     args: argparse.Namespace,
     settings: SimpleNamespace,
 ) -> list[CitedUrl]:
-    if not pending_fetch:
-        return []
+    """默认路线：现有 HTTP 抽取 → Playwright 回退。"""
     runtime = get_process_playwright_runtime(settings)
     fetched = fetch_contents(
         items=pending_fetch,
@@ -626,13 +687,109 @@ def _fetch_pending(
             item.fetch_method = (outcome.method if outcome else None) or "trafilatura"
             pending_classify.append(cited)
         else:
-            item.fetch_status = "failed"
-            item.fetch_error = (
-                (outcome.fallback_error or outcome.primary_error or "fetch_failed")
-                if outcome
-                else "fetch_failed"
-            )[:64]
+            _mark_fetch_failure(item, _outcome_error(outcome))
     return pending_classify
+
+
+def _fetch_db_citation_pending(
+    results: list[_ProbeUrl],
+    pending_fetch: list[CitedUrl],
+    *,
+    Session,
+    args: argparse.Namespace,
+    window_start: datetime,
+    window_end: datetime,
+) -> list[CitedUrl]:
+    """小红书：只读查询监测引用，取每个 URL 最长非空 quoted_text。"""
+    texts = load_longest_quoted_texts(
+        Session,
+        project_id=args.project_id,
+        normalized_domain=args.domain,
+        window_start=window_start,
+        window_end=window_end,
+        normalized_urls={item.normalized_url for item in pending_fetch},
+    )
+    result_by_url = {item.cited.url: item for item in results}
+    pending_classify: list[CitedUrl] = []
+    for cited in pending_fetch:
+        item = result_by_url[cited.url]
+        text = (texts.get(cited.normalized_url) or "").strip()
+        if text:
+            item.body = text[: args.fetch_max_chars]
+            item.fetch_status = "succeeded"
+            item.fetch_method = SOURCE_ROUTE_DB_CITATION
+            pending_classify.append(cited)
+        else:
+            _mark_fetch_failure(item, "empty_content")
+    return pending_classify
+
+
+def _fetch_everyinfra_pending(
+    results: list[_ProbeUrl],
+    pending_fetch: list[CitedUrl],
+    *,
+    args: argparse.Namespace,
+) -> list[CitedUrl]:
+    """知乎/抖音：需 --allow-real-api 显式授权，密钥只从 settings 读取。"""
+    result_by_url = {item.cited.url: item for item in results}
+    if not args.allow_real_api:
+        for cited in pending_fetch:
+            _mark_fetch_failure(
+                result_by_url[cited.url], "real_api_not_authorized"
+            )
+        return []
+    api_key = str(getattr(get_settings(), "EVERYINFR_APIKEY", "") or "")
+    client = EveryInfraClient(api_key=api_key, max_chars=args.fetch_max_chars)
+    outcomes = run_on_process_loop(
+        client.fetch_batch(
+            [item.url for item in pending_fetch],
+            max_chars=args.fetch_max_chars,
+        )
+    )
+    pending_classify: list[CitedUrl] = []
+    for cited in pending_fetch:
+        item = result_by_url[cited.url]
+        outcome = outcomes.get(cited.url)
+        if outcome is not None and outcome.ok and outcome.text and outcome.text.strip():
+            item.body = outcome.text
+            item.fetch_status = "succeeded"
+            item.fetch_method = outcome.method or SOURCE_ROUTE_EVERYINFRA
+            pending_classify.append(cited)
+        else:
+            _mark_fetch_failure(item, _outcome_error(outcome))
+    return pending_classify
+
+
+def _fetch_pending(
+    results: list[_ProbeUrl],
+    pending_fetch: list[CitedUrl],
+    *,
+    Session,
+    args: argparse.Namespace,
+    settings: SimpleNamespace | None,
+    window_start: datetime,
+    window_end: datetime,
+) -> list[CitedUrl]:
+    """按信源域名分流取正文；探查仍只读，不写正文缓存。"""
+    if not pending_fetch:
+        return []
+    route = resolve_content_source_route(args.domain)
+    for item in results:
+        item.fetch_route = route
+    if route == SOURCE_ROUTE_DB_CITATION:
+        return _fetch_db_citation_pending(
+            results,
+            pending_fetch,
+            Session=Session,
+            args=args,
+            window_start=window_start,
+            window_end=window_end,
+        )
+    if route == SOURCE_ROUTE_EVERYINFRA:
+        return _fetch_everyinfra_pending(results, pending_fetch, args=args)
+    return _fetch_crawler_pending(
+        results, pending_fetch, args=args, settings=settings
+    )
 
 
 def _build_llm(
@@ -790,6 +947,7 @@ def _classification_row(domain: str, site_name: str, item: _ProbeUrl) -> dict[st
         "quoted_texts": "\n".join(item.cited.quoted_texts),
         "fetch_status": item.fetch_status,
         "fetch_method": item.fetch_method or "",
+        "fetch_route": item.fetch_route or _route_for_url(item.cited.normalized_url),
         "fetch_error": item.fetch_error or "",
         "body_chars": len(item.body or ""),
         "article_type_code": item.article_type_code or "",
@@ -1201,6 +1359,7 @@ _CLASSIFICATION_FIELDS = [
     "quoted_texts",
     "fetch_status",
     "fetch_method",
+    "fetch_route",
     "fetch_error",
     "body_chars",
     "article_type_code",
@@ -1469,7 +1628,13 @@ def main(argv: list[str] | None = None) -> int:
         ]
         try:
             pending_classify_from_fetch = _fetch_pending(
-                results, pending_fetch, args=args, settings=_fetch_settings(args)
+                results,
+                pending_fetch,
+                Session=Session,
+                args=args,
+                settings=_fetch_settings(args),
+                window_start=window_start,
+                window_end=window_end,
             )
         except Exception as exc:  # noqa: BLE001 — 单次探查继续输出部分结果
             logger.error("Stage B 抓取批次失败 error_type=%s", type(exc).__name__)
@@ -1515,17 +1680,22 @@ def main(argv: list[str] | None = None) -> int:
             _write_stage_c_outputs(out_dir, combo_rows)
 
         fetch_status_counts: dict[str, int] = defaultdict(int)
+        fetch_method_counts: dict[str, int] = defaultdict(int)
         classified_count = 0
         reused_count = 0
         for item in results:
             fetch_status_counts[item.fetch_status] += 1
+            if item.fetch_method:
+                fetch_method_counts[item.fetch_method] += 1
             if item.article_type_code:
                 classified_count += 1
             if item.reused:
                 reused_count += 1
         stage_b_summary = {
+            "fetch_route": resolve_content_source_route(group.normalized_domain),
             "cache": cache_summary,
             "fetch_status_counts": dict(fetch_status_counts),
+            "fetch_method_counts": dict(fetch_method_counts),
             "classified_count": classified_count,
             "classification_failed_count": sum(
                 1

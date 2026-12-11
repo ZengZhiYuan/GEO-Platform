@@ -775,6 +775,14 @@ class WorkCitationEvent(TimestamptzBaseModel):
             name="ck_geo_work_citation_event_matched_count",
         ),
         CheckConstraint(
+            "actual_matched_citation_count >= 0",
+            name="ck_geo_work_citation_event_actual_matched_count",
+        ),
+        CheckConstraint(
+            "actual_matched_citation_count <= matched_citation_count",
+            name="ck_geo_work_citation_event_actual_le_matched",
+        ),
+        CheckConstraint(
             "projection_version > 0",
             name="ck_geo_work_citation_event_projection_version",
         ),
@@ -818,6 +826,9 @@ class WorkCitationEvent(TimestamptzBaseModel):
         DateTime(timezone=True), nullable=True
     )
     matched_citation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    actual_matched_citation_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
     source_fact_schema_version: Mapped[int] = mapped_column(Integer, nullable=False)
 
@@ -846,6 +857,29 @@ class WorkCitationDaily(TimestamptzBaseModel):
         CheckConstraint(
             "first_cited_at <= last_cited_at",
             name="ck_geo_work_citation_daily_first_le_last",
+        ),
+        CheckConstraint(
+            "actual_citation_count >= 0 "
+            "AND actual_citation_count <= citation_count "
+            "AND actual_matched_citation_count >= 0 "
+            "AND actual_matched_citation_count <= matched_citation_count "
+            "AND actual_daily_citing_prompt_count >= 0 "
+            "AND actual_daily_citing_prompt_count <= daily_citing_prompt_count",
+            name="ck_geo_work_citation_daily_actual_counts",
+        ),
+        CheckConstraint(
+            "actual_matched_citation_count >= actual_citation_count",
+            name="ck_geo_work_citation_daily_actual_matched_ge_citation",
+        ),
+        CheckConstraint(
+            "(actual_citation_count = 0 "
+            "AND actual_first_cited_at IS NULL "
+            "AND actual_last_cited_at IS NULL) "
+            "OR (actual_citation_count > 0 "
+            "AND actual_first_cited_at IS NOT NULL "
+            "AND actual_last_cited_at IS NOT NULL "
+            "AND actual_first_cited_at <= actual_last_cited_at)",
+            name="ck_geo_work_citation_daily_actual_times",
         ),
         Index(
             "ix_geo_work_citation_daily_project_date_platform_work",
@@ -877,6 +911,21 @@ class WorkCitationDaily(TimestamptzBaseModel):
     daily_citing_prompt_count: Mapped[int] = mapped_column(Integer, nullable=False)
     first_cited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_cited_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    actual_citation_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    actual_matched_citation_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    actual_daily_citing_prompt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    actual_first_cited_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    actual_last_cited_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     projection_version: Mapped[int] = mapped_column(Integer, nullable=False)
     rebuilt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -1046,6 +1095,14 @@ class WorkCitationWorkProjectionState(TimestamptzBaseModel):
         Integer, default=0, server_default="0", nullable=False
     )
     coverage_start_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # 最近一次成功快照的算法版本与已确认扫描上界；projection_version 只表达
+    # 当前请求的算法版本，不能用它冒充旧快照已按新口径重建。
+    completed_projection_version: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    coverage_through_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     source_generation_snapshot: Mapped[int | None] = mapped_column(

@@ -550,7 +550,7 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
 
     assert result.status == "succeeded"
     assert result.guide_json == {
-        "schema_version": 8,
+        "schema_version": 9,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
         "buzzwords": ["特种兵式遛娃"],
@@ -576,7 +576,7 @@ def test_success_persists_markdown_and_url_ids(db, session_factory, project, run
     guide = _load_only_guide(db, task.id)
     assert guide.status == "succeeded"
     assert guide.guide_json == {
-        "schema_version": 8,
+        "schema_version": 9,
         "title": "阅读场景与核心体验结合，突出读者收益。",
         "sections": "## 核心体验拆解\n要点：开门见山给结论，用样本证据支撑。",
         "buzzwords": ["特种兵式遛娃"],

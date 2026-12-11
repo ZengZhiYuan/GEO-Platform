@@ -43,6 +43,7 @@ from app.scheduler.task_registry import (
     register_system_maintenance_task_definitions,
     validate_telemetry_label,
 )
+from app.observability.scheduler_metrics import start_scheduler_metrics_server
 
 logger = logging.getLogger(__name__)
 
@@ -86,17 +87,26 @@ def _build_executor_callback(
     return _callback
 
 
-def create_scheduler(session_factory: sessionmaker | None = None) -> BlockingScheduler:
+def create_scheduler(
+    session_factory: sessionmaker | None = None,
+    *,
+    telemetry: ScheduleTelemetry | None = None,
+) -> BlockingScheduler:
     """创建表控调度器：bootstrap 注册 + 启动前立即同步（§9.2/§14）。
 
     顺序固定：scheduler → TaskRegistry/Submitted registry → 事件监听器 →
     executor callback → bootstrap Job → 立即同步 → return。同步期间构建的
     schedule_id → task_type 映射同时注入监听器（Task 4 Minor-1）。
+
+    ``telemetry`` 传入时由调用方持有并用于导出；不传时创建进程内实例，
+    兼容既有测试和嵌入调用。
     """
     factory = session_factory or SessionLocal
     scheduler = BlockingScheduler(timezone=settings.SCHEDULER_TIMEZONE)
     task_registry = build_task_registry()
-    telemetry = ScheduleTelemetry(label_value_validator=validate_telemetry_label)
+    telemetry = telemetry or ScheduleTelemetry(
+        label_value_validator=validate_telemetry_label
+    )
     task_type_by_schedule_id: dict[int, str] = {}
     submitted_run_times = SubmittedRunTimeRegistry(
         poll_seconds=settings.SCHEDULER_POLL_SECONDS
@@ -144,13 +154,21 @@ def main() -> int:
         return 1
 
     _configure_logging()
+    telemetry = ScheduleTelemetry(label_value_validator=validate_telemetry_label)
+    metrics_server = None
     try:
         initialize_id_generator(SessionLocal)
-        scheduler = create_scheduler()
+        scheduler = create_scheduler(telemetry=telemetry)
     except Exception:
         logger.exception("scheduler startup failed; refusing to start")
         shutdown_id_generator()
         return 1
+    telemetry.set_gauge("schedule_loop_started_at", now_utc().timestamp())
+    # 指标端口失败不影响调度：记录后继续启动。
+    try:
+        metrics_server = start_scheduler_metrics_server(telemetry)
+    except Exception:
+        logger.exception("scheduler metrics server failed to start; continuing")
     stop_requested = False
 
     # 捕获 SIGINT/SIGTERM 以优雅停止调度器
@@ -172,6 +190,8 @@ def main() -> int:
     except (KeyboardInterrupt, SystemExit):
         stop_requested = True
     finally:
+        if metrics_server is not None:
+            metrics_server.stop()
         shutdown_id_generator()
     if stop_requested:
         logger.info("monitor scheduler stopped")

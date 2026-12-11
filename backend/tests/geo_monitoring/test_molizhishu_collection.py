@@ -569,6 +569,79 @@ def test_completed_answer_persists_citations_despite_colliding_indices(
 
 
 @respx.mock
+def test_provider_index_survives_collision_and_normalization(
+    molizhishu_collection_env, session_factory
+):
+    """避重前的 provider index 与编号来源贯穿采集、分类和事实重建。"""
+    _mock_submit_and_result(
+        first_status="completed",
+        terminal_payload={
+            "success": True,
+            "code": 200,
+            "message": "ok",
+            "data": {
+                "status": "completed",
+                "answerContent": "正文[citation:3]",
+                "citationList": [
+                    {"index": 3, "url": "https://example.com/a", "title": "来源A"}
+                ],
+                "referenceList": [
+                    {"index": 3, "url": "https://example.com/a", "title": "来源A"},
+                    {"index": 3, "url": "https://example.com/b", "title": "来源B"},
+                ],
+            },
+        },
+    )
+    with session_factory() as db:
+        seeded = _seed_molizhishu_run(db)
+
+    _dispatch_batch(seeded["batch_id"])
+
+    with session_factory() as db:
+        from app.geo_monitoring.observation_models import (
+            Observation,
+            ObservationCitation,
+        )
+        from app.geo_monitoring.services.domain_source_types import (
+            build_classified_observation_citations,
+        )
+        from app.geo_monitoring.services.fact_normalization import (
+            build_citation_rows,
+        )
+
+        observation = db.get(Observation, seeded["observation_ids"][0])
+        citations = (
+            db.query(ObservationCitation)
+            .filter(ObservationCitation.observation_id == observation.id)
+            .order_by(ObservationCitation.citation_no)
+            .all()
+        )
+        assert len(citations) == 2
+        assert [row.citation_no for row in citations] == [3, 4]
+        # 同号多 URL 仍保留相同 provider_index；落库编号保持唯一。
+        assert [row.provider_index for row in citations] == [3, 3]
+        assert [row.citation_no_source for row in citations] == [
+            "provider_index",
+            "generated",
+        ]
+
+        classified = build_classified_observation_citations(citations)
+        assert [(row.citation_no, row.provider_index, row.citation_no_source) for row in classified] == [
+            (3, 3, "provider_index"),
+            (4, 3, "generated"),
+        ]
+        rebuilt = build_citation_rows(
+            classified,
+            classifier_version=1,
+            observation_id=observation.id,
+        )
+        assert [
+            (row.citation_no, row.provider_index, row.citation_no_source)
+            for row in rebuilt
+        ] == [(3, 3, "provider_index"), (4, 3, "generated")]
+
+
+@respx.mock
 def test_pending_poll_resume_reuses_submitted_task(
     molizhishu_collection_env, session_factory
 ):

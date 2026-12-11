@@ -1226,7 +1226,6 @@ def _eligible_event_select(
         Observation.status == "success",
         Observation.is_valid.is_(True),
         Observation.collected_at.is_not(None),
-        ObservationCitation.is_citation.is_(True),
         MonitorRun.is_deleted.is_(False),
         MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
         MonitorRun.analysis_status.in_(("completed", "partial_success")),
@@ -1247,12 +1246,25 @@ def _eligible_event_select(
         conditions.append(TrackedWorkUrlAlias.work_id.in_(work_ids))
     return (
         select(
-            TrackedWorkUrlAlias.work_id,
-            Observation.id,
-            Observation.run_id,
-            Observation.prompt_id,
-            Observation.platform_code,
-            Observation.collected_at,
+            TrackedWorkUrlAlias.work_id.label("work_id"),
+            Observation.id.label("id"),
+            Observation.run_id.label("run_id"),
+            Observation.prompt_id.label("prompt_id"),
+            Observation.platform_code.label("platform_code"),
+            func.min(Observation.collected_at).label("collected_at"),
+            func.count(func.distinct(ObservationCitation.id)).label(
+                "matched_citation_count"
+            ),
+            func.count(
+                func.distinct(
+                    case(
+                        (
+                            ObservationCitation.is_citation.is_(True),
+                            ObservationCitation.id,
+                        )
+                    )
+                )
+            ).label("actual_matched_citation_count"),
         )
         .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
         .join(
@@ -1266,7 +1278,13 @@ def _eligible_event_select(
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
         .where(*conditions)
-        .distinct()
+        .group_by(
+            TrackedWorkUrlAlias.work_id,
+            Observation.id,
+            Observation.run_id,
+            Observation.prompt_id,
+            Observation.platform_code,
+        )
     )
 
 
@@ -1423,12 +1441,18 @@ def _load_work_analytics(
     summaries = {
         work_id: {
             "citation_count": 0,
+            "actual_citation_count": 0,
             "citing_prompt_count": 0,
+            "actual_citing_prompt_count": 0,
             "first_cited_at": None,
             "last_cited_at": None,
+            "actual_first_cited_at": None,
+            "actual_last_cited_at": None,
             "platforms": [],
             "citing_prompts_preview": [],
+            "actual_citing_prompts_preview": [],
             "remaining_prompt_count": 0,
+            "actual_remaining_prompt_count": 0,
         }
         for work_id in work_ids
     }
@@ -1442,16 +1466,31 @@ def _load_work_analytics(
     if statement is None:
         return summaries
     event_cte = statement.cte("work_analytics_eligible_events")
+    actual_event = event_cte.c.actual_matched_citation_count > 0
 
     aggregate_rows = db.execute(
         select(
             event_cte.c.work_id,
             func.count().label("citation_count"),
+            func.sum(case((actual_event, 1), else_=0)).label(
+                "actual_citation_count"
+            ),
             func.count(func.distinct(event_cte.c.prompt_id)).label(
                 "citing_prompt_count"
             ),
+            func.count(
+                func.distinct(
+                    case((actual_event, event_cte.c.prompt_id))
+                )
+            ).label("actual_citing_prompt_count"),
             func.min(event_cte.c.collected_at).label("first_cited_at"),
             func.max(event_cte.c.collected_at).label("last_cited_at"),
+            func.min(
+                case((actual_event, event_cte.c.collected_at))
+            ).label("actual_first_cited_at"),
+            func.max(
+                case((actual_event, event_cte.c.collected_at))
+            ).label("actual_last_cited_at"),
         )
         .select_from(event_cte)
         .group_by(event_cte.c.work_id)
@@ -1461,10 +1500,19 @@ def _load_work_analytics(
         summaries[work_id].update(
             {
                 "citation_count": int(row.citation_count),
+                "actual_citation_count": int(row.actual_citation_count or 0),
                 "citing_prompt_count": int(row.citing_prompt_count),
+                "actual_citing_prompt_count": int(
+                    row.actual_citing_prompt_count or 0
+                ),
                 "first_cited_at": _iso(row.first_cited_at),
                 "last_cited_at": _iso(row.last_cited_at),
+                "actual_first_cited_at": _iso(row.actual_first_cited_at),
+                "actual_last_cited_at": _iso(row.actual_last_cited_at),
                 "remaining_prompt_count": int(row.citing_prompt_count),
+                "actual_remaining_prompt_count": int(
+                    row.actual_citing_prompt_count or 0
+                ),
             }
         )
 
@@ -1473,6 +1521,9 @@ def _load_work_analytics(
             event_cte.c.work_id,
             event_cte.c.platform_code,
             func.count().label("citation_count"),
+            func.sum(case((actual_event, 1), else_=0)).label(
+                "actual_citation_count"
+            ),
         )
         .select_from(event_cte)
         .group_by(event_cte.c.work_id, event_cte.c.platform_code)
@@ -1487,7 +1538,11 @@ def _load_work_analytics(
         work_id = int(row.work_id)
         code = str(row.platform_code)
         summaries[work_id]["platforms"].append(
-            {**platforms[code], "citation_count": int(row.citation_count)}
+            {
+                **platforms[code],
+                "citation_count": int(row.citation_count),
+                "actual_citation_count": int(row.actual_citation_count or 0),
+            }
         )
 
     prompt_first = (
@@ -1495,42 +1550,61 @@ def _load_work_analytics(
             event_cte.c.work_id,
             event_cte.c.prompt_id,
             func.min(event_cte.c.collected_at).label("first_cited_at"),
+            func.min(
+                case((actual_event, event_cte.c.collected_at))
+            ).label("actual_first_cited_at"),
         )
         .select_from(event_cte)
         .group_by(event_cte.c.work_id, event_cte.c.prompt_id)
         .subquery()
     )
-    ranked_prompts = select(
-        prompt_first.c.work_id,
-        prompt_first.c.prompt_id,
-        func.row_number()
-        .over(
-            partition_by=prompt_first.c.work_id,
-            order_by=(
-                prompt_first.c.first_cited_at,
-                prompt_first.c.prompt_id,
-            ),
+    prompt_rows = db.execute(
+        select(
+            prompt_first.c.work_id,
+            prompt_first.c.prompt_id,
+            prompt_first.c.first_cited_at,
+            prompt_first.c.actual_first_cited_at,
+        ).order_by(
+            prompt_first.c.work_id,
+            prompt_first.c.first_cited_at,
+            prompt_first.c.prompt_id,
         )
-        .label("row_no"),
-    ).subquery()
-    preview_rows = db.execute(
-        select(ranked_prompts.c.work_id, ranked_prompts.c.prompt_id)
-        .where(ranked_prompts.c.row_no == 1)
-        .order_by(ranked_prompts.c.work_id)
     ).all()
-    prompts = _prompt_map(db, {int(row.prompt_id) for row in preview_rows})
-    for row in preview_rows:
-        work_id = int(row.work_id)
-        prompt_id = int(row.prompt_id)
+    prompts = _prompt_map(
+        db, {int(row.prompt_id) for row in prompt_rows}
+    )
+    rows_by_work: dict[int, list] = defaultdict(list)
+    for row in prompt_rows:
+        rows_by_work[int(row.work_id)].append(row)
+    for work_id, rows in rows_by_work.items():
+        total_first = rows[0]
         summaries[work_id]["citing_prompts_preview"] = [
             {
-                "prompt_id": prompt_id,
-                "prompt_text": prompts.get(prompt_id, ""),
+                "prompt_id": int(total_first.prompt_id),
+                "prompt_text": prompts.get(int(total_first.prompt_id), ""),
             }
         ]
         summaries[work_id]["remaining_prompt_count"] = max(
             0, summaries[work_id]["citing_prompt_count"] - 1
         )
+        actual_rows = sorted(
+            (row for row in rows if row.actual_first_cited_at is not None),
+            key=lambda row: (row.actual_first_cited_at, row.prompt_id),
+        )
+        if actual_rows:
+            first_actual = actual_rows[0]
+            summaries[work_id]["actual_citing_prompts_preview"] = [
+                {
+                    "prompt_id": int(first_actual.prompt_id),
+                    "prompt_text": prompts.get(int(first_actual.prompt_id), ""),
+                }
+            ]
+            summaries[work_id]["actual_remaining_prompt_count"] = max(
+                0, summaries[work_id]["actual_citing_prompt_count"] - 1
+            )
+        else:
+            summaries[work_id]["actual_citing_prompts_preview"] = []
+            summaries[work_id]["actual_remaining_prompt_count"] = 0
     return summaries
 
 
@@ -1540,14 +1614,15 @@ def _load_work_citation_days(
     work_id: int,
     *,
     project_tz: ZoneInfo,
-) -> int:
-    """作品全历史被引用天数：引用事件数不为 0 的去重自然日，不受时间/平台筛选影响。
+) -> tuple[int, int]:
+    """作品全历史 (总/实际) 被引用天数，不受时间/平台筛选影响。
 
     实时读路径按事件 collected_at 折算项目时区自然日；投影读路径直接统计
     ``WorkCitationEvent.stat_date`` 去重数（投影写入时已按项目时区折算）。
+    实际天数只统计 ``actual_matched_citation_count > 0`` 的事件。
     """
     if _projection_read_enabled():
-        return int(
+        total = int(
             db.scalar(
                 select(func.count(func.distinct(WorkCitationEvent.stat_date))).where(
                     WorkCitationEvent.project_id == project_id,
@@ -1556,6 +1631,17 @@ def _load_work_citation_days(
             )
             or 0
         )
+        actual = int(
+            db.scalar(
+                select(func.count(func.distinct(WorkCitationEvent.stat_date))).where(
+                    WorkCitationEvent.project_id == project_id,
+                    WorkCitationEvent.work_id == work_id,
+                    WorkCitationEvent.actual_matched_citation_count > 0,
+                )
+            )
+            or 0
+        )
+        return total, actual
     statement = _eligible_event_select(
         project_id,
         start_at=None,
@@ -1564,14 +1650,24 @@ def _load_work_citation_days(
         work_ids=[work_id],
     )
     if statement is None:  # pragma: no cover - work_ids 恒非空
-        return 0
+        return 0, 0
     subquery = statement.subquery()
-    collected_times = db.execute(
-        select(subquery.c.collected_at).select_from(subquery).distinct()
-    ).scalars().all()
-    return len(
-        {from_store(value).astimezone(project_tz).date() for value in collected_times}
-    )
+    rows = db.execute(
+        select(
+            subquery.c.collected_at,
+            subquery.c.actual_matched_citation_count,
+        ).select_from(subquery)
+    ).all()
+    total_days = {
+        from_store(row.collected_at).astimezone(project_tz).date()
+        for row in rows
+    }
+    actual_days = {
+        from_store(row.collected_at).astimezone(project_tz).date()
+        for row in rows
+        if int(row.actual_matched_citation_count or 0) > 0
+    }
+    return len(total_days), len(actual_days)
 
 
 def get_summary(
@@ -1608,7 +1704,6 @@ def get_summary(
     if _projection_read_enabled():
         from app.geo_monitoring.services.work_citation_projection_read import (
             get_projected_summary,
-            get_projection_scope,
             resolve_citation_query_scope,
             serialize_projection_scope,
         )
@@ -1625,9 +1720,7 @@ def get_summary(
         )
         overview = projected["overview"]
         sources = projected["source_performance"]
-        projection_scope = get_projection_scope(
-            db, project_id, start_at=period_start, end_at=period_end
-        )
+        projection_scope = query_scope.run_projection_scope
     else:
         from app.geo_monitoring.services.work_citation_projection_read import (
             realtime_complete_scope,
@@ -1644,11 +1737,30 @@ def get_summary(
         if event_statement is None:  # pragma: no cover - 未限定 work_ids
             raise AssertionError("eligible event statement unexpectedly empty")
         event_cte = event_statement.cte("summary_eligible_events")
-        citation_count, cited_work_count, citing_prompt_count = db.execute(
+        actual_event = event_cte.c.actual_matched_citation_count > 0
+        (
+            citation_count,
+            actual_citation_count,
+            cited_work_count,
+            actual_cited_work_count,
+            citing_prompt_count,
+            actual_citing_prompt_count,
+        ) = db.execute(
             select(
                 func.count(),
+                func.sum(case((actual_event, 1), else_=0)),
                 func.count(func.distinct(event_cte.c.work_id)),
+                func.count(
+                    func.distinct(
+                        case((actual_event, event_cte.c.work_id))
+                    )
+                ),
                 func.count(func.distinct(event_cte.c.prompt_id)),
+                func.count(
+                    func.distinct(
+                        case((actual_event, event_cte.c.prompt_id))
+                    )
+                ),
             ).select_from(event_cte)
         ).one()
 
@@ -1707,20 +1819,38 @@ def get_summary(
                 TrackedWork.normalized_domain,
                 func.count(),
                 func.count(func.distinct(event_cte.c.work_id)),
+                func.sum(case((actual_event, 1), else_=0)),
+                func.count(
+                    func.distinct(
+                        case((actual_event, event_cte.c.work_id))
+                    )
+                ),
             )
             .select_from(event_cte)
             .join(TrackedWork, TrackedWork.id == event_cte.c.work_id)
             .group_by(TrackedWork.normalized_domain)
         ).all()
         event_by_domain = {
-            str(domain): (int(events), int(cited_works))
-            for domain, events, cited_works in event_source_rows
+            str(domain): (
+                int(events),
+                int(cited_works),
+                int(actual_events or 0),
+                int(actual_cited_works or 0),
+            )
+            for domain, events, cited_works, actual_events, actual_cited_works in (
+                event_source_rows
+            )
         }
         by_domain: dict[str, dict] = {}
         for domain, source_name, source_type, published_works in inventory_rows:
             display_type, display_type_label = resolve_display_source_type(source_type)
             domain_key = str(domain)
-            domain_events, domain_cited_works = event_by_domain.get(domain_key, (0, 0))
+            (
+                domain_events,
+                domain_cited_works,
+                domain_actual_events,
+                domain_actual_cited_works,
+            ) = event_by_domain.get(domain_key, (0, 0, 0, 0))
             by_domain[domain_key] = {
                 "source_name": source_name or domain_key,
                 "normalized_domain": domain_key,
@@ -1728,7 +1858,9 @@ def get_summary(
                 "source_type_label": display_type_label,
                 "published_work_count": int(published_works),
                 "cited_work_count": domain_cited_works,
+                "actual_cited_work_count": domain_actual_cited_works,
                 "citation_count": domain_events,
+                "actual_citation_count": domain_actual_events,
             }
         sources = sorted(
             by_domain.values(),
@@ -1745,8 +1877,11 @@ def get_summary(
             item["source_type_name"] = item["source_type_label"]
         overview = {
             "cited_work_count": int(cited_work_count or 0),
+            "actual_cited_work_count": int(actual_cited_work_count or 0),
             "citation_count": int(citation_count or 0),
+            "actual_citation_count": int(actual_citation_count or 0),
             "citing_prompt_count": int(citing_prompt_count or 0),
+            "actual_citing_prompt_count": int(actual_citing_prompt_count or 0),
         }
 
     scope_conditions = [
@@ -1791,6 +1926,9 @@ def get_summary(
         "fact_schema_versions": [int(value) for value in fact_schema_versions],
         "has_observation_data": bool(eligible_observation_count),
         "has_citation_data": bool(overview["citation_count"]),
+        "actual_has_citation_data": bool(
+            overview.get("actual_citation_count")
+        ),
         "latest_collected_at": _iso(latest_collected),
     }
     if projection_scope is not None:
@@ -2097,15 +2235,19 @@ def get_work_detail(
         # 兼容期镜像顶层共享范围；后续大版本移除该冗余字段
         data["calculated_period"] = scope_payload["calculated_period"]
     if query_scope.has_calculated_period:
-        # 详情摘要与列表口径分离：范围统计去掉 citation_count，改为全历史引用天数
+        # 详情摘要与列表口径分离：范围统计去掉 citation_count/actual_citation_count，
+        # 改为全历史总/实际引用天数
         summary = dict(summaries[work.id])
         summary.pop("citation_count", None)
-        summary["citation_days"] = _load_work_citation_days(
+        summary.pop("actual_citation_count", None)
+        citation_days, actual_citation_days = _load_work_citation_days(
             db,
             project_id,
             work.id,
             project_tz=ZoneInfo(project.timezone),
         )
+        summary["citation_days"] = citation_days
+        summary["actual_citation_days"] = actual_citation_days
         data["citation_summary"] = summary
     else:
         data["citation_summary"] = None
@@ -2139,7 +2281,7 @@ def list_work_citations(
     platform_codes: list[str] | None,
     page: int,
     page_size: int,
-) -> tuple[list[dict], int | None, dict | None, dict]:
+) -> tuple[list[dict], int | None, int | None, dict | None, dict]:
     project = _get_project(db, project_id)
     _get_work(db, project_id, work_id)
     period_start, period_end = _resolve_period(
@@ -2177,6 +2319,17 @@ def list_work_citations(
                 )
                 or 0
             )
+            actual_total = int(
+                db.scalar(
+                    select(func.count())
+                    .select_from(WorkCitationEvent)
+                    .where(
+                        *event_conditions,
+                        WorkCitationEvent.actual_matched_citation_count > 0,
+                    )
+                )
+                or 0
+            )
             event_rows = db.execute(
                 select(WorkCitationEvent)
                 .where(*event_conditions)
@@ -2190,6 +2343,7 @@ def list_work_citations(
         else:
             # unavailable：无实际区间，不把未知证据总数表现为 0
             total = None
+            actual_total = None
             event_rows = []
         events = [
             {
@@ -2227,9 +2381,17 @@ def list_work_citations(
             work_ids=[work_id],
         )
         if event_statement is None:  # pragma: no cover - work_id 始终非空
-            return [], 0, None, query_scope.to_payload()
+            return [], 0, 0, None, query_scope.to_payload()
         event_subquery = event_statement.subquery()
         total = int(db.scalar(select(func.count()).select_from(event_subquery)) or 0)
+        actual_total = int(
+            db.scalar(
+                select(func.count())
+                .select_from(event_subquery)
+                .where(event_subquery.c.actual_matched_citation_count > 0)
+            )
+            or 0
+        )
         rows = db.execute(
             select(event_subquery)
             .order_by(
@@ -2290,18 +2452,23 @@ def list_work_citations(
                     select(ObservationCitation)
                     .where(
                         ObservationCitation.observation_id.in_(observation_ids),
-                        ObservationCitation.is_citation.is_(True),
                         or_(*key_conditions),
                     )
                     .order_by(
                         ObservationCitation.observation_id,
                         ObservationCitation.citation_no,
+                        ObservationCitation.id,
                     )
                 )
                 .scalars()
                 .all()
             )
+            seen_citation_ids: set[int] = set()
             for citation in citations:
+                if citation.id in seen_citation_ids:
+                    # 同一 citation 可经多条别名连接重复命中，证据只展示一次
+                    continue
+                seen_citation_ids.add(citation.id)
                 matched_by_observation[citation.observation_id].append(
                     {
                         "citation_id": citation.id,
@@ -2310,6 +2477,7 @@ def list_work_citations(
                         "url": citation.url,
                         "site_name": citation.site_name,
                         "quoted_text": citation.quoted_text,
+                        "is_citation": bool(citation.is_citation),
                         "matched_alias_type": (
                             legacy_alias_type_by_url.get(
                                 citation.normalized_url, "submitted"
@@ -2396,7 +2564,7 @@ def list_work_citations(
                 event["business_at"], event["source_collected_at"]
             )
         items.append(item)
-    return items, total, projection, query_scope.to_payload()
+    return items, total, actual_total, projection, query_scope.to_payload()
 
 
 def get_export_citation_rows(
@@ -2456,7 +2624,9 @@ def get_export_citation_rows(
     prompts = _prompt_map(db, {event.prompt_id for event in events})
     platforms = _platform_map(db, {event.platform_code for event in events})
     event_keys = {(event.work_id, event.observation_id) for event in events}
-    matches: dict[tuple[int, int], list[tuple[str, str, str]]] = defaultdict(list)
+    matches: dict[tuple[int, int], list[tuple[str, str, str, bool]]] = defaultdict(
+        list
+    )
     brands_by_observation: dict[int, list[str]] = defaultdict(list)
     if event_keys:
         observation_ids = {event.observation_id for event in events}
@@ -2464,9 +2634,11 @@ def get_export_citation_rows(
             select(
                 TrackedWorkUrlAlias.work_id,
                 ObservationCitation.observation_id,
+                ObservationCitation.id,
                 ObservationCitation.url,
                 ObservationCitation.title,
                 ObservationCitation.quoted_text,
+                ObservationCitation.is_citation,
             )
             .join(
                 ObservationCitation,
@@ -2480,18 +2652,36 @@ def get_export_citation_rows(
                 *_alias_conditions(project_id),
                 TrackedWorkUrlAlias.work_id.in_(work_ids),
                 ObservationCitation.observation_id.in_(observation_ids),
-                ObservationCitation.is_citation.is_(True),
             )
             .order_by(
                 TrackedWorkUrlAlias.work_id,
                 ObservationCitation.observation_id,
                 ObservationCitation.citation_no,
+                ObservationCitation.id,
             )
         ).all()
-        for work_id, observation_id, url, title, quoted_text in rows:
+        seen: set[tuple[int, int]] = set()
+        for (
+            work_id,
+            observation_id,
+            citation_id,
+            url,
+            title,
+            quoted_text,
+            is_citation,
+        ) in rows:
             key = (int(work_id), int(observation_id))
-            if key in event_keys:
-                matches[key].append((url or "", title or "", quoted_text or ""))
+            if key not in event_keys or (key, int(citation_id)) in seen:
+                continue
+            seen.add((key, int(citation_id)))
+            matches[key].append(
+                (
+                    url or "",
+                    title or "",
+                    quoted_text or "",
+                    bool(is_citation),
+                )
+            )
         brand_rows = db.execute(
             select(
                 ObservationBrand.observation_id,
@@ -2536,6 +2726,25 @@ def get_export_citation_rows(
                 item[1]
                 for item in matches.get((event.work_id, event.observation_id), [])
             ],
+            "actual_matched_urls": [
+                item[0]
+                for item in matches.get((event.work_id, event.observation_id), [])
+                if item[3]
+            ],
+            "actual_citation_titles": [
+                item[1]
+                for item in matches.get((event.work_id, event.observation_id), [])
+                if item[3]
+            ],
+            "actual_quoted_texts": [
+                item[2]
+                for item in matches.get((event.work_id, event.observation_id), [])
+                if item[3]
+            ],
+            "has_actual_citation": any(
+                item[3]
+                for item in matches.get((event.work_id, event.observation_id), [])
+            ),
             "mentioned_brand_names": brands_by_observation.get(
                 event.observation_id, []
             ),
@@ -2597,16 +2806,20 @@ def _get_export_citation_rows_projected(
     platforms = _platform_map(db, {event.platform_code for event in event_rows})
     observation_ids = {event.observation_id for event in event_rows}
     # 证据按 (work_id, observation_id) 分组，避免一条回答命中多作品时串证据
-    matches: dict[tuple[int, int], list[tuple[str, str, str]]] = defaultdict(list)
+    matches: dict[tuple[int, int], list[tuple[str, str, str, bool]]] = defaultdict(
+        list
+    )
     brands_by_observation: dict[int, list[str]] = defaultdict(list)
     if observation_ids:
         citation_rows = db.execute(
             select(
                 TrackedWorkUrlAlias.work_id,
                 ObservationCitation.observation_id,
+                ObservationCitation.id,
                 ObservationCitation.url,
                 ObservationCitation.title,
                 ObservationCitation.quoted_text,
+                ObservationCitation.is_citation,
             )
             .join(
                 ObservationCitation,
@@ -2620,17 +2833,30 @@ def _get_export_citation_rows_projected(
                 *_alias_conditions(project_id),
                 TrackedWorkUrlAlias.work_id.in_(work_ids),
                 ObservationCitation.observation_id.in_(observation_ids),
-                ObservationCitation.is_citation.is_(True),
             )
             .order_by(
                 TrackedWorkUrlAlias.work_id,
                 ObservationCitation.observation_id,
                 ObservationCitation.citation_no,
+                ObservationCitation.id,
             )
         ).all()
-        for work_id, observation_id, url, title, quoted_text in citation_rows:
-            matches[(int(work_id), int(observation_id))].append(
-                (url or "", title or "", quoted_text or "")
+        seen: set[tuple[int, int]] = set()
+        for (
+            work_id,
+            observation_id,
+            citation_id,
+            url,
+            title,
+            quoted_text,
+            is_citation,
+        ) in citation_rows:
+            key = (int(work_id), int(observation_id))
+            if (key, int(citation_id)) in seen:
+                continue
+            seen.add((key, int(citation_id)))
+            matches[key].append(
+                (url or "", title or "", quoted_text or "", bool(is_citation))
             )
         brand_rows = db.execute(
             select(
@@ -2684,6 +2910,25 @@ def _get_export_citation_rows_projected(
                 "citation_titles": [
                     item[1] for item in matches.get((event.work_id, event.observation_id), [])
                 ],
+                "actual_matched_urls": [
+                    item[0]
+                    for item in matches.get((event.work_id, event.observation_id), [])
+                    if item[3]
+                ],
+                "actual_citation_titles": [
+                    item[1]
+                    for item in matches.get((event.work_id, event.observation_id), [])
+                    if item[3]
+                ],
+                "actual_quoted_texts": [
+                    item[2]
+                    for item in matches.get((event.work_id, event.observation_id), [])
+                    if item[3]
+                ],
+                "has_actual_citation": any(
+                    item[3]
+                    for item in matches.get((event.work_id, event.observation_id), [])
+                ),
                 "mentioned_brand_names": brands_by_observation.get(
                     event.observation_id, []
                 ),
@@ -2855,6 +3100,7 @@ def get_work_citation_trend(
             platform_codes=platform_codes,
             work_ids=[work_id],
         )
+        actual_event = WorkCitationEvent.actual_matched_citation_count > 0
         aggregate_rows = db.execute(
             select(
                 WorkCitationEvent.stat_date,
@@ -2865,6 +3111,17 @@ def get_work_citation_trend(
                 func.sum(WorkCitationEvent.matched_citation_count).label(
                     "matched_citation_count"
                 ),
+                func.sum(case((actual_event, 1), else_=0)).label(
+                    "actual_citation_count"
+                ),
+                func.count(
+                    func.distinct(
+                        case((actual_event, WorkCitationEvent.prompt_id))
+                    )
+                ).label("actual_citing_prompt_count"),
+                func.sum(WorkCitationEvent.actual_matched_citation_count).label(
+                    "actual_matched_citation_count"
+                ),
             )
             .where(*event_conditions)
             .group_by(WorkCitationEvent.stat_date)
@@ -2874,6 +3131,13 @@ def get_work_citation_trend(
                 "citation_count": int(row.citation_count or 0),
                 "citing_prompt_count": int(row.citing_prompt_count or 0),
                 "matched_citation_count": int(row.matched_citation_count or 0),
+                "actual_citation_count": int(row.actual_citation_count or 0),
+                "actual_citing_prompt_count": int(
+                    row.actual_citing_prompt_count or 0
+                ),
+                "actual_matched_citation_count": int(
+                    row.actual_matched_citation_count or 0
+                ),
             }
             for row in aggregate_rows
         }
@@ -2892,6 +3156,15 @@ def get_work_citation_trend(
                     "citation_count": daily.get("citation_count", 0),
                     "citing_prompt_count": daily.get("citing_prompt_count", 0),
                     "matched_citation_count": daily.get("matched_citation_count", 0),
+                    "actual_citation_count": daily.get(
+                        "actual_citation_count", 0
+                    ),
+                    "actual_citing_prompt_count": daily.get(
+                        "actual_citing_prompt_count", 0
+                    ),
+                    "actual_matched_citation_count": daily.get(
+                        "actual_matched_citation_count", 0
+                    ),
                 }
             )
             cursor = cursor + timedelta(days=1)

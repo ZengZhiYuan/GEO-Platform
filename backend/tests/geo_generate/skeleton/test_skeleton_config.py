@@ -40,7 +40,17 @@ def test_skeleton_settings_defaults():
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_TASK_BATCH_SIZE == 200
     assert settings.GEO_GENERATE_SKELETON_RECONCILE_RUN_BATCH_SIZE == 50
     # run 级整体分析输入字符预算（run 创建时快照冻结）
-    assert settings.GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS == 30_000
+    assert settings.GEO_GENERATE_SKELETON_RUN_ANALYSIS_MAX_PROMPT_CHARS == 500_000
+
+
+def test_skeleton_everyinfr_apikey_defaults_to_empty():
+    """EveryInfra 密钥缺省为空：缺失时运行期按单 URL 软降级，不阻塞启动。"""
+    assert Settings(_env_file=None).EVERYINFR_APIKEY == ""
+
+
+def test_skeleton_everyinfr_apikey_reads_environment(monkeypatch):
+    monkeypatch.setenv("EVERYINFR_APIKEY", "env-everyinfr-key")
+    assert Settings(_env_file=None).EVERYINFR_APIKEY == "env-everyinfr-key"
 
 
 def test_skeleton_run_analysis_prompt_chars_rejects_non_positive():

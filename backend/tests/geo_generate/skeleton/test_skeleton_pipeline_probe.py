@@ -24,6 +24,10 @@ probe = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = probe
 _SPEC.loader.exec_module(probe)
 
+from app.geo_generate.clients.fetch_tool import FetchOutcome  # noqa: E402
+from app.geo_generate.services.skeleton.classification_fetch import (  # noqa: E402
+    FetchContentsResult,
+)
 from app.geo_generate.services.skeleton.guide_schema import SkeletonGuide  # noqa: E402
 
 
@@ -50,11 +54,12 @@ def test_domain_is_normalized_and_stage_a_uses_all_project_platforms(
         return object(), scope, {"scope": "test"}
 
     monkeypatch.setattr(probe, "resolve_source_url_observation_scope", fake_resolve)
-    monkeypatch.setattr(
-        probe,
-        "iter_source_citation_url_facts",
-        lambda db, resolved_scope, **kwargs: [fact],
-    )
+
+    def fake_facts(db, resolved_scope, **kwargs):
+        calls["contains_brand"] = kwargs["contains_brand"]
+        return [fact]
+
+    monkeypatch.setattr(probe, "iter_source_citation_url_facts", fake_facts)
 
     args = probe.parse_args(["--project-id", "7", "--domain", "WWW.Example.com"])
     probe._validate_args(args)
@@ -68,10 +73,11 @@ def test_domain_is_normalized_and_stage_a_uses_all_project_platforms(
     )
 
     assert args.domain == "example.com"
-    assert calls == {"project_id": 7, "platform_codes": None}
+    assert calls == {"project_id": 7, "platform_codes": None, "contains_brand": False}
     assert group.normalized_domain == "example.com"
     assert group.urls[0].ai_platform_counts == {"deepseek": 1}
     assert summary["platform_selection"] == "all_project_platforms"
+    assert summary["fetch_route"] == "crawler"
 
 
 def test_platform_code_is_not_a_supported_script_argument() -> None:
@@ -590,7 +596,7 @@ def test_stage_c_keeps_guide_when_combo_logic_returns_three_values(
 
         def generate_parsed(self, **kwargs) -> SkeletonGuide:
             return SkeletonGuide(
-                schema_version=8,
+                schema_version=9,
                 title="阅读场景与核心体验结合，突出读者收益。",
                 sections="## 行前决策\n要点：先说明适合人群与关键取舍。",
                 buzzwords=[],
@@ -795,3 +801,303 @@ def test_stage_ab_returns_one_after_partial_classification_failure(
 
     assert exit_code == 1
     assert (tmp_path / "stage_b" / "classifications.csv").exists()
+
+
+# ---------------- Stage B 三路正文路由（db_citation / everyinfra_api / crawler） ----------------
+
+_WINDOW_START = datetime(2026, 7, 26, 12, tzinfo=timezone.utc)
+_WINDOW_END = datetime(2026, 8, 25, 12, tzinfo=timezone.utc)
+
+
+def _route_args(domain: str, *extra: str) -> object:
+    return probe.parse_args(
+        ["--project-id", "7", "--domain", domain, "--stage", "AB", *extra]
+    )
+
+
+def _pending_items(domain: str, urls: list[str]) -> tuple[list, list]:
+    cited = [
+        probe.CitedUrl(
+            url=url,
+            normalized_url=url,
+            title=None,
+            citation_count=1,
+            ai_platform_counts={"deepseek": 1},
+            quoted_texts=[],
+        )
+        for url in urls
+    ]
+    results = [probe._ProbeUrl(cited=item) for item in cited]
+    return results, cited
+
+
+def _forbid(monkeypatch, name: str, reason: str) -> None:
+    def _fail(*_args, **_kwargs):
+        pytest.fail(reason)
+
+    monkeypatch.setattr(probe, name, _fail)
+
+
+def test_allow_real_api_defaults_to_false() -> None:
+    assert probe.parse_args(["--project-id", "7", "--domain", "example.com"]).allow_real_api is False
+    assert _route_args("zhuanlan.zhihu.com", "--allow-real-api").allow_real_api is True
+
+
+def test_fetch_pending_routes_xiaohongshu_to_db_citation_without_playwright(
+    monkeypatch,
+) -> None:
+    """小红书：查引用表取最长 quoted_text；不启动 Playwright、不走爬虫。"""
+    args = _route_args("xiaohongshu.com", "--fetch-max-chars", "4")
+    hit = "https://xiaohongshu.com/explore/1"
+    miss = "https://xiaohongshu.com/explore/2"
+    results, pending = _pending_items("xiaohongshu.com", [hit, miss])
+    captured: dict[str, object] = {}
+
+    def fake_load(Session, **kwargs):
+        captured["session"] = Session
+        captured.update(kwargs)
+        return {hit: "  小红书正文  ", miss: "   "}
+
+    monkeypatch.setattr(probe, "load_longest_quoted_texts", fake_load)
+    _forbid(monkeypatch, "get_process_playwright_runtime", "db_citation 路线不得初始化 Playwright")
+    _forbid(monkeypatch, "fetch_contents", "db_citation 路线不得走爬虫")
+
+    classify = probe._fetch_pending(
+        results,
+        pending,
+        Session="FakeSession",
+        args=args,
+        settings=None,
+        window_start=_WINDOW_START,
+        window_end=_WINDOW_END,
+    )
+
+    assert captured == {
+        "session": "FakeSession",
+        "project_id": 7,
+        "normalized_domain": "xiaohongshu.com",
+        "window_start": _WINDOW_START,
+        "window_end": _WINDOW_END,
+        "normalized_urls": {hit, miss},
+    }
+    assert classify == [pending[0]]
+    assert results[0].fetch_status == "succeeded"
+    assert results[0].fetch_method == "db_citation"
+    assert results[0].body == "小红书正"  # strip 后按 --fetch-max-chars 截断
+    assert results[1].fetch_status == "failed"
+    assert results[1].fetch_error == "empty_content"
+
+
+def test_fetch_pending_everyinfra_without_allow_real_api_never_calls_api(
+    monkeypatch,
+) -> None:
+    """知乎/抖音未显式授权：全部标记 real_api_not_authorized，不构造客户端、不启动 Playwright。"""
+    args = _route_args("zhuanlan.zhihu.com")
+    urls = ["https://zhuanlan.zhihu.com/p/1", "https://zhuanlan.zhihu.com/p/2"]
+    results, pending = _pending_items("zhuanlan.zhihu.com", urls)
+
+    _forbid(monkeypatch, "EveryInfraClient", "未授权不得构造 EveryInfra 客户端")
+    _forbid(monkeypatch, "get_process_playwright_runtime", "everyinfra 路线不得初始化 Playwright")
+    _forbid(monkeypatch, "get_settings", "未授权不得读取密钥配置")
+
+    classify = probe._fetch_pending(
+        results,
+        pending,
+        Session=None,
+        args=args,
+        settings=None,
+        window_start=_WINDOW_START,
+        window_end=_WINDOW_END,
+    )
+
+    assert classify == []
+    assert {item.fetch_status for item in results} == {"failed"}
+    assert {item.fetch_error for item in results} == {"real_api_not_authorized"}
+
+
+def test_fetch_pending_everyinfra_with_allow_real_api_uses_client(
+    monkeypatch,
+) -> None:
+    """授权后只向客户端透传 max_chars；成功入正文、失败保留错误码，不启动 Playwright。"""
+    args = _route_args("iesdouyin.com", "--allow-real-api", "--fetch-max-chars", "123")
+    ok_url = "https://www.iesdouyin.com/share/video/1"
+    bad_url = "https://www.iesdouyin.com/share/video/2"
+    results, pending = _pending_items("iesdouyin.com", [ok_url, bad_url])
+    captured: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["init"] = kwargs
+
+        async def fetch_batch(self, urls, *, max_chars=None):
+            captured["batch"] = (list(urls), max_chars)
+            return {
+                ok_url: FetchOutcome.success(
+                    url=ok_url, method="everyinfra_api", text="抖音文案"
+                ),
+                bad_url: FetchOutcome.failure(url=bad_url, primary_error="api_http_403"),
+            }
+
+    monkeypatch.setattr(probe, "EveryInfraClient", FakeClient)
+    monkeypatch.setattr(
+        probe, "get_settings", lambda: SimpleNamespace(EVERYINFR_APIKEY="test-key")
+    )
+    _forbid(monkeypatch, "get_process_playwright_runtime", "everyinfra 路线不得初始化 Playwright")
+    _forbid(monkeypatch, "fetch_contents", "everyinfra 路线不得走爬虫")
+
+    classify = probe._fetch_pending(
+        results,
+        pending,
+        Session=None,
+        args=args,
+        settings=None,
+        window_start=_WINDOW_START,
+        window_end=_WINDOW_END,
+    )
+
+    assert captured["init"] == {"api_key": "test-key", "max_chars": 123}
+    assert captured["batch"] == ([ok_url, bad_url], 123)
+    assert classify == [pending[0]]
+    assert results[0].fetch_status == "succeeded"
+    assert results[0].fetch_method == "everyinfra_api"
+    assert results[0].body == "抖音文案"
+    assert results[1].fetch_status == "failed"
+    assert results[1].fetch_error == "api_http_403"
+
+
+def test_fetch_pending_crawler_route_keeps_fetch_contents(monkeypatch) -> None:
+    """未登记域名仍走现有爬虫链路：初始化 Playwright runtime 并调用 fetch_contents。"""
+    args = _route_args("tw.trip.com")
+    url = "https://tw.trip.com/moments/detail/hangzhou-14-1/"
+    results, pending = _pending_items("tw.trip.com", [url])
+    seen: dict[str, object] = {}
+
+    def fake_fetch_contents(**kwargs):
+        seen.update(kwargs)
+        return FetchContentsResult(
+            content_by_url={url: "正文"},
+            outcome_by_url={
+                url: FetchOutcome.success(url=url, method="trafilatura", text="正文")
+            },
+        )
+
+    monkeypatch.setattr(probe, "fetch_contents", fake_fetch_contents)
+    monkeypatch.setattr(probe, "get_process_playwright_runtime", lambda settings: "runtime")
+    _forbid(monkeypatch, "EveryInfraClient", "爬虫路线不得构造 EveryInfra 客户端")
+    _forbid(monkeypatch, "load_longest_quoted_texts", "爬虫路线不得查引用表")
+
+    classify = probe._fetch_pending(
+        results,
+        pending,
+        Session=None,
+        args=args,
+        settings="settings-ns",
+        window_start=_WINDOW_START,
+        window_end=_WINDOW_END,
+    )
+
+    assert seen["runtime"] == "runtime"
+    assert classify == [pending[0]]
+    assert results[0].fetch_method == "trafilatura"
+    assert results[0].body == "正文"
+
+
+def test_classification_row_reports_fetch_route() -> None:
+    results, _pending = _pending_items("xiaohongshu.com", ["https://xiaohongshu.com/a"])
+    results[0].fetch_status = "succeeded"
+    results[0].fetch_method = "db_citation"
+    row = probe._classification_row("xiaohongshu.com", "小红书", results[0])
+    assert row["fetch_route"] == "db_citation"
+    assert "fetch_route" in probe._CLASSIFICATION_FIELDS
+
+
+def test_stage_ab_xiaohongshu_end_to_end_uses_db_citation_without_playwright(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """AB 编排：缓存未命中 → db_citation 取正文 → 分类；全程不启动 Playwright。"""
+    url = "https://xiaohongshu.com/explore/1"
+    cited = probe.CitedUrl(
+        url=url,
+        normalized_url=url,
+        title="小红书笔记",
+        citation_count=3,
+        ai_platform_counts={"deepseek": 3},
+        quoted_texts=["片段"],
+    )
+    group = probe.SourceGroup(
+        normalized_domain="xiaohongshu.com",
+        site_name="小红书",
+        citation_count=3,
+        urls=[cited],
+    )
+    stage_a = {
+        "fact_count": 3,
+        "unique_url_count": 1,
+        "selected_url_count": 1,
+        "site_name": "小红书",
+        "fetch_route": "db_citation",
+        "platform_selection": "all_project_platforms",
+        "resolved_platform_codes": None,
+        "eligible_run_ids": [11],
+        "data_scope": {"scope": "test"},
+    }
+
+    class FakeEngine:
+        def dispose(self):
+            pass
+
+    class FakeSession:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(probe, "_create_engine", lambda db_url: FakeEngine())
+    monkeypatch.setattr(probe, "sessionmaker", lambda **kwargs: FakeSession)
+    monkeypatch.setattr(
+        probe, "now_store", lambda: datetime(2026, 8, 25, 12, tzinfo=timezone.utc)
+    )
+    monkeypatch.setattr(probe, "_stage_a", lambda *args, **kwargs: (group, stage_a))
+    results = [probe._ProbeUrl(cited=cited)]
+    monkeypatch.setattr(
+        probe,
+        "_lookup_cached_stage_b",
+        lambda *args, **kwargs: (results, [cited], {"double_hits": 0, "pending_fetch": 1}),
+    )
+    monkeypatch.setattr(
+        probe, "load_longest_quoted_texts", lambda Session, **kwargs: {url: "小红书正文"}
+    )
+    _forbid(monkeypatch, "get_process_playwright_runtime", "db_citation 不得启动 Playwright")
+    _forbid(monkeypatch, "fetch_contents", "db_citation 不得走爬虫")
+
+    def fake_classify(results_arg, pending_classify, **kwargs):
+        for item in results_arg:
+            item.article_type_code = "form_howto"
+            item.article_subtype_code = "general"
+        return {"pending": len(pending_classify), "classified": len(pending_classify), "failed": 0}
+
+    monkeypatch.setattr(probe, "_classify_pending", fake_classify)
+
+    exit_code = probe.main(
+        [
+            "--project-id",
+            "7",
+            "--domain",
+            "xiaohongshu.com",
+            "--stage",
+            "AB",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+
+    assert exit_code == 0
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert summary["stage_a"]["fetch_route"] == "db_citation"
+    assert summary["stage_b"]["fetch_route"] == "db_citation"
+    assert summary["stage_b"]["fetch_method_counts"] == {"db_citation": 1}
+    csv_text = (tmp_path / "stage_b" / "classifications.csv").read_text(encoding="utf-8-sig")
+    header = csv_text.splitlines()[0].split(",")
+    assert "fetch_route" in header
+    assert ",db_citation," in csv_text

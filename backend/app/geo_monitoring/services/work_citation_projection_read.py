@@ -18,14 +18,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
-from app.core.timezone import store_to_utc
+from app.core.timezone import now_utc, store_to_utc
 from app.geo_monitoring.models import (
     AIPlatform,
     MonitorProject,
     MonitorRun,
     Prompt,
     TrackedWork,
-    WorkCitationDaily,
     WorkCitationEvent,
     WorkCitationProjectionState,
     WorkCitationWorkProjectionState,
@@ -35,6 +34,7 @@ from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.work_citation_projection import (
     CURRENT_WORK_CITATION_PROJECTION_VERSION,
     _PENDING,
+    _DISPATCHED,
     _RUNNING,
     _COMPLETED,
     _STALE,
@@ -80,6 +80,11 @@ class ResolvedCitationQueryScope:
     status: str
     reason: str | None
     calculated_through: datetime | None
+    # 内部核对证据，不进入公开响应；作品用它验证初始化之后是否有漏投影。
+    run_check_start: datetime | None = None
+    run_check_end: datetime | None = None
+    unprojected_run_times: tuple[datetime, ...] = ()
+    run_projection_scope: dict | None = None
 
     @property
     def is_complete(self) -> bool:
@@ -126,7 +131,7 @@ def resolve_citation_query_scope(
 
     复用 ``get_projection_scope`` 的 Run 水位输入；判定顺序：
     1. 请求范围内没有合格 Run（含全部未通过完整性门禁）→ ``complete`` 完整空集；
-    2. 连续水位覆盖请求结束点且无 pending/stale/版本失配 → ``complete``；
+    2. 本次时刻前范围内所有 Run 已完成且无版本/来源失配 → ``complete``；
     3. 水位落在请求区间内部 → ``partial``，实际区间为请求前缀；
     4. 无水位或水位不超过请求开始点 → ``unavailable``，实际区间为 ``None``。
 
@@ -143,8 +148,29 @@ def resolve_citation_query_scope(
     calculated_through = run_scope["calculated_through"]
     if calculated_through is not None:
         calculated_through = _aware(calculated_through)
+    evidence = {
+        "run_check_start": run_scope.get("run_check_start"),
+        "run_check_end": run_scope.get("run_check_end"),
+        "unprojected_run_times": run_scope.get("unprojected_run_times", ()),
+        "run_projection_scope": run_scope,
+    }
+    confirmed_end = run_scope.get("run_check_end")
 
-    if run_status == _EMPTY:
+    if run_status == _EMPTY and confirmed_end is not None and confirmed_end < end_utc:
+        has_prefix = confirmed_end > start_utc
+        resolved = ResolvedCitationQueryScope(
+            requested_start=start_utc,
+            requested_end=end_utc,
+            calculated_start=start_utc if has_prefix else None,
+            calculated_end=confirmed_end if has_prefix else None,
+            status="partial" if has_prefix else "unavailable",
+            reason="projection_range_incomplete"
+            if has_prefix
+            else "projection_unavailable",
+            calculated_through=confirmed_end,
+            **evidence,
+        )
+    elif run_status == _EMPTY:
         # 完整空集是终态事实而非未计算：范围统计可安全为真实 0
         resolved = ResolvedCitationQueryScope(
             requested_start=start_utc,
@@ -154,6 +180,7 @@ def resolve_citation_query_scope(
             status="complete",
             reason=None,
             calculated_through=None,
+            **evidence,
         )
     elif calculated_through is None or calculated_through <= start_utc:
         resolved = ResolvedCitationQueryScope(
@@ -164,6 +191,7 @@ def resolve_citation_query_scope(
             status="unavailable",
             reason="projection_unavailable",
             calculated_through=calculated_through,
+            **evidence,
         )
     elif calculated_through >= end_utc and run_status == _COMPLETED:
         resolved = ResolvedCitationQueryScope(
@@ -174,6 +202,7 @@ def resolve_citation_query_scope(
             status="complete",
             reason=None,
             calculated_through=calculated_through,
+            **evidence,
         )
     else:
         resolved = ResolvedCitationQueryScope(
@@ -186,10 +215,14 @@ def resolve_citation_query_scope(
                 run_status, "projection_range_incomplete"
             ),
             calculated_through=calculated_through,
+            **evidence,
         )
     duration_ms = int((time.monotonic() - started_at) * 1000)
     lag_seconds = (
-        max(0, int((resolved.requested_end - resolved.calculated_through).total_seconds()))
+        max(
+            0,
+            int((resolved.requested_end - resolved.calculated_through).total_seconds()),
+        )
         if resolved.calculated_through is not None
         else None
     )
@@ -277,65 +310,115 @@ def get_projection_scope(
     这样完整性审计把 Run 从 passed 降级为 failed/stale 后，其 stale 状态仍能被
     水位识别，避免返回 empty/completed 且 has_stale_projection=false。
     """
-    start_store = _to_store_naive(start_at)
-    end_store = _to_store_naive(end_at)
-    range_runs = db.execute(
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        _load_project_source_generation,
+    )
+
+    start_utc = _boundary_utc(start_at)
+    confirmed_end = min(_boundary_utc(end_at), now_utc())
+    generation = _load_project_source_generation(db, project_id)
+    # 同时检查作品初始化至查询起点之间的历史，不能漏掉查询区间外的缺口。
+    baseline_start = db.scalar(
+        select(func.min(WorkCitationWorkProjectionState.coverage_start_at))
+        .join(TrackedWork, TrackedWork.id == WorkCitationWorkProjectionState.work_id)
+        .where(
+            TrackedWork.project_id == project_id,
+            TrackedWork.is_deleted.is_(False),
+            WorkCitationWorkProjectionState.project_id == project_id,
+            WorkCitationWorkProjectionState.status == _COMPLETED,
+            WorkCitationWorkProjectionState.completed_generation > 0,
+            WorkCitationWorkProjectionState.completed_generation
+            == WorkCitationWorkProjectionState.requested_generation,
+            WorkCitationWorkProjectionState.completed_projection_version
+            == CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            WorkCitationWorkProjectionState.coverage_through_at.is_not(None),
+        )
+    )
+    check_start = (
+        min(start_utc, _aware(baseline_start)) if baseline_start else start_utc
+    )
+    checked_runs = db.execute(
         select(
             MonitorRun.id,
             MonitorRun.fact_integrity_status,
             MonitorRun.fact_schema_version,
             MonitorRun.fact_integrity_checked_at,
+            MonitorRun.completed_at,
+            WorkCitationProjectionState.run_id,
+            WorkCitationProjectionState.status,
+            WorkCitationProjectionState.projection_version,
+            WorkCitationProjectionState.source_fact_schema_version,
+            WorkCitationProjectionState.source_integrity_checked_at,
+            WorkCitationProjectionState.project_timezone_snapshot,
+            WorkCitationProjectionState.processed_at,
+        )
+        .outerjoin(
+            WorkCitationProjectionState,
+            and_(
+                WorkCitationProjectionState.run_id == MonitorRun.id,
+                WorkCitationProjectionState.project_id == project_id,
+            ),
         )
         .where(
             MonitorRun.project_id == project_id,
             MonitorRun.is_deleted.is_(False),
             MonitorRun.completed_at.is_not(None),
-            MonitorRun.completed_at >= start_store,
-            MonitorRun.completed_at < end_store,
+            MonitorRun.completed_at >= _to_store_naive(check_start),
+            MonitorRun.completed_at < _to_store_naive(confirmed_end),
             MonitorRun.analysis_status.in_(("completed", "partial_success")),
             MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
         )
         .order_by(MonitorRun.completed_at, MonitorRun.id)
     ).all()
-    if not range_runs:
-        return {
-            "status": "empty",
-            "version": CURRENT_WORK_CITATION_PROJECTION_VERSION,
-            "updated_at": None,
-            "calculated_through": None,
-            "has_stale_projection": False,
-        }
     run_meta = {
         int(row[0]): {
             "integrity_status": row[1],
             "fact_schema_version": row[2],
             "fact_integrity_checked_at": row[3],
         }
-        for row in range_runs
+        for row in checked_runs
     }
-    run_ids = list(run_meta.keys())
+    # 只读取判定需要的列，不加载完整 ORM 状态，也不构造全历史 ID 大 IN。
+    state_by_run = {int(row[0]): row for row in checked_runs if row.run_id is not None}
+    relevant_ids = {
+        int(row[0])
+        for row in checked_runs
+        if row[1] == "passed" or int(row[0]) in state_by_run
+    }
+    # 从未可发布且无投影的失败 Run 不构成缺口；已有状态的降级仍须阻断。
+    range_runs = [
+        row
+        for row in checked_runs
+        if int(row[0]) in relevant_ids and _aware(row[4]) >= start_utc
+    ]
+    range_ids = {int(row[0]) for row in range_runs}
     passed_ids = {
         run_id
-        for run_id, meta in run_meta.items()
-        if meta["integrity_status"] == "passed"
+        for run_id in range_ids
+        if run_meta[run_id]["integrity_status"] == "passed"
     }
-    states = db.execute(
-        select(WorkCitationProjectionState).where(
-            WorkCitationProjectionState.run_id.in_(run_ids)
-        )
-    ).scalars().all()
-    state_by_run = {state.run_id: state for state in states}
+    states = list(state_by_run.values())
 
     # 项目当前时区；与投影快照不一致时按 stale 处理，禁止静默混用两种日桶
     current_timezone = db.scalar(
         select(MonitorProject.timezone).where(MonitorProject.id == project_id)
     )
+    ready_ids = {
+        state.run_id
+        for state in states
+        if state.status == _COMPLETED
+        and state.processed_at is not None
+        and run_meta[state.run_id]["integrity_status"] == "passed"
+        and _completed_state_is_current(state, run_meta[state.run_id], current_timezone)
+    }
 
     stale_run_ids: set[int] = set()
     pending_run_ids: set[int] = set()
     completed_processed: list[datetime] = []
 
     for state in state_by_run.values():
+        if state.run_id not in range_ids:
+            continue
         meta = run_meta.get(state.run_id)
         if state.status in (_STALE, _FAILED):
             stale_run_ids.add(state.run_id)
@@ -348,12 +431,15 @@ def get_projection_scope(
             else:
                 if state.processed_at is not None:
                     completed_processed.append(_aware(state.processed_at))
-        elif state.status in (_PENDING, _RUNNING):
+        elif state.status in (_PENDING, _DISPATCHED, _RUNNING):
             pending_run_ids.add(state.run_id)
 
     # 可发布但无状态行的 Run 视为 pending（等待 Scheduler 补建）
     for run_id in passed_ids:
-        if run_id not in state_by_run:
+        if run_id not in state_by_run or (
+            state_by_run[run_id].status == _COMPLETED
+            and state_by_run[run_id].processed_at is None
+        ):
             pending_run_ids.add(run_id)
 
     has_stale = bool(stale_run_ids)
@@ -372,19 +458,38 @@ def get_projection_scope(
     calculated_through = None
     for row in range_runs:
         run_id = int(row[0])
-        state = state_by_run.get(run_id)
-        if state is None or state.status != _COMPLETED:
+        if run_id not in ready_ids:
+            if calculated_through is not None:
+                # 较早 Run 的重处理时间可能晚于后一个待处理 Run；不能跨过缺口。
+                calculated_through = min(
+                    calculated_through, _aware(row[4]), confirmed_end
+                )
             break
-        meta = run_meta[run_id]
-        if not _completed_state_is_current(state, meta, current_timezone):
-            break
-        if meta["integrity_status"] != "passed":
-            break
+        state = state_by_run[run_id]
         processed = _aware(state.processed_at) if state.processed_at else None
         if processed is None:
             break
         if calculated_through is None or processed > calculated_through:
             calculated_through = processed
+    if status == _COMPLETED and range_ids <= ready_ids:
+        # 全部现有合格 Run 已核对，空闲时间不应被处理完成时间永久截断。
+        calculated_through = confirmed_end
+    elif calculated_through is not None:
+        calculated_through = min(calculated_through, confirmed_end)
+
+    evidence = {
+        "run_check_start": check_start,
+        "run_check_end": confirmed_end,
+        "unprojected_run_times": tuple(
+            _aware(row[4])
+            for row in checked_runs
+            if int(row[0]) in relevant_ids and int(row[0]) not in ready_ids
+        ),
+    }
+    if generation != _load_project_source_generation(db, project_id):
+        # READ COMMITTED 下核对期间可能有新事实发布；不混合两代事实宣称完整。
+        status, calculated_through = _PENDING, None
+        evidence = {}
 
     return {
         "status": status,
@@ -392,6 +497,7 @@ def get_projection_scope(
         "updated_at": updated_at,
         "calculated_through": calculated_through,
         "has_stale_projection": has_stale,
+        **evidence,
     }
 
 
@@ -407,12 +513,25 @@ def _completed_state_is_current(state, meta, current_timezone: str | None) -> bo
     )
 
 
+def _snapshot_is_current_version(state: WorkCitationWorkProjectionState) -> bool:
+    return (
+        state.completed_projection_version == CURRENT_WORK_CITATION_PROJECTION_VERSION
+    )
+
+
 def _map_work_projection_status(
     state: WorkCitationWorkProjectionState, has_snapshot: bool
 ) -> str:
-    """设计 §13.1 状态映射：当前代完成→completed；失败区分 failed/failed_stale；
-    其余未完成状态有旧快照→stale，无快照→processing。"""
-    if state.completed_generation == state.requested_generation:
+    """设计 §13.1 状态映射：当前代且成功快照为当前算法版本→completed；
+    失败区分 failed/failed_stale；其余有旧快照→stale，无快照→processing。
+
+    新请求只更新 ``projection_version``（请求版本），不得把旧成功快照冒充为
+    新口径：completed 判定必须同时核对 ``completed_projection_version``。
+    """
+    if (
+        state.completed_generation == state.requested_generation
+        and _snapshot_is_current_version(state)
+    ):
         return _COMPLETED
     if state.status == _FAILED:
         return "failed_stale" if has_snapshot else "failed"
@@ -430,8 +549,8 @@ def resolve_projection_coverage(
 
     - ``has_snapshot`` 只看 ``completed_generation > 0``，绝不从事件行反推；
     - ``coverage_start_at`` 来自最近成功 Work 初始化；
-    - ``coverage_through_at`` 取作品初始化完成上界与共享范围连续水位共同确认
-      的上界；``window_start_at`` 不替代它；
+    - ``coverage_through_at`` 合并成功初始化与已逐 Run 核对的增量上界；
+      没有增量核对证据时保留原扫描边界，``window_start_at`` 不替代它；
     - ``is_current`` 同时要求作品当前代完成且项目范围内无 pending/stale/失配；
     - 统计数字一律由调用方按共享 ``query_scope`` 计算；本函数不再产出
       ``summary_mode`` / ``calculated_period``，也不允许覆盖 ``citation_summary``。
@@ -456,7 +575,11 @@ def resolve_projection_coverage(
     status = _map_work_projection_status(state, has_snapshot)
     is_current = (
         state.completed_generation == state.requested_generation
-        and (query_scope.is_complete or query_scope.reason == "projection_range_incomplete")
+        and _snapshot_is_current_version(state)
+        and (
+            query_scope.is_complete
+            or query_scope.reason == "projection_range_incomplete"
+        )
     )
 
     start_utc = _boundary_utc(period_start)
@@ -466,23 +589,41 @@ def resolve_projection_coverage(
         if has_snapshot and state.coverage_start_at is not None
         else None
     )
-    work_completed_at = (
-        _aware(state.completed_at) if state.completed_at is not None else None
+    # 保留成功扫描的基线；只有核对过基线至查询末端的全部 Run 后才合并增量。
+    coverage_through_at = (
+        _aware(state.coverage_through_at)
+        if has_snapshot and state.coverage_through_at is not None
+        else None
     )
-    if coverage_start_at is not None and work_completed_at is not None:
-        bounds = [work_completed_at]
-        if query_scope.calculated_through is not None:
-            bounds.append(query_scope.calculated_through)
-        coverage_through_at = min(bounds)
-    else:
-        coverage_through_at = None
+    if (
+        is_current
+        and state.status == _COMPLETED
+        and coverage_start_at is not None
+        and coverage_through_at is not None
+        and coverage_start_at < coverage_through_at
+        and query_scope.calculated_end is not None
+        and query_scope.run_check_start is not None
+        and query_scope.run_check_end is not None
+        and query_scope.run_check_start <= coverage_start_at
+        and query_scope.calculated_end <= query_scope.run_check_end
+        and not any(
+            coverage_start_at <= business_at < query_scope.calculated_end
+            for business_at in query_scope.unprojected_run_times
+        )
+    ):
+        coverage_through_at = max(coverage_through_at, query_scope.calculated_end)
+    if coverage_through_at is not None and query_scope.calculated_through is not None:
+        coverage_through_at = min(coverage_through_at, query_scope.calculated_through)
 
     range_incomplete = False
     if has_snapshot:
         range_incomplete = (
-            start_utc < coverage_start_at
-            or (coverage_through_at is not None and end_utc > coverage_through_at)
-            or query_scope.status == "partial"
+            not _snapshot_is_current_version(state)
+            or coverage_start_at is None
+            or coverage_through_at is None
+            or start_utc < coverage_start_at
+            or end_utc > coverage_through_at
+            or query_scope.status != "complete"
         )
     error_code = state.error_code
     if range_incomplete:
@@ -498,9 +639,7 @@ def resolve_projection_coverage(
         "coverage_start_at": _iso_utc(coverage_start_at),
         "coverage_through_at": _iso_utc(coverage_through_at),
         "requested_at": _iso_utc(state.requested_at),
-        "completed_at": (
-            _iso_utc(state.completed_at) if has_snapshot else None
-        ),
+        "completed_at": (_iso_utc(state.completed_at) if has_snapshot else None),
         "projected_event_count": (
             state.projected_event_count if has_snapshot else None
         ),
@@ -561,22 +700,49 @@ def get_projected_summary(
             platform_codes=platform_codes,
         )
         # 概览计数必须排除已软删除作品的残留事件（异步 purge 完成前的窗口）
-        citation_count, cited_work_count, citing_prompt_count = db.execute(
+        actual_event = WorkCitationEvent.actual_matched_citation_count > 0
+        (
+            citation_count,
+            actual_citation_count,
+            cited_work_count,
+            actual_cited_work_count,
+            citing_prompt_count,
+            actual_citing_prompt_count,
+        ) = db.execute(
             select(
                 func.count(WorkCitationEvent.id),
+                func.sum(case((actual_event, 1), else_=0)),
                 func.count(func.distinct(WorkCitationEvent.work_id)),
+                func.count(
+                    func.distinct(case((actual_event, WorkCitationEvent.work_id)))
+                ),
                 func.count(func.distinct(WorkCitationEvent.prompt_id)),
+                func.count(
+                    func.distinct(case((actual_event, WorkCitationEvent.prompt_id)))
+                ),
             )
             .select_from(WorkCitationEvent)
             .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
             .where(*conditions, TrackedWork.is_deleted.is_(False))
         ).one()
+        # 空结果集时 SUM 返回 NULL，而 CITATION 区间完整（complete）必须是真实零值；
+        # 仅 unavailable 才允许 null。与实时回退路径保持一致，逐项归一到整数。
+        citation_count = int(citation_count or 0)
+        actual_citation_count = int(actual_citation_count or 0)
+        cited_work_count = int(cited_work_count or 0)
+        actual_cited_work_count = int(actual_cited_work_count or 0)
+        citing_prompt_count = int(citing_prompt_count or 0)
+        actual_citing_prompt_count = int(actual_citing_prompt_count or 0)
 
         event_source_rows = db.execute(
             select(
                 TrackedWork.normalized_domain,
                 func.count(WorkCitationEvent.id),
                 func.count(func.distinct(WorkCitationEvent.work_id)),
+                func.sum(case((actual_event, 1), else_=0)),
+                func.count(
+                    func.distinct(case((actual_event, WorkCitationEvent.work_id)))
+                ),
             )
             .select_from(WorkCitationEvent)
             .join(TrackedWork, TrackedWork.id == WorkCitationEvent.work_id)
@@ -584,13 +750,23 @@ def get_projected_summary(
             .group_by(TrackedWork.normalized_domain)
         ).all()
         event_by_domain = {
-            str(domain): (int(events), int(cited_works))
-            for domain, events, cited_works in event_source_rows
+            str(domain): (
+                int(events),
+                int(cited_works),
+                int(actual_events or 0),
+                int(actual_cited_works or 0),
+            )
+            for domain, events, cited_works, actual_events, actual_cited_works in (
+                event_source_rows
+            )
         }
     else:
         citation_count = None
+        actual_citation_count = None
         cited_work_count = None
+        actual_cited_work_count = None
         citing_prompt_count = None
+        actual_citing_prompt_count = None
         event_by_domain = {}
 
     work_conditions = [
@@ -652,12 +828,17 @@ def get_projected_summary(
         display_type, display_type_label = resolve_display_source_type(source_type)
         domain_key = str(domain)
         if scope.has_calculated_period:
-            domain_events, domain_cited_works = event_by_domain.get(
-                domain_key, (0, 0)
-            )
+            (
+                domain_events,
+                domain_cited_works,
+                domain_actual_events,
+                domain_actual_cited_works,
+            ) = event_by_domain.get(domain_key, (0, 0, 0, 0))
         else:
             domain_events = None
             domain_cited_works = None
+            domain_actual_events = None
+            domain_actual_cited_works = None
         by_domain[domain_key] = {
             "source_name": source_name or domain_key,
             "normalized_domain": domain_key,
@@ -665,7 +846,9 @@ def get_projected_summary(
             "source_type_label": display_type_label,
             "published_work_count": int(published_works),
             "cited_work_count": domain_cited_works,
+            "actual_cited_work_count": domain_actual_cited_works,
             "citation_count": domain_events,
+            "actual_citation_count": domain_actual_events,
         }
     if scope.has_calculated_period:
         sources = sorted(
@@ -694,8 +877,11 @@ def get_projected_summary(
     return {
         "overview": {
             "cited_work_count": cited_work_count,
+            "actual_cited_work_count": actual_cited_work_count,
             "citation_count": citation_count,
+            "actual_citation_count": actual_citation_count,
             "citing_prompt_count": citing_prompt_count,
+            "actual_citing_prompt_count": actual_citing_prompt_count,
         },
         "source_performance": sources,
     }
@@ -720,12 +906,18 @@ def load_projected_work_analytics(
     summaries = {
         work_id: {
             "citation_count": 0,
+            "actual_citation_count": 0,
             "citing_prompt_count": 0,
+            "actual_citing_prompt_count": 0,
             "first_cited_at": None,
             "last_cited_at": None,
+            "actual_first_cited_at": None,
+            "actual_last_cited_at": None,
             "platforms": [],
             "citing_prompts_preview": [],
+            "actual_citing_prompts_preview": [],
             "remaining_prompt_count": 0,
+            "actual_remaining_prompt_count": 0,
         }
         for work_id in work_ids
     }
@@ -738,15 +930,26 @@ def load_projected_work_analytics(
         work_ids=work_ids,
         run_ids=run_ids,
     )
+    actual_event = WorkCitationEvent.actual_matched_citation_count > 0
     aggregate_rows = db.execute(
         select(
             WorkCitationEvent.work_id,
             func.count(WorkCitationEvent.id).label("citation_count"),
+            func.sum(case((actual_event, 1), else_=0)).label("actual_citation_count"),
             func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
                 "citing_prompt_count"
             ),
+            func.count(
+                func.distinct(case((actual_event, WorkCitationEvent.prompt_id)))
+            ).label("actual_citing_prompt_count"),
             func.min(WorkCitationEvent.business_at).label("first_cited_at"),
             func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+            func.min(case((actual_event, WorkCitationEvent.business_at))).label(
+                "actual_first_cited_at"
+            ),
+            func.max(case((actual_event, WorkCitationEvent.business_at))).label(
+                "actual_last_cited_at"
+            ),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id)
@@ -755,10 +958,17 @@ def load_projected_work_analytics(
         summaries[int(row.work_id)].update(
             {
                 "citation_count": int(row.citation_count),
+                "actual_citation_count": int(row.actual_citation_count or 0),
                 "citing_prompt_count": int(row.citing_prompt_count),
+                "actual_citing_prompt_count": int(row.actual_citing_prompt_count or 0),
                 "first_cited_at": _iso_utc(row.first_cited_at),
                 "last_cited_at": _iso_utc(row.last_cited_at),
+                "actual_first_cited_at": _iso_utc(row.actual_first_cited_at),
+                "actual_last_cited_at": _iso_utc(row.actual_last_cited_at),
                 "remaining_prompt_count": int(row.citing_prompt_count),
+                "actual_remaining_prompt_count": int(
+                    row.actual_citing_prompt_count or 0
+                ),
             }
         )
 
@@ -767,6 +977,7 @@ def load_projected_work_analytics(
             WorkCitationEvent.work_id,
             WorkCitationEvent.platform_code,
             func.count(WorkCitationEvent.id).label("citation_count"),
+            func.sum(case((actual_event, 1), else_=0)).label("actual_citation_count"),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id, WorkCitationEvent.platform_code)
@@ -807,7 +1018,11 @@ def load_projected_work_analytics(
         work_id = int(row.work_id)
         code = str(row.platform_code)
         summaries[work_id]["platforms"].append(
-            {**platform_map[code], "citation_count": int(row.citation_count)}
+            {
+                **platform_map[code],
+                "citation_count": int(row.citation_count),
+                "actual_citation_count": int(row.actual_citation_count or 0),
+            }
         )
 
     prompt_first = (
@@ -815,30 +1030,27 @@ def load_projected_work_analytics(
             WorkCitationEvent.work_id,
             WorkCitationEvent.prompt_id,
             func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+            func.min(case((actual_event, WorkCitationEvent.business_at))).label(
+                "actual_first_cited_at"
+            ),
         )
         .where(*conditions)
         .group_by(WorkCitationEvent.work_id, WorkCitationEvent.prompt_id)
         .subquery()
     )
-    ranked_prompts = (
+    prompt_rows = db.execute(
         select(
             prompt_first.c.work_id,
             prompt_first.c.prompt_id,
-            func.row_number()
-            .over(
-                partition_by=prompt_first.c.work_id,
-                order_by=(prompt_first.c.first_cited_at, prompt_first.c.prompt_id),
-            )
-            .label("row_no"),
-        )
-        .subquery()
-    )
-    preview_rows = db.execute(
-        select(ranked_prompts.c.work_id, ranked_prompts.c.prompt_id).where(
-            ranked_prompts.c.row_no == 1
+            prompt_first.c.first_cited_at,
+            prompt_first.c.actual_first_cited_at,
+        ).order_by(
+            prompt_first.c.work_id,
+            prompt_first.c.first_cited_at,
+            prompt_first.c.prompt_id,
         )
     ).all()
-    prompt_ids = {int(row.prompt_id) for row in preview_rows}
+    prompt_ids = {int(row.prompt_id) for row in prompt_rows}
     prompt_map: dict[int, str] = {}
     if prompt_ids:
         prompt_map = {
@@ -847,13 +1059,33 @@ def load_projected_work_analytics(
                 select(Prompt.id, Prompt.prompt_text).where(Prompt.id.in_(prompt_ids))
             ).all()
         }
-    for row in preview_rows:
-        work_id = int(row.work_id)
-        prompt_id = int(row.prompt_id)
+    rows_by_work: dict[int, list] = {}
+    for row in prompt_rows:
+        rows_by_work.setdefault(int(row.work_id), []).append(row)
+    for work_id, rows in rows_by_work.items():
+        first_total = rows[0]
         summaries[work_id]["citing_prompts_preview"] = [
-            {"prompt_id": prompt_id, "prompt_text": prompt_map.get(prompt_id, "")}
+            {
+                "prompt_id": int(first_total.prompt_id),
+                "prompt_text": prompt_map.get(int(first_total.prompt_id), ""),
+            }
         ]
         summaries[work_id]["remaining_prompt_count"] = max(
             0, summaries[work_id]["citing_prompt_count"] - 1
         )
+        actual_rows = sorted(
+            (row for row in rows if row.actual_first_cited_at is not None),
+            key=lambda row: (row.actual_first_cited_at, row.prompt_id),
+        )
+        if actual_rows:
+            first_actual = actual_rows[0]
+            summaries[work_id]["actual_citing_prompts_preview"] = [
+                {
+                    "prompt_id": int(first_actual.prompt_id),
+                    "prompt_text": prompt_map.get(int(first_actual.prompt_id), ""),
+                }
+            ]
+            summaries[work_id]["actual_remaining_prompt_count"] = max(
+                0, summaries[work_id]["actual_citing_prompt_count"] - 1
+            )
     return summaries

@@ -68,6 +68,128 @@ def test_state_table_timestamp_columns_are_timezone_aware():
         assert columns[name].type.timezone is True, name
 
 
+def test_event_table_has_total_and_actual_matched_counts():
+    table = WorkCitationEvent.__table__
+    assert "actual_matched_citation_count" in table.c
+    actual = table.c["actual_matched_citation_count"]
+    assert not actual.nullable
+    constraint_names = {constraint.name for constraint in table.constraints}
+    assert "ck_geo_work_citation_event_actual_matched_count" in constraint_names
+    assert "ck_geo_work_citation_event_actual_le_matched" in constraint_names
+
+
+def test_event_rejects_actual_count_above_total(db) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    import pytest
+
+    project = monitoring_models.MonitorProject(
+        project_name="actual 约束", status="active"
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        WorkCitationEvent(
+            project_id=project.id,
+            work_id=1,
+            observation_id=1,
+            run_id=1,
+            prompt_id=1,
+            platform_code="qwen_web",
+            business_at=datetime(2026, 8, 10, 10, 0, 0),
+            stat_date=datetime(2026, 8, 10).date(),
+            matched_citation_count=1,
+            actual_matched_citation_count=2,
+            projection_version=1,
+            source_fact_schema_version=1,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+
+def test_daily_table_has_actual_metric_columns_and_constraints():
+    table = WorkCitationDaily.__table__
+    for name in (
+        "actual_citation_count",
+        "actual_matched_citation_count",
+        "actual_daily_citing_prompt_count",
+        "actual_first_cited_at",
+        "actual_last_cited_at",
+    ):
+        assert name in table.c, name
+    assert table.c["actual_first_cited_at"].nullable is True
+    assert table.c["actual_last_cited_at"].nullable is True
+    constraint_names = {constraint.name for constraint in table.constraints}
+    for name in (
+        "ck_geo_work_citation_daily_actual_counts",
+        "ck_geo_work_citation_daily_actual_matched_ge_citation",
+        "ck_geo_work_citation_daily_actual_times",
+    ):
+        assert name in constraint_names, name
+
+
+def test_daily_actual_times_must_be_present_together(db) -> None:
+    import pytest
+    from sqlalchemy.exc import IntegrityError
+
+    project = monitoring_models.MonitorProject(
+        project_name="daily actual 约束", status="active"
+    )
+    db.add(project)
+    db.flush()
+    db.add(
+        WorkCitationDaily(
+            project_id=project.id,
+            work_id=1,
+            stat_date=datetime(2026, 8, 10).date(),
+            platform_code="qwen_web",
+            citation_count=1,
+            matched_citation_count=1,
+            daily_citing_prompt_count=1,
+            first_cited_at=datetime(2026, 8, 10, 10, 0, 0),
+            last_cited_at=datetime(2026, 8, 10, 10, 0, 0),
+            actual_citation_count=1,
+            actual_matched_citation_count=1,
+            actual_daily_citing_prompt_count=1,
+            actual_first_cited_at=None,
+            actual_last_cited_at=None,
+            projection_version=1,
+            rebuilt_at=datetime(2026, 8, 10, 10, 0, 0),
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+
+def test_work_state_has_success_snapshot_metadata_columns():
+    table = WorkCitationWorkProjectionState.__table__
+    assert "completed_projection_version" in table.c
+    assert "coverage_through_at" in table.c
+    assert table.c["completed_projection_version"].nullable is True
+    assert table.c["coverage_through_at"].type.timezone is True
+
+
+def test_observation_match_indexes_cover_reference_only_sources():
+    from app.geo_monitoring.observation_models import ObservationCitation
+
+    indexes = {index.name: index for index in ObservationCitation.__table__.indexes}
+    hash_index = indexes["ix_geo_observation_citation_match_hash_observation"]
+    legacy_index = indexes["ix_geo_observation_citation_legacy_url_observation"]
+    assert "is_citation" not in str(hash_index.dialect_options["postgresql"]["where"])
+    assert "is_citation" not in str(hash_index.dialect_options["sqlite"]["where"])
+    assert "is_citation" not in str(legacy_index.dialect_options["postgresql"]["where"])
+    assert "is_citation" not in str(legacy_index.dialect_options["sqlite"]["where"])
+    assert "url_match_hash IS NOT NULL" in str(
+        hash_index.dialect_options["postgresql"]["where"]
+    )
+    assert "url_match_version IS NULL" in str(
+        legacy_index.dialect_options["postgresql"]["where"]
+    )
+
+
 def test_event_table_declares_expected_unique_constraint():
     constraints = WorkCitationEvent.__table__.constraints
     unique = [

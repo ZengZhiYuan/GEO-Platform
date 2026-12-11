@@ -112,6 +112,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
         "worker-geo-generate:",
         "worker-maintenance:",
         "scheduler:",
+        "state-exporter:",
     ):
         assert service_name in compose
 
@@ -119,7 +120,7 @@ def test_compose_starts_api_worker_and_scheduler_from_same_backend_image():
     assert "worker-optimization-analysis:" not in compose
     assert "worker-skeleton-analysis:" not in compose
     assert "worker-skeleton-task:" in compose
-    assert compose.count("image: geo-platform-backend") == 11
+    assert compose.count("image: geo-platform-backend") == 12
     assert "postgres:" not in compose
     assert "redis:" not in compose
     assert "env_file:" in compose
