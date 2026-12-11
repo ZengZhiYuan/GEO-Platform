@@ -36,6 +36,25 @@ def _normalized_host(hostname: str) -> str | None:
     return address.compressed
 
 
+def normalize_citation_domain(value: str | None) -> str | None:
+    """把已保存的域名/主机规范为小写、去尾点、IDNA ASCII 形式。
+
+    接受纯域名或带端口的主机名；不是合法主机时返回 ``None``。
+    """
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or "\x00" in candidate or "/" in candidate:
+        return None
+    try:
+        parsed = urlsplit("//" + candidate)
+    except ValueError:
+        return None
+    if parsed.hostname is None:
+        return None
+    return _normalized_host(parsed.hostname)
+
+
 def normalize_citation_match_url(raw_url: str | None) -> str | None:
     """按 V1 规则规范化作品/引用 URL；非法输入返回 ``None``。"""
     if not isinstance(raw_url, str):

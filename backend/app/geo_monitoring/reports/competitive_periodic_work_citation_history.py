@@ -35,16 +35,20 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.reports.competitive_periodic_model import (
     SECTION_STATUS_COMPLETE,
+    SECTION_STATUS_UNAVAILABLE,
     format_local_datetime,
     section_status,
 )
 from app.geo_monitoring.services.observation_scope import (
     FROZEN_SCOPE_UNAVAILABLE_CODE,
 )
+from app.geo_monitoring.services.work_citation_matching import (
+    load_work_citation_match_policy,
+)
 
 # 2.6 冻结快照独立版本化：不复用（也不升级）data_scope_snapshot 的 scope_schema_version。
-# 2.0 新增总/实际双口径；1.0 历史快照保持原字段、原值与旧实际引用口径。
-WORK_CITATION_HISTORY_SCHEMA_VERSION = "2.0"
+# 3.0 新增根级匹配规则元数据；2.0 总/实际双口径与 1.0 历史快照保持原解码结果。
+WORK_CITATION_HISTORY_SCHEMA_VERSION = "3.0"
 
 # 快照缺失 / 损坏 / 身份不一致统一按既有 40923 终止，绝不回退实时历史查询。
 WORK_CITATION_HISTORY_UNAVAILABLE_MESSAGE = (
@@ -175,6 +179,39 @@ class WorkCitationHistorySnapshotV2(BaseModel):
     period_end: datetime
     captured_at: datetime
     section: WorkCitationHistorySectionV2
+
+
+class WorkCitationMatchingPolicyMetadata(BaseModel):
+    """报告内部审计元数据：只记录已发布规则与代次，不进入正文。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: Literal["url_v1", "xhs_title_v1"]
+    generation: int = Field(ge=0)
+
+
+class WorkCitationHistorySnapshotV3(BaseModel):
+    """正式报告内部冻结快照 V3：章节复用 V2，新增匹配规则元数据。
+
+    ``matching_policy`` 必须出现；仅章节不可用时允许为 ``None``，不得用目标
+    代次冒充已发布代次。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["3.0"]
+    project_id: int = Field(ge=1)
+    period_end: datetime
+    captured_at: datetime
+    matching_policy: WorkCitationMatchingPolicyMetadata | None
+    section: WorkCitationHistorySectionV2
+
+    @model_validator(mode="after")
+    def validate_matching_policy_presence(self) -> "WorkCitationHistorySnapshotV3":
+        section_state = (self.section.status or {}).get("status")
+        if self.matching_policy is None and section_state != "unavailable":
+            raise ValueError("matching_policy_required")
+        return self
 
 
 # ---------- 错误构造 ----------
@@ -477,6 +514,25 @@ def _build_section(
     }
 
 
+def _build_unavailable_section(
+    project_id: int, period_end: datetime, timezone: str, reason: str
+) -> dict[str, Any]:
+    """匹配规则切换/未发布时的 2.6 章节占位：不把未知统计表现为 0 条引用。"""
+    return {
+        "status": section_status(
+            SECTION_STATUS_UNAVAILABLE,
+            reason,
+            "作品引用匹配规则切换中，历史引用暂不可用",
+        ).to_dict(),
+        "as_of": format_local_datetime(period_end, timezone),
+        # 匹配不可用时不读取库存统计，避免把切换期数据表现为已计算。
+        "active_tracked_work_count": 0,
+        "historically_cited_work_count": 0,
+        "actual_historically_cited_work_count": 0,
+        "works": [],
+    }
+
+
 def build_work_citation_history_snapshot(
     db: Session,
     project_id: int,
@@ -488,14 +544,27 @@ def build_work_citation_history_snapshot(
     返回值已按 Schema 归一化：构建输出与校验回灌结果逐字节一致，因此可以用
     ``canonical_json_hash()`` 直接作为冻结与复用判据。
     """
+    policy = load_work_citation_match_policy(db, project_id)
+    if policy.unavailable_reason is not None:
+        section = _build_unavailable_section(
+            project_id, period_end, timezone, policy.unavailable_reason
+        )
+        matching_policy = None
+    else:
+        section = _build_section(db, project_id, period_end, timezone)
+        matching_policy = {
+            "code": policy.code,
+            "generation": policy.published_generation,
+        }
     payload = {
         "schema_version": WORK_CITATION_HISTORY_SCHEMA_VERSION,
         "project_id": project_id,
         "period_end": to_store(period_end),
         "captured_at": to_store(now_store()),
-        "section": _build_section(db, project_id, period_end, timezone),
+        "matching_policy": matching_policy,
+        "section": section,
     }
-    return WorkCitationHistorySnapshotV2.model_validate(payload).model_dump(
+    return WorkCitationHistorySnapshotV3.model_validate(payload).model_dump(
         mode="json"
     )
 
@@ -518,6 +587,7 @@ def validate_work_citation_history_snapshot(
     snapshot_model = {
         "1.0": WorkCitationHistorySnapshotV1,
         "2.0": WorkCitationHistorySnapshotV2,
+        "3.0": WorkCitationHistorySnapshotV3,
     }.get(schema_version)
     if snapshot_model is None:
         raise work_citation_history_snapshot_error(

@@ -37,8 +37,8 @@ from app.geo_monitoring.reports.competitive_periodic_model import (
 from app.geo_monitoring.services.metadata import resolve_display_source_type
 from app.geo_monitoring.services.work_citation_projection_read import (
     ResolvedCitationQueryScope,
-    realtime_complete_scope,
     resolve_citation_query_scope,
+    resolve_realtime_citation_query_scope,
 )
 from app.geo_monitoring.services.work_citation_tracking import (
     _projection_read_enabled,
@@ -543,7 +543,9 @@ def build_work_citation_section(
         scope = _frozen_citation_scope(period_start, period_end)
     else:
         scope = (
-            realtime_complete_scope(period_start, period_end)
+            resolve_realtime_citation_query_scope(
+                db, project_id, period_start, period_end
+            )
             if not _projection_read_enabled()
             else resolve_citation_query_scope(db, project_id, period_start, period_end)
         )

@@ -904,3 +904,13 @@ def test_sample_cap_keeps_representative_buckets():
     assert any(s["mentioned"] and s["top3"] for s in capped)
     assert any(s["mentioned"] and not s["top3"] for s in capped)
     assert any(not s["mentioned"] for s in capped)
+
+
+def test_weekly_facts_v3_expose_published_matching_policy(
+    session_factory, extended_facts_seed
+):
+    report_id = _create_report(session_factory, extended_facts_seed)
+    _scope, facts = _facts(session_factory, extended_facts_seed, report_id, None)
+
+    assert facts["schema_version"] == 3
+    assert facts["matching_policy"] == {"code": "url_v1", "generation": 0}

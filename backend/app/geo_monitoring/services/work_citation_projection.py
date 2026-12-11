@@ -72,7 +72,10 @@ from app.geo_monitoring.observation_models import (
     ObservationCitation,
 )
 from app.geo_monitoring.services.work_citation_matching import (
+    WorkCitationMatchPolicy,
     build_citation_alias_match_condition,
+    build_work_citation_matches,
+    load_work_citation_match_policy,
 )
 from app.geo_monitoring.services.work_citation_projection_dispatch import (
     _elapsed_ms,
@@ -276,7 +279,11 @@ def _raise_projection_db_error(exc: Exception) -> None:
 
 
 def _load_alias_fingerprint(db: Session, project_id: int, work_id: int) -> str:
-    """作品有效别名集合的确定性指纹：锁外暂存与锁内复核使用同一口径。"""
+    """作品匹配输入指纹：别名、标题派生值、来源与同名组成员。
+
+    锁外暂存与锁内复核使用同一口径；标题/域名或同名组成员变化都会使指纹
+    不同，旧暂存不能覆盖新事实。
+    """
     rows = db.execute(
         select(
             TrackedWorkUrlAlias.url_match_version,
@@ -294,7 +301,65 @@ def _load_alias_fingerprint(db: Session, project_id: int, work_id: int) -> str:
     digest = hashlib.sha256()
     for row in rows:
         digest.update(repr(tuple(row)).encode("utf-8"))
+    work = db.execute(
+        select(
+            TrackedWork.title_match_value,
+            TrackedWork.normalized_domain,
+            TrackedWork.tenant_id,
+            TrackedWork.title,
+        ).where(TrackedWork.id == work_id)
+    ).one_or_none()
+    digest.update(repr(tuple(work) if work is not None else None).encode("utf-8"))
+    if work is not None and work[0] is not None:
+        group_rows = db.execute(
+            select(
+                TrackedWork.id,
+                TrackedWork.normalized_domain,
+                TrackedWork.title_match_value,
+            )
+            .where(
+                TrackedWork.project_id == project_id,
+                TrackedWork.is_deleted.is_(False),
+                TrackedWork.tenant_id.is_not_distinct_from(work[2]),
+                TrackedWork.title_match_value == work[0],
+            )
+            .order_by(TrackedWork.id)
+        ).all()
+        for row in group_rows:
+            digest.update(repr(tuple(row)).encode("utf-8"))
+    generation = db.execute(
+        select(WorkCitationProjectProjectionState.matching_generation).where(
+            WorkCitationProjectProjectionState.project_id == project_id
+        )
+    ).scalar_one_or_none()
+    digest.update(repr(int(generation) if generation is not None else 0).encode("utf-8"))
     return digest.hexdigest()
+
+
+def _revalidate_matching_generation(
+    db: Session, project_id: int, policy_code: str, generation: int
+) -> None:
+    """锁内复核项目匹配规则/代次；变化说明同名组或规则已演进，丢弃暂存。"""
+    row = db.execute(
+        select(
+            WorkCitationProjectProjectionState.matching_policy_code,
+            WorkCitationProjectProjectionState.matching_generation,
+        ).where(WorkCitationProjectProjectionState.project_id == project_id)
+    ).one_or_none()
+    code = str(row[0]) if row is not None else "url_v1"
+    current_generation = int(row[1]) if row is not None else 0
+    if code != policy_code or current_generation != int(generation):
+        raise ProjectionBuildError("projection_generation_superseded")
+
+
+def _matching_policy_from_claim(claim: WorkProjectionClaim) -> WorkCitationMatchPolicy:
+    return WorkCitationMatchPolicy(
+        project_id=claim.project_id,
+        code=claim.matching_policy_code,  # type: ignore[arg-type]
+        expected_code=claim.matching_policy_code,  # type: ignore[arg-type]
+        generation=claim.matching_generation,
+        published_generation=claim.matching_generation,
+    )
 
 
 def _revalidate_project_source_generation(
@@ -336,8 +401,18 @@ def _load_event_keys(db: Session, run_id: int) -> set[DailyBucketKey]:
     }
 
 
+def _matches_cte(project_id: int, policy, **kwargs):
+    return build_work_citation_matches(
+        project_id, policy=policy, **kwargs
+    ).cte("wc_work_citation_matches")
+
+
 def _build_run_events(
-    db: Session, run: MonitorRun, project: MonitorProject
+    db: Session,
+    run: MonitorRun,
+    project: MonitorProject,
+    *,
+    policy: WorkCitationMatchPolicy,
 ) -> list[WorkCitationEvent]:
     """按当前完整事实构建单个 Run 的引用事件（work_id + observation_id 唯一）。"""
     business_at = store_to_utc(run.completed_at)
@@ -347,9 +422,10 @@ def _build_run_events(
         raise ProjectionBuildError("invalid_project_timezone") from exc
     stat_date = business_at.astimezone(project_tz).date()
 
+    matches = _matches_cte(run.project_id, policy)
     rows = db.execute(
         select(
-            TrackedWorkUrlAlias.work_id,
+            matches.c.work_id,
             TrackedWork.project_id,
             TrackedWork.tenant_id,
             Observation.id,
@@ -371,26 +447,17 @@ def _build_run_events(
                 )
             ).label("actual_matched_citation_count"),
         )
-        .select_from(TrackedWorkUrlAlias)
-        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
         .join(
             ObservationCitation,
-            build_citation_alias_match_condition(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ),
+            ObservationCitation.id == matches.c.citation_id,
         )
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
         .where(
-            TrackedWorkUrlAlias.project_id == run.project_id,
-            TrackedWorkUrlAlias.is_deleted.is_(False),
             TrackedWork.project_id == run.project_id,
             TrackedWork.is_deleted.is_(False),
-            TrackedWork.tenant_id.is_not_distinct_from(
-                TrackedWorkUrlAlias.tenant_id
-            ),
             Observation.project_id == run.project_id,
             Observation.run_id == run.id,
             Observation.status == "success",
@@ -403,7 +470,7 @@ def _build_run_events(
             MonitorRun.fact_integrity_status == "passed",
         )
         .group_by(
-            TrackedWorkUrlAlias.work_id,
+            matches.c.work_id,
             TrackedWork.project_id,
             TrackedWork.tenant_id,
             Observation.id,
@@ -558,7 +625,12 @@ def rebuild_daily_buckets(db: Session, keys: set[DailyBucketKey]) -> None:
     db.flush()
 
 
-def replace_run_projection(db: Session, run_id: int) -> int:
+def replace_run_projection(
+    db: Session,
+    run_id: int,
+    *,
+    policy: WorkCitationMatchPolicy | None = None,
+) -> int:
     """按 Run 当前完整事实替换该 Run 全部事件并重建受影响日桶（会话版兼容路径）。
 
     锁外构建事件，锁内交换：新旧作品集合去重后按 ``work_id`` 升序锁定
@@ -580,8 +652,10 @@ def replace_run_projection(db: Session, run_id: int) -> int:
     project = db.execute(
         select(MonitorProject).where(MonitorProject.id == run.project_id)
     ).scalar_one()
+    if policy is None:
+        policy = load_work_citation_match_policy(db, run.project_id)
 
-    new_events = _build_run_events(db, run, project)
+    new_events = _build_run_events(db, run, project, policy=policy)
     affected = {event.work_id for event in new_events} | set(
         int(row)
         for row in db.execute(
@@ -626,14 +700,10 @@ def _work_event_where_conditions(
     start_at_utc: datetime,
     end_at_utc: datetime | None = None,
 ) -> list:
-    """作品历史事件匹配条件（单一事实来源）：URL 匹配算法不变，时间上下界在 SQL 内。"""
+    """作品历史事件匹配条件（单一事实来源）；作品/别名范围由匹配关系约束。"""
     conditions = [
-        TrackedWorkUrlAlias.project_id == project_id,
-        TrackedWorkUrlAlias.work_id == work_id,
-        TrackedWorkUrlAlias.is_deleted.is_(False),
         TrackedWork.project_id == project_id,
         TrackedWork.is_deleted.is_(False),
-        TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
         Observation.project_id == project_id,
         Observation.status == "success",
         Observation.is_valid.is_(True),
@@ -657,8 +727,9 @@ def _build_work_events(
     *,
     start_at_utc,
     end_at_utc=None,
+    policy: WorkCitationMatchPolicy,
 ) -> list[WorkCitationEvent]:
-    """按作品当前完整别名集与 [start_at_utc, end_at_utc) 内可发布 Run 重建历史事件。
+    """按作品当前完整匹配关系与 [start_at_utc, end_at_utc) 内可发布 Run 重建事件。
 
     时间范围裁剪由数据库 WHERE 完成（``completed_at >= :start_at_utc`` 与可选的
     ``completed_at < :end_at_utc``），Python 不再按日期过滤。
@@ -668,6 +739,7 @@ def _build_work_events(
     except Exception as exc:  # pragma: no cover
         raise ProjectionBuildError("invalid_project_timezone") from exc
 
+    matches = _matches_cte(work.project_id, policy, work_ids=[work.id])
     rows = db.execute(
         select(
             Observation.id,
@@ -692,15 +764,11 @@ def _build_work_events(
             MonitorRun.fact_schema_version.label("fact_schema_version"),
             TrackedWork.tenant_id.label("tenant_id"),
         )
-        .select_from(TrackedWorkUrlAlias)
-        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
         .join(
             ObservationCitation,
-            build_citation_alias_match_condition(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ),
+            ObservationCitation.id == matches.c.citation_id,
         )
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
@@ -755,7 +823,11 @@ def _build_work_events(
 
 
 def replace_work_projection(
-    db: Session, work_id: int, *, start_at: datetime
+    db: Session,
+    work_id: int,
+    *,
+    start_at: datetime,
+    policy: WorkCitationMatchPolicy | None = None,
 ) -> int:
     """按作品重建范围内历史事件与日桶；范围外历史事件保持不变（会话版兼容路径）。"""
     work = _load_work(db, work_id)
@@ -764,6 +836,8 @@ def replace_work_projection(
     project = db.execute(
         select(MonitorProject).where(MonitorProject.id == work.project_id)
     ).scalar_one()
+    if policy is None:
+        policy = load_work_citation_match_policy(db, work.project_id)
     # 统一归一化到 aware UTC 后再派生两个边界，保证「新事件构建」与「范围删除」
     # 使用同一时间点，避免 naive 字面量被会话时区（Asia/Shanghai）解释导致偏移。
     if start_at.tzinfo is None:
@@ -789,7 +863,7 @@ def replace_work_projection(
         ).all()
     }
     new_events = _build_work_events(
-        db, work, project, start_at_utc=start_at_utc
+        db, work, project, start_at_utc=start_at_utc, policy=policy
     )
 
     db.execute(
@@ -1149,13 +1223,15 @@ def _work_events_staging_select(
     start_at_utc: datetime,
     end_at_utc: datetime,
     project_timezone: str,
+    policy: WorkCitationMatchPolicy,
 ):
     """PostgreSQL 专属：作品窗口事件集合式 SELECT（与 ``_build_work_events`` 同口径）。"""
+    matches = _matches_cte(project_id, policy, work_ids=[work_id])
     return (
         select(
             literal(project_id).label("project_id"),
             TrackedWork.tenant_id.label("tenant_id"),
-            literal(work_id).label("work_id"),
+            matches.c.work_id.label("work_id"),
             Observation.id.label("observation_id"),
             Observation.run_id.label("run_id"),
             Observation.prompt_id.label("prompt_id"),
@@ -1186,15 +1262,11 @@ def _work_events_staging_select(
             ),
             MonitorRun.fact_schema_version.label("source_fact_schema_version"),
         )
-        .select_from(TrackedWorkUrlAlias)
-        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
         .join(
             ObservationCitation,
-            build_citation_alias_match_condition(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ),
+            ObservationCitation.id == matches.c.citation_id,
         )
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
@@ -1207,6 +1279,7 @@ def _work_events_staging_select(
             )
         )
         .group_by(
+            matches.c.work_id,
             Observation.id,
             Observation.run_id,
             Observation.prompt_id,
@@ -1218,13 +1291,19 @@ def _work_events_staging_select(
     )
 
 
-def _run_events_staging_select(run: MonitorRun, project: MonitorProject):
+def _run_events_staging_select(
+    run: MonitorRun,
+    project: MonitorProject,
+    *,
+    policy: WorkCitationMatchPolicy,
+):
     """PostgreSQL 专属：单 Run 事件集合式 SELECT（与 ``_build_run_events`` 同口径）。"""
+    matches = _matches_cte(run.project_id, policy)
     return (
         select(
             TrackedWork.project_id.label("project_id"),
             TrackedWork.tenant_id.label("tenant_id"),
-            TrackedWorkUrlAlias.work_id.label("work_id"),
+            matches.c.work_id.label("work_id"),
             Observation.id.label("observation_id"),
             Observation.run_id.label("run_id"),
             Observation.prompt_id.label("prompt_id"),
@@ -1255,24 +1334,17 @@ def _run_events_staging_select(run: MonitorRun, project: MonitorProject):
             ),
             MonitorRun.fact_schema_version.label("source_fact_schema_version"),
         )
-        .select_from(TrackedWorkUrlAlias)
-        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
         .join(
             ObservationCitation,
-            build_citation_alias_match_condition(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ),
+            ObservationCitation.id == matches.c.citation_id,
         )
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
         .where(
-            TrackedWorkUrlAlias.project_id == run.project_id,
-            TrackedWorkUrlAlias.is_deleted.is_(False),
             TrackedWork.project_id == run.project_id,
             TrackedWork.is_deleted.is_(False),
-            TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
             Observation.project_id == run.project_id,
             Observation.run_id == run.id,
             Observation.status == "success",
@@ -1285,7 +1357,7 @@ def _run_events_staging_select(run: MonitorRun, project: MonitorProject):
             MonitorRun.fact_integrity_status == "passed",
         )
         .group_by(
-            TrackedWorkUrlAlias.work_id,
+            matches.c.work_id,
             TrackedWork.project_id,
             TrackedWork.tenant_id,
             Observation.id,
@@ -1419,6 +1491,7 @@ def replace_work_projection_claim(
             work = _load_work(db, claim.work_id)
             if work is None or work.project_id != claim.project_id:
                 raise ProjectionBuildError("projection_scope_mismatch")
+            policy = _matching_policy_from_claim(claim)
             staged: list[dict] = []
             if claim.operation != "purge":
                 project = _load_project(db, claim.project_id)
@@ -1437,6 +1510,7 @@ def replace_work_projection_claim(
                                 start_at_utc=claim.window_start_at,
                                 end_at_utc=claim.requested_at,
                                 project_timezone=project.timezone,
+                                policy=policy,
                             ),
                         )
                     )
@@ -1447,6 +1521,7 @@ def replace_work_projection_claim(
                         project,
                         start_at_utc=claim.window_start_at,
                         end_at_utc=claim.requested_at,
+                        policy=policy,
                     )
                     staged = [_event_to_dict(event) for event in events]
             staged_fingerprint = _load_alias_fingerprint(
@@ -1482,6 +1557,12 @@ def replace_work_projection_claim(
                     or state.status != _RUNNING
                 ):
                     raise ProjectionBuildError("projection_generation_superseded")
+                _revalidate_matching_generation(
+                    db,
+                    claim.project_id,
+                    claim.matching_policy_code,
+                    claim.matching_generation,
+                )
                 _revalidate_project_source_generation(
                     db, claim.project_id, claim.source_generation
                 )
@@ -1607,6 +1688,7 @@ def replace_run_projection_claim(
             if project is None:
                 raise ProjectionBuildError("projection_scope_mismatch")
             project_id = int(run.project_id)
+            policy = load_work_citation_match_policy(db, project_id)
             staged: list[dict] = []
             if is_pg:
                 _drop_staging_table(db)
@@ -1615,7 +1697,9 @@ def replace_run_projection_claim(
                     insert(_EVENT_STAGING)
                     .from_select(
                         _EVENT_STAGING_SRC_COLUMNS,
-                        _run_events_staging_select(run, project),
+                        _run_events_staging_select(
+                            run, project, policy=policy
+                        ),
                     )
                 )
                 old_ids = (
@@ -1633,7 +1717,9 @@ def replace_run_projection_claim(
             else:
                 staged = [
                     _event_to_dict(event)
-                    for event in _build_run_events(db, run, project)
+                    for event in _build_run_events(
+                        db, run, project, policy=policy
+                    )
                 ]
                 old_ids = db.execute(
                     select(WorkCitationEvent.work_id)
@@ -1675,6 +1761,9 @@ def replace_run_projection_claim(
                     or state.status != _RUNNING
                 ):
                     raise ProjectionBuildError("projection_generation_superseded")
+                _revalidate_matching_generation(
+                    db, project_id, policy.code, policy.generation
+                )
                 _revalidate_project_source_generation(
                     db, project_id, source_generation
                 )

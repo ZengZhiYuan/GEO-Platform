@@ -825,6 +825,21 @@ def test_batch_url_update_maps_concurrent_unique_conflict(
     )
 
 
+def test_batch_create_persists_normalized_title_match_value(
+    client, project_id, session_factory
+) -> None:
+    created = _create_work(
+        client,
+        project_id,
+        title=" 宋城（杭州）\n攻略 ",
+        url="https://example.com/title-derived",
+    )
+    with session_factory() as db:
+        work = db.get(TrackedWork, created["work_id"])
+        assert work.title == "宋城（杭州）\n攻略"
+        assert work.title_match_value == "宋城(杭州) 攻略"
+
+
 def test_batch_create_classifies_source_type_from_cache(
     client, project_id, session_factory
 ) -> None:
@@ -3738,6 +3753,9 @@ def test_eligible_events_applies_sql_limit_before_materializing(
         events = work_citation_tracking._eligible_events(
             db,
             project_id,
+            policy=work_citation_tracking.load_work_citation_match_policy(
+                db, project_id
+            ),
             start_at=datetime.fromisoformat("2026-08-01T00:00:00+08:00"),
             end_at=datetime.fromisoformat("2026-08-08T00:00:00+08:00"),
             platform_codes=None,
@@ -4291,3 +4309,320 @@ def test_export_summary_includes_author_column(client, project_id) -> None:
     header = {name: index for index, name in enumerate(summary[0])}
     assert "作者" in header
     assert summary[1][header["作者"]] == "赵六"
+
+
+# ---------------------------------------------------------------------------
+# 小红书同名组成员变化：登记代次并重建受影响历史
+# ---------------------------------------------------------------------------
+
+
+def test_xhs_adding_duplicate_clears_existing_history_and_deleting_restores(
+    client, project_id, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import (
+        WorkCitationEvent,
+        WorkCitationProjectProjectionState,
+    )
+    from app.geo_monitoring.services.work_citation_matching import (
+        load_work_citation_match_policy,
+    )
+    from app.geo_monitoring.services.work_citation_projection import (
+        replace_run_projection,
+        replace_work_projection,
+    )
+    from sqlalchemy import func as sa_func, update as sa_update
+
+    monkeypatch.setenv("WORK_CITATION_PROJECTION_ENABLED", "true")
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(project_id)
+    )
+    get_settings.cache_clear()
+    title = "同名作品"
+    try:
+        work_a = _create_work(
+            client,
+            project_id,
+            title=title,
+            url="https://www.xiaohongshu.com/explore/member-a",
+        )
+        _seed_citation_facts(
+            session_factory,
+            project_id=project_id,
+            work_id=work_a["id"],
+            url="https://www.xiaohongshu.com/explore/citation-c",
+        )
+        with session_factory() as db:
+            db.execute(
+                sa_update(ObservationCitation).values(
+                    title=title,
+                    title_match_value=title,
+                    normalized_domain="www.xiaohongshu.com",
+                )
+            )
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=project_id,
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=1,
+                    matching_published_generation=1,
+                )
+            )
+            db.commit()
+        with session_factory() as db:
+            run_id = db.scalar(select(Observation.run_id).limit(1))
+            replace_run_projection(db, int(run_id))
+            db.commit()
+        with session_factory() as db:
+            assert db.scalar(
+                select(sa_func.count()).select_from(WorkCitationEvent)
+            ) == 2
+
+        work_b = _create_work(
+            client,
+            project_id,
+            title=title,
+            url="https://www.xiaohongshu.com/explore/member-b",
+        )
+        with session_factory() as db:
+            state = db.execute(
+                select(WorkCitationProjectProjectionState)
+            ).scalar_one()
+            assert state.matching_generation == 2
+            from app.geo_monitoring.models import WorkCitationWorkProjectionState
+
+            work_state = db.execute(
+                select(WorkCitationWorkProjectionState).where(
+                    WorkCitationWorkProjectionState.work_id == work_a["id"]
+                )
+            ).scalar_one()
+            assert work_state.request_reason == "matching_changed"
+            assert work_state.requested_generation >= 2
+
+        # 后台重建 A：完整库存含 A/B 同名 → A 旧事件清除。
+        with session_factory() as db:
+            policy = load_work_citation_match_policy(db, project_id)
+            replace_work_projection(
+                db,
+                work_a["id"],
+                start_at=datetime(2026, 8, 1),
+                policy=policy,
+            )
+            db.commit()
+        with session_factory() as db:
+            assert db.scalar(
+                select(sa_func.count())
+                .select_from(WorkCitationEvent)
+                .where(WorkCitationEvent.work_id == work_a["id"])
+            ) == 0
+
+        response = client.delete(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work_b['id']}"
+        )
+        assert response.status_code == 200, response.text
+        with session_factory() as db:
+            state = db.execute(
+                select(WorkCitationProjectProjectionState)
+            ).scalar_one()
+            assert state.matching_generation == 3
+
+        # 删除 B 后 A 恢复唯一，重新扫描历史来源恢复事件。
+        with session_factory() as db:
+            policy = load_work_citation_match_policy(db, project_id)
+            replace_work_projection(
+                db,
+                work_a["id"],
+                start_at=datetime(2026, 8, 1),
+                policy=policy,
+            )
+            db.commit()
+        with session_factory() as db:
+            assert db.scalar(
+                select(sa_func.count())
+                .select_from(WorkCitationEvent)
+                .where(WorkCitationEvent.work_id == work_a["id"])
+            ) == 2
+    finally:
+        get_settings.cache_clear()
+
+
+def test_xhs_title_evidence_reports_title_alias_type_without_url_alias(
+    client, project_id, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+    from sqlalchemy import update as sa_update
+
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(project_id)
+    )
+    get_settings.cache_clear()
+    title = "证据文章"
+    try:
+        work = _create_work(
+            client,
+            project_id,
+            title=title,
+            url="https://www.xiaohongshu.com/explore/evidence-a",
+        )
+        _seed_citation_facts(
+            session_factory,
+            project_id=project_id,
+            work_id=work["id"],
+            url="https://www.xiaohongshu.com/explore/evidence-b",
+        )
+        with session_factory() as db:
+            db.execute(
+                sa_update(ObservationCitation).values(
+                    title=title,
+                    title_match_value=title,
+                    normalized_domain="www.xiaohongshu.com",
+                )
+            )
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=project_id,
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=1,
+                    matching_published_generation=1,
+                )
+            )
+            db.commit()
+
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}/citations",
+            params={
+                "start_at": "2026-08-01T00:00:00+08:00",
+                "end_at": "2026-08-08T00:00:00+08:00",
+            },
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["total"] == 2
+        matched = [
+            citation
+            for item in data["items"]
+            for citation in item["matched_citations"]
+        ]
+        assert matched
+        assert {citation["matched_alias_type"] for citation in matched} == {
+            "title"
+        }
+        with session_factory() as db:
+            from app.geo_monitoring.models import TrackedWorkUrlAlias
+
+            aliases = db.execute(
+                select(TrackedWorkUrlAlias).where(
+                    TrackedWorkUrlAlias.work_id == work["id"]
+                )
+            ).scalars().all()
+            assert {alias.alias_type for alias in aliases} == {"submitted"}
+    finally:
+        get_settings.cache_clear()
+
+
+def test_xhs_title_export_uses_same_title_matches(
+    client, project_id, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationEvent, WorkCitationProjectProjectionState
+    from sqlalchemy import update as sa_update
+
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(project_id)
+    )
+    get_settings.cache_clear()
+    title = "导出同名文章"
+    try:
+        work = _create_work(
+            client,
+            project_id,
+            title=title,
+            url="https://www.xiaohongshu.com/explore/export-a",
+        )
+        _seed_citation_facts(
+            session_factory,
+            project_id=project_id,
+            work_id=work["id"],
+            url="https://www.xiaohongshu.com/explore/export-b",
+        )
+        with session_factory() as db:
+            db.execute(
+                sa_update(ObservationCitation).values(
+                    title=title,
+                    title_match_value=title,
+                    normalized_domain="www.xiaohongshu.com",
+                )
+            )
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=project_id,
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=1,
+                    matching_published_generation=1,
+                )
+            )
+            db.commit()
+
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export",
+            params={
+                "start_at": "2026-08-01T00:00:00+08:00",
+                "end_at": "2026-08-08T00:00:00+08:00",
+            },
+        )
+        assert response.status_code == 200, response.text
+        workbook = openpyxl.load_workbook(
+            BytesIO(response.content), read_only=True
+        )
+        summary = list(workbook["作品汇总"].iter_rows(values_only=True))
+        details = list(workbook["引用明细"].iter_rows(values_only=True))
+        summary_header = {name: index for index, name in enumerate(summary[0])}
+        detail_header = {name: index for index, name in enumerate(details[0])}
+        assert summary[1][summary_header["作品标题"]] == title
+        assert summary[1][summary_header["引用次数"]] == 2
+        assert len(details) == 3
+        assert details[1][detail_header["引用标题"]] == title
+        assert "xiaohongshu.com/explore/export-b" in (
+            details[1][detail_header["命中引用链接"]]
+            + details[2][detail_header["命中引用链接"]]
+        )
+    finally:
+        get_settings.cache_clear()
+
+
+def test_xhs_unavailable_export_leaves_stats_blank(
+    client, project_id, session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+
+    _create_work(
+        client,
+        project_id,
+        title="不可用导出文章",
+        url="https://www.xiaohongshu.com/explore/unavailable-export",
+    )
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(project_id)
+    )
+    get_settings.cache_clear()
+    try:
+        response = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/export",
+            params={
+                "start_at": "2026-08-01T00:00:00+08:00",
+                "end_at": "2026-08-08T00:00:00+08:00",
+            },
+        )
+        assert response.status_code == 200, response.text
+        workbook = openpyxl.load_workbook(
+            BytesIO(response.content), read_only=True
+        )
+        summary = list(workbook["作品汇总"].iter_rows(values_only=True))
+        details = list(workbook["引用明细"].iter_rows(values_only=True))
+        header = {name: index for index, name in enumerate(summary[0])}
+        assert summary[1][header["引用次数"]] in (None, "")
+        assert summary[1][header["实际引用次数"]] in (None, "")
+        assert len(details) == 1  # 仅表头，不显示假 0 明细
+    finally:
+        get_settings.cache_clear()

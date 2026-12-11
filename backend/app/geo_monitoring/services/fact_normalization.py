@@ -41,6 +41,9 @@ from app.geo_monitoring.services.brand_matcher import (
 )
 from app.geo_monitoring.services.brand_scope import parse_match_aliases_snapshot
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_citation_matching import (
+    normalize_work_citation_title,
+)
 
 # Run 级预加载的 AnalysisState 候选键（analyzer_code, observation_id）→ 行或 None（确认不存在）
 AnalysisStatesByKey = dict[tuple[str, int], Any]
@@ -175,6 +178,7 @@ def build_citation_rows(
             provider_index=item.provider_index,
             citation_no_source=item.citation_no_source,
             title=item.title,
+            title_match_value=normalize_work_citation_title(item.title),
             url=item.url,
             domain=item.domain,
             normalized_url=(

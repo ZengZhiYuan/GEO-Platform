@@ -56,6 +56,9 @@ from app.geo_monitoring.services.brand_matcher import (
     normalize_answer_text,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_citation_matching import (
+    normalize_work_citation_title,
+)
 from app.geo_monitoring.services.platforms import (
     AIDSO_PLATFORM_MAPPINGS,
     MOLIZHISHU_PLATFORM_MAPPINGS,
@@ -914,6 +917,9 @@ def persist_observation_success(
                         provider_index=provider_index,
                         citation_no_source=citation_no_source,
                         title=citation.get("title"),
+                        title_match_value=normalize_work_citation_title(
+                            citation.get("title")
+                        ),
                         url=normalized_url,
                         domain=extract_domain(normalized_url),
                         normalized_url=(

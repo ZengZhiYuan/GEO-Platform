@@ -95,6 +95,37 @@ def _parse_comma_separated_int_list(value: str | list[str] | None) -> list[int]:
     return parsed
 
 
+# 小红书标题匹配项目 ID 的数据库有符号 BIGINT 上界
+_WORK_CITATION_PROJECT_ID_MAX = 9223372036854775807
+
+
+# 严格解析小红书标题匹配项目 ID：空白关闭；非空列表中的空项/非法项直接报错。
+def _parse_work_citation_xhs_title_project_ids(
+    value: str | None,
+) -> frozenset[int]:
+    if value is None:
+        return frozenset()
+    raw = str(value)
+    if not raw.strip():
+        return frozenset()
+    parsed: set[int] = set()
+    for item in raw.split(","):
+        token = item.strip()
+        if not token or not token.isascii() or not token.isdigit():
+            raise ValueError(
+                "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS must be a comma-separated "
+                "list of positive integer project IDs"
+            )
+        project_id = int(token)
+        if not 1 <= project_id <= _WORK_CITATION_PROJECT_ID_MAX:
+            raise ValueError(
+                "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS project IDs must be within "
+                f"1..{_WORK_CITATION_PROJECT_ID_MAX}"
+            )
+        parsed.add(project_id)
+    return frozenset(parsed)
+
+
 # 解析逗号分隔的 API Key 列表并去重
 def _parse_comma_separated_keys(value: str | list[str] | None) -> list[str]:
     if value is None:
@@ -285,6 +316,8 @@ class Settings(BaseSettings):
 
     # 作品引用追踪（完成历史回填验收后显式开启）
     WORK_CITATION_TRACKING_ENABLED: bool = False
+    # 指定项目的小红书作品引用标题匹配；英文逗号分隔项目 ID，空值使用现有 URL 规则。
+    WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS: str = ""
     WORK_TRACKING_IMPORT_MAX_BYTES: int = Field(default=5 * 1024 * 1024, gt=0)
     WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES: int = Field(
         default=20 * 1024 * 1024, gt=0
@@ -764,6 +797,24 @@ class Settings(BaseSettings):
         return _parse_comma_separated_int_list(
             self.WORK_CITATION_PROJECTION_RETRY_DELAYS_SECONDS
         )
+
+    # 解析小红书标题匹配项目 ID（去重；非法项在 Settings 构造阶段已拒绝）
+    def parsed_work_citation_xhs_title_match_project_ids(self) -> frozenset[int]:
+        return _parse_work_citation_xhs_title_project_ids(
+            self.WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS
+        )
+
+    # 项目在当前进程配置下期望的匹配规则代号
+    def work_citation_expected_matching_policy_code(self, project_id: int) -> str:
+        if project_id in self.parsed_work_citation_xhs_title_match_project_ids():
+            return "xhs_title_v1"
+        return "url_v1"
+
+    @field_validator("WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS")
+    @classmethod
+    def _validate_work_citation_xhs_title_project_ids(cls, value: str) -> str:
+        _parse_work_citation_xhs_title_project_ids(value)
+        return value
 
     # 解析元宝平台 JSON 凭证配置
     def parsed_yuanbao_credentials(self) -> list[YuanbaoCredential]:

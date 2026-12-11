@@ -37,15 +37,27 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import Select, and_, case, func, or_, select, true, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.timezone import now_store, store_to_utc
+from app.core.timezone import now_store, now_utc, store_to_utc, to_store
 from app.geo_monitoring.models import (
     MonitorProject,
+    MonitorRun,
     TrackedWork,
     WorkCitationDaily,
     WorkCitationEvent,
     WorkCitationProjectProjectionState,
     WorkCitationProjectionState,
     WorkCitationWorkProjectionState,
+)
+from app.geo_monitoring.observation_models import (
+    CURRENT_FACT_SCHEMA_VERSION,
+    Observation,
+    ObservationCitation,
+)
+from app.geo_monitoring.services.work_citation_matching import (
+    MATCHING_POLICY_XHS_TITLE_V1,
+    WorkCitationMatchPolicy,
+    build_work_citation_matches,
+    load_work_citation_match_policy,
 )
 from app.geo_monitoring.services.work_citation_projection_dispatch import (
     _elapsed_ms,
@@ -80,6 +92,7 @@ class MaintenanceResult:
     maintenance_date: date | None = None
     maintenance_boundary: datetime | None = None
     lease_acquired: bool = True
+    matching_published_projects: int = 0
 
 
 def _settings():
@@ -558,16 +571,20 @@ def _aware_equal(left, right) -> bool:
 def _day_fully_in_window(
     stat_date: date,
     timezone: str,
-    start_utc: datetime,
-    end_utc: datetime,
+    start_utc: datetime | None,
+    end_utc: datetime | None,
 ) -> bool:
-    """自然日（项目时区）是否完整落在成功快照覆盖区间 [start, end) 内。"""
+    """自然日（项目时区）是否完整落在 [start, end) 内；None 表示该侧无边界。"""
     tz = ZoneInfo(timezone)
     day_start = datetime.combine(stat_date, datetime.min.time(), tzinfo=tz)
     day_end = datetime.combine(
         stat_date + timedelta(days=1), datetime.min.time(), tzinfo=tz
     )
-    return day_start >= start_utc and day_end <= end_utc
+    if start_utc is not None and day_start < start_utc:
+        return False
+    if end_utc is not None and day_end > end_utc:
+        return False
+    return True
 
 
 def _check_reconcile_batch(
@@ -947,6 +964,11 @@ def run_work_citation_daily_maintenance(
         else:
             truncated = True
 
+        # 同名组/规则变化后的自动发布：审计干净且代次稳定才推进。
+        matching_published = process_pending_matching_publications(
+            session_factory, now=now_utc()
+        )
+
         with session_factory() as db:
             if not truncated and _ensure_maintenance_lease(db, token, now):
                 _save_reconcile_watermark(db, token, now)
@@ -969,6 +991,7 @@ def run_work_citation_daily_maintenance(
             maintenance_date=maintenance_date,
             maintenance_boundary=maintenance_boundary,
             lease_acquired=True,
+            matching_published_projects=matching_published,
         )
     except Exception:
         logger.exception("work citation daily maintenance failed")
@@ -986,3 +1009,455 @@ def run_work_citation_daily_maintenance(
                 "work citation daily maintenance lease release failed after round",
                 exc_info=True,
             )
+
+
+# ---------------------------------------------------------------------------
+# 匹配规则重建审计与后台发布
+# ---------------------------------------------------------------------------
+
+
+def _matching_expected_events_subquery(
+    policy: WorkCitationMatchPolicy,
+    *,
+    start_at,
+    end_at,
+    actual_only: bool = False,
+):
+    """范围内按匹配关系计算的期望事件（work_id + observation_id 唯一）。"""
+    project_id = policy.project_id
+    matches = build_work_citation_matches(
+        project_id, policy=policy
+    ).cte("matching_audit_expected_matches")
+    columns = [
+        matches.c.work_id.label("work_id"),
+        Observation.id.label("observation_id"),
+    ]
+    if not actual_only:
+        columns.append(
+            func.count(func.distinct(ObservationCitation.id)).label(
+                "matched_citation_count"
+            )
+        )
+    columns.append(
+        func.count(
+            func.distinct(
+                case(
+                    (
+                        ObservationCitation.is_citation.is_(True),
+                        ObservationCitation.id,
+                    )
+                )
+            )
+        ).label("actual_matched_citation_count")
+    )
+    conditions = [
+        TrackedWork.project_id == project_id,
+        TrackedWork.is_deleted.is_(False),
+        Observation.project_id == project_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.collected_at.is_not(None),
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        MonitorRun.fact_integrity_status == "passed",
+    ]
+    run_start = to_store(start_at) if start_at is not None else None
+    run_end = to_store(end_at) if end_at is not None else None
+    if run_start is not None:
+        conditions.append(MonitorRun.completed_at >= run_start)
+    if run_end is not None:
+        conditions.append(MonitorRun.completed_at < run_end)
+    return (
+        select(*columns)
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
+        .join(
+            ObservationCitation,
+            ObservationCitation.id == matches.c.citation_id,
+        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .join(MonitorRun, MonitorRun.id == Observation.run_id)
+        .where(*conditions)
+        .group_by(matches.c.work_id, Observation.id)
+    )
+
+
+def _matching_stored_events_subquery(
+    project_id: int,
+    *,
+    start_at,
+    end_at,
+    actual_only: bool = False,
+):
+    columns = [
+        WorkCitationEvent.work_id.label("work_id"),
+        WorkCitationEvent.observation_id.label("observation_id"),
+    ]
+    if not actual_only:
+        columns.append(
+            WorkCitationEvent.matched_citation_count.label(
+                "matched_citation_count"
+            )
+        )
+    columns.append(
+        WorkCitationEvent.actual_matched_citation_count.label(
+            "actual_matched_citation_count"
+        )
+    )
+    conditions = [WorkCitationEvent.project_id == project_id]
+    if start_at is not None:
+        conditions.append(WorkCitationEvent.business_at >= start_at)
+    if end_at is not None:
+        conditions.append(WorkCitationEvent.business_at < end_at)
+    return select(*columns).where(*conditions)
+
+
+def _count_except_mismatches(db: Session, left, right) -> int:
+    missing = left.except_(right).subquery()
+    extra = right.except_(left).subquery()
+    return int(
+        db.scalar(select(func.count()).select_from(missing)) or 0
+    ) + int(db.scalar(select(func.count()).select_from(extra)) or 0)
+
+
+def _audit_matching_daily(
+    db: Session,
+    project_id: int,
+    *,
+    start_at,
+    end_at,
+) -> tuple[int, int, int]:
+    """事件聚合 vs 日桶：只比较完整落在范围[内的自然日，返回(桶数, 总差异, actual差异)。"""
+    event_conditions = [WorkCitationEvent.project_id == project_id]
+    if start_at is not None:
+        event_conditions.append(WorkCitationEvent.business_at >= start_at)
+    if end_at is not None:
+        event_conditions.append(WorkCitationEvent.business_at < end_at)
+    actual_event = WorkCitationEvent.actual_matched_citation_count > 0
+    event_rows = db.execute(
+        select(
+            WorkCitationEvent.work_id,
+            WorkCitationEvent.stat_date,
+            WorkCitationEvent.platform_code,
+            func.count(WorkCitationEvent.id).label("citation_count"),
+            func.sum(WorkCitationEvent.matched_citation_count).label(
+                "matched_citation_count"
+            ),
+            func.count(func.distinct(WorkCitationEvent.prompt_id)).label(
+                "prompt_count"
+            ),
+            func.min(WorkCitationEvent.business_at).label("first_cited_at"),
+            func.max(WorkCitationEvent.business_at).label("last_cited_at"),
+            func.sum(case((actual_event, 1), else_=0)).label(
+                "actual_citation_count"
+            ),
+            func.sum(WorkCitationEvent.actual_matched_citation_count).label(
+                "actual_matched_citation_count"
+            ),
+            func.count(
+                func.distinct(
+                    case((actual_event, WorkCitationEvent.prompt_id))
+                )
+            ).label("actual_prompt_count"),
+            func.min(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_first_cited_at"),
+            func.max(
+                case((actual_event, WorkCitationEvent.business_at))
+            ).label("actual_last_cited_at"),
+        )
+        .where(*event_conditions)
+        .group_by(
+            WorkCitationEvent.work_id,
+            WorkCitationEvent.stat_date,
+            WorkCitationEvent.platform_code,
+        )
+    ).all()
+    timezone = db.scalar(
+        select(MonitorProject.timezone).where(MonitorProject.id == project_id)
+    ) or "Asia/Shanghai"
+    daily_rows = db.execute(
+        select(WorkCitationDaily).where(
+            WorkCitationDaily.project_id == project_id
+        )
+    ).scalars().all()
+    event_buckets = {
+        (row.work_id, row.stat_date, str(row.platform_code)): row
+        for row in event_rows
+    }
+    daily_buckets = {
+        (row.work_id, row.stat_date, str(row.platform_code)): row
+        for row in daily_rows
+    }
+    mismatch = 0
+    actual_mismatch = 0
+    compared = 0
+    for key, event_row in event_buckets.items():
+        if not _day_fully_in_window(key[1], str(timezone), start_at, end_at):
+            continue
+        compared += 1
+        daily = daily_buckets.get(key)
+        if daily is None:
+            mismatch += 1
+            actual_mismatch += 1
+            continue
+        if (
+            int(daily.citation_count) != int(event_row.citation_count or 0)
+            or int(daily.matched_citation_count)
+            != int(event_row.matched_citation_count or 0)
+            or int(daily.daily_citing_prompt_count)
+            != int(event_row.prompt_count or 0)
+            or _aware_equal(daily.first_cited_at, event_row.first_cited_at)
+            is False
+            or _aware_equal(daily.last_cited_at, event_row.last_cited_at)
+            is False
+        ):
+            mismatch += 1
+        if (
+            int(daily.actual_citation_count)
+            != int(event_row.actual_citation_count or 0)
+            or int(daily.actual_matched_citation_count)
+            != int(event_row.actual_matched_citation_count or 0)
+            or int(daily.actual_daily_citing_prompt_count)
+            != int(event_row.actual_prompt_count or 0)
+            or _aware_equal(
+                daily.actual_first_cited_at,
+                event_row.actual_first_cited_at,
+            )
+            is False
+            or _aware_equal(
+                daily.actual_last_cited_at,
+                event_row.actual_last_cited_at,
+            )
+            is False
+        ):
+            actual_mismatch += 1
+    for key in daily_buckets:
+        if not _day_fully_in_window(key[1], str(timezone), start_at, end_at):
+            continue
+        if key not in event_buckets:
+            compared += 1
+            mismatch += 1
+            actual_mismatch += 1
+    return compared, mismatch, actual_mismatch
+
+
+def _matching_remaining_runs(
+    db: Session, project_id: int, *, start_at, end_at
+) -> int:
+    from app.geo_monitoring.services.work_citation_projection import (
+        projection_state_is_current,
+    )
+
+    conditions = [
+        MonitorRun.project_id == project_id,
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.completed_at.is_not(None),
+        MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        MonitorRun.fact_integrity_status == "passed",
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+    ]
+    if start_at is not None:
+        conditions.append(MonitorRun.completed_at >= to_store(start_at))
+    if end_at is not None:
+        conditions.append(MonitorRun.completed_at < to_store(end_at))
+    timezone = db.scalar(
+        select(MonitorProject.timezone).where(MonitorProject.id == project_id)
+    )
+    rows = db.execute(
+        select(MonitorRun, WorkCitationProjectionState)
+        .outerjoin(
+            WorkCitationProjectionState,
+            WorkCitationProjectionState.run_id == MonitorRun.id,
+        )
+        .where(*conditions)
+    ).all()
+    remaining = 0
+    for run, state in rows:
+        if state is None or state.status != _COMPLETED:
+            remaining += 1
+            continue
+        if not projection_state_is_current(
+            state,
+            fact_schema_version=run.fact_schema_version,
+            fact_integrity_checked_at=run.fact_integrity_checked_at,
+            project_timezone=timezone,
+        ):
+            remaining += 1
+    return remaining
+
+
+def _matching_pending_work_states(db: Session, project_id: int) -> int:
+    from app.geo_monitoring.services.work_citation_projection import (
+        CURRENT_WORK_CITATION_PROJECTION_VERSION,
+    )
+
+    active_subquery = (
+        select(TrackedWork.id.label("id"))
+        .where(
+            TrackedWork.project_id == project_id,
+            TrackedWork.is_deleted.is_(False),
+        )
+        .subquery("matching_active_works")
+    )
+    ready_subquery = (
+        select(WorkCitationWorkProjectionState.work_id.label("work_id"))
+        .where(
+            WorkCitationWorkProjectionState.project_id == project_id,
+            WorkCitationWorkProjectionState.status == _COMPLETED,
+            WorkCitationWorkProjectionState.completed_generation
+            == WorkCitationWorkProjectionState.requested_generation,
+            WorkCitationWorkProjectionState.completed_generation > 0,
+            WorkCitationWorkProjectionState.completed_projection_version
+            == CURRENT_WORK_CITATION_PROJECTION_VERSION,
+            WorkCitationWorkProjectionState.coverage_start_at.is_not(None),
+            WorkCitationWorkProjectionState.coverage_through_at.is_not(None),
+        )
+        .subquery("matching_ready_works")
+    )
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(active_subquery)
+            .where(
+                ~active_subquery.c.id.in_(select(ready_subquery.c.work_id))
+            )
+        )
+        or 0
+    )
+
+
+def audit_matching_rebuild(
+    db: Session,
+    *,
+    policy: WorkCitationMatchPolicy,
+    start_at,
+    end_at,
+) -> dict[str, int]:
+    """重建后总/实际、日桶、Run/Work 覆盖与事实代次的只读审计。
+
+    任何事件键、来源数、日桶、Prompt/时间差异，未完成 Run 或未完成作品
+    状态都返回非零；审计前后项目来源代次变化单独标记，调用方不得发布。
+    """
+    project_id = policy.project_id
+    start_utc = store_to_utc(start_at) if start_at is not None else None
+    end_utc = store_to_utc(end_at) if end_at is not None else None
+    source_generation = db.scalar(
+        select(WorkCitationProjectProjectionState.source_generation).where(
+            WorkCitationProjectProjectionState.project_id == project_id
+        )
+    )
+    source_generation = int(source_generation or 0)
+    expected = _matching_expected_events_subquery(
+        policy, start_at=start_utc, end_at=end_utc
+    )
+    stored = _matching_stored_events_subquery(
+        project_id, start_at=start_utc, end_at=end_utc
+    )
+    expected_actual = _matching_expected_events_subquery(
+        policy, start_at=start_utc, end_at=end_utc, actual_only=True
+    )
+    stored_actual = _matching_stored_events_subquery(
+        project_id, start_at=start_utc, end_at=end_utc, actual_only=True
+    )
+    expected_events = int(
+        db.scalar(select(func.count()).select_from(expected.subquery())) or 0
+    )
+    stored_events = int(
+        db.scalar(select(func.count()).select_from(stored.subquery())) or 0
+    )
+    event_mismatches = _count_except_mismatches(db, expected, stored)
+    actual_event_mismatches = _count_except_mismatches(
+        db, expected_actual, stored_actual
+    )
+    _, daily_mismatches, actual_daily_mismatches = _audit_matching_daily(
+        db, project_id, start_at=start_utc, end_at=end_utc
+    )
+    remaining_runs = _matching_remaining_runs(
+        db, project_id, start_at=start_utc, end_at=end_utc
+    )
+    pending_work_states = _matching_pending_work_states(db, project_id)
+    final_source_generation = db.scalar(
+        select(WorkCitationProjectProjectionState.source_generation).where(
+            WorkCitationProjectProjectionState.project_id == project_id
+        )
+    )
+    generation_changed = int(int(final_source_generation or 0) != source_generation)
+    return {
+        "expected_events": expected_events,
+        "stored_events": stored_events,
+        "event_mismatches": event_mismatches,
+        "actual_event_mismatches": actual_event_mismatches,
+        "daily_mismatches": daily_mismatches,
+        "actual_daily_mismatches": actual_daily_mismatches,
+        "remaining_runs": remaining_runs,
+        "pending_work_states": pending_work_states,
+        "source_generation": source_generation,
+        "source_generation_changed": generation_changed,
+    }
+
+
+def process_pending_matching_publications(
+    session_factory: sessionmaker,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """发现未发布匹配代次：审计干净且代次稳定时条件发布。"""
+    if now is None:
+        now = now_utc()
+    with session_factory() as db:
+        project_ids = list(
+            db.execute(
+                select(WorkCitationProjectProjectionState.project_id)
+                .where(
+                    WorkCitationProjectProjectionState.project_id != 0,
+                    WorkCitationProjectProjectionState.matching_published_generation
+                    < WorkCitationProjectProjectionState.matching_generation,
+                )
+                .order_by(WorkCitationProjectProjectionState.project_id)
+            ).scalars()
+        )
+    published = 0
+    for project_id in project_ids:
+        try:
+            with session_factory() as db:
+                policy = load_work_citation_match_policy(db, int(project_id))
+                if (
+                    policy.code != MATCHING_POLICY_XHS_TITLE_V1
+                    or policy.code != policy.expected_code
+                ):
+                    continue
+                audit = audit_matching_rebuild(
+                    db, policy=policy, start_at=None, end_at=now
+                )
+                dirty = any(
+                    int(audit[key]) > 0
+                    for key in (
+                        "event_mismatches",
+                        "actual_event_mismatches",
+                        "daily_mismatches",
+                        "actual_daily_mismatches",
+                        "remaining_runs",
+                        "pending_work_states",
+                        "source_generation_changed",
+                    )
+                )
+                if dirty:
+                    continue
+                from app.geo_monitoring.services.work_citation_projection_state import (
+                    publish_work_citation_matching,
+                )
+
+                if publish_work_citation_matching(
+                    db,
+                    policy,
+                    expected_source_generation=audit["source_generation"],
+                ):
+                    db.commit()
+                    published += 1
+        except Exception:  # noqa: BLE001 - 单项目失败不阻断其他项目
+            logger.exception(
+                "matching policy publication failed project_id=%s", project_id
+            )
+    return published

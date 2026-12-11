@@ -378,7 +378,8 @@ def test_history_aggregation_is_batched(session_factory):
     grown = _count_selects()
 
     assert baseline == grown  # 6 篇作品与 9 篇作品的 SQL 条数一致
-    assert grown <= 8  # 计数 + 三条事实聚合 + 平台名 + Prompt 明细
+    # 计数 + 匹配规则 + 三条事实聚合 + 平台名 + Prompt 明细；不按作品逐行查询。
+    assert grown <= 9
 
 
 def test_history_scoped_to_project(session_factory):
@@ -410,7 +411,7 @@ def test_history_snapshot_identity_and_schema(session_factory):
     """快照身份字段与 schema 版本；period_end 归一为 UTC；校验幂等。"""
     seed = _project(session_factory)
     snapshot = _build(session_factory, seed["project_id"])
-    assert snapshot["schema_version"] == WORK_CITATION_HISTORY_SCHEMA_VERSION == "2.0"
+    assert snapshot["schema_version"] == WORK_CITATION_HISTORY_SCHEMA_VERSION == "3.0"
     assert snapshot["project_id"] == seed["project_id"]
     assert snapshot["period_end"] == "2026-09-14T00:00:00Z"
     assert snapshot["captured_at"]
@@ -419,8 +420,10 @@ def test_history_snapshot_identity_and_schema(session_factory):
         "project_id",
         "period_end",
         "captured_at",
+        "matching_policy",
         "section",
     }
+    assert snapshot["matching_policy"] == {"code": "url_v1", "generation": 0}
     assert (
         validate_work_citation_history_snapshot(
             snapshot, project_id=seed["project_id"], period_end=PERIOD_END
@@ -452,7 +455,7 @@ def test_v2_snapshot_includes_reference_only_work(session_factory):
     )
 
     snapshot = _build(session_factory, seed["project_id"])
-    assert snapshot["schema_version"] == "2.0"
+    assert snapshot["schema_version"] == "3.0"
     section = snapshot["section"]
     assert section["historically_cited_work_count"] == 2
     assert section["actual_historically_cited_work_count"] == 1
@@ -519,7 +522,7 @@ def test_v1_snapshot_hash_unchanged_after_v2_backfill(session_factory):
         actual_matched_citation_count=0,
     )
     new_snapshot = _build(session_factory, seed["project_id"])
-    assert new_snapshot["schema_version"] == "2.0"
+    assert new_snapshot["schema_version"] == "3.0"
 
     validated_after = validate_work_citation_history_snapshot(
         payload, project_id=seed["project_id"], period_end=PERIOD_END
@@ -693,3 +696,82 @@ def test_history_validator_accepts_naive_period_end(session_factory):
         payload, project_id=seed["project_id"], period_end=naive
     )
     assert validated["period_end"] == "2026-09-14T00:00:00Z"
+
+
+def test_snapshot_v3_records_published_matching_policy(
+    session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+
+    seed = _project(session_factory)
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(seed["project_id"])
+    )
+    get_settings.cache_clear()
+    try:
+        with session_factory() as db:
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=seed["project_id"],
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=2,
+                    matching_published_generation=2,
+                )
+            )
+            db.commit()
+        snapshot = _build(session_factory, seed["project_id"])
+        assert snapshot["schema_version"] == "3.0"
+        assert snapshot["matching_policy"] == {
+            "code": "xhs_title_v1",
+            "generation": 2,
+        }
+        assert snapshot["section"]["status"]["status"] == "complete"
+        assert (
+            validate_work_citation_history_snapshot(
+                snapshot,
+                project_id=seed["project_id"],
+                period_end=PERIOD_END,
+            )
+            == snapshot
+        )
+    finally:
+        get_settings.cache_clear()
+
+
+def test_snapshot_v3_marks_unavailable_during_matching_rebuild(
+    session_factory, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+
+    seed = _project(session_factory)
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(seed["project_id"])
+    )
+    get_settings.cache_clear()
+    try:
+        with session_factory() as db:
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=seed["project_id"],
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=2,
+                    matching_published_generation=1,
+                )
+            )
+            db.commit()
+        snapshot = _build(session_factory, seed["project_id"])
+        assert snapshot["matching_policy"] is None
+        assert snapshot["section"]["status"]["status"] == "unavailable"
+        assert snapshot["section"]["works"] == []
+        assert (
+            validate_work_citation_history_snapshot(
+                snapshot,
+                project_id=seed["project_id"],
+                period_end=PERIOD_END,
+            )
+            == snapshot
+        )
+    finally:
+        get_settings.cache_clear()

@@ -42,6 +42,66 @@ from app.geo_monitoring.services.work_citation_projection import (
 from app.geo_monitoring.services.work_citation_projection_state import (
     WorkProjectionClaim,
 )
+from app.geo_monitoring.services.work_citation_matching import (
+    WorkCitationMatchPolicy,
+    build_work_citation_matches,
+)
+
+
+def _xhs_policy(
+    project_id: int,
+    code: str = "xhs_title_v1",
+    *,
+    expected_code: str | None = None,
+    generation: int = 0,
+    published_generation: int = 0,
+) -> WorkCitationMatchPolicy:
+    return WorkCitationMatchPolicy(
+        project_id=project_id,
+        code=code,  # type: ignore[arg-type]
+        expected_code=(expected_code or code),  # type: ignore[arg-type]
+        generation=generation,
+        published_generation=published_generation,
+    )
+
+
+def _add_title_work(
+    db,
+    *,
+    project_id: int,
+    title_value: str | None,
+    tenant_id: int | None = None,
+    domain: str = "www.xiaohongshu.com",
+    is_deleted: bool = False,
+    suffix: str,
+) -> TrackedWork:
+    key = build_citation_url_match_key(
+        f"https://{domain}/explore/{suffix}"
+    )
+    assert key is not None
+    work = TrackedWork(
+        project_id=project_id,
+        tenant_id=tenant_id,
+        title=title_value or "空标题",
+        title_match_value=title_value,
+        source_url=key.normalized_url,
+        normalized_url=key.normalized_url,
+        url_match_version=key.version,
+        url_match_hash=key.sha256,
+        normalized_domain=domain,
+        is_deleted=is_deleted,
+    )
+    db.add(work)
+    db.flush()
+    return work
+
+
+def _match_rows(db, seeded: dict, policy: WorkCitationMatchPolicy, **kwargs):
+    return db.execute(
+        build_work_citation_matches(
+            seeded["project_id"], policy=policy, **kwargs
+        )
+    ).all()
 
 
 def _seed_scenario(
@@ -51,6 +111,8 @@ def _seed_scenario(
     completed_at: datetime | None = datetime(2026, 8, 10, 18, 30, 0),
     fact_schema_version: int = CURRENT_FACT_SCHEMA_VERSION,
     with_match_hash: bool = True,
+    xhs: bool = False,
+    citation_urls_differ: bool = False,
 ) -> dict:
     project = MonitorProject(
         project_name="投影测试",
@@ -113,17 +175,41 @@ def _seed_scenario(
     db.add(run)
     db.flush()
 
-    key_a = build_citation_url_match_key("https://example.com/articles/a")
-    key_b = build_citation_url_match_key("https://example.com/articles/b")
-    assert key_a is not None and key_b is not None
+    work_url = (
+        "https://www.xiaohongshu.com/explore/a"
+        if xhs
+        else "https://example.com/articles/a"
+    )
+    alias_url = "https://xhslink.com/b" if xhs else "https://example.com/articles/b"
+    citation_primary_url = (
+        "https://www.xiaohongshu.com/explore/c"
+        if xhs and citation_urls_differ
+        else work_url
+    )
+    citation_secondary_url = (
+        "https://www.xiaohongshu.com/explore/d"
+        if xhs and citation_urls_differ
+        else alias_url
+    )
+    key_a = build_citation_url_match_key(work_url)
+    key_b = build_citation_url_match_key(alias_url)
+    citation_key_a = build_citation_url_match_key(citation_primary_url)
+    citation_key_b = build_citation_url_match_key(citation_secondary_url)
+    assert (
+        key_a is not None
+        and key_b is not None
+        and citation_key_a is not None
+        and citation_key_b is not None
+    )
     work = TrackedWork(
         project_id=project.id,
         title="测试文章",
+        title_match_value="测试文章" if xhs else None,
         source_url=key_a.normalized_url,
         normalized_url=key_a.normalized_url,
         url_match_version=key_a.version,
         url_match_hash=key_a.sha256,
-        normalized_domain="example.com",
+        normalized_domain="www.xiaohongshu.com" if xhs else "example.com",
     )
     db.add(work)
     db.flush()
@@ -178,16 +264,22 @@ def _seed_scenario(
     db.add_all([obs1, obs2])
     db.flush()
 
-    version_a = key_a.version if with_match_hash else None
-    hash_a = key_a.sha256 if with_match_hash else None
+    version_a = citation_key_a.version if with_match_hash else None
+    hash_a = citation_key_a.sha256 if with_match_hash else None
+    citation_domain = "www.xiaohongshu.com" if xhs else None
+    citation_title = "测试文章" if xhs else None
+    citation_title_value = "测试文章" if xhs else None
     db.add_all(
         [
             ObservationCitation(
                 id=next_segment_id(),
                 observation_id=obs1.id,
                 citation_no=1,
-                url=key_a.normalized_url,
-                normalized_url=key_a.normalized_url,
+                title=citation_title,
+                title_match_value=citation_title_value,
+                url=citation_key_a.normalized_url,
+                normalized_url=citation_key_a.normalized_url,
+                normalized_domain=citation_domain,
                 url_match_version=version_a,
                 url_match_hash=hash_a,
                 is_citation=True,
@@ -196,18 +288,28 @@ def _seed_scenario(
                 id=next_segment_id(),
                 observation_id=obs1.id,
                 citation_no=2,
-                url=key_b.normalized_url,
-                normalized_url=key_b.normalized_url,
-                url_match_version=key_b.version if with_match_hash else None,
-                url_match_hash=key_b.sha256 if with_match_hash else None,
+                title=citation_title,
+                title_match_value=citation_title_value,
+                url=citation_key_b.normalized_url,
+                normalized_url=citation_key_b.normalized_url,
+                normalized_domain=citation_domain,
+                url_match_version=(
+                    citation_key_b.version if with_match_hash else None
+                ),
+                url_match_hash=(
+                    citation_key_b.sha256 if with_match_hash else None
+                ),
                 is_citation=True,
             ),
             ObservationCitation(
                 id=next_segment_id(),
                 observation_id=obs2.id,
                 citation_no=1,
-                url=key_a.normalized_url,
-                normalized_url=key_a.normalized_url,
+                title=citation_title,
+                title_match_value=citation_title_value,
+                url=citation_key_a.normalized_url,
+                normalized_url=citation_key_a.normalized_url,
+                normalized_domain=citation_domain,
                 url_match_version=version_a,
                 url_match_hash=hash_a,
                 is_citation=True,
@@ -323,6 +425,244 @@ def test_legacy_hashless_citations_match_via_exact_normalized_url(db) -> None:
 
     assert replace_run_projection(db, seeded["run_id"]) == 2
     assert _event_count(db, seeded["run_id"]) == 2
+
+
+def test_xhs_title_matching_matches_same_title_across_different_urls(db) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+
+    rows = _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    )
+
+    assert len(rows) == 3
+    assert {row.matched_alias_type for row in rows} == {"title"}
+    assert {row.work_id for row in rows} == {seeded["work_id"]}
+
+    # 相同数据在 url_v1 下仍按旧 URL 规则：没有 URL 相等，因此无命中。
+    assert _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"], code="url_v1")
+    ) == []
+
+
+def test_xhs_same_url_with_empty_or_different_title_does_not_fallback(db) -> None:
+    seeded = _seed_scenario(db, xhs=True)
+    db.execute(
+        update(ObservationCitation).values(
+            title_match_value=None, title="不同标题"
+        )
+    )
+    db.commit()
+
+    assert _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    ) == []
+
+    # 作品侧派生标题为空同样不命中，即使 URL 相等。
+    db.execute(
+        update(ObservationCitation).values(
+            title_match_value="测试文章", title="测试文章"
+        )
+    )
+    db.execute(update(TrackedWork).values(title_match_value=None))
+    db.commit()
+    assert _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    ) == []
+
+
+def test_xhs_duplicate_title_ignores_work_id_filter(db) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    duplicate = _add_title_work(
+        db,
+        project_id=seeded["project_id"],
+        title_value="测试文章",
+        suffix="duplicate-b",
+    )
+    db.commit()
+    policy = _xhs_policy(seeded["project_id"])
+
+    assert _match_rows(db, seeded, policy, work_ids=[seeded["work_id"]]) == []
+    assert _match_rows(db, seeded, policy, work_ids=[duplicate.id]) == []
+    assert _match_rows(db, seeded, policy) == []
+
+
+def test_xhs_equally_titled_work_in_other_tenant_or_soft_deleted_is_not_ambiguous(
+    db,
+) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    _add_title_work(
+        db,
+        project_id=seeded["project_id"],
+        title_value="测试文章",
+        tenant_id=200,
+        suffix="other-tenant",
+    )
+    _add_title_work(
+        db,
+        project_id=seeded["project_id"],
+        title_value="测试文章",
+        is_deleted=True,
+        suffix="deleted",
+    )
+    db.commit()
+
+    rows = _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    )
+    assert len(rows) == 3
+
+
+def test_xhs_non_xhs_same_title_does_not_create_ambiguity(db) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    _add_title_work(
+        db,
+        project_id=seeded["project_id"],
+        title_value="测试文章",
+        domain="example.com",
+        suffix="non-xhs",
+    )
+    db.commit()
+
+    rows = _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    )
+    assert len(rows) == 3
+
+
+def test_xhs_long_common_prefix_still_requires_full_title_equal(db) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    prefix = "长" * 200
+    db.execute(
+        update(TrackedWork).values(title_match_value=prefix + "甲")
+    )
+    db.execute(
+        update(ObservationCitation).values(title_match_value=prefix + "乙")
+    )
+    db.commit()
+
+    assert _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    ) == []
+
+
+def test_xhs_quoted_text_does_not_affect_matching(db) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    baseline = _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    )
+    db.execute(
+        update(ObservationCitation).values(quoted_text="完全不同的引文")
+    )
+    db.commit()
+    changed = _match_rows(
+        db, seeded, _xhs_policy(seeded["project_id"]), work_ids=[seeded["work_id"]]
+    )
+
+    assert len(baseline) == len(changed) == 3
+    assert {(row.work_id, row.citation_id) for row in baseline} == {
+        (row.work_id, row.citation_id) for row in changed
+    }
+
+
+def _enable_xhs_matching_state(db, project_id: int) -> None:
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+
+    db.add(
+        WorkCitationProjectProjectionState(
+            project_id=project_id,
+            matching_policy_code="xhs_title_v1",
+            matching_generation=1,
+            matching_published_generation=1,
+        )
+    )
+    db.commit()
+
+
+def test_xhs_title_matching_builds_projection_events_and_daily(db) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    _enable_xhs_matching_state(db, seeded["project_id"])
+
+    assert replace_run_projection(db, seeded["run_id"]) == 2
+    db.commit()
+
+    events = list(
+        db.execute(
+            select(WorkCitationEvent)
+            .where(WorkCitationEvent.run_id == seeded["run_id"])
+            .order_by(WorkCitationEvent.observation_id)
+        ).scalars()
+    )
+    assert [event.matched_citation_count for event in events] == [2, 1]
+    assert all(
+        event.projection_version == CURRENT_WORK_CITATION_PROJECTION_VERSION
+        for event in events
+    )
+    daily = db.execute(
+        select(WorkCitationDaily).where(
+            WorkCitationDaily.work_id == seeded["work_id"]
+        )
+    ).scalars().all()
+    assert len(daily) == 1
+    assert daily[0].citation_count == 2
+
+
+def test_xhs_work_claim_uses_frozen_matching_policy(db, session_factory) -> None:
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    _enable_xhs_matching_state(db, seeded["project_id"])
+    claim = _freeze_work_claim(
+        db,
+        seeded["work_id"],
+        token="tok-xhs",
+        window_start_at=datetime(2026, 8, 1, 0, 0, 0),
+        requested_at=datetime(2026, 8, 20, 0, 0, 0),
+    )
+    assert claim.matching_policy_code == "xhs_title_v1"
+    assert claim.matching_generation == 1
+
+    built = replace_work_projection_claim(session_factory, claim)
+
+    assert built == 2
+    with session_factory() as s:
+        events = s.execute(
+            select(WorkCitationEvent).where(
+                WorkCitationEvent.work_id == seeded["work_id"]
+            )
+        ).scalars().all()
+    assert len(events) == 2
+
+
+def test_xhs_matching_generation_changed_after_freeze_rejects_swap(
+    db, session_factory
+) -> None:
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        begin_work_citation_matching_change,
+    )
+
+    seeded = _seed_scenario(db, xhs=True, citation_urls_differ=True)
+    _enable_xhs_matching_state(db, seeded["project_id"])
+    assert replace_run_projection(db, seeded["run_id"]) == 2
+    db.commit()
+    claim = _freeze_work_claim(
+        db,
+        seeded["work_id"],
+        token="tok-xhs-g",
+        window_start_at=datetime(2026, 8, 1, 0, 0, 0),
+        requested_at=datetime(2026, 8, 20, 0, 0, 0),
+    )
+    begin_work_citation_matching_change(
+        db,
+        seeded["project_id"],
+        policy_code="xhs_title_v1",
+        expected_generation=1,
+        force_new_generation=True,
+    )
+    db.commit()
+
+    with pytest.raises(ProjectionBuildError) as exc_info:
+        replace_work_projection_claim(session_factory, claim)
+    assert exc_info.value.code == "projection_generation_superseded"
+    with session_factory() as s:
+        assert _event_count(s, seeded["run_id"]) == 2
 
 
 def test_failed_observation_is_excluded(db) -> None:
@@ -804,7 +1144,9 @@ def _freeze_work_claim(
         requested_at=requested_at,
         projection_version=CURRENT_WORK_CITATION_PROJECTION_VERSION,
         dispatch_token=token,
-        source_generation=0,
+        source_generation=claim.source_generation,
+        matching_policy_code=claim.matching_policy_code,
+        matching_generation=claim.matching_generation,
     )
 
 

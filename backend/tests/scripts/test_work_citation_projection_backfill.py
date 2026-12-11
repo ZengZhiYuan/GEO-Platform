@@ -1390,3 +1390,377 @@ def test_bootstrap_watermark_inconsistency_fails_audit(
         state = db2.execute(select(WorkCitationWorkProjectionState)).scalar_one()
         assert state.status == "pending"
         assert state.completed_generation == 0
+
+
+# ---------------------------------------------------------------------------
+# 小红书标题匹配：派生值回填与规则切换
+# ---------------------------------------------------------------------------
+
+
+def _seed_xhs_title_scenario(
+    db,
+    *,
+    completed_at: datetime = datetime(2026, 8, 10, 18, 30, 0),
+    same_url: bool = False,
+) -> dict:
+    project = MonitorProject(project_name="小红书标题回填", status="active")
+    db.add(project)
+    db.flush()
+    prompt_set = PromptSet(
+        project_id=project.id, set_name="集", version_no="v1", status="active"
+    )
+    db.add(prompt_set)
+    db.flush()
+    prompt = Prompt(
+        prompt_set_id=prompt_set.id, prompt_code="xhs-p1", prompt_text="q"
+    )
+    db.add(prompt)
+    db.flush()
+    db.add(
+        AIPlatform(
+            platform_code="qwen_web",
+            platform_name="通义千问",
+            adapter_type="openai_compatible",
+            enabled=True,
+            citation_supported=True,
+        )
+    )
+    run = MonitorRun(
+        run_no=f"RUN-XHS-{completed_at.timestamp()}",
+        project_id=project.id,
+        prompt_set_id=prompt_set.id,
+        prompt_set_version="v1",
+        trigger_type="manual",
+        status="completed",
+        collection_status="completed",
+        analysis_status="completed",
+        report_status="skipped",
+        collection_source="official",
+        platform_codes=["qwen_web"],
+        fact_schema_version=CURRENT_FACT_SCHEMA_VERSION,
+        normalization_version=CURRENT_NORMALIZATION_VERSION,
+        metric_version=CURRENT_METRIC_VERSION,
+        fact_integrity_status="passed",
+        completed_at=completed_at,
+        finished_at=completed_at,
+    )
+    db.add(run)
+    db.flush()
+    work_key = build_citation_url_match_key(
+        "https://www.xiaohongshu.com/explore/work-a"
+    )
+    citation_key = build_citation_url_match_key(
+        "https://www.xiaohongshu.com/explore/work-a"
+        if same_url
+        else "https://www.xiaohongshu.com/explore/citation-b"
+    )
+    assert work_key is not None and citation_key is not None
+    work = TrackedWork(
+        project_id=project.id,
+        title="测试文章",
+        title_match_value="测试文章",
+        source_url=work_key.normalized_url,
+        normalized_url=work_key.normalized_url,
+        url_match_version=work_key.version,
+        url_match_hash=work_key.sha256,
+        normalized_domain="www.xiaohongshu.com",
+    )
+    db.add(work)
+    db.flush()
+    db.add(
+        TrackedWorkUrlAlias(
+            project_id=project.id,
+            work_id=work.id,
+            alias_type="submitted",
+            url=work_key.normalized_url,
+            normalized_url=work_key.normalized_url,
+            url_match_version=work_key.version,
+            url_match_hash=work_key.sha256,
+            discovered_at=datetime(2026, 8, 1),
+        )
+    )
+    db.flush()
+    observation = Observation(
+        id=next_segment_id(),
+        project_id=project.id,
+        run_id=run.id,
+        prompt_id=prompt.id,
+        platform_code="qwen_web",
+        status="success",
+        is_valid=True,
+        contains_brand=True,
+        collected_at=completed_at - timedelta(hours=2),
+    )
+    db.add(observation)
+    db.flush()
+    db.add(
+        ObservationCitation(
+            id=next_segment_id(),
+            observation_id=observation.id,
+            citation_no=1,
+            title="测试文章",
+            title_match_value="测试文章",
+            url=citation_key.normalized_url,
+            normalized_url=citation_key.normalized_url,
+            normalized_domain="www.xiaohongshu.com",
+            url_match_version=citation_key.version,
+            url_match_hash=citation_key.sha256,
+            is_citation=True,
+        )
+    )
+    db.commit()
+    return {
+        "project_id": project.id,
+        "run_id": run.id,
+        "work_id": work.id,
+        "completed_at": completed_at,
+    }
+
+
+def _enable_xhs_projects(monkeypatch, project_id: int) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(project_id)
+    )
+    get_settings.cache_clear()
+
+
+def test_xhs_title_values_dry_run_writes_nothing(db, session_factory, monkeypatch):
+    seeded = _seed_xhs_title_scenario(db)
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    with session_factory() as s:
+        work = s.get(TrackedWork, seeded["work_id"])
+        work.title_match_value = None
+        citation = s.execute(select(ObservationCitation)).scalar_one()
+        citation.title_match_value = None
+        citation.normalized_domain = None
+        s.commit()
+
+    result = backfill_script.run(
+        apply=False,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2026, 9, 1),
+        batch_size=10,
+        backfill_title_values=True,
+    )
+
+    assert result["mode"] == "backfill_title_values"
+    assert result["title_values_missing"] == 2
+    assert result["empty_titles"] == 0
+    with session_factory() as s:
+        assert s.get(TrackedWork, seeded["work_id"]).title_match_value is None
+        citation = s.execute(select(ObservationCitation)).scalar_one()
+        assert citation.title_match_value is None
+        assert citation.normalized_domain is None
+        assert s.execute(select(func.count()).select_from(WorkCitationEvent)).scalar() == 0
+        assert s.execute(select(func.count()).select_from(WorkCitationDaily)).scalar() == 0
+        assert s.execute(
+            select(func.count()).select_from(WorkCitationProjectProjectionState)
+        ).scalar() == 0
+
+
+def test_xhs_policy_switch_dry_run_writes_nothing(db, session_factory, monkeypatch):
+    seeded = _seed_xhs_title_scenario(db)
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    _enable_xhs_projects(monkeypatch, seeded["project_id"])
+    try:
+        result = backfill_script.run(
+            apply=False,
+            project_id=seeded["project_id"],
+            run_id=None,
+            start_at_store=datetime(2026, 8, 1),
+            end_at_store=datetime(2026, 9, 1),
+            batch_size=10,
+            switch_matching_policy="xhs_title_v1",
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    matching = result["matching"]
+    assert matching["policy_before"] == "url_v1"
+    assert matching["policy_target"] == "xhs_title_v1"
+    assert matching["expected_events_before"] == 0
+    assert matching["expected_events_after"] == 1
+    assert matching["published"] is False
+    with session_factory() as s:
+        assert s.execute(
+            select(func.count()).select_from(WorkCitationProjectProjectionState)
+        ).scalar() == 0
+        assert s.execute(select(func.count()).select_from(WorkCitationEvent)).scalar() == 0
+
+
+def test_xhs_policy_switch_apply_rebuilds_publishes_and_creates_historical_event(
+    db, session_factory, monkeypatch
+):
+    seeded = _seed_xhs_title_scenario(
+        db, completed_at=datetime(2025, 1, 10, 18, 30, 0)
+    )
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    _enable_xhs_projects(monkeypatch, seeded["project_id"])
+    try:
+        result = backfill_script.run(
+            apply=True,
+            project_id=seeded["project_id"],
+            run_id=None,
+            start_at_store=datetime(2025, 1, 1),
+            end_at_store=datetime(2025, 2, 1),
+            batch_size=10,
+            switch_matching_policy="xhs_title_v1",
+            expected_matching_generation=0,
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    matching = result["matching"]
+    assert matching["published"] is True, matching
+    assert matching["audit"]["event_mismatches"] == 0
+    with session_factory() as s:
+        state = s.execute(
+            select(WorkCitationProjectProjectionState)
+        ).scalar_one()
+        assert (
+            state.matching_policy_code,
+            state.matching_generation,
+            state.matching_published_generation,
+        ) == ("xhs_title_v1", 1, 1)
+        event = s.execute(select(WorkCitationEvent)).scalar_one()
+        assert event.work_id == seeded["work_id"]
+        assert event.business_at == datetime(2025, 1, 10, 18, 30)
+
+
+def test_xhs_switch_same_url_different_title_clears_old_events_and_daily(
+    db, session_factory, monkeypatch
+):
+    seeded = _seed_xhs_title_scenario(db, same_url=True)
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    # 先用旧 URL 规则建立事件与日桶
+    backfill_script.run(
+        apply=True,
+        project_id=seeded["project_id"],
+        run_id=None,
+        start_at_store=datetime(2026, 8, 1),
+        end_at_store=datetime(2026, 9, 1),
+        batch_size=10,
+    )
+    with session_factory() as s:
+        assert s.execute(select(func.count()).select_from(WorkCitationEvent)).scalar() == 1
+        citation = s.execute(select(ObservationCitation)).scalar_one()
+        citation.title = "改过的标题"
+        citation.title_match_value = "改过的标题"
+        s.commit()
+    _enable_xhs_projects(monkeypatch, seeded["project_id"])
+    try:
+        result = backfill_script.run(
+            apply=True,
+            project_id=seeded["project_id"],
+            run_id=None,
+            start_at_store=datetime(2026, 8, 1),
+            end_at_store=datetime(2026, 9, 1),
+            batch_size=10,
+            switch_matching_policy="xhs_title_v1",
+            expected_matching_generation=0,
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert result["matching"]["published"] is True, result["matching"]
+    with session_factory() as s:
+        assert s.execute(select(func.count()).select_from(WorkCitationEvent)).scalar() == 0
+        assert s.execute(select(func.count()).select_from(WorkCitationDaily)).scalar() == 0
+
+
+def test_xhs_switch_rejects_missing_title_values(db, session_factory, monkeypatch):
+    seeded = _seed_xhs_title_scenario(db)
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    with session_factory() as s:
+        work = s.get(TrackedWork, seeded["work_id"])
+        work.title_match_value = None
+        s.commit()
+    _enable_xhs_projects(monkeypatch, seeded["project_id"])
+    try:
+        result = backfill_script.run(
+            apply=True,
+            project_id=seeded["project_id"],
+            run_id=None,
+            start_at_store=datetime(2026, 8, 1),
+            end_at_store=datetime(2026, 9, 1),
+            batch_size=10,
+            switch_matching_policy="xhs_title_v1",
+            expected_matching_generation=0,
+        )
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
+
+    assert result["matching"]["error_code"] == "title_values_incomplete"
+    assert result["matching"]["published"] is False
+    with session_factory() as s:
+        assert s.execute(
+            select(func.count()).select_from(WorkCitationProjectProjectionState)
+        ).scalar() == 0
+
+
+def test_matching_maintenance_auto_publishes_clean_rebuild(
+    db, session_factory, monkeypatch
+):
+    """后台维护在未发布代次审计零差异时自动发布，无需人工再跑脚本。"""
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+    from app.geo_monitoring.services import (
+        work_citation_projection_maintenance as maintenance,
+    )
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        begin_work_citation_matching_change,
+    )
+
+    seeded = _seed_xhs_title_scenario(db)
+    monkeypatch.setattr(backfill_script, "SessionLocal", session_factory)
+    _enable_xhs_projects(monkeypatch, seeded["project_id"])
+    try:
+        result = backfill_script.run(
+            apply=True,
+            project_id=seeded["project_id"],
+            run_id=None,
+            start_at_store=datetime(2026, 8, 1),
+            end_at_store=datetime(2026, 9, 1),
+            batch_size=10,
+            switch_matching_policy="xhs_title_v1",
+            expected_matching_generation=0,
+        )
+        assert result["matching"]["published"] is True
+
+        # 模拟同名组变化增代（数据未变，重建已完成），维护应自动对账并发布。
+        with session_factory() as s:
+            begin_work_citation_matching_change(
+                s,
+                seeded["project_id"],
+                policy_code="xhs_title_v1",
+                expected_generation=1,
+                force_new_generation=True,
+            )
+            s.commit()
+        published = maintenance.process_pending_matching_publications(
+            session_factory
+        )
+        assert published == 1
+        with session_factory() as s:
+            state = s.execute(
+                select(WorkCitationProjectProjectionState)
+            ).scalar_one()
+            assert (
+                state.matching_generation,
+                state.matching_published_generation,
+            ) == (2, 2)
+    finally:
+        from app.core.config import get_settings
+
+        get_settings.cache_clear()
