@@ -748,7 +748,17 @@ def test_pg_staging_selects_compile_on_postgresql_dialect():
     from sqlalchemy.dialects import postgresql
 
     from app.geo_monitoring.services import work_citation_projection as svc
+    from app.geo_monitoring.services.work_citation_matching import (
+        WorkCitationMatchPolicy,
+    )
 
+    policy = WorkCitationMatchPolicy(
+        project_id=7,
+        code="url_v1",
+        expected_code="url_v1",
+        generation=0,
+        published_generation=0,
+    )
     dialect = postgresql.dialect()
     start = datetime(2026, 8, 1, tzinfo=timezone.utc)
     end = datetime(2026, 8, 11, tzinfo=timezone.utc)
@@ -758,6 +768,7 @@ def test_pg_staging_selects_compile_on_postgresql_dialect():
         start_at_utc=start,
         end_at_utc=end,
         project_timezone="Asia/Shanghai",
+        policy=policy,
     )
     work_sql = str(work_stmt.compile(dialect=dialect))
     assert "completed_at >=" in work_sql
@@ -776,6 +787,7 @@ def test_pg_staging_selects_compile_on_postgresql_dialect():
     run_stmt = svc._run_events_staging_select(
         SimpleNamespace(id=5, project_id=7),
         SimpleNamespace(timezone="Asia/Shanghai"),
+        policy=policy,
     )
     run_sql = str(run_stmt.compile(dialect=dialect))
     assert "AT TIME ZONE" in run_sql
@@ -789,7 +801,17 @@ def test_pg_staging_path_does_not_invoke_orm_builders(monkeypatch):
     from sqlalchemy.dialects import postgresql
 
     from app.geo_monitoring.services import work_citation_projection as svc
+    from app.geo_monitoring.services.work_citation_matching import (
+        WorkCitationMatchPolicy,
+    )
 
+    policy = WorkCitationMatchPolicy(
+        project_id=7,
+        code="url_v1",
+        expected_code="url_v1",
+        generation=0,
+        published_generation=0,
+    )
     calls = {"n": 0}
 
     def _boom(*args, **kwargs):
@@ -809,12 +831,14 @@ def test_pg_staging_path_does_not_invoke_orm_builders(monkeypatch):
             start_at_utc=start,
             end_at_utc=end,
             project_timezone="Asia/Shanghai",
+            policy=policy,
         ).compile(dialect=dialect)
     )
     run_sql = str(
         svc._run_events_staging_select(
             SimpleNamespace(id=5, project_id=7),
             SimpleNamespace(timezone="Asia/Shanghai"),
+            policy=policy,
         ).compile(dialect=dialect)
     )
     assert "geo_observation_citation" in work_sql

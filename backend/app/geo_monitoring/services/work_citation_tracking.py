@@ -62,7 +62,10 @@ from app.geo_monitoring.services.tenant_access import (
     stamp_updated_by,
 )
 from app.geo_monitoring.services.work_citation_matching import (
-    build_citation_alias_match_condition,
+    build_work_citation_matches,
+    is_xhs_domain,
+    load_work_citation_match_policy,
+    normalize_work_citation_title,
 )
 
 if TYPE_CHECKING:
@@ -171,6 +174,70 @@ def _alias_conditions(project_id: int, *, work_id: int | None = None) -> list:
     if tenant_id is not None:
         conditions.append(TrackedWorkUrlAlias.tenant_id == tenant_id)
     return conditions
+
+
+def _register_matching_group_change(
+    db: Session,
+    project_id: int,
+    group_keys,
+) -> int:
+    """同名组变化时增代并登记作品/Run 重建；未启用小红书标题规则时跳过。"""
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        lock_project_matching_state,
+        matching_control_needed,
+        request_xhs_title_group_rebuild,
+    )
+
+    keys = [
+        (tenant, title)
+        for tenant, title in group_keys
+        if title is not None
+    ]
+    if not keys or not matching_control_needed(db, project_id):
+        return 0
+    row = lock_project_matching_state(db, project_id)
+    return request_xhs_title_group_rebuild(
+        db,
+        project_id=project_id,
+        group_keys=keys,
+        expected_generation=int(row.matching_generation),
+    )
+
+
+def _xhs_group_keys_for_works(works) -> list[tuple[int | None, str]]:
+    return [
+        (work.tenant_id, work.title_match_value)
+        for work in works
+        if work.title_match_value is not None
+        and is_xhs_domain(work.normalized_domain)
+    ]
+
+
+def _other_xhs_group_member_exists(
+    db: Session,
+    *,
+    project_id: int,
+    tenant_id: int | None,
+    title_value: str,
+    exclude_work_ids: set[int],
+) -> bool:
+    statement = select(func.count(func.distinct(TrackedWork.id))).where(
+        TrackedWork.project_id == project_id,
+        TrackedWork.is_deleted.is_(False),
+        TrackedWork.tenant_id.is_not_distinct_from(tenant_id),
+        TrackedWork.title_match_value == title_value,
+    )
+    if exclude_work_ids:
+        statement = statement.where(TrackedWork.id.not_in(exclude_work_ids))
+    # 与标题分支相同的域名边界，不在 Python 中重复解释单行。
+    from app.geo_monitoring.services.work_citation_matching import (
+        build_xhs_domain_condition,
+    )
+
+    statement = statement.where(
+        build_xhs_domain_condition(TrackedWork.normalized_domain)
+    )
+    return int(db.scalar(statement) or 0) > 0
 
 
 def _get_work(
@@ -459,6 +526,18 @@ def update_work_urls_batch(
     """
     _get_project(db, project_id)
     prepared = _prepare_work_url_updates(items)
+    runtime_settings = get_settings()
+    projection_trigger = (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    )
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        lock_project_matching_state,
+        matching_control_needed,
+    )
+
+    if projection_trigger and matching_control_needed(db, project_id):
+        lock_project_matching_state(db, project_id)
     works_by_id = _load_works_by_ids(
         db,
         project_id,
@@ -474,6 +553,7 @@ def update_work_urls_batch(
 
     changed_ids: set[int] = set()
     domain_changed_ids: set[int] = set()
+    matching_domain_changed_ids: set[int] = set()
     deleted_at = now_store()
     for item in prepared:
         work = works_by_id[item.work_id]
@@ -499,6 +579,8 @@ def update_work_urls_batch(
 
         if work.normalized_domain != item.domain:
             domain_changed_ids.add(item.work_id)
+            if is_xhs_domain(work.normalized_domain) != is_xhs_domain(item.domain):
+                matching_domain_changed_ids.add(item.work_id)
             work.normalized_domain = item.domain
             # 域名变化后旧站点名不再适用，回退为新域名
             work.source_name = item.domain
@@ -537,12 +619,23 @@ def update_work_urls_batch(
         works_by_id[item.work_id].source_type = source_type
         works_by_id[item.work_id].source_classifier_version = classifier_version
 
-    runtime_settings = get_settings()
-    projection_trigger = (
-        runtime_settings.WORK_CITATION_TRACKING_ENABLED
-        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
-    )
     projection_pending_count = 0
+    if projection_trigger and matching_domain_changed_ids:
+        matching_keys = []
+        for work_id in sorted(matching_domain_changed_ids):
+            work = works_by_id[work_id]
+            if work.title_match_value is None:
+                continue
+            if _other_xhs_group_member_exists(
+                db,
+                project_id=project_id,
+                tenant_id=work.tenant_id,
+                title_value=work.title_match_value,
+                exclude_work_ids={work.id},
+            ):
+                matching_keys.append((work.tenant_id, work.title_match_value))
+        if matching_keys:
+            _register_matching_group_change(db, project_id, matching_keys)
     if projection_trigger:
         # 匹配集合变化才推进代际：同匹配键的重复修改不触发无意义重建
         from app.geo_monitoring.services.work_citation_projection_state import (
@@ -809,6 +902,7 @@ def create_works(
                 work = TrackedWork(
                     project_id=project_id,
                     title=title,
+                    title_match_value=normalize_work_citation_title(title),
                     source_url=url,
                     normalized_url=key.normalized_url,
                     url_match_version=key.version,
@@ -855,6 +949,24 @@ def create_works(
                         priority=1,
                     )
                     created_projection_states.append(state)
+            if projection_trigger and created_by_index:
+                new_works = list(created_by_index.values())
+                new_ids = {work.id for work in new_works}
+                group_keys = _xhs_group_keys_for_works(new_works)
+                affects_existing = any(
+                    _other_xhs_group_member_exists(
+                        db,
+                        project_id=project_id,
+                        tenant_id=tenant,
+                        title_value=title,
+                        exclude_work_ids=new_ids,
+                    )
+                    for tenant, title in group_keys
+                )
+                if affects_existing:
+                    _register_matching_group_change(
+                        db, project_id, group_keys
+                    )
             db.commit()
             break
         except IntegrityError as exc:
@@ -1205,8 +1317,10 @@ def _serialize_pending_work_projection(state: WorkCitationWorkProjectionState) -
 
 
 def _eligible_event_select(
+    db: Session,
     project_id: int,
     *,
+    policy,
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     platform_codes: list[str] | None = None,
@@ -1217,11 +1331,14 @@ def _eligible_event_select(
     引用天数等全历史统计复用同一事件关系但取消时间与平台边界；调用方仍需显式
     传 ``work_ids`` 限定范围（为空时返回 None，与旧行为一致）。
     """
+    if work_ids is not None and not work_ids:
+        return None
+    matches = build_work_citation_matches(
+        project_id, policy=policy, work_ids=work_ids
+    ).cte("eligible_work_citation_matches")
     conditions = [
-        *_alias_conditions(project_id),
         TrackedWork.project_id == project_id,
         TrackedWork.is_deleted.is_(False),
-        TrackedWork.tenant_id.is_not_distinct_from(TrackedWorkUrlAlias.tenant_id),
         Observation.project_id == project_id,
         Observation.status == "success",
         Observation.is_valid.is_(True),
@@ -1240,13 +1357,9 @@ def _eligible_event_select(
         conditions.append(TrackedWork.tenant_id == tenant_id)
     if platform_codes:
         conditions.append(Observation.platform_code.in_(platform_codes))
-    if work_ids is not None:
-        if not work_ids:
-            return None
-        conditions.append(TrackedWorkUrlAlias.work_id.in_(work_ids))
     return (
         select(
-            TrackedWorkUrlAlias.work_id.label("work_id"),
+            matches.c.work_id.label("work_id"),
             Observation.id.label("id"),
             Observation.run_id.label("run_id"),
             Observation.prompt_id.label("prompt_id"),
@@ -1266,20 +1379,17 @@ def _eligible_event_select(
                 )
             ).label("actual_matched_citation_count"),
         )
-        .join(TrackedWork, TrackedWork.id == TrackedWorkUrlAlias.work_id)
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
         .join(
             ObservationCitation,
-            build_citation_alias_match_condition(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-            ),
+            ObservationCitation.id == matches.c.citation_id,
         )
         .join(Observation, Observation.id == ObservationCitation.observation_id)
         .join(MonitorRun, MonitorRun.id == Observation.run_id)
         .where(*conditions)
         .group_by(
-            TrackedWorkUrlAlias.work_id,
+            matches.c.work_id,
             Observation.id,
             Observation.run_id,
             Observation.prompt_id,
@@ -1292,6 +1402,7 @@ def _eligible_events(
     db: Session,
     project_id: int,
     *,
+    policy,
     start_at: datetime,
     end_at: datetime,
     platform_codes: list[str] | None,
@@ -1299,7 +1410,9 @@ def _eligible_events(
     limit: int | None = None,
 ) -> list[_CitationEvent]:
     statement = _eligible_event_select(
+        db,
         project_id,
+        policy=policy,
         start_at=start_at,
         end_at=end_at,
         platform_codes=platform_codes,
@@ -1432,6 +1545,7 @@ def _load_work_analytics(
     db: Session,
     works: list[TrackedWork],
     *,
+    policy,
     project_id: int,
     start_at: datetime,
     end_at: datetime,
@@ -1457,7 +1571,9 @@ def _load_work_analytics(
         for work_id in work_ids
     }
     statement = _eligible_event_select(
+        db,
         project_id,
+        policy=policy,
         start_at=start_at,
         end_at=end_at,
         platform_codes=platform_codes,
@@ -1613,6 +1729,7 @@ def _load_work_citation_days(
     project_id: int,
     work_id: int,
     *,
+    policy,
     project_tz: ZoneInfo,
 ) -> tuple[int, int]:
     """作品全历史 (总/实际) 被引用天数，不受时间/平台筛选影响。
@@ -1643,7 +1760,9 @@ def _load_work_citation_days(
         )
         return total, actual
     statement = _eligible_event_select(
+        db,
         project_id,
+        policy=policy,
         start_at=None,
         end_at=None,
         platform_codes=None,
@@ -1682,6 +1801,7 @@ def get_summary(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    policy = load_work_citation_match_policy(db, project_id)
     work_conditions = _work_conditions(project_id)
     tracked_work_count, period_tracked_work_count = db.execute(
         select(
@@ -1723,13 +1843,21 @@ def get_summary(
         projection_scope = query_scope.run_projection_scope
     else:
         from app.geo_monitoring.services.work_citation_projection_read import (
-            realtime_complete_scope,
+            resolve_realtime_citation_query_scope,
         )
 
-        query_scope = realtime_complete_scope(period_start, period_end)
+        query_scope = resolve_realtime_citation_query_scope(
+            db,
+            project_id,
+            period_start,
+            period_end,
+            policy=policy,
+        )
         projection_scope = None
         event_statement = _eligible_event_select(
+            db,
             project_id,
+            policy=policy,
             start_at=period_start,
             end_at=period_end,
             platform_codes=platform_codes,
@@ -1937,6 +2065,23 @@ def get_summary(
         )
 
         data_scope.update(serialize_projection_scope(projection_scope))
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+        matching_unavailable_scope,
+    )
+
+    final_reason = matching_policy_gate_reason(db, policy)
+    if final_reason is not None:
+        # 查询期间规则/代次变化：丢弃本次范围统计，返回统一不可用。
+        query_scope = matching_unavailable_scope(
+            period_start, period_end, final_reason
+        )
+        overview = {key: None for key in overview}
+        for item in sources:
+            item["citation_count"] = None
+            item["actual_citation_count"] = None
+            item["cited_work_count"] = None
+            item["actual_cited_work_count"] = None
     return {
         "period": {"start_at": _iso(period_start), "end_at": _iso(period_end)},
         "data_scope": data_scope,
@@ -1974,6 +2119,7 @@ def list_works(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    policy = load_work_citation_match_policy(db, project_id)
     conditions = _work_conditions(project_id)
     if keyword and keyword.strip():
         term = f"%{keyword.strip()}%"
@@ -1994,8 +2140,8 @@ def list_works(
     reverse = sort_order == "desc"
     from app.geo_monitoring.services.work_citation_projection_read import (
         _event_range_conditions,
-        realtime_complete_scope,
         resolve_citation_query_scope,
+        resolve_realtime_citation_query_scope,
     )
 
     if _projection_read_enabled():
@@ -2004,7 +2150,13 @@ def list_works(
             db, project_id, requested_start=period_start, requested_end=period_end
         )
     else:
-        query_scope = realtime_complete_scope(period_start, period_end)
+        query_scope = resolve_realtime_citation_query_scope(
+            db,
+            project_id,
+            period_start,
+            period_end,
+            policy=policy,
+        )
 
     event_agg = None
     if sort_by in ("first_cited_at", "last_cited_at", "citation_count"):
@@ -2030,7 +2182,9 @@ def list_works(
             # else：unavailable 无统计范围，引用类排序统一退化为 created_at
         else:
             event_statement = _eligible_event_select(
+                db,
                 project_id,
+                policy=policy,
                 start_at=period_start,
                 end_at=period_end,
                 platform_codes=platform_codes,
@@ -2128,12 +2282,24 @@ def list_works(
         summaries = _load_work_analytics(
             db,
             works,
+            policy=policy,
             project_id=project_id,
             start_at=period_start,
             end_at=period_end,
             platform_codes=platform_codes,
         )
         coverages = {}
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+        matching_unavailable_scope,
+    )
+
+    final_reason = matching_policy_gate_reason(db, policy)
+    if final_reason is not None:
+        query_scope = matching_unavailable_scope(
+            period_start, period_end, final_reason
+        )
+        summaries = {}
     scope_payload = query_scope.to_payload()
     calculated_period = scope_payload["calculated_period"]
     items: list[dict] = []
@@ -2167,9 +2333,10 @@ def get_work_detail(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    policy = load_work_citation_match_policy(db, project_id)
     from app.geo_monitoring.services.work_citation_projection_read import (
-        realtime_complete_scope,
         resolve_citation_query_scope,
+        resolve_realtime_citation_query_scope,
     )
 
     coverage = None
@@ -2206,10 +2373,17 @@ def get_work_detail(
             query_scope=query_scope,
         )
     else:
-        query_scope = realtime_complete_scope(period_start, period_end)
+        query_scope = resolve_realtime_citation_query_scope(
+            db,
+            project_id,
+            period_start,
+            period_end,
+            policy=policy,
+        )
         summaries = _load_work_analytics(
             db,
             [work],
+            policy=policy,
             project_id=project_id,
             start_at=period_start,
             end_at=period_end,
@@ -2244,6 +2418,7 @@ def get_work_detail(
             db,
             project_id,
             work.id,
+            policy=policy,
             project_tz=ZoneInfo(project.timezone),
         )
         summary["citation_days"] = citation_days
@@ -2268,6 +2443,19 @@ def get_work_detail(
             ],
         }
     )
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+        matching_unavailable_scope,
+    )
+
+    final_reason = matching_policy_gate_reason(db, policy)
+    if final_reason is not None:
+        query_scope = matching_unavailable_scope(
+            period_start, period_end, final_reason
+        )
+        data["query_scope"] = query_scope.to_payload()
+        data["calculated_period"] = None
+        data["citation_summary"] = None
     return data
 
 
@@ -2287,9 +2475,10 @@ def list_work_citations(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    policy = load_work_citation_match_policy(db, project_id)
     from app.geo_monitoring.services.work_citation_projection_read import (
-        realtime_complete_scope,
         resolve_citation_query_scope,
+        resolve_realtime_citation_query_scope,
     )
 
     projection = None
@@ -2372,9 +2561,17 @@ def list_work_citations(
         )
         projection = serialize_work_projection_read(coverage)
     else:
-        query_scope = realtime_complete_scope(period_start, period_end)
-        event_statement = _eligible_event_select(
+        query_scope = resolve_realtime_citation_query_scope(
+            db,
             project_id,
+            period_start,
+            period_end,
+            policy=policy,
+        )
+        event_statement = _eligible_event_select(
+            db,
+            project_id,
+            policy=policy,
             start_at=period_start,
             end_at=period_end,
             platform_codes=platform_codes,
@@ -2420,81 +2617,42 @@ def list_work_citations(
 
     matched_by_observation: dict[int, list[dict]] = defaultdict(list)
     if observation_ids:
-        alias_keys = db.execute(
-            select(
-                TrackedWorkUrlAlias.url_match_version,
-                TrackedWorkUrlAlias.url_match_hash,
-                TrackedWorkUrlAlias.normalized_url,
-                TrackedWorkUrlAlias.alias_type,
-            ).where(
-                *_alias_conditions(project_id, work_id=work_id),
+        matches = build_work_citation_matches(
+            project_id,
+            policy=policy,
+            work_ids=[work_id],
+            observation_ids=sorted(observation_ids),
+        ).cte("citation_evidence_matches")
+        citation_rows = db.execute(
+            select(ObservationCitation, matches.c.matched_alias_type)
+            .select_from(matches)
+            .join(
+                ObservationCitation,
+                ObservationCitation.id == matches.c.citation_id,
+            )
+            .order_by(
+                ObservationCitation.observation_id,
+                ObservationCitation.citation_no,
+                ObservationCitation.id,
             )
         ).all()
-        key_conditions = [
-            build_citation_alias_match_condition(
-                version,
-                digest,
-                normalized_url,
+        seen_citation_ids: set[int] = set()
+        for citation, matched_alias_type in citation_rows:
+            if citation.id in seen_citation_ids:
+                continue
+            seen_citation_ids.add(citation.id)
+            matched_by_observation[citation.observation_id].append(
+                {
+                    "citation_id": citation.id,
+                    "citation_no": citation.citation_no,
+                    "title": citation.title,
+                    "url": citation.url,
+                    "site_name": citation.site_name,
+                    "quoted_text": citation.quoted_text,
+                    "is_citation": bool(citation.is_citation),
+                    "matched_alias_type": matched_alias_type,
+                }
             )
-            for version, digest, normalized_url, _alias_type in alias_keys
-        ]
-        alias_type_by_key = {
-            (version, digest, normalized_url): alias_type
-            for version, digest, normalized_url, alias_type in alias_keys
-        }
-        legacy_alias_type_by_url = {
-            normalized_url: alias_type
-            for _version, _digest, normalized_url, alias_type in alias_keys
-        }
-        if key_conditions:
-            citations = (
-                db.execute(
-                    select(ObservationCitation)
-                    .where(
-                        ObservationCitation.observation_id.in_(observation_ids),
-                        or_(*key_conditions),
-                    )
-                    .order_by(
-                        ObservationCitation.observation_id,
-                        ObservationCitation.citation_no,
-                        ObservationCitation.id,
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            seen_citation_ids: set[int] = set()
-            for citation in citations:
-                if citation.id in seen_citation_ids:
-                    # 同一 citation 可经多条别名连接重复命中，证据只展示一次
-                    continue
-                seen_citation_ids.add(citation.id)
-                matched_by_observation[citation.observation_id].append(
-                    {
-                        "citation_id": citation.id,
-                        "citation_no": citation.citation_no,
-                        "title": citation.title,
-                        "url": citation.url,
-                        "site_name": citation.site_name,
-                        "quoted_text": citation.quoted_text,
-                        "is_citation": bool(citation.is_citation),
-                        "matched_alias_type": (
-                            legacy_alias_type_by_url.get(
-                                citation.normalized_url, "submitted"
-                            )
-                            if citation.url_match_version is None
-                            and citation.url_match_hash is None
-                            else alias_type_by_key.get(
-                                (
-                                    citation.url_match_version,
-                                    citation.url_match_hash,
-                                    citation.normalized_url,
-                                ),
-                                "submitted",
-                            )
-                        ),
-                    }
-                )
 
     brands_by_observation: dict[int, list[dict]] = defaultdict(list)
     if observation_ids:
@@ -2564,6 +2722,19 @@ def list_work_citations(
                 event["business_at"], event["source_collected_at"]
             )
         items.append(item)
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+        matching_unavailable_scope,
+    )
+
+    final_reason = matching_policy_gate_reason(db, policy)
+    if final_reason is not None:
+        items = []
+        total = None
+        actual_total = None
+        query_scope = matching_unavailable_scope(
+            period_start, period_end, final_reason
+        )
     return items, total, actual_total, projection, query_scope.to_payload()
 
 
@@ -2587,10 +2758,19 @@ def get_export_citation_rows(
             platform_codes=platform_codes,
             max_events=max_events,
         )
+    policy = load_work_citation_match_policy(db, project_id)
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+    )
+
+    if matching_policy_gate_reason(db, policy) is not None:
+        return []
     if not scope.has_calculated_period:
         return []
     event_statement = _eligible_event_select(
+        db,
         project_id,
+        policy=policy,
         start_at=scope.calculated_start,
         end_at=scope.calculated_end,
         platform_codes=platform_codes,
@@ -2609,6 +2789,7 @@ def get_export_citation_rows(
     events = _eligible_events(
         db,
         project_id,
+        policy=policy,
         start_at=scope.calculated_start,
         end_at=scope.calculated_end,
         platform_codes=platform_codes,
@@ -2630,9 +2811,15 @@ def get_export_citation_rows(
     brands_by_observation: dict[int, list[str]] = defaultdict(list)
     if event_keys:
         observation_ids = {event.observation_id for event in events}
+        export_matches = build_work_citation_matches(
+            project_id,
+            policy=policy,
+            work_ids=work_ids,
+            observation_ids=sorted(observation_ids),
+        ).cte("export_work_citation_matches")
         rows = db.execute(
             select(
-                TrackedWorkUrlAlias.work_id,
+                export_matches.c.work_id,
                 ObservationCitation.observation_id,
                 ObservationCitation.id,
                 ObservationCitation.url,
@@ -2640,21 +2827,13 @@ def get_export_citation_rows(
                 ObservationCitation.quoted_text,
                 ObservationCitation.is_citation,
             )
+            .select_from(export_matches)
             .join(
                 ObservationCitation,
-                build_citation_alias_match_condition(
-                    TrackedWorkUrlAlias.url_match_version,
-                    TrackedWorkUrlAlias.url_match_hash,
-                    TrackedWorkUrlAlias.normalized_url,
-                ),
-            )
-            .where(
-                *_alias_conditions(project_id),
-                TrackedWorkUrlAlias.work_id.in_(work_ids),
-                ObservationCitation.observation_id.in_(observation_ids),
+                ObservationCitation.id == export_matches.c.citation_id,
             )
             .order_by(
-                TrackedWorkUrlAlias.work_id,
+                export_matches.c.work_id,
                 ObservationCitation.observation_id,
                 ObservationCitation.citation_no,
                 ObservationCitation.id,
@@ -2768,6 +2947,13 @@ def _get_export_citation_rows_projected(
     """
     from app.geo_monitoring.models import WorkCitationEvent
 
+    policy = load_work_citation_match_policy(db, project_id)
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+    )
+
+    if matching_policy_gate_reason(db, policy) is not None:
+        return []
     if not scope.has_calculated_period:
         return []
     conditions = [
@@ -2811,9 +2997,15 @@ def _get_export_citation_rows_projected(
     )
     brands_by_observation: dict[int, list[str]] = defaultdict(list)
     if observation_ids:
+        projected_matches = build_work_citation_matches(
+            project_id,
+            policy=policy,
+            work_ids=work_ids,
+            observation_ids=sorted(observation_ids),
+        ).cte("projected_export_work_citation_matches")
         citation_rows = db.execute(
             select(
-                TrackedWorkUrlAlias.work_id,
+                projected_matches.c.work_id,
                 ObservationCitation.observation_id,
                 ObservationCitation.id,
                 ObservationCitation.url,
@@ -2821,21 +3013,13 @@ def _get_export_citation_rows_projected(
                 ObservationCitation.quoted_text,
                 ObservationCitation.is_citation,
             )
+            .select_from(projected_matches)
             .join(
                 ObservationCitation,
-                build_citation_alias_match_condition(
-                    TrackedWorkUrlAlias.url_match_version,
-                    TrackedWorkUrlAlias.url_match_hash,
-                    TrackedWorkUrlAlias.normalized_url,
-                ),
-            )
-            .where(
-                *_alias_conditions(project_id),
-                TrackedWorkUrlAlias.work_id.in_(work_ids),
-                ObservationCitation.observation_id.in_(observation_ids),
+                ObservationCitation.id == projected_matches.c.citation_id,
             )
             .order_by(
-                TrackedWorkUrlAlias.work_id,
+                projected_matches.c.work_id,
                 ObservationCitation.observation_id,
                 ObservationCitation.citation_no,
                 ObservationCitation.id,
@@ -2939,9 +3123,37 @@ def _get_export_citation_rows_projected(
 
 def delete_work(db: Session, project_id: int, work_id: int) -> None:
     _get_project(db, project_id)
+    runtime_settings = get_settings()
+    projection_trigger = (
+        runtime_settings.WORK_CITATION_TRACKING_ENABLED
+        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
+    )
+    # 库存变化先锁项目匹配控制行，再锁作品行（与导入/URL 修改保持同一锁序）。
+    from app.geo_monitoring.services.work_citation_projection_state import (
+        lock_project_matching_state,
+        matching_control_needed,
+    )
+
+    if projection_trigger and matching_control_needed(db, project_id):
+        lock_project_matching_state(db, project_id)
     # 先在作品行锁下软删除并创建更高代 purge（设计 §7.3），避免并发 Actor
     # 在软删除与 purge 排期之间用旧代结果覆盖事件。
     work = _get_work(db, project_id, work_id, for_update=True)
+    group_key = None
+    group_affected = False
+    if (
+        projection_trigger
+        and work.title_match_value is not None
+        and is_xhs_domain(work.normalized_domain)
+    ):
+        group_key = (work.tenant_id, work.title_match_value)
+        group_affected = _other_xhs_group_member_exists(
+            db,
+            project_id=project_id,
+            tenant_id=work.tenant_id,
+            title_value=work.title_match_value,
+            exclude_work_ids={work.id},
+        )
     deleted_at = now_store()
     work.is_deleted = True
     work.deleted_at = deleted_at
@@ -2959,11 +3171,9 @@ def delete_work(db: Session, project_id: int, work_id: int) -> None:
         alias.is_deleted = True
         alias.deleted_at = deleted_at
         stamp_updated_by(alias)
-    runtime_settings = get_settings()
-    projection_trigger = (
-        runtime_settings.WORK_CITATION_TRACKING_ENABLED
-        and runtime_settings.WORK_CITATION_PROJECTION_ENABLED
-    )
+    if group_key is not None and group_affected:
+        # 删除同组成员后，剩余唯一作品必须重新获得符合规则的历史引用。
+        _register_matching_group_change(db, project_id, [group_key])
     if projection_trigger:
         # 与软删除共用事务写入新一代 purge 请求，避免「删除已提交但清理未排期」；
         # 旧直接 purge Actor 已由 generation + token 的 Work Actor 取代。
@@ -3077,6 +3287,7 @@ def get_work_citation_trend(
     period_start, period_end = _resolve_period(
         project, start_at=start_at, end_at=end_at
     )
+    policy = load_work_citation_match_policy(db, project_id)
     from app.geo_monitoring.services.work_citation_projection_read import (
         _event_range_conditions,
         resolve_citation_query_scope,
@@ -3177,6 +3388,17 @@ def get_work_citation_trend(
             WorkCitationWorkProjectionState.work_id == work_id
         )
     ).scalar_one_or_none()
+    from app.geo_monitoring.services.work_citation_projection_read import (
+        matching_policy_gate_reason,
+        matching_unavailable_scope,
+    )
+
+    final_reason = matching_policy_gate_reason(db, policy)
+    if final_reason is not None:
+        query_scope = matching_unavailable_scope(
+            period_start, period_end, final_reason
+        )
+        items = []
     coverage = resolve_projection_coverage(
         state,
         period_start=period_start,

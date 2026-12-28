@@ -428,6 +428,14 @@ class ObservationCitation(SegmentIdBaseModel):
                 "AND url_match_hash IS NULL AND normalized_url IS NOT NULL"
             ),
         ),
+        # 标题前缀只帮助索引查找；匹配仍比较完整 title_match_value。
+        Index(
+            "ix_geo_observation_citation_title_match_observation",
+            text("substr(title_match_value, 1, 128)"),
+            "observation_id",
+            postgresql_where=text("title_match_value IS NOT NULL"),
+            sqlite_where=text("title_match_value IS NOT NULL"),
+        ),
     )
 
     observation_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -440,6 +448,9 @@ class ObservationCitation(SegmentIdBaseModel):
         String(32), nullable=True
     )
     title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # 标题整理派生值（小红书标题精确匹配用）；原 title 仍是事实。
+    # NULL 表示尚未回填或整理后为空，不能据此判断来源不是小红书。
+    title_match_value: Mapped[str | None] = mapped_column(Text, nullable=True)
     url: Mapped[str | None] = mapped_column(Text, nullable=True)
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     normalized_url: Mapped[str | None] = mapped_column(Text, nullable=True)

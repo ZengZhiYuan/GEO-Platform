@@ -391,7 +391,14 @@ class MatchedCitationRead(BaseModel):
     quoted_text: str | None = None
     # 原始来源事实标记：true=正文实际引用，false=仅参考
     is_citation: bool
-    matched_alias_type: str
+    # submitted/redirect/canonical=原 URL 别名匹配；title=小红书标题命中，
+    # 不代表新增 URL 别名，数据库 alias_type 仍只保存前三种。
+    matched_alias_type: str = Field(
+        description=(
+            "submitted/redirect/canonical：URL 别名匹配；"
+            "title：小红书整理后标题命中（不是 URL 别名）"
+        )
+    )
 
 
 class MentionedBrandRead(BaseModel):

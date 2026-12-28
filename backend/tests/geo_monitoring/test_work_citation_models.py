@@ -52,3 +52,46 @@ def test_tracked_work_has_author_column():
     table = Base.metadata.tables["geo_tracked_work"]
     assert "author" in table.c
     assert table.c.author.nullable is True
+
+
+def test_title_match_derived_columns_and_indexes_exist():
+    work_table = Base.metadata.tables["geo_tracked_work"]
+    assert work_table.c.title_match_value.nullable is True
+    assert ObservationCitation.__table__.c.title_match_value.nullable is True
+
+    work_index = {
+        index.name: index for index in work_table.indexes
+    }["ix_geo_tracked_work_project_title_match"]
+    rendered = [str(expression) for expression in work_index.expressions]
+    assert rendered[0].endswith("project_id")
+    assert rendered[1] == "substr(title_match_value, 1, 128)"
+    assert rendered[2].endswith(".id")
+    assert "is_deleted = false" in str(
+        work_index.dialect_options["postgresql"]["where"]
+    )
+
+    citation_index = {
+        index.name: index for index in ObservationCitation.__table__.indexes
+    }["ix_geo_observation_citation_title_match_observation"]
+    citation_rendered = [
+        str(expression) for expression in citation_index.expressions
+    ]
+    assert citation_rendered[0] == "substr(title_match_value, 1, 128)"
+    assert citation_rendered[1].endswith(".observation_id")
+    assert str(citation_index.dialect_options["postgresql"]["where"]) == (
+        "title_match_value IS NOT NULL"
+    )
+
+
+def test_project_projection_state_exposes_matching_control_fields():
+    table = Base.metadata.tables["geo_work_citation_project_projection_state"]
+    assert table.c.matching_policy_code.nullable is False
+    assert table.c.matching_generation.nullable is False
+    assert table.c.matching_published_generation.nullable is False
+    check_names = {
+        constraint.name for constraint in table.constraints if constraint.name
+    }
+    assert "ck_geo_work_citation_project_state_matching_policy" in check_names
+    assert (
+        "ck_geo_work_citation_project_state_matching_published" in check_names
+    )

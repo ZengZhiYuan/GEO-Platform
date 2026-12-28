@@ -42,6 +42,7 @@ from app.geo_monitoring.models import (
     WorkCitationWorkProjectionState,
 )
 from app.geo_monitoring.services.citation_urls import build_citation_url_match_key
+from app.geo_monitoring.services.work_citation_matching import is_xhs_domain
 from app.geo_monitoring.services.work_link_proxy_deadline import (
     DEADLINE_HEADER_NAME,
     build_proxy_deadline_header,
@@ -615,6 +616,19 @@ def execute_work_link_check(
         getattr(settings, "WORK_CITATION_PROJECTION_ENABLED", False)
     )
     with SessionLocal() as db:
+        project_id = db.scalar(
+            select(TrackedWork.project_id).where(TrackedWork.id == work_id)
+        )
+        matching_state_locked = False
+        if project_id is not None and projection_enabled:
+            from app.geo_monitoring.services.work_citation_projection_state import (
+                lock_project_matching_state,
+                matching_control_needed,
+            )
+
+            if matching_control_needed(db, int(project_id)):
+                lock_project_matching_state(db, int(project_id))
+                matching_state_locked = True
         work = db.execute(
             select(TrackedWork)
             .where(
@@ -631,6 +645,7 @@ def execute_work_link_check(
             or from_store(work.next_check_at) != lease_until
         ):
             return
+        previous_domain_is_xhs = is_xhs_domain(work.normalized_domain)
         work.last_checked_at = checked_at
         work.check_error_code = error_code
         # 成功或失败统一对齐到下一维护日 04:00 边界（05:00 完成 → 次日 04:00，
@@ -741,6 +756,39 @@ def execute_work_link_check(
                         source_classifier_version=domain_row.classifier_version,
                     )
                 )
+        matching_projection_requested = False
+        domain_is_xhs = is_xhs_domain(work.normalized_domain)
+        if projection_enabled and domain_is_xhs != previous_domain_is_xhs:
+            from app.geo_monitoring.services.work_citation_projection_state import (
+                request_work_projection,
+            )
+
+            request_work_projection(
+                db,
+                work,
+                reason="matching_changed",
+                operation="rebuild",
+                priority=2,
+            )
+            matching_projection_requested = True
+            if matching_state_locked and work.title_match_value is not None:
+                from app.geo_monitoring.services.work_citation_tracking import (
+                    _other_xhs_group_member_exists,
+                    _register_matching_group_change,
+                )
+
+                if _other_xhs_group_member_exists(
+                    db,
+                    project_id=work.project_id,
+                    tenant_id=work.tenant_id,
+                    title_value=work.title_match_value,
+                    exclude_work_ids={work.id},
+                ):
+                    _register_matching_group_change(
+                        db,
+                        work.project_id,
+                        [(work.tenant_id, work.title_match_value)],
+                    )
         if was_first_check and projection_enabled:
             _release_first_check_projection_debounce(db, work)
         if alias_added and projection_enabled:
@@ -754,7 +802,7 @@ def execute_work_link_check(
                 work.link_status,
             )
         db.commit()
-        if alias_added and projection_enabled:
+        if (alias_added or matching_projection_requested) and projection_enabled:
             # 数据已提交后即时补位；异常只记日志，由 scheduler 扫描兜底。
             from app.geo_monitoring.services.work_citation_projection_dispatch import (
                 kick_work_citation_projection_dispatch,
