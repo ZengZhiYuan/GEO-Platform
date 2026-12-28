@@ -79,6 +79,35 @@ def test_normalized_citation_fact_contains_versioned_work_match_key(
     assert rows[0].url_match_hash == expected.sha256
 
 
+def test_normalized_citation_fact_stores_normalized_title_value(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.geo_monitoring.services.fact_normalization.next_segment_ids",
+        lambda count: [100_000_000_004, 100_000_000_005],
+    )
+    rows = build_citation_rows(
+        [
+            ClassifiedCitation(
+                citation_no=1,
+                title=" 宋城（杭州）\n攻略 ",
+                url="https://example.com/a",
+                normalized_domain="example.com",
+            ),
+            ClassifiedCitation(
+                citation_no=2,
+                title="   ",
+                url="https://example.com/b",
+                normalized_domain="example.com",
+            ),
+        ],
+        classifier_version=1,
+        observation_id=100_000_000_001,
+    )
+
+    assert rows[0].title == " 宋城（杭州）\n攻略 "
+    assert rows[0].title_match_value == "宋城(杭州) 攻略"
+    assert rows[1].title_match_value is None
+
+
 def test_normalized_citation_fact_stores_the_match_key_full_url(monkeypatch) -> None:
     """哈希只是候选索引，事实表必须保存与哈希对应的完整规范 URL。"""
     monkeypatch.setattr(

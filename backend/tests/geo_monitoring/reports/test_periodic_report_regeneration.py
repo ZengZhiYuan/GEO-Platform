@@ -1374,7 +1374,7 @@ def test_work_citation_history_snapshot_frozen_on_first_render_and_reused_on_ret
         assert report.report_work_citation_history_hash == canonical_json_hash(
             first_snapshot
         )
-        assert first_snapshot["schema_version"] == "2.0"
+        assert first_snapshot["schema_version"] == "3.0"
         assert first_snapshot["project_id"] == seed["project_id"]
         assert first_snapshot["section"]["historically_cited_work_count"] == 2
         # 内部快照不进入对外 data_scope_snapshot，也不进入报告 LLM 事实包

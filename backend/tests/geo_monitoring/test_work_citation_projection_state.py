@@ -23,13 +23,18 @@ from app.geo_monitoring.models import (
 from app.geo_monitoring.services.work_citation_projection import (
     CURRENT_WORK_CITATION_PROJECTION_VERSION,
 )
+from app.geo_monitoring.services.work_citation_matching import (
+    load_work_citation_match_policy,
+)
 from app.geo_monitoring.services.work_citation_projection_state import (
     STABLE_ERROR_CODES,
     WorkProjectionClaim,
+    begin_work_citation_matching_change,
     bump_project_source_generation,
     claim_work_execution,
     complete_work_projection,
     fail_work_projection,
+    publish_work_citation_matching,
     request_work_projection,
 )
 
@@ -748,3 +753,181 @@ class TestProjectSourceGeneration:
 
         assert claim is not None
         assert claim.source_generation == 2
+
+
+class TestMatchingPolicyControl:
+    def _set_xhs_projects(self, monkeypatch, *project_ids: int) -> None:
+        from app.core.config import get_settings
+
+        monkeypatch.setenv(
+            "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS",
+            ",".join(str(value) for value in project_ids),
+        )
+        get_settings.cache_clear()
+
+    def test_config_and_database_mismatch_reports_policy_mismatch(
+        self, db, monkeypatch
+    ) -> None:
+        from app.core.config import get_settings
+
+        project = _make_project(db)
+        try:
+            self._set_xhs_projects(monkeypatch, project.id)
+            policy = load_work_citation_match_policy(db, project.id)
+
+            assert policy.code == "url_v1"
+            assert policy.expected_code == "xhs_title_v1"
+            assert policy.unavailable_reason == "matching_policy_mismatch"
+        finally:
+            get_settings.cache_clear()
+
+    def test_unpublished_generation_reports_rebuild_pending(
+        self, db, monkeypatch
+    ) -> None:
+        from app.core.config import get_settings
+
+        project = _make_project(db)
+        try:
+            self._set_xhs_projects(monkeypatch, project.id)
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=project.id,
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=2,
+                    matching_published_generation=1,
+                )
+            )
+            db.commit()
+
+            policy = load_work_citation_match_policy(db, project.id)
+
+            assert policy.unavailable_reason == "matching_rebuild_pending"
+        finally:
+            get_settings.cache_clear()
+
+    def test_begin_is_idempotent_recovers_and_force_bumps(
+        self, db, monkeypatch
+    ) -> None:
+        from app.core.config import get_settings
+
+        project = _make_project(db)
+        try:
+            self._set_xhs_projects(monkeypatch, project.id)
+            first = begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=0,
+            )
+            assert (first.code, first.generation, first.published_generation) == (
+                "xhs_title_v1",
+                1,
+                0,
+            )
+
+            retry = begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=1,
+            )
+            assert retry.generation == 1
+            assert publish_work_citation_matching(
+                db, retry, expected_source_generation=0
+            ) is True
+            published = load_work_citation_match_policy(db, project.id)
+            assert published.published_generation == 1
+
+            idempotent = begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=1,
+            )
+            assert idempotent.generation == 1
+
+            forced = begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=1,
+                force_new_generation=True,
+            )
+            assert forced.generation == 2
+            assert forced.published_generation == 1
+
+            with pytest.raises(ValueError, match="matching_generation_changed"):
+                begin_work_citation_matching_change(
+                    db,
+                    project.id,
+                    policy_code="xhs_title_v1",
+                    expected_generation=1,
+                )
+        finally:
+            get_settings.cache_clear()
+
+    def test_publish_requires_matching_generation_and_source_generation(
+        self, db, monkeypatch
+    ) -> None:
+        from app.core.config import get_settings
+
+        project = _make_project(db)
+        try:
+            self._set_xhs_projects(monkeypatch, project.id)
+            snapshot = begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=0,
+            )
+            assert bump_project_source_generation(db, project.id) == 1
+
+            stale_generation = begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=1,
+                force_new_generation=True,
+            )
+            assert publish_work_citation_matching(
+                db, snapshot, expected_source_generation=1
+            ) is False
+            assert publish_work_citation_matching(
+                db, stale_generation, expected_source_generation=0
+            ) is False
+            assert publish_work_citation_matching(
+                db, stale_generation, expected_source_generation=1
+            ) is True
+        finally:
+            get_settings.cache_clear()
+
+    def test_claim_freezes_matching_policy_and_generation(
+        self, db, monkeypatch
+    ) -> None:
+        from app.core.config import get_settings
+
+        project = _make_project(db)
+        work = _make_work(db, project.id)
+        try:
+            self._set_xhs_projects(monkeypatch, project.id)
+            begin_work_citation_matching_change(
+                db,
+                project.id,
+                policy_code="xhs_title_v1",
+                expected_generation=0,
+            )
+            state = _request(
+                db, work, reason="new_work", priority=1, requested_at=_FROZEN
+            )
+            db.commit()
+            _simulate_dispatch(db, work.id, "tok-1")
+
+            claim = claim_work_execution(
+                db, work.id, state.requested_generation, "tok-1"
+            )
+
+            assert claim is not None
+            assert claim.matching_policy_code == "xhs_title_v1"
+            assert claim.matching_generation == 1
+        finally:
+            get_settings.cache_clear()

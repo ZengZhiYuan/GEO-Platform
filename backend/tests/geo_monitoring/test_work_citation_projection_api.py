@@ -2821,3 +2821,235 @@ def test_complete_zero_events_summary_actual_citation_count_is_zero_not_null(
     assert source["citation_count"] == 0
     assert source["actual_citation_count"] == 0
     assert isinstance(source["actual_citation_count"], int)
+
+
+# ---------------------------------------------------------------------------
+# 匹配规则/代次读取门禁
+# ---------------------------------------------------------------------------
+
+
+def _set_matching_state(
+    session_factory,
+    project_id: int,
+    *,
+    code: str,
+    generation: int,
+    published: int,
+) -> None:
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+
+    with session_factory() as db:
+        db.add(
+            WorkCitationProjectProjectionState(
+                project_id=project_id,
+                matching_policy_code=code,
+                matching_generation=generation,
+                matching_published_generation=published,
+            )
+        )
+        db.commit()
+
+
+def _enable_xhs_config(monkeypatch, project_id: int) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv(
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", str(project_id)
+    )
+    get_settings.cache_clear()
+
+
+def test_matching_policy_mismatch_makes_all_matching_stats_unavailable(
+    client, session_factory, project_id, monkeypatch
+):
+    from app.core.config import get_settings
+
+    url = "https://example.com/matching-mismatch"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"], url=url
+    )
+    _enable_xhs_config(monkeypatch, project_id)
+    try:
+        summary = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()["data"]
+        assert summary["overview"]["citation_count"] is None
+        assert summary["overview"]["cited_work_count"] is None
+        assert summary["overview"]["tracked_work_count"] == 1
+        assert summary["query_scope"]["status"] == "unavailable"
+        assert summary["query_scope"]["reason"] == "matching_policy_mismatch"
+        assert summary["query_scope"]["calculated_period"] is None
+
+        works = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params=_common_params(),
+        ).json()["data"]
+        assert works["items"][0]["citation_summary"] is None
+        assert works["query_scope"]["reason"] == "matching_policy_mismatch"
+
+        detail = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}",
+            params=_common_params(),
+        ).json()["data"]
+        assert detail["citation_summary"] is None
+        assert detail["query_scope"]["reason"] == "matching_policy_mismatch"
+
+        evidence = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}/citations",
+            params=_common_params(),
+        ).json()["data"]
+        assert evidence["items"] == []
+        assert evidence["total"] is None
+        assert evidence["query_scope"]["reason"] == "matching_policy_mismatch"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_matching_rebuild_pending_blocks_projection_and_realtime_reads(
+    client, session_factory, project_id, monkeypatch
+):
+    from app.core.config import get_settings
+
+    url = "https://example.com/matching-pending"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"], url=url
+    )
+    _seed_completed_watermark(session_factory, project_id, work_ids=[work["id"]])
+    _set_matching_state(
+        session_factory,
+        project_id,
+        code="xhs_title_v1",
+        generation=2,
+        published=1,
+    )
+    _enable_xhs_config(monkeypatch, project_id)
+    try:
+        realtime = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()["data"]
+        assert realtime["query_scope"]["reason"] == "matching_rebuild_pending"
+        assert realtime["overview"]["citation_count"] is None
+
+        _projection_settings(monkeypatch, read_enabled=True)
+        projected = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()["data"]
+        assert projected["query_scope"]["reason"] == "matching_rebuild_pending"
+        assert projected["query_scope"]["calculated_period"] is None
+        assert projected["overview"]["citation_count"] is None
+
+        trend = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}/trend",
+            params=_common_params(),
+        ).json()["data"]
+        assert trend["items"] == []
+        assert trend["query_scope"]["reason"] == "matching_rebuild_pending"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_unconfigured_project_with_url_policy_stays_available(
+    client, session_factory, project_id, monkeypatch
+):
+    from app.core.config import get_settings
+
+    url = "https://example.com/matching-default"
+    work = _create_work(client, project_id, url=url)
+    _seed_citation_facts(
+        session_factory, project_id=project_id, work_id=work["id"], url=url
+    )
+    monkeypatch.setenv("WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS", "")
+    get_settings.cache_clear()
+    try:
+        summary = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()["data"]
+        assert summary["query_scope"]["status"] == "complete"
+        assert summary["query_scope"]["reason"] is None
+        assert summary["overview"]["citation_count"] == 2
+    finally:
+        get_settings.cache_clear()
+
+
+def test_xhs_title_projection_reads_are_consistent_across_endpoints(
+    client, session_factory, project_id, monkeypatch
+):
+    from app.core.config import get_settings
+    from app.geo_monitoring.models import WorkCitationProjectProjectionState
+    from app.geo_monitoring.observation_models import ObservationCitation
+    from sqlalchemy import update as sa_update
+
+    _enable_xhs_config(monkeypatch, project_id)
+    title = "投影同名文章"
+    try:
+        work = _create_work(
+            client,
+            project_id,
+            title=title,
+            url="https://www.xiaohongshu.com/explore/projected-a",
+        )
+        _seed_citation_facts(
+            session_factory,
+            project_id=project_id,
+            work_id=work["id"],
+            url="https://www.xiaohongshu.com/explore/projected-b",
+        )
+        with session_factory() as db:
+            db.execute(
+                sa_update(ObservationCitation).values(
+                    title=title,
+                    title_match_value=title,
+                    normalized_domain="www.xiaohongshu.com",
+                )
+            )
+            db.add(
+                WorkCitationProjectProjectionState(
+                    project_id=project_id,
+                    matching_policy_code="xhs_title_v1",
+                    matching_generation=1,
+                    matching_published_generation=1,
+                )
+            )
+            db.commit()
+        _seed_completed_watermark(
+            session_factory, project_id, work_ids=[work["id"]]
+        )
+        _projection_settings(monkeypatch, read_enabled=True)
+
+        summary = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/summary",
+            params=_common_params(),
+        ).json()["data"]
+        works = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works",
+            params=_common_params(),
+        ).json()["data"]
+        evidence = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}/citations",
+            params=_common_params(),
+        ).json()["data"]
+        trend = client.get(
+            f"/api/geo-monitoring/projects/{project_id}/citation-tracking/works/{work['id']}/trend",
+            params=_common_params(),
+        ).json()["data"]
+
+        assert summary["query_scope"]["status"] == "complete"
+        assert summary["overview"]["citation_count"] == 2
+        assert works["items"][0]["citation_summary"]["citation_count"] == 2
+        matched = [
+            citation
+            for item in evidence["items"]
+            for citation in item["matched_citations"]
+        ]
+        assert matched
+        assert {value["matched_alias_type"] for value in matched} == {"title"}
+        assert evidence["total"] == 2
+        assert sum(item["citation_count"] for item in trend["items"]) == 2
+    finally:
+        get_settings.cache_clear()

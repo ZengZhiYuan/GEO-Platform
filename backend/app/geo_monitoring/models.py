@@ -652,6 +652,19 @@ class TrackedWork(BaseModel):
             "normalized_domain",
             "is_deleted",
         ),
+        # 标题前缀只帮助索引查找；匹配与唯一性比较完整 title_match_value。
+        Index(
+            "ix_geo_tracked_work_project_title_match",
+            "project_id",
+            text("substr(title_match_value, 1, 128)"),
+            "id",
+            postgresql_where=text(
+                "is_deleted = false AND title_match_value IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "is_deleted = 0 AND title_match_value IS NOT NULL"
+            ),
+        ),
         Index(
             "ix_geo_tracked_work_recheck",
             text("next_check_at ASC NULLS FIRST"),
@@ -668,6 +681,9 @@ class TrackedWork(BaseModel):
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
+    # 标题整理派生值（小红书标题精确匹配用）；原 title 仍是事实。
+    # NULL 表示尚未回填或整理后为空，不能据此判断来源不是小红书。
+    title_match_value: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_url: Mapped[str] = mapped_column(Text, nullable=False)
     normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
     url_match_version: Mapped[int] = mapped_column(
@@ -1125,10 +1141,34 @@ class WorkCitationProjectProjectionState(TimestamptzBaseModel):
             "project_id",
             name="uq_geo_work_citation_project_projection_state_project",
         ),
+        CheckConstraint(
+            "matching_policy_code IN ('url_v1', 'xhs_title_v1')",
+            name="ck_geo_work_citation_project_state_matching_policy",
+        ),
+        CheckConstraint(
+            "matching_generation >= 0",
+            name="ck_geo_work_citation_project_state_matching_generation",
+        ),
+        CheckConstraint(
+            "matching_published_generation >= 0 "
+            "AND matching_published_generation <= matching_generation",
+            name="ck_geo_work_citation_project_state_matching_published",
+        ),
     )
 
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     source_generation: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    # 项目匹配控制状态：数据库登记的当前目标规则、当前代次与已发布代次。
+    # 不代替 source_generation、请求代次、投影版本或时间覆盖字段。
+    matching_policy_code: Mapped[str] = mapped_column(
+        String(32), default="url_v1", server_default="url_v1", nullable=False
+    )
+    matching_generation: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    matching_published_generation: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
     run_barrier_active: Mapped[bool] = mapped_column(

@@ -31,6 +31,11 @@ from app.geo_monitoring.models import (
 )
 from app.geo_monitoring.observation_models import CURRENT_FACT_SCHEMA_VERSION
 from app.geo_monitoring.services.metadata import resolve_display_source_type
+from app.geo_monitoring.services.work_citation_matching import (
+    MATCHING_REBUILD_PENDING_REASON,
+    WorkCitationMatchPolicy,
+    load_work_citation_match_policy,
+)
 from app.geo_monitoring.services.work_citation_projection import (
     CURRENT_WORK_CITATION_PROJECTION_VERSION,
     _PENDING,
@@ -121,6 +126,54 @@ _RESOLVE_REASON_BY_RUN_STATUS = {
 }
 
 
+def matching_unavailable_scope(
+    requested_start: datetime,
+    requested_end: datetime,
+    reason: str,
+) -> ResolvedCitationQueryScope:
+    """匹配规则不可用时的统一范围：无实际区间、null 统计。"""
+    return ResolvedCitationQueryScope(
+        requested_start=_boundary_utc(requested_start),
+        requested_end=_boundary_utc(requested_end),
+        calculated_start=None,
+        calculated_end=None,
+        status="unavailable",
+        reason=reason,
+        calculated_through=None,
+    )
+
+
+def matching_policy_gate_reason(
+    db: Session, policy: WorkCitationMatchPolicy
+) -> str | None:
+    """读取门禁：配置不一致优先，其次重建未发布；结束前复核代次。"""
+    if policy.unavailable_reason is not None:
+        return policy.unavailable_reason
+    current = load_work_citation_match_policy(db, policy.project_id)
+    if not policy.same_snapshot(current):
+        return MATCHING_REBUILD_PENDING_REASON
+    return current.unavailable_reason
+
+
+def resolve_realtime_citation_query_scope(
+    db: Session,
+    project_id: int,
+    requested_start: datetime,
+    requested_end: datetime,
+    *,
+    policy: WorkCitationMatchPolicy | None = None,
+) -> ResolvedCitationQueryScope:
+    """实时读路径的同一匹配门禁；可用时返回 complete 等效范围。"""
+    if policy is None:
+        policy = load_work_citation_match_policy(db, project_id)
+    reason = matching_policy_gate_reason(db, policy)
+    if reason is not None:
+        return matching_unavailable_scope(
+            requested_start, requested_end, reason
+        )
+    return realtime_complete_scope(requested_start, requested_end)
+
+
 def resolve_citation_query_scope(
     db: Session,
     project_id: int,
@@ -139,6 +192,13 @@ def resolve_citation_query_scope(
     不记录 URL、Prompt 正文、用户输入或凭证。
     """
     started_at = time.monotonic()
+    matching_policy = load_work_citation_match_policy(db, project_id)
+    gate_reason = matching_policy_gate_reason(db, matching_policy)
+    if gate_reason is not None:
+        # 规则/代次不可用：不读取任何旧汇总，也不伪造零值。
+        return matching_unavailable_scope(
+            requested_start, requested_end, gate_reason
+        )
     run_scope = get_projection_scope(
         db, project_id, start_at=requested_start, end_at=requested_end
     )
@@ -216,6 +276,12 @@ def resolve_citation_query_scope(
             ),
             calculated_through=calculated_through,
             **evidence,
+        )
+    final_reason = matching_policy_gate_reason(db, matching_policy)
+    if final_reason is not None:
+        # 一次多查询请求结束前复核：期间规则/代次变化则丢弃本次统计。
+        resolved = matching_unavailable_scope(
+            requested_start, requested_end, final_reason
         )
     duration_ms = int((time.monotonic() - started_at) * 1000)
     lag_seconds = (

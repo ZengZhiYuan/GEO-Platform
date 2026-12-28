@@ -32,14 +32,14 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.config import get_settings  # noqa: E402
 from app.core.database import SessionLocal  # noqa: E402
-from app.core.timezone import now_utc, store_to_utc  # noqa: E402
+from app.core.timezone import now_utc, store_to_utc, to_store  # noqa: E402
 from app.geo_monitoring.models import (  # noqa: E402
     MonitorProject,
     MonitorRun,
@@ -52,17 +52,34 @@ from app.geo_monitoring.models import (  # noqa: E402
 )
 from app.geo_monitoring.observation_models import (  # noqa: E402
     CURRENT_FACT_SCHEMA_VERSION,
+    Observation,
+    ObservationCitation,
 )
 from app.geo_monitoring.services import (  # noqa: E402
     work_citation_projection_maintenance as maintenance,
+)
+from app.geo_monitoring.services.citation_urls import (  # noqa: E402
+    normalize_citation_domain,
+    normalize_citation_match_url,
+)
+from app.geo_monitoring.services.work_citation_matching import (  # noqa: E402
+    MATCHING_POLICY_XHS_TITLE_V1,
+    WorkCitationMatchPolicy,
+    build_work_citation_matches,
+    build_xhs_domain_condition,
+    load_work_citation_match_policy,
+    normalize_work_citation_title,
 )
 from app.geo_monitoring.services.work_citation_projection import (  # noqa: E402
     CURRENT_WORK_CITATION_PROJECTION_VERSION,
     mark_run_projection_completed,
     projection_state_is_current,
     replace_run_projection,
+    replace_work_projection,
 )
 from app.geo_monitoring.services.work_citation_projection_state import (  # noqa: E402
+    begin_work_citation_matching_change,
+    publish_work_citation_matching,
     request_work_projection,
 )
 
@@ -987,6 +1004,585 @@ def _finalize_work_coverage(
     }
 
 
+# ---------------------------------------------------------------------------
+# 小红书标题匹配：派生值回填与受控规则切换
+# ---------------------------------------------------------------------------
+
+
+def _citation_scope_conditions(
+    project_id: int, start_at_store, end_at_store
+) -> list:
+    conditions = [
+        Observation.project_id == project_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.collected_at.is_not(None),
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        MonitorRun.fact_integrity_status == "passed",
+    ]
+    if start_at_store is not None:
+        conditions.append(MonitorRun.completed_at >= start_at_store)
+    if end_at_store is not None:
+        conditions.append(MonitorRun.completed_at < end_at_store)
+    return conditions
+
+
+def _derived_title(source_title: str | None) -> str | None:
+    return normalize_work_citation_title(source_title)
+
+
+def _derived_domain(*, url: str | None, normalized_url: str | None) -> str | None:
+    candidate = normalize_citation_match_url(url or normalized_url)
+    if candidate is None:
+        return None
+    from urllib.parse import urlsplit
+
+    hostname = urlsplit(candidate).hostname
+    return normalize_citation_domain(hostname)
+
+
+def _apply_title_values(
+    db,
+    *,
+    project_id: int,
+    start_at_store,
+    end_at_store,
+    apply: bool,
+    batch_size: int,
+) -> dict:
+    """作品全库存 + 范围内引用派生值检查/回填；默认只读。"""
+    counts = {
+        "works_scanned": 0,
+        "citations_scanned": 0,
+        "title_values_missing": 0,
+        "title_values_stale": 0,
+        "empty_titles": 0,
+        "unknown_sources": 0,
+        "title_values_updated": 0,
+        "unknown_sources_filled_domains": 0,
+    }
+    last_id = 0
+    while True:
+        rows = db.execute(
+            select(
+                TrackedWork.id,
+                TrackedWork.title,
+                TrackedWork.title_match_value,
+            )
+            .where(
+                TrackedWork.project_id == project_id,
+                TrackedWork.is_deleted.is_(False),
+                TrackedWork.id > last_id,
+            )
+            .order_by(TrackedWork.id)
+            .limit(batch_size)
+        ).all()
+        if not rows:
+            break
+        for work_id, title, stored in rows:
+            last_id = int(work_id)
+            counts["works_scanned"] += 1
+            expected = _derived_title(title)
+            if expected is None:
+                counts["empty_titles"] += 1
+            elif stored is None:
+                counts["title_values_missing"] += 1
+            elif stored != expected:
+                counts["title_values_stale"] += 1
+            if stored != expected:
+                counts["title_values_updated"] += 1
+                if apply:
+                    db.execute(
+                        update(TrackedWork)
+                        .where(TrackedWork.id == work_id)
+                        .values(title_match_value=expected)
+                        .execution_options(synchronize_session=False)
+                    )
+        if apply:
+            db.commit()
+        else:
+            db.rollback()
+
+    last_id = 0
+    citation_conditions = _citation_scope_conditions(
+        project_id, start_at_store, end_at_store
+    )
+    while True:
+        rows = db.execute(
+            select(
+                ObservationCitation.id,
+                ObservationCitation.title,
+                ObservationCitation.title_match_value,
+                ObservationCitation.normalized_domain,
+                ObservationCitation.url,
+                ObservationCitation.normalized_url,
+            )
+            .select_from(ObservationCitation)
+            .join(
+                Observation,
+                Observation.id == ObservationCitation.observation_id,
+            )
+            .join(MonitorRun, MonitorRun.id == Observation.run_id)
+            .where(*citation_conditions, ObservationCitation.id > last_id)
+            .order_by(ObservationCitation.id)
+            .limit(batch_size)
+        ).all()
+        if not rows:
+            break
+        for (
+            citation_id,
+            title,
+            stored,
+            normalized_domain,
+            url,
+            normalized_url,
+        ) in rows:
+            last_id = int(citation_id)
+            counts["citations_scanned"] += 1
+            expected = _derived_title(title)
+            if expected is None:
+                counts["empty_titles"] += 1
+            elif stored is None:
+                counts["title_values_missing"] += 1
+            elif stored != expected:
+                counts["title_values_stale"] += 1
+            derived_domain = None
+            if normalized_domain is None:
+                derived_domain = _derived_domain(
+                    url=url, normalized_url=normalized_url
+                )
+                if derived_domain is None:
+                    counts["unknown_sources"] += 1
+                else:
+                    counts["unknown_sources_filled_domains"] += 1
+            if stored != expected or (
+                normalized_domain is None and derived_domain is not None
+            ):
+                counts["title_values_updated"] += 1
+                if apply:
+                    values = {"title_match_value": expected}
+                    if normalized_domain is None and derived_domain is not None:
+                        values["normalized_domain"] = derived_domain
+                    db.execute(
+                        update(ObservationCitation)
+                        .where(ObservationCitation.id == citation_id)
+                        .values(**values)
+                        .execution_options(synchronize_session=False)
+                    )
+        if apply:
+            db.commit()
+        else:
+            db.rollback()
+    return counts
+
+
+def _duplicate_title_groups(db, project_id: int) -> tuple[int, int]:
+    """完整库存中同一租户/整理标题下多于一篇小红书作品的分组。"""
+    rows = db.execute(
+        select(
+            TrackedWork.tenant_id,
+            TrackedWork.title_match_value,
+            func.count(func.distinct(TrackedWork.id)).label("works"),
+        )
+        .where(
+            TrackedWork.project_id == project_id,
+            TrackedWork.is_deleted.is_(False),
+            TrackedWork.title_match_value.is_not(None),
+            build_xhs_domain_condition(TrackedWork.normalized_domain),
+        )
+        .group_by(TrackedWork.tenant_id, TrackedWork.title_match_value)
+        .having(func.count(func.distinct(TrackedWork.id)) > 1)
+    ).all()
+    return len(rows), sum(int(row.works) for row in rows)
+
+
+def _expected_matching_events(
+    db,
+    policy: WorkCitationMatchPolicy,
+    *,
+    start_at_store,
+    end_at_store,
+    actual_only: bool = False,
+) -> int:
+    matches = build_work_citation_matches(
+        policy.project_id, policy=policy
+    ).cte("script_matching_expected")
+    conditions = [
+        TrackedWork.project_id == policy.project_id,
+        TrackedWork.is_deleted.is_(False),
+        Observation.project_id == policy.project_id,
+        Observation.status == "success",
+        Observation.is_valid.is_(True),
+        Observation.collected_at.is_not(None),
+        MonitorRun.is_deleted.is_(False),
+        MonitorRun.fact_schema_version == CURRENT_FACT_SCHEMA_VERSION,
+        MonitorRun.analysis_status.in_(("completed", "partial_success")),
+        MonitorRun.fact_integrity_status == "passed",
+    ]
+    if start_at_store is not None:
+        conditions.append(MonitorRun.completed_at >= start_at_store)
+    if end_at_store is not None:
+        conditions.append(MonitorRun.completed_at < end_at_store)
+    if actual_only:
+        conditions.append(ObservationCitation.is_citation.is_(True))
+    events = (
+        select(matches.c.work_id, Observation.id.label("observation_id"))
+        .select_from(matches)
+        .join(TrackedWork, TrackedWork.id == matches.c.work_id)
+        .join(
+            ObservationCitation,
+            ObservationCitation.id == matches.c.citation_id,
+        )
+        .join(Observation, Observation.id == ObservationCitation.observation_id)
+        .join(MonitorRun, MonitorRun.id == Observation.run_id)
+        .where(*conditions)
+        .distinct()
+        .subquery()
+    )
+    return int(db.scalar(select(func.count()).select_from(events)) or 0)
+
+
+def _policy_with_code(
+    policy: WorkCitationMatchPolicy, code: str
+) -> WorkCitationMatchPolicy:
+    return WorkCitationMatchPolicy(
+        project_id=policy.project_id,
+        code=code,  # type: ignore[arg-type]
+        expected_code=policy.expected_code,
+        generation=policy.generation,
+        published_generation=policy.published_generation,
+    )
+
+
+def _rebuild_runs_for_matching(
+    *,
+    project_id: int,
+    start_at_store,
+    end_at_store,
+    policy: WorkCitationMatchPolicy,
+    batch_size: int,
+) -> int:
+    rebuilt = 0
+    last_completed_at = None
+    last_id = 0
+    while True:
+        with SessionLocal() as db:
+            conditions = _eligible_conditions(
+                project_id=project_id,
+                run_id=None,
+                start_at_store=start_at_store,
+                end_at_store=end_at_store,
+            )
+            if last_completed_at is not None:
+                conditions.append(
+                    (MonitorRun.completed_at > last_completed_at)
+                    | (
+                        (MonitorRun.completed_at == last_completed_at)
+                        & (MonitorRun.id > last_id)
+                    )
+                )
+            batch = list(
+                db.execute(
+                    select(MonitorRun)
+                    .where(*conditions)
+                    .order_by(MonitorRun.completed_at, MonitorRun.id)
+                    .limit(batch_size)
+                ).scalars()
+            )
+            if not batch:
+                break
+            for run in batch:
+                last_completed_at = run.completed_at
+                last_id = run.id
+                replace_run_projection(db, run.id, policy=policy)
+                timezone_snapshot = (
+                    db.scalar(
+                        select(MonitorProject.timezone).where(
+                            MonitorProject.id == run.project_id
+                        )
+                    )
+                    or "Asia/Shanghai"
+                )
+                mark_run_projection_completed(
+                    db,
+                    run,
+                    event_count=int(
+                        db.scalar(
+                            select(func.count())
+                            .select_from(WorkCitationEvent)
+                            .where(WorkCitationEvent.run_id == run.id)
+                        )
+                        or 0
+                    ),
+                    timezone_snapshot=timezone_snapshot,
+                )
+                rebuilt += 1
+            db.commit()
+    return rebuilt
+
+
+def _rebuild_works_for_matching(
+    *,
+    project_id: int,
+    start_at_utc: datetime,
+    policy: WorkCitationMatchPolicy,
+    batch_size: int,
+) -> int:
+    rebuilt = 0
+    last_id = 0
+    while True:
+        with SessionLocal() as db:
+            work_ids = list(
+                db.execute(
+                    select(TrackedWork.id)
+                    .where(
+                        TrackedWork.project_id == project_id,
+                        TrackedWork.is_deleted.is_(False),
+                        TrackedWork.id > last_id,
+                    )
+                    .order_by(TrackedWork.id)
+                    .limit(batch_size)
+                ).scalars()
+            )
+            if not work_ids:
+                break
+            for work_id in work_ids:
+                last_id = int(work_id)
+                replace_work_projection(
+                    db,
+                    work_id,
+                    start_at=start_at_utc,
+                    policy=policy,
+                )
+                rebuilt += 1
+            db.commit()
+    return rebuilt
+
+
+def _run_backfill_title_values(
+    *,
+    apply: bool,
+    project_id: int,
+    start_at_store,
+    end_at_store,
+    batch_size: int,
+) -> dict:
+    with SessionLocal() as db:
+        counts = _apply_title_values(
+            db,
+            project_id=project_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            apply=apply,
+            batch_size=batch_size,
+        )
+    return {
+        "apply": apply,
+        "mode": "backfill_title_values",
+        "backfill_title_values": True,
+        "project_id": project_id,
+        "coverage_start_at": _aware(start_at_store).astimezone(
+            ZoneInfo("UTC")
+        ).isoformat(),
+        "coverage_end_at": _aware(end_at_store).astimezone(
+            ZoneInfo("UTC")
+        ).isoformat(),
+        **counts,
+    }
+
+
+def _run_matching_switch(
+    *,
+    apply: bool,
+    project_id: int,
+    start_at_store,
+    end_at_store,
+    target_policy: str,
+    expected_matching_generation: int | None,
+    batch_size: int,
+) -> dict:
+    settings = get_settings()
+    expected_code = settings.work_citation_expected_matching_policy_code(project_id)
+    if expected_code != target_policy:
+        raise ValueError("matching_policy_config_mismatch")
+    if target_policy not in ("url_v1", "xhs_title_v1"):
+        raise ValueError("invalid_matching_policy")
+    if start_at_store is None or end_at_store is None:
+        raise ValueError("matching_switch_requires_explicit_range")
+    start_utc = store_to_utc(start_at_store)
+    end_utc = store_to_utc(end_at_store)
+    frozen_now = now_utc()
+    if start_utc >= end_utc:
+        raise ValueError("invalid_coverage_window")
+    if end_utc > frozen_now:
+        raise ValueError("coverage_end_in_future")
+    if apply and expected_matching_generation is None:
+        raise ValueError("expected_matching_generation_required")
+
+    with SessionLocal() as db:
+        before = load_work_citation_match_policy(db, project_id)
+        if (
+            expected_matching_generation is not None
+            and int(expected_matching_generation) != before.generation
+        ):
+            raise ValueError("matching_generation_changed")
+        title_counts = _apply_title_values(
+            db,
+            project_id=project_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            apply=False,
+            batch_size=batch_size,
+        )
+        duplicate_groups, duplicate_works = _duplicate_title_groups(db, project_id)
+        target = _policy_with_code(before, target_policy)
+        expected_before = _expected_matching_events(
+            db, before, start_at_store=start_at_store, end_at_store=end_at_store
+        )
+        expected_actual_before = _expected_matching_events(
+            db,
+            before,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            actual_only=True,
+        )
+        expected_after = _expected_matching_events(
+            db, target, start_at_store=start_at_store, end_at_store=end_at_store
+        )
+        expected_actual_after = _expected_matching_events(
+            db,
+            target,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            actual_only=True,
+        )
+
+    matching = {
+        "policy_before": before.code,
+        "policy_target": target_policy,
+        "generation": before.generation,
+        "target_generation": (
+            before.generation
+            if before.code == target_policy
+            else before.generation + 1
+        ),
+        "published": False,
+        "title_values_missing": title_counts["title_values_missing"],
+        "empty_titles": title_counts["empty_titles"],
+        "unknown_sources": title_counts["unknown_sources"],
+        "duplicate_groups": duplicate_groups,
+        "duplicate_works": duplicate_works,
+        "expected_events_before": expected_before,
+        "expected_actual_events_before": expected_actual_before,
+        "expected_events_after": expected_after,
+        "expected_actual_events_after": expected_actual_after,
+        "coverage_start_at": start_utc.isoformat(),
+        "coverage_end_at": end_utc.isoformat(),
+    }
+    result = {"apply": apply, "mode": "switch_matching_policy", "matching": matching}
+    if not apply:
+        return result
+    if (
+        target_policy == MATCHING_POLICY_XHS_TITLE_V1
+        and (
+            title_counts["title_values_missing"] > 0
+            or title_counts["title_values_stale"] > 0
+        )
+    ):
+        matching["error_code"] = "title_values_incomplete"
+        return result
+
+    with SessionLocal() as db:
+        snapshot = begin_work_citation_matching_change(
+            db,
+            project_id,
+            policy_code=target_policy,
+            expected_generation=(
+                expected_matching_generation
+                if expected_matching_generation is not None
+                else before.generation
+            ),
+        )
+        db.commit()
+    matching["target_generation"] = snapshot.generation
+    target_snapshot = _policy_with_code(snapshot, target_policy)
+
+    rebuilt_runs = _rebuild_runs_for_matching(
+        project_id=project_id,
+        start_at_store=start_at_store,
+        end_at_store=end_at_store,
+        policy=target_snapshot,
+        batch_size=batch_size,
+    )
+    rebuilt_works = _rebuild_works_for_matching(
+        project_id=project_id,
+        start_at_utc=start_utc,
+        policy=target_snapshot,
+        batch_size=batch_size,
+    )
+
+    coverage_through_at = min(end_utc, frozen_now)
+    with SessionLocal() as db:
+        frozen = _freeze_finalize_inputs(db, project_id=project_id)
+    coverage = _finalize_work_coverage(
+        apply=True,
+        frozen=frozen,
+        start_utc=start_utc,
+        coverage_through_at=coverage_through_at,
+    )
+    with SessionLocal() as db:
+        policy = load_work_citation_match_policy(db, project_id)
+        audit = maintenance.audit_matching_rebuild(
+            db,
+            policy=policy,
+            start_at=start_utc,
+            end_at=coverage_through_at,
+        )
+        clean = (
+            coverage["work_coverage_failed"] == 0
+            and coverage["work_coverage_conflicts"] == 0
+            and all(
+                int(audit[key]) == 0
+                for key in (
+                    "event_mismatches",
+                    "actual_event_mismatches",
+                    "daily_mismatches",
+                    "actual_daily_mismatches",
+                    "remaining_runs",
+                    "pending_work_states",
+                    "source_generation_changed",
+                )
+            )
+        )
+        published = False
+        if clean:
+            published = publish_work_citation_matching(
+                db,
+                policy,
+                expected_source_generation=audit["source_generation"],
+            )
+            if published:
+                db.commit()
+            else:
+                db.rollback()
+        else:
+            db.rollback()
+    matching.update(
+        {
+            "published": published,
+            "rebuilt_runs": rebuilt_runs,
+            "rebuilt_works": rebuilt_works,
+            "audit": audit,
+            **coverage,
+        }
+    )
+    if not published:
+        matching["error_code"] = "matching_rebuild_not_published"
+    return result
+
+
 def run(
     *,
     apply: bool,
@@ -999,7 +1595,44 @@ def run(
     resume_cursor: int | None = None,
     max_candidates: int | None = None,
     finalize_work_coverage: bool = False,
+    backfill_title_values: bool = False,
+    switch_matching_policy: str | None = None,
+    expected_matching_generation: int | None = None,
 ) -> dict:
+    if backfill_title_values or switch_matching_policy is not None:
+        if backfill_title_values and switch_matching_policy is not None:
+            raise ValueError(
+                "--backfill-title-values 与 --switch-matching-policy 互斥"
+            )
+        if run_id is not None:
+            raise ValueError("匹配派生值/规则切换模式不能与 --run-id 组合")
+        if bootstrap_work_states or finalize_work_coverage:
+            raise ValueError(
+                "匹配派生值/规则切换模式不能与 bootstrap/finalize 组合"
+            )
+        if project_id is None or start_at_store is None or end_at_store is None:
+            raise ValueError("匹配派生值/规则切换模式需要项目与显式起止时间")
+        if expected_matching_generation is not None and switch_matching_policy is None:
+            raise ValueError(
+                "--expected-matching-generation 仅用于 --switch-matching-policy"
+            )
+        if backfill_title_values:
+            return _run_backfill_title_values(
+                apply=apply,
+                project_id=project_id,
+                start_at_store=start_at_store,
+                end_at_store=end_at_store,
+                batch_size=batch_size,
+            )
+        return _run_matching_switch(
+            apply=apply,
+            project_id=project_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            target_policy=str(switch_matching_policy),
+            expected_matching_generation=expected_matching_generation,
+            batch_size=batch_size,
+        )
     # 默认范围：最近 WORK_CITATION_PROJECTION_BACKFILL_DAYS 天；显式 --start-at 可覆盖
     if start_at_store is None and run_id is None:
         start_at_store = _default_start_at_store()
@@ -1302,6 +1935,24 @@ def main() -> int:
         help="完成重建与总/actual 对账后，在 --project-id 与显式时间范围内逐作品"
         "受控发布成功版本与覆盖区间；--run-id 模式禁止",
     )
+    parser.add_argument(
+        "--backfill-title-values",
+        action="store_true",
+        help="检查/回填作品与引用标题派生值（含可确定的历史域名）；默认 dry-run，"
+        "--apply 才写入",
+    )
+    parser.add_argument(
+        "--switch-matching-policy",
+        choices=["url_v1", "xhs_title_v1"],
+        default=None,
+        help="受控切换项目匹配规则并重建指定历史范围；默认 dry-run，--apply 才写入",
+    )
+    parser.add_argument(
+        "--expected-matching-generation",
+        type=int,
+        default=None,
+        help="switch --apply 必填：dry-run 读取的当前匹配代次",
+    )
     args = parser.parse_args()
     if args.batch_size < 1 or args.batch_size > 1000:
         parser.error("--batch-size 必须在 1..1000")
@@ -1331,6 +1982,31 @@ def main() -> int:
         parser.error("--resume-cursor 必须 >= 0")
     if args.max_candidates is not None and args.max_candidates < 1:
         parser.error("--max-candidates 必须 >= 1")
+    if args.backfill_title_values and args.switch_matching_policy is not None:
+        parser.error("--backfill-title-values 与 --switch-matching-policy 互斥")
+    matching_mode = (
+        args.backfill_title_values or args.switch_matching_policy is not None
+    )
+    if matching_mode:
+        if args.run_id is not None:
+            parser.error("匹配派生值/规则切换模式不能与 --run-id 组合")
+        if args.bootstrap_work_states or args.finalize_work_coverage:
+            parser.error("匹配派生值/规则切换模式不能与 bootstrap/finalize 组合")
+        if args.project_id is None or args.start_at is None or args.end_at is None:
+            parser.error("匹配派生值/规则切换模式需要 --project-id 与显式起止时间")
+        if args.expected_matching_generation is not None and (
+            args.switch_matching_policy is None
+        ):
+            parser.error(
+                "--expected-matching-generation 仅用于 --switch-matching-policy"
+            )
+        if (
+            args.apply
+            and args.switch_matching_policy is not None
+            and args.expected_matching_generation is None
+        ):
+            parser.error("--switch-matching-policy --apply 需要 "
+                         "--expected-matching-generation")
     try:
         start_aware = _parse_boundary(args.start_at)
         end_aware = _parse_boundary(args.end_at)
@@ -1340,19 +2016,29 @@ def main() -> int:
 
     start_at_store = to_store(start_aware) if start_aware is not None else None
     end_at_store = to_store(end_aware) if end_aware is not None else None
-    result = run(
-        apply=args.apply,
-        project_id=args.project_id,
-        run_id=args.run_id,
-        start_at_store=start_at_store,
-        end_at_store=end_at_store,
-        batch_size=args.batch_size,
-        bootstrap_work_states=args.bootstrap_work_states,
-        resume_cursor=args.resume_cursor,
-        max_candidates=args.max_candidates,
-        finalize_work_coverage=args.finalize_work_coverage,
-    )
+    try:
+        result = run(
+            apply=args.apply,
+            project_id=args.project_id,
+            run_id=args.run_id,
+            start_at_store=start_at_store,
+            end_at_store=end_at_store,
+            batch_size=args.batch_size,
+            bootstrap_work_states=args.bootstrap_work_states,
+            resume_cursor=args.resume_cursor,
+            max_candidates=args.max_candidates,
+            finalize_work_coverage=args.finalize_work_coverage,
+            backfill_title_values=args.backfill_title_values,
+            switch_matching_policy=args.switch_matching_policy,
+            expected_matching_generation=args.expected_matching_generation,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    if result.get("mode") in ("backfill_title_values", "switch_matching_policy"):
+        matching = result.get("matching") or {}
+        failed = bool(result.get("error_code") or matching.get("error_code"))
+        return 1 if failed else 0
     failed = bool(result.get("error_code")) or any(
         int(result.get(key) or 0) > 0
         for key in (

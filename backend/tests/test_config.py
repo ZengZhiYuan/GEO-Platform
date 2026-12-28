@@ -51,6 +51,7 @@ _SETTINGS_FIELDS_IN_ENV_EXAMPLE = frozenset(
         "COLLECTION_MAX_CONCURRENCY",
         "COLLECTION_RAW_RESPONSE_ENABLED",
         "WORK_CITATION_TRACKING_ENABLED",
+        "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS",
         "WORK_TRACKING_IMPORT_MAX_BYTES",
         "WORK_TRACKING_IMPORT_MAX_UNCOMPRESSED_BYTES",
         "WORK_TRACKING_IMPORT_MAX_ROWS",
@@ -583,6 +584,39 @@ def test_work_citation_projection_read_requires_write_enabled(tmp_path):
         WORK_CITATION_PROJECTION_ENABLED=True,
     )
     assert settings.WORK_CITATION_PROJECTION_READ_ENABLED is True
+
+
+def test_xhs_title_project_ids_are_strict_and_deduplicated(tmp_path):
+    cfg = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS=" 101,205,101 ",
+    )
+    assert cfg.parsed_work_citation_xhs_title_match_project_ids() == frozenset(
+        {101, 205}
+    )
+
+
+def test_xhs_title_project_ids_default_is_closed(tmp_path):
+    cfg = make_settings(REPORT_STORAGE_DIR=str(tmp_path))
+    assert cfg.WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS == ""
+    assert cfg.parsed_work_citation_xhs_title_match_project_ids() == frozenset()
+    blank = make_settings(
+        REPORT_STORAGE_DIR=str(tmp_path),
+        WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS="   ",
+    )
+    assert blank.parsed_work_citation_xhs_title_match_project_ids() == frozenset()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["0", "-1", "x", "101,,205", "101,", ",101", "9223372036854775808", "1.5"],
+)
+def test_xhs_title_project_ids_reject_invalid_input(tmp_path, raw):
+    with pytest.raises(ValidationError):
+        make_settings(
+            REPORT_STORAGE_DIR=str(tmp_path),
+            WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS=raw,
+        )
 
 
 def test_fresh_process_imports_config_with_valid_oss_rsa_public_key(tmp_path):

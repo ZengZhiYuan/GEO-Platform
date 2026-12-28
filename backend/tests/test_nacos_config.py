@@ -577,6 +577,39 @@ def test_reload_invalid_settings_rolls_back(monkeypatch, tmp_path):
         config.get_settings.cache_clear()
 
 
+def test_reload_xhs_title_project_ids_validates_without_publishing(monkeypatch, tmp_path):
+    """配置重载只更新进程配置；非法值回滚，合法值不触碰数据库匹配状态。"""
+    import app.core.config as config
+
+    monkeypatch.chdir(tmp_path)
+    key = "WORK_CITATION_XHS_TITLE_MATCH_PROJECT_IDS"
+    original = os.environ.get(key)
+    old_snapshot = config.settings.current
+    try:
+        assert (
+            config.handle_nacos_config_change({key: "101,,205"}) is False
+        )
+        assert config.settings.current is old_snapshot
+
+        assert config.handle_nacos_config_change({key: " 101,205,101 "}) is True
+        settings = config.get_settings()
+        assert settings.parsed_work_citation_xhs_title_match_project_ids() == (
+            frozenset({101, 205})
+        )
+        assert settings.work_citation_expected_matching_policy_code(101) == (
+            "xhs_title_v1"
+        )
+        assert settings.work_citation_expected_matching_policy_code(999) == (
+            "url_v1"
+        )
+    finally:
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+        config.get_settings.cache_clear()
+
+
 def test_reload_empty_values_rejected(monkeypatch, tmp_path):
     """空字典被拒绝，返回 False。"""
     import app.core.config as config

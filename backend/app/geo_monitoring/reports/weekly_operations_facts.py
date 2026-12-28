@@ -67,10 +67,16 @@ from app.geo_monitoring.services.observation_scope import (
     resolve_frozen_observation_scope,
     resolve_observation_scope,
 )
+from app.geo_monitoring.services.work_citation_matching import (
+    load_work_citation_match_policy,
+)
+from app.geo_monitoring.reports.competitive_periodic_work_citation_history import (
+    WorkCitationMatchingPolicyMetadata,
+)
 from app.geo_monitoring.services.work_citation_projection_read import (
     ResolvedCitationQueryScope,
-    realtime_complete_scope,
     resolve_citation_query_scope,
+    resolve_realtime_citation_query_scope,
 )
 from app.geo_monitoring.services.work_citation_tracking import (
     _projection_read_enabled,
@@ -79,8 +85,9 @@ from app.geo_monitoring.weekly_report_input_models import WeeklyReportInput
 
 WEEKLY_OPERATIONS_SCOPE_SCHEMA_VERSION = 1
 # v2：作品引用事实增加 actual_ 实际引用口径，并与周报 Top3 / 来源内容扩展合并；
+# v3：根对象增加已发布匹配规则元数据（不进入报告正文）；
 # 范围 schema 不随本需求机械升级。
-WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION = 2
+WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION = 3
 WEEKLY_OPERATIONS_SNAPSHOT_SCHEMA_VERSION = 1
 
 # 样本与选组上限（方案 §4.2）
@@ -1717,7 +1724,9 @@ def _resolve_projection_scope(
     db: Session, project_id: int, period_start: datetime, period_end: datetime
 ) -> ResolvedCitationQueryScope:
     if not _projection_read_enabled():
-        return realtime_complete_scope(period_start, period_end)
+        return resolve_realtime_citation_query_scope(
+            db, project_id, period_start, period_end
+        )
     return resolve_citation_query_scope(db, project_id, period_start, period_end)
 
 
@@ -2555,8 +2564,18 @@ def build_weekly_operations_facts(
         for item in payload.get("observations") or []
     ]
 
+    matching_policy = load_work_citation_match_policy(db, report.project_id)
+    matching_policy_payload = (
+        None
+        if matching_policy.unavailable_reason is not None
+        else WorkCitationMatchingPolicyMetadata(
+            code=matching_policy.code,
+            generation=matching_policy.published_generation,
+        ).model_dump()
+    )
     facts = {
         "schema_version": WEEKLY_OPERATIONS_FACTS_SCHEMA_VERSION,
+        "matching_policy": matching_policy_payload,
         "report": {
             "report_id": report.id,
             "project_id": report.project_id,

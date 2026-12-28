@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	cache "github.com/patrickmn/go-cache"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stripe/smokescreen/pkg/smokescreen/metrics"
 )
 
@@ -55,26 +57,28 @@ func NewTestTracker(idle time.Duration) *Tracker {
 // TestConnSuccessRateTracker tests that a ConnTracker with a ConnSuccessRateTracker correctly
 // records connection attempts, calculates a success rate, and expires stored attempts.
 func TestConnSuccessRateTracker(t *testing.T) {
+	const calculationInterval = 10 * time.Millisecond
+
 	type record struct {
 		host    string
 		success bool
 	}
 
 	var testCases = []struct {
-		name         string
-		additions    []record
-		waitTime     time.Duration
-		expectedRate float64
-		totalConns   int
+		name          string
+		additions     []record
+		expireRecords bool
+		expectedRate  float64
+		totalConns    int
 	}{
-		{"fifty-percent-success", []record{{"foo.com", true}, {"bar.com", false}}, 1 * time.Second, 50.0, 2},
-		{"no-records", []record{}, 2 * time.Second, 100.0, 0},
-		// If we wait beyond the calculation window, we should have no records and return the default 100% rate
-		{"expire-records", []record{{"foo.com", true}, {"bar.com", false}}, 3 * time.Second, 100.0, 0},
+		{"fifty-percent-success", []record{{"foo.com", true}, {"bar.com", false}}, false, 50.0, 2},
+		{"no-records", []record{}, false, 100.0, 0},
+		// Expired records must be excluded from a report calculated after the window.
+		{"expire-records", []record{{"foo.com", true}, {"bar.com", false}}, true, 100.0, 0},
 		// Only the most recent record for a host is used in the computation
-		{"dedup-hosts", []record{{"foo.com", false}, {"bar.com", false}, {"foo.com", true}}, 1 * time.Second, 50.0, 2},
+		{"dedup-hosts", []record{{"foo.com", false}, {"bar.com", false}, {"foo.com", true}}, false, 50.0, 2},
 		// Our normalization scheme should resolve all of these to "foo.com"
-		{"hostnames-normalized", []record{{"one.foo.com:443", false}, {"two.foo.com:80", false}, {"three.bar.foo.com", true}}, 1 * time.Second, 100.0, 1},
+		{"hostnames-normalized", []record{{"one.foo.com:443", false}, {"two.foo.com:80", false}, {"three.bar.foo.com", true}}, false, 100.0, 1},
 	}
 
 	for _, tc := range testCases {
@@ -84,18 +88,40 @@ func TestConnSuccessRateTracker(t *testing.T) {
 			sd := atomic.Value{}
 			sd.Store(false)
 			mockMetricsClient := metrics.NewMockMetricsClient()
+			// Rate and normalization checks must not race record expiration when CI is busy.
+			calculationWindow := time.Duration(cache.NoExpiration)
+			if tc.expireRecords {
+				calculationWindow = 10 * time.Millisecond
+			}
 			tracker := NewTracker(
 				time.Second,
 				metrics.NewNoOpMetricsClient(), // We aren't testing metrics for the Tracker here, only for the embedded ConnSuccessRateTracker
 				logrus.New(),
 				sd,
-				StartNewConnSuccessRateTracker(500*time.Millisecond, 2*time.Second, 10*time.Second, mockMetricsClient))
+				StartNewConnSuccessRateTracker(calculationInterval, calculationWindow, 0, mockMetricsClient))
 
 			for _, record := range tc.additions {
 				tracker.RecordAttempt(record.host, record.success)
 			}
 
-			time.Sleep(tc.waitTime)
+			// Require a new calculation, not the initial 100% / zero-connection value.
+			reportAfter := time.Now()
+			if tc.expireRecords {
+				// Keep expired entries in the cache so this covers filtering, not janitor deletion.
+				require.Equal(t, len(tc.additions), tracker.SuccessRateTracker.ConnAttempts.ItemCount())
+				reportAfter = reportAfter.Add(calculationWindow)
+			}
+			require.Eventually(t, func() bool {
+				stats := tracker.ReportConnectionSuccessRate()
+				if !stats.CalculatedAt.After(reportAfter) || stats.ConnSuccessRate != tc.expectedRate || stats.TotalConns != tc.totalConns {
+					return false
+				}
+				// Stats are stored before gauges are emitted; wait for both publications.
+				rates, rateErr := mockMetricsClient.GetValues("cn.atpt.distinct_domains_success_rate", nil)
+				counts, countErr := mockMetricsClient.GetValues("cn.atpt.distinct_domains", nil)
+				return rateErr == nil && countErr == nil && len(rates) > 0 && len(counts) > 0 &&
+					rates[len(rates)-1] == tc.expectedRate && counts[len(counts)-1] == float64(tc.totalConns)
+			}, 5*time.Second, time.Millisecond, "waiting for a completed report: rate=%v, connections=%d", tc.expectedRate, tc.totalConns)
 
 			stats := tracker.ReportConnectionSuccessRate()
 			assert.InDelta(tc.expectedRate, stats.ConnSuccessRate, 0.01)
